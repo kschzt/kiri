@@ -34,7 +34,7 @@ mkdir -m 700 ../kiri-targets
 cargo kiri local "$(cd ../kiri-targets && pwd -P)" test --verbose
 ```
 
-Run the last command again. The first run compiles the library; on the second, look for `Fresh hello-kiri` in Cargo’s output. The tests run both times. You don’t need a server or credentials, and you can go back to `cargo test` at any point. The [five-minute walkthrough](docs/learn.md) takes this a step further: make the test fail without changing a line of Rust.
+Run the last command again without editing the project. Look for `local retained` from Kiri and `Fresh hello-kiri` from Cargo: Kiri selected the same target directory, and Cargo reused the compiled library. The tests run both times. Editing `src/lib.rs` in this example selects a different target in default local mode; to keep one target across edits, see [Using an existing workspace](#using-an-existing-workspace). You don’t need a server or credentials, and you can go back to `cargo test` at any point. The [five-minute walkthrough](docs/learn.md) takes this a step further: make the test fail without changing a line of Rust.
 
 ### Using an existing workspace
 
