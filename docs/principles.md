@@ -6,7 +6,9 @@ These principles guide design and review. They describe the standard we're aimin
 
 A cache miss costs time. A false hit can ship the wrong program. If Kiri can't account for an input, decline reuse and explain why. For example, a build script may change behavior when a previously absent file appears. Hashing only the files it read last time won't catch that change.
 
-For every new reuse path, show a hit and a change that must invalidate it. Compare against uncached Cargo. For tests, include a change that turns a pass into a failure. Cache the executable and run it again; never reuse yesterday's verdict.
+For every new reuse path, show a hit and a change that must invalidate it. Compare against uncached Cargo. For tests, include a change that turns a pass into a failure. Cache the executable and run it again; never reuse yesterday's verdict. Publish at the scope that succeeded: a verified, complete rustc result can be shared even if a later test fails. A whole-step result cannot.
+
+Use rustc’s view of the current invocation, not the package’s union of features or the previous build’s file list. Recheck what was read and what could change resolution. If a new `mod.rs` would make a module ambiguous, the old output must not turn a compiler error into a hit. Unqualified units run under ordinary local Cargo semantics; don't weaken the key to make them cacheable.
 
 ## Keep Cargo familiar
 
@@ -28,11 +30,13 @@ When someone asks why the second build was slow, explain what ran and why in Car
 
 A developer working alone should benefit without an account, a server or a subscription. Keep the local path useful in its own right. Compare it with Cargo using a retained `target/`, not just with a cold build. Today the [offline proof](qualification.md) still requires a configured runner and SDK.
 
+The ordinary compiler cache is designed for builds you trust on the machine where you already run Cargo. Isolation is an optional deployment choice, not a prerequisite for a local disk cache. A sandbox is useful for untrusted builds; it is not a substitute for tracking inputs or controlling who can publish results.
+
 ## Keep the backend replaceable
 
 Use standard REAPI services for shared storage. Keep provider-specific behavior out of the planner and make remote execution optional. Document which backends have actually been tested. A client that speaks the protocol hasn't necessarily proved interoperability.
 
-Treat permission to publish executable artifacts as a trust decision. A matching digest verifies bytes, not who produced them. Keep credentials outside build and test processes. See [cache and trust](cache.md).
+Treat permission to publish executable artifacts as a trust decision. A matching digest verifies bytes, not who produced them. Use store permissions to separate readers from trusted writers. Keep shared-store write credentials away from code you would not trust to publish. See [cache and trust](cache.md).
 
 ## Measure the work the user cares about
 
