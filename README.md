@@ -4,7 +4,53 @@ Kiri lets you reuse Rust build outputs across machines through the [Remote Execu
 
 Inspired by Chromium’s [Siso](https://chromium.googlesource.com/build/+/refs/heads/main/siso/README.md), Kiri looks for verified outputs before starting a compiler. You can use it without a server, connect a shared cache, or try remote workers for eligible compiler actions.
 
-## Three ways to use Kiri
+## What should happen on the second build?
+
+The default design uses Cargo’s `RUSTC_WRAPPER` mechanism: Cargo invokes Kiri around rustc and still owns the build graph. For an eligible `rustc` invocation, Kiri uses the compiler to discover the exact inputs for that invocation. If you edit a file read by `include_bytes!`, the unit that embeds it must miss; an unrelated library can still hit. On a hit, Kiri checks the expected outputs and their digests before installing them. On an ordinary miss, or when it cannot account for an input, it leaves that compilation to local rustc. An authorized writer can publish a unit as soon as rustc succeeds and all declared outputs are verified. Requested tests still run. If a test fails, Cargo reports the failure and no whole-step result is published; the successful unit remains reusable.
+
+Use a private disk store for one developer, or a shared REAPI store such as NativeLink for a team. Trust only the people or jobs allowed to write results: checking a digest detects changed bytes, not a dishonest writer. The intended default does not require remote workers or a sandbox. See [compiler inputs and writer trust](docs/cache.md#the-ordinary-compiler-cache-design) for the limits.
+
+**Available today:** the local walkthrough below keeps a Cargo build directory. The configured shared-cache workflow and experimental unit mode have their own setup and miss behavior. They are not a general-purpose compiler cache that can be enabled in an arbitrary checkout by setting a store URL.
+
+## Try the compiler wrapper (unreleased candidate)
+
+Start at the root of a **candidate source checkout containing the trusted-store wrapper**, not a released CLI installation. This Unix example uses Rust installed with rustup, Cargo, a native linker, and Python 3.11 or newer. Run it in a fresh shell:
+
+```sh
+demo=$(mktemp -d)
+demo=$(cd "$demo" && pwd -P)
+cargo build --locked --release --bin kiri-rustc-wrapper --target-dir "$demo/tools"
+export RUSTC_WRAPPER="$demo/tools/release/kiri-rustc-wrapper"
+export RUSTUP_TOOLCHAIN=1.94.0  # workload toolchain used in this example
+export RUSTC="$(rustup which rustc)"
+export PATH="$(dirname "$RUSTC"):$PATH"
+mkdir -m 700 "$demo/cache"
+export KIRI_STORE_URL="$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).as_uri())' "$demo/cache")"
+export KIRI_EVENT_LOG="$demo/events.jsonl"
+# Choose a non-incremental library compilation supported by the candidate.
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TARGET_DIR="$demo/target"
+cd "$demo"
+cargo new --bin --vcs none app
+cargo new --lib --vcs none leaf
+printf 'leaf = { path = "../leaf" }\n' >> app/Cargo.toml
+printf 'pub fn answer() -> u32 { 40 }\n' > leaf/src/lib.rs
+printf 'fn main() {}\n#[test] fn current() { assert_eq!(leaf::answer() + 1, 41); }\n' > app/src/main.rs
+cd app
+cargo test
+cargo test
+```
+
+Both runs should pass `current`. The first can publish `leaf`; on the second, Cargo can mark it fresh without calling the wrapper. To distinguish that from a cache restore, edit **only the app** and move the example’s target aside, keeping the same target path and private store:
+
+```sh
+printf 'fn main() {}\n#[test] fn edited() { assert_eq!(leaf::answer() + 2, 42); }\n' > src/main.rs
+mv "$CARGO_TARGET_DIR" "$demo/previous-target"
+cargo test
+```
+
+Look for `edited ... ok` and a `hit` event for crate `leaf` in `$KIRI_EVENT_LOG`. The new assertion ran; the unchanged library was restored. Unsupported compiler invocations still run locally. This example tests a `file://` store only, not a shared REAPI service. To return to plain Cargo, start a new shell without these settings.
+
+## Three setups available today
 
 | Setup | How to use it | What happens |
 |---|---|---|
@@ -61,7 +107,7 @@ The writer compiles and publishes the outputs. The reader looks up the requested
 
 ### Workspace mode and unit mode
 
-By default, Kiri uses **workspace mode**: Cargo builds the targets you ask for, and Kiri caches their outputs together. This works well when another runner needs the same build. In the NativeLink trial, a fresh reader restored the test programs in 9.3 seconds; running the tests took another 43.9 seconds. Changing one application file, however, meant the whole build missed the cache.
+In the configured shared-cache workflow, the default is **workspace mode**: Cargo builds the targets you ask for, and Kiri caches their outputs together. This works well when another runner needs the same build. In the NativeLink trial, a fresh reader restored the test programs in 9.3 seconds; running the tests took another 43.9 seconds. Changing one application file, however, meant the whole build missed the cache.
 
 **Unit mode** (`--kiri-units`) caches individual compiler outputs. Suppose a test uses two libraries and you edit just one. Kiri can fetch the unchanged library and rebuild the edited one and the test. It learns the compiler commands from Cargo, so the first build does extra work. This mode is experimental and currently limited to [selected native `test --lib` builds](docs/planner.md#where-the-model-stops).
 
