@@ -34,6 +34,12 @@ On a Linux reader's final-key hit, `--no-run --kiri-out` can move a program from
 
 To isolate placement and the installed-file digest check, run `cargo test --release --locked --offline --features offline-proof --test offline compare_program_placement -- --exact --ignored --nocapture`. On macOS ARM64 with Rust 1.100.1, three trials per arm with one freshly written 32 MiB file measured 217–222 ms for streamed copy plus verification (64 MiB read, 32 MiB written), versus 99–100 ms for move plus verification (32 MiB read, no payload writes). This is a **component measurement**: it excludes lookup, CAS transfer, publication and test execution. It does not predict whole-command or cross-filesystem savings.
 
+### Measure the requested target, not its neighbors
+
+For a developer editing one app, time `cargo test -p <app> --lib --no-run` from process start until the app test executable is available, then execute a named test and time its fresh verdict separately. For a CI gate, run the workspace command and report both app readiness and time to **all** required artifacts. A target-only invocation can change Cargo's feature graph and compiler metadata: seed each reader with its own matching parent command. Do not compare a target-only reader with a full-workspace stock time.
+
+Record the worker version, actual compiler arguments, optimization level, job budget, effective CPUs, and the state each arm inherits. An empty `target/` plus a parent product store is not an unprimed build; a retained incremental directory is additional state. Time its preparation or transfer separately. Distinguish an installed, digest-verified product from a lookup, a compiler probe, and a local compile. For a latency regression, use Cargo's unit timings to separate waiting for prerequisites, waiting for a slot, and time inside the app's compiler/linker: overlapping unit durations are not additive savings. See the [measured runner comparison](results.md#linux-runner-first-build-after-an-app-edit).
+
 ## Four useful comparisons
 
 1. **Plain Cargo:** run once with an empty target and again with that target retained. Use no compiler wrapper. A retained target is the baseline for local no-op work.

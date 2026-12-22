@@ -66,6 +66,8 @@ For an already-incremental compile, the worker keeps the product local. In the i
 
 To test the worker on an isolated Linux runner, run `cargo test --locked --release --features isolated-depfile-experiment --bin kiri-build-worker` with `KIRI_TEST_LLD` set to the toolchain's native `rust-lld`. The public controls `tests/controls/local_incremental.py` and `tests/controls/ordinary_edit.py` take the release worker and SDK `bin` directory as arguments. The first uses an external `strace` to count compiler invocations; the worker does not start a tracer. The second builds a dependency chain, changes an unrelated package and then a selected upstream source, and executes a fresh consumer in each arm. The optional native-library query's compiler-version-specific source is `tools/runner/native-request-query.rs`. Do not substitute an unverified helper for the pinned one.
 
+In one four-core Linux app-edit trial, requesting just the app test harness took **64.651 s to runnable** with verified parent products and warm local incremental state, versus **234.916 s** with an empty target and unprimed stock Cargo. The edited harness itself compiled; 142 unchanged libraries restored. This compares two edit workflows, not Kiri against an already-warm Cargo target. A later prototype regressed to 110.516 s. See [runner measurements and limits](docs/results.md#linux-runner-first-build-after-an-app-edit) for the full-workspace comparison and cold-build costs.
+
 ## Three setups available today
 
 | Setup | How to use it | What happens |

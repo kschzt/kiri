@@ -9,6 +9,26 @@
 
 These are workload results, not release-wide speed ratios. The storage trials below compiled locally; only the [remote execution trials](#remote-execution-which-actions-ran-on-workers) placed compiler work on workers.
 
+## Linux runner: first build after an app edit
+
+These are single observations from an application-layer edit in a private Rust workspace, using native x86-64 Linux, Rust/Cargo 1.94.0, four pinned cores, four Cargo jobs and a local disk store. No compiler ran remotely. The requested target matters: a developer asking for one library test harness does not need every workspace target. The two tables use **different Cargo commands and different matched parents**; compare within each table.
+
+| Target-only edit (`cargo test -p <app> --lib --no-run`) | App runnable | Through fresh named test |
+|---|---:|---:|
+| Stock Cargo, empty target, incremental off | 234.916 s | 234.933 s |
+| Kiri development worker, read-only parent products and retained app incremental state | **64.651 s** | **64.687 s** |
+
+The reader started with an empty ordinary target, restored 142 libraries, then compiled and linked the edited harness locally in 16.305 s. Its incremental state stayed at the same physical path across builds; 197 of 256 parent object files retained their identities. The parent took 292.370 s through its fresh named test, outside the edit timer. This is a warm developer-loop result, not a transfer estimate or a comparison against warm incremental stock Cargo. A later probe-free prototype took **110.516 s** to the same runnable target: three critical libraries restored without compiler probes, but another recompiled. Removing probes alone did not improve end-to-end time.
+
+| Full workspace requested (`cargo test --workspace --no-run`) | App runnable | All workspace artifacts |
+|---|---:|---:|
+| Stock cold parent, incremental off | 520.604 s | 851.866 s |
+| Experimental Kiri cold parent | 693.896 s | 906.131 s |
+| Stock app edit, empty target, incremental off | 489.641 s | 857.035 s |
+| Experimental Kiri app edit, empty target, read-only parent, warm app incremental state | **324.809 s** | **454.709 s** |
+
+The workspace reader restored 134 libraries and 29 test harnesses (460 installed files verified); 18 harnesses rebuilt. The named test ran fresh and passed in 2.292 ms; this was not a run of the full test suite. Copying 586.5 MB of app incremental state locally took another 0.197 s outside the reader clock. The cold writer was slower than stock. These trials used private development builds, not the public CLI defaults or a released network service. The [runner port](../README.md#optional-linux-runner-worker) is opt-in. In particular, digest verification cannot detect an omitted input: a proc macro or assembler can read a file the compiler depfile never names. Do not share experimental entries as production results.
+
 ## What can an empty runner reuse after an edit?
 
 **An unchanged dependency can survive an application edit even when the final build key misses.** In one Linux ARM64 development fixture (Rust/Cargo 1.100.1, private disk store, no remote execution), the parent built a small application and `cfg-if` 1.0.5. We changed the application but left its test expectation unchanged. The reader started with an empty target and only the read-only parent store.
