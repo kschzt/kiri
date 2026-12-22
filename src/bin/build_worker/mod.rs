@@ -1,0 +1,100 @@
+//! Linux Cargo wrapper. Selection happens before launching any compiler.
+mod depfile_link;
+
+mod editable;
+
+mod binary_front;
+mod completion;
+mod crate_requests;
+mod live_frontend;
+mod multiguard;
+mod ordinary_product;
+mod product;
+mod reported_product;
+mod route;
+mod rust_inputs;
+mod verified_store;
+use std::{env, ffi::OsStr, io, os::unix::process::CommandExt, process::Command};
+
+mod app_phase;
+mod clock;
+mod incremental_local;
+mod native_search;
+mod object_inputs;
+mod owner;
+mod runtime_identity;
+mod tool_cache;
+mod tool_selection;
+pub fn entry() -> io::Result<i32> {
+    let _app = app_phase::begin();
+    let _unit = clock::Unit::begin();
+    if experiment_store() {
+        if let Some(rc) = editable::delegate_entry().map_err(io::Error::other)? {
+            return Ok(rc);
+        }
+    }
+    let mut a = env::args_os().skip(1);
+    let first = a
+        .next()
+        .ok_or_else(|| io::Error::other("expected command"))?;
+    let mut rest = a.collect::<Vec<_>>();
+    if first == "--run" {
+        if rest.is_empty() {
+            return Err(io::Error::other("missing cargo"));
+        }
+        let cargo = rest.remove(0);
+        let mut c = Command::new(cargo);
+        c.args(rest);
+        if experiment_store()
+            && env::var_os("RUSTC_WRAPPER").is_none()
+            && env::var_os("RUSTC_WORKSPACE_WRAPPER").is_none()
+        {
+            c.env("RUSTC_WRAPPER", env::current_exe()?);
+            return owner::run(c).map_err(io::Error::other);
+        }
+        return Err(c.exec());
+    }
+    if env::var_os("RUSTC_WRAPPER")
+        .is_some_and(|p| std::path::Path::new(&p) == env::current_exe().unwrap_or_default())
+    {
+        env::remove_var("RUSTC_WRAPPER");
+    }
+    if !experiment_store() {
+        return Err(Command::new(first).args(rest).exec());
+    }
+    editable::occurrence(&first, &rest);
+    if incremental_local::requested(&rest) {
+        if std::env::var_os("KIRI_INCREMENTAL_ROOT").is_some() {
+            return incremental_local::run(&first, &rest).map_err(io::Error::other);
+        }
+        app_phase::finish();
+        return Err(Command::new(first).args(rest).exec());
+    }
+    let mut outcome = completion::Completion::Ready;
+    let attempt = editable::installed(&first, &rest, &mut outcome);
+    outcome.finish(attempt, || {
+        app_phase::finish();
+        Command::new(first).args(rest).exec()
+    })
+}
+
+// Only the separately built experimental binary accepts this opt-in. The
+// default build executes Cargo/rustc and cannot publish reported-input keys.
+fn experiment_store() -> bool {
+    if !cfg!(feature = "isolated-depfile-experiment") {
+        return false;
+    }
+    let Some(url) = env::var("KIRI_STORE_URL").ok() else {
+        return false;
+    };
+    let Some(dir) = url.strip_prefix("file://").map(std::path::Path::new) else {
+        return false;
+    };
+    use std::os::unix::fs::MetadataExt;
+    dir.is_absolute()
+        && dir.canonicalize().is_ok_and(|p| p == dir)
+        && dir.symlink_metadata().is_ok_and(|m| {
+            m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0
+        })
+        && env::var_os("KIRI_ISOLATED_DEPFILE_STORE").is_some_and(|p| p == dir.as_os_str())
+}

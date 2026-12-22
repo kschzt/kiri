@@ -1,0 +1,225 @@
+//! A bounded subset of rustc dep-info, not a Makefile reader. Output names are
+//! printed verbatim by rustc; prerequisites and their stubs escape spaces. Do
+//! not silently drop a rule, an unknown metadata line, or an unsupported escape.
+use anyhow::{bail, ensure, Context, Result};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
+
+pub(super) const MAX_BYTES: usize = 4 << 20;
+const MAX_FILES: usize = 16_384;
+const MAX_PATH: usize = 4096;
+
+#[derive(Debug)]
+pub(super) struct DepInfo {
+    pub(super) outputs: Vec<PathBuf>,
+    pub(super) files: Vec<PathBuf>,
+    pub(super) env: BTreeMap<String, Option<String>>,
+}
+
+fn path_char(c: char) -> bool {
+    !c.is_control()
+        && !matches!(
+            c,
+            '\\' | ':' | '#' | '$' | '%' | '*' | '?' | '[' | ']' | '|' | ';' | '='
+        )
+}
+
+/// Split on unescaped spaces only. Return exact spellings too: Path equality
+/// normalizes interior `.` and extra slashes, but stubs must agree literally.
+fn prerequisites(rhs: &str) -> Result<(Vec<PathBuf>, BTreeSet<&str>)> {
+    let mut files = Vec::new();
+    let mut stubs = BTreeSet::new();
+    let mut start = 0;
+    let mut chars = rhs.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' => ensure!(
+                matches!(chars.next(), Some((_, ' '))),
+                "unsupported path escape"
+            ),
+            ' ' => {
+                push_input(&rhs[start..i], &mut files, &mut stubs)?;
+                start = i + 1;
+            }
+            _ => ensure!(path_char(c), "unsupported prerequisite"),
+        }
+    }
+    push_input(&rhs[start..], &mut files, &mut stubs)?;
+    Ok((files, stubs))
+}
+
+fn push_input<'a>(
+    word: &'a str,
+    files: &mut Vec<PathBuf>,
+    stubs: &mut BTreeSet<&'a str>,
+) -> Result<()> {
+    ensure!(
+        !word.is_empty() && word.len() <= MAX_PATH && files.len() < MAX_FILES,
+        "invalid prerequisite size or count"
+    );
+    ensure!(stubs.insert(word), "duplicate prerequisite");
+    files.push(word.replace("\\ ", " ").into());
+    Ok(())
+}
+
+fn env_dep(line: &str, env: &mut BTreeMap<String, Option<String>>) -> Result<()> {
+    let (key, value) = line
+        .split_once('=')
+        .map_or((line, None), |(k, v)| (k, Some(v)));
+    ensure!(
+        !key.is_empty()
+            && key.len() <= 256
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+        "unsupported env-dep name"
+    );
+    ensure!(env.len() < 4096, "too many env-dep entries");
+    let value = value
+        .map(|v| -> Result<_> {
+            ensure!(v.len() <= 128 << 10, "oversized env-dep value");
+            let mut result = String::new();
+            let mut chars = v.chars();
+            while let Some(c) = chars.next() {
+                result.push(if c != '\\' {
+                    c
+                } else {
+                    match chars.next() {
+                        Some('\\') => '\\',
+                        Some('n') => '\n',
+                        Some('r') => '\r',
+                        _ => bail!("unsupported env-dep escape"),
+                    }
+                });
+            }
+            Ok(result)
+        })
+        .transpose()?;
+    ensure!(env.insert(key.into(), value).is_none(), "duplicate env-dep");
+    Ok(())
+}
+
+pub(super) fn parse(bytes: &[u8]) -> Result<DepInfo> {
+    ensure!(
+        bytes.len() <= MAX_BYTES && bytes.ends_with(b"\n"),
+        "unknown or incomplete dep-info"
+    );
+    let text = std::str::from_utf8(bytes)?;
+    // In particular, never turn a lossy rustc display of an OS path into
+    // the identity of a different (valid UTF-8) file.
+    ensure!(
+        !text.contains(['\0', '\r', '\u{fffd}']),
+        "unsupported dep-info encoding"
+    );
+    let mut result = DepInfo {
+        files: Vec::new(),
+        outputs: Vec::new(),
+        env: BTreeMap::new(),
+    };
+    let mut expected_rhs = None;
+    let mut pending = BTreeSet::new();
+    let mut in_stubs = false;
+    for line in text.split_terminator('\n').filter(|s| !s.is_empty()) {
+        if let Some(record) = line.strip_prefix("# env-dep:") {
+            ensure!(
+                in_stubs && pending.is_empty(),
+                "env-dep before completed rules"
+            );
+            env_dep(record, &mut result.env)?;
+        } else if let Some(stub) = line.strip_suffix(':') {
+            ensure!(pending.remove(stub), "unknown or duplicate dep-info stub");
+            in_stubs = true;
+        } else {
+            let (out, rhs) = line.split_once(": ").context("unsupported dep-info rule")?;
+            ensure!(
+                !in_stubs
+                    && result.outputs.len() < 32
+                    && !out.is_empty()
+                    && out.len() <= MAX_PATH
+                    && out.chars().all(|c| c != ' ' && path_char(c)),
+                "unsupported output rule"
+            );
+            let output = PathBuf::from(out);
+            ensure!(!result.outputs.contains(&output), "duplicate output");
+            result.outputs.push(output);
+            if let Some(first) = expected_rhs {
+                ensure!(rhs == first, "inconsistent output prerequisites");
+            } else {
+                (result.files, pending) = prerequisites(rhs)?;
+                expected_rhs = Some(rhs);
+            }
+        }
+    }
+    ensure!(
+        in_stubs && pending.is_empty(),
+        "missing dep-info rules or stubs"
+    );
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rustc_rules_and_env_records() {
+        let parsed = parse(b"main.d: main.rs input\\ file\n\nlibmain.rmeta: main.rs input\\ file\n\nmain.rs:\ninput\\ file:\n\n# env-dep:A=x\\\\y\\nz\\rt\n# env-dep:B=\n# env-dep:C\n# env-dep:D= =#\t \\n\n").unwrap();
+        assert_eq!(
+            parsed.outputs,
+            [PathBuf::from("main.d"), "libmain.rmeta".into()]
+        );
+        assert_eq!(
+            parsed.files,
+            [PathBuf::from("main.rs"), "input file".into()]
+        );
+        assert_eq!(
+            parsed.env,
+            BTreeMap::from([
+                ("A".into(), Some("x\\y\nz\rt".into())),
+                ("B".into(), Some(String::new())),
+                ("C".into(), None),
+                ("D".into(), Some(" =#\t \n".into()))
+            ])
+        );
+    }
+
+    #[test]
+    fn distinct_hyphenated_names_and_values() {
+        let d = parse(b"x: a\na:\n# env-dep:CARGO_BIN_EXE_unit-tool\n# env-dep:CARGO_BIN_EXE_unit_tool=\n# env-dep:ANY-other=first=second\n").unwrap();
+        assert_eq!(d.env.len(), 3);
+        assert_eq!(d.env["CARGO_BIN_EXE_unit-tool"], None);
+        assert_eq!(d.env["CARGO_BIN_EXE_unit_tool"].as_deref(), Some(""));
+        assert_eq!(d.env["ANY-other"].as_deref(), Some("first=second"));
+        assert!(parse(b"x: a\na:\n# env-dep:x-y\n# env-dep:x-y=\n").is_err());
+        assert!(parse(b"x: a\na:\n# env-dep:x-y=\xff\n").is_err());
+    }
+
+    #[test]
+    fn refuse_partial_or_ambiguous_evidence() {
+        for bad in [
+            "",
+            "x: a\n",
+            "x: a\na:",
+            "x: a b\na:\n",
+            "x: a\nb:\n",
+            "x y: a\na:\n",
+            "x: a\ny: b\na:\nb:\n",
+            "x: a a\na:\n",
+            "x: a\nx: a\na:\n",
+            "x: a\\\n b\na:\nb:\n",
+            "x: a\tb\na:\nb:\n",
+            "x: a\\b\na\\b:\n",
+            "x: a$\na$:\n",
+            "x: a\na:\n# metadata\n",
+            "x: a\na:\n# env-dep:K=\\t\n",
+            "x: a\na:\n# env-dep:K\n# env-dep:K=\n",
+            "x: a\na:\n# env-dep:=v\n",
+        ] {
+            assert!(parse(bad.as_bytes()).is_err(), "accepted {bad:?}");
+        }
+        assert!(parse(b"x: a\na:\n# env-dep:K=\xff\n").is_err());
+        assert!(parse(&vec![b'\n'; MAX_BYTES + 1]).is_err());
+    }
+}

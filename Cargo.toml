@@ -11,11 +11,20 @@ publish = false
 default-run = "cargo-kiri"
 
 [features]
+# Runner-only experiment; never selected by the normal Cargo CLI.
+runner-worker = []
+isolated-depfile-experiment = ["runner-worker"]
+completion-fault-controls = ["runner-worker"]
 offline-proof = []
 # A managed runner must never become an unmanaged local session if policy is lost.
 managed-runner = []
 remote-execution = []
 native-wrapper = []
+
+[[bin]]
+name = "kiri-build-worker"
+path = "src/bin/kiri-build-worker.rs"
+required-features = ["runner-worker"]
 
 [[bin]]
 name = "kiri-rustc-wrapper"
