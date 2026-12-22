@@ -43,7 +43,18 @@ fn private(p: &Path) -> Result<()> {
     );
     Ok(())
 }
-pub fn run(tool: &OsStr, a: &[OsString]) -> Result<i32> {
+/// Only explicit runner jobs get state. Never rewrite a workspace-wrapper command.
+/// Use absolute RUSTC on the runner so a PATH change cannot select another tool.
+pub fn enabled(tool: &OsStr) -> bool {
+    env::var_os("KIRI_INCREMENTAL_ROOT").is_some_and(|p| !p.is_empty())
+        && env::var_os("CARGO_MANIFEST_DIR").is_some()
+        && Path::new(tool).is_absolute()
+        && env::var_os("RUSTC").as_deref() == Some(tool)
+        && env::var_os("RUSTC_WORKSPACE_WRAPPER").is_none_or(|v| v.is_empty())
+}
+/// Keep the lock alive through exec. Every fallible state operation happens
+/// before any compiler launch, allowing the original argv to be used on failure.
+pub fn prepare(tool: &OsStr, a: &[OsString]) -> Result<(Command, File, Blob)> {
     let root = PathBuf::from(env::var_os("KIRI_INCREMENTAL_ROOT").context("incremental root")?);
     private(&root)?;
     let mut v = a.to_vec();
@@ -119,9 +130,5 @@ pub fn run(tool: &OsStr, a: &[OsString]) -> Result<i32> {
             Ok(())
         });
     }
-    super::editable::installed_event(
-        serde_json::json!({"phase":"incremental_local_exec","state_key":key.hash,"published":false}),
-    );
-    super::app_phase::finish();
-    Err(cmd.exec().into())
+    Ok((cmd, lock, key))
 }

@@ -207,6 +207,12 @@ pub(super) fn run(
         .context("cannot locate sysroot")?
         .canonicalize()?;
     let tl = sys.join("lib/rustlib/x86_64-unknown-linux-gnu/lib");
+    if super::descriptor::active() {
+        if let Some(rc) = super::descriptor::lookup(r, i, tool, raw, names, outcome)? {
+            return Ok(Some(rc));
+        }
+        return stock_product(r, i, job, tool, raw, a, names, outcome, &tl);
+    }
     let stdlib = sdk_slots(&tl)?;
     let mode = env::var_os("KIRI_BINARY_DEP_DISCOVERY");
     let use_report = mode.as_deref() == Some(OsStr::new("missing")) && !i.externs.is_empty();
@@ -430,6 +436,75 @@ pub(super) fn run(
     Ok(Some(rc))
 }
 
+// The private measurement combined discovery and product code generation using bootstrap.
+// This port uses a separate metadata probe; the product always receives stock arguments.
+#[allow(clippy::too_many_arguments)]
+fn stock_product(
+    r: &Route,
+    i: &Invocation,
+    job: &Path,
+    tool: &OsStr,
+    raw: &[OsString],
+    a: &[String],
+    names: &[String],
+    outcome: &mut super::completion::Completion,
+    tl: &Path,
+) -> Result<Option<i32>> {
+    if env::var_os("KIRI_STORE_ROLE").as_deref() != Some(OsStr::new("writer")) {
+        return Ok(None);
+    }
+    let scopes = super::rust_inputs::operands(a)?.scopes;
+    let view = super::binary_front::Observation::collect(tool, raw, i, &scopes, tl, job)?;
+    let paths = view.descriptor_paths()?;
+    let cc = env::split_paths(&env::var_os("PATH").context("PATH")?)
+        .map(|p| p.join("cc"))
+        .find(|p| p.is_file())
+        .context("no cc")?;
+    let m = Manifest::discover(&Profile {
+        compiler: r.compiler.clone(),
+        cc,
+        prefixes: vec![tl.parent().context("sysroot layout")?.join("bin/gcc-ld")],
+        flags: vec!["-m64".into(), "-fuse-ld=lld".into()],
+    })?;
+    let runtime = mutable_current(m.nominations())?;
+    let id = runtime.digest()?.clone();
+    view.check()?;
+    let mut cmd = Command::new(tool);
+    cmd.args(raw);
+    let result = outcome.run(
+        cmd,
+        super::completion::Layout::Native(r.out_dir.clone()),
+        names,
+    )?;
+    let rc = result
+        .status
+        .code()
+        .unwrap_or_else(|| 128 + result.status.signal().unwrap_or(1));
+    if result.status.success() {
+        let publication = (|| -> Result<()> {
+            let dep = fs::read(&i.outputs[0])?;
+            view.evidence(i, &dep)?;
+            view.stock_zero(&i.outputs[1], job)?;
+            ensure!(runtime.digest()? == &id);
+            super::descriptor::publish(
+                r,
+                i,
+                tool,
+                raw,
+                names,
+                paths,
+                tl.into(),
+                Blob::bytes(&dep),
+                &result.stdout,
+                &result.stderr,
+            )
+        })();
+        note(
+            serde_json::json!({"phase":"stock_product_completed","published":publication.is_ok()}),
+        );
+    }
+    Ok(Some(rc))
+}
 #[cfg(test)]
 mod lint_controls {
     use super::*;

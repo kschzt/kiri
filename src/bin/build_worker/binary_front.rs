@@ -282,6 +282,11 @@ impl Observation {
             selected,
         })
     }
+    pub fn descriptor_paths(&self) -> Result<BTreeSet<PathBuf>> {
+        // Cargo's depfile is a stock product; do not cache it if it embeds environment values.
+        ensure!(self.env.is_empty(), "env-dep output stays local");
+        Ok(self.files.keys().cloned().collect())
+    }
     pub fn stock_zero(&self, artifact: &Path, job: &Path) -> Result<()> {
         if let Some(q) = &self.query {
             q.zero(artifact, job)?;

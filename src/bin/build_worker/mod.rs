@@ -6,10 +6,12 @@ mod editable;
 mod binary_front;
 mod completion;
 mod crate_requests;
+mod descriptor;
 mod live_frontend;
 mod multiguard;
 mod ordinary_product;
 mod product;
+mod project;
 mod reported_product;
 mod route;
 mod rust_inputs;
@@ -38,6 +40,9 @@ pub fn entry() -> io::Result<i32> {
         .next()
         .ok_or_else(|| io::Error::other("expected command"))?;
     let mut rest = a.collect::<Vec<_>>();
+    if first == "--project-run" {
+        return project::run(rest);
+    }
     if first == "--run" {
         if rest.is_empty() {
             return Err(io::Error::other("missing cargo"));
@@ -59,17 +64,31 @@ pub fn entry() -> io::Result<i32> {
     {
         env::remove_var("RUSTC_WRAPPER");
     }
-    if !experiment_store() {
-        return Err(Command::new(first).args(rest).exec());
-    }
-    editable::occurrence(&first, &rest);
+    // Runner-local incremental state is independent of every store. Cargo's
+    // configured wrapper dispatches here; never turn a local decision into AC.
     if incremental_local::requested(&rest) {
-        if std::env::var_os("KIRI_INCREMENTAL_ROOT").is_some() {
-            return incremental_local::run(&first, &rest).map_err(io::Error::other);
+        if incremental_local::enabled(&first) {
+            editable::occurrence(&first, &rest);
+            match incremental_local::prepare(&first, &rest) {
+                Ok((mut cmd, _lock, key)) => {
+                    editable::installed_event(
+                        serde_json::json!({"phase":"incremental_local_exec","state_key":key.hash,"published":false}),
+                    );
+                    app_phase::finish();
+                    return Err(cmd.exec());
+                }
+                Err(_) => editable::installed_event(
+                    serde_json::json!({"phase":"incremental_local_fallback","reason":"state_unavailable","published":false}),
+                ),
+            }
         }
         app_phase::finish();
         return Err(Command::new(first).args(rest).exec());
     }
+    if !experiment_store() {
+        return Err(Command::new(first).args(rest).exec());
+    }
+    editable::occurrence(&first, &rest);
     let mut outcome = completion::Completion::Ready;
     let attempt = editable::installed(&first, &rest, &mut outcome);
     outcome.finish(attempt, || {

@@ -86,6 +86,14 @@ pub(super) fn installed(
             .windows(2)
             .any(|p| p[0] == "--crate-type" && (p[1] == "lib" || p[1] == "rlib"))
         && raw.iter().any(|p| p == "--emit=dep-info,metadata,link");
+    if super::descriptor::active()
+        && (!leaf
+            || raw
+                .iter()
+                .any(|v| v.as_encoded_bytes().starts_with(b"link-arg=")))
+    {
+        return Ok(None);
+    }
     if !leaf && (r.role != "test_harness" || !raw.iter().any(|a| a == "--extern")) {
         return Ok(None);
     };
@@ -142,6 +150,19 @@ pub(super) fn installed(
     // Link-argument producer evidence remains with the existing object/link handler.
     if leaf && !a.iter().any(|v| v.starts_with("link-arg=")) {
         let job = super::owner::current()?;
+        if super::descriptor::active() {
+            return super::reported_product::run(
+                &r,
+                &invocation,
+                &job,
+                tool,
+                raw,
+                &a,
+                &name,
+                &names,
+                outcome,
+            );
+        }
         if !invocation.externs.is_empty()
             && env::var("KIRI_BINARY_DEP_DISCOVERY").as_deref() == Ok("missing")
             && super::live_frontend::missing_locator(&job, &invocation)?
