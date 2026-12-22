@@ -50,6 +50,22 @@ cargo test
 
 Look for `edited ... ok` and a `hit` event for crate `leaf` in `$KIRI_EVENT_LOG`. The new assertion ran; the unchanged library was restored. Unsupported compiler invocations still run locally. This example tests a `file://` store only, not a shared REAPI service. To return to plain Cargo, start a new shell without these settings.
 
+## Optional Linux runner worker
+
+Runner operators can build the separate `kiri-build-worker` binary. Developers submit their normal build to the configured runner; **do not install the worker or set cache credentials on builder seats**. This option does not change `cargo kiri`, Cargo profiles, or the shared-cache policy described below.
+
+```sh
+cargo build --locked --release --features runner-worker --bin kiri-build-worker
+```
+
+This default worker delegates to the original command. The **isolated depfile experiment** requires a separate build with `--features isolated-depfile-experiment`, plus both `KIRI_STORE_URL=file:///absolute/private/store` and `KIRI_ISOLATED_DEPFILE_STORE=/absolute/private/store` pointing to the same existing canonical directory (runner-owned, mode 0700). Run `kiri-build-worker --run cargo test` on the runner. Use a fresh private store and disposable targets, `KIRI_STORE_ROLE=writer` to publish and `reader` to read. A reader hit installs compiler outputs, never a test verdict. An empty target with the same logical paths distinguishes a restore from Cargo retaining an artifact. This worker has no network store backend.
+
+**Do not use the experiment for shared or production results.** Depfiles can omit assembler `.incbin` inputs and files, environment values or missing paths observed by proc macros. Matching digests prove which bytes were installed, not that every compiler input was captured. Never promote these experimental records into a production cache. The split compiler-discovery path requires a compatible private toolchain helper for native-library requests; without it the invocation stays local.
+
+For an already-incremental compile, the worker keeps the product local. In the isolated experiment, set `KIRI_INCREMENTAL_ROOT` to a separate, persistent, canonical, runner-owned 0700 directory on local storage. Keep this same physical directory across parent and edited builds. The worker changes only the incremental-state argument, not the compiler-visible output, linker or depfile paths. A per-unit lock survives compiler exec; incompatible argument, workspace, target and profile identities get separate state. Rustc decides what is reusable and Cargo still runs the requested tests. Do not delete the directory while any builds use it.
+
+To test the worker on an isolated Linux runner, run `cargo test --locked --release --features isolated-depfile-experiment --bin kiri-build-worker` with `KIRI_TEST_LLD` set to the toolchain's native `rust-lld`. The public controls `tests/controls/local_incremental.py` and `tests/controls/ordinary_edit.py` take the release worker and SDK `bin` directory as arguments. The first uses an external `strace` to count compiler invocations; the worker does not start a tracer. The second builds a dependency chain, changes an unrelated package and then a selected upstream source, and executes a fresh consumer in each arm. The optional native-library query's compiler-version-specific source is `tools/runner/native-request-query.rs`. Do not substitute an unverified helper for the pinned one.
+
 ## Three setups available today
 
 | Setup | How to use it | What happens |
