@@ -27,6 +27,11 @@ path = "src/bin/kiri-build-worker.rs"
 required-features = ["runner-worker"]
 
 [[bin]]
+name = "kiri-native-tool"
+path = "src/bin/kiri-native-tool.rs"
+required-features = ["isolated-depfile-experiment"]
+
+[[bin]]
 name = "kiri-rustc-wrapper"
 path = "src/bin/kiri-rustc-wrapper.rs"
 required-features = ["native-wrapper"]

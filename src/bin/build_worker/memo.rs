@@ -72,13 +72,17 @@ fn state(p: &Path) -> Result<Option<Stamp>> {
         Err(e) => Err(e.into()),
     }
 }
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Entry {
-    manifest: Manifest,
+thread_local! {static LAST:RefCell<Option<Entry>>=const{RefCell::new(None)};}
+pub(crate) fn last() -> Option<Entry> {
+    LAST.with(|x| x.borrow().clone())
+}
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Entry {
+    pub(crate) manifest: Manifest,
     paths: BTreeMap<PathBuf, Option<Stamp>>,
 }
 impl Entry {
-    fn current(&self) -> bool {
+    pub(crate) fn current(&self) -> bool {
         self.paths
             .iter()
             .all(|(p, s)| state(p).is_ok_and(|v| v == *s))
@@ -116,10 +120,10 @@ impl Cache {
         };
         let mut slot = cell.lock().unwrap();
         if let Some(e) = slot.as_ref().filter(|e| e.current()) {
-            send(&mut s, &Some(&e.manifest))?;
+            send(&mut s, &Some(e))?;
             return Ok(());
         }
-        send(&mut s, &None::<Manifest>)?;
+        send(&mut s, &None::<Entry>)?;
         let e: Entry = recv(&mut s)?;
         ensure!(e.paths.len() <= 16384 && e.current());
         *slot = Some(e);
@@ -139,8 +143,10 @@ pub(super) fn get(p: &Profile) -> Result<(Manifest, bool)> {
     };
     let key = cargo_kiri::Blob::of(&(&ctx.p, &ctx.cwd, ctx.vars.iter().collect::<Vec<_>>()))?;
     send(&mut s, &key.hash)?;
-    if let Some(m) = recv::<Option<Manifest>>(&mut s)? {
-        return Ok((m, true));
+    LAST.with(|x| *x.borrow_mut() = None);
+    if let Some(e) = recv::<Option<Entry>>(&mut s)? {
+        LAST.with(|x| *x.borrow_mut() = Some(e.clone()));
+        return Ok((e.manifest, true));
     }
     struct Reset;
     impl Drop for Reset {
@@ -187,5 +193,6 @@ pub(super) fn get(p: &Profile) -> Result<(Manifest, bool)> {
         .all(|p| e.paths.get(p) == Some(&None)));
     send(&mut s, &e)?;
     ensure!(recv::<bool>(&mut s)?);
+    LAST.with(|x| *x.borrow_mut() = Some(e.clone()));
     Ok((e.manifest, false))
 }

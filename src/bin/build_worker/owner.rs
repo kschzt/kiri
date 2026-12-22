@@ -82,20 +82,35 @@ pub(super) fn current() -> Result<PathBuf> {
     );
     Ok(p)
 }
-pub(super) fn run(mut cmd: Command) -> Result<i32> {
-    let dir = tempfile::Builder::new()
-        .prefix("kiri-build-owner-")
-        .tempdir()?;
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
-    let db = dir.path().join("cas");
-    fs::create_dir(&db)?;
-    for n in ["objects", "entries"] {
-        fs::create_dir(db.join(n))?;
-    }
-    let _ = super::crate_requests::prepare(dir.path());
-    let path = dir.path().canonicalize()?;
-    let socket = addr(std::process::id())?;
-    let listener = UnixListener::bind_addr(&socket)?;
+pub(super) fn run(cmd: Command) -> Result<i32> {
+    run_or(cmd, None)
+}
+pub(super) fn run_or(mut cmd: Command, mut fallback: Option<Command>) -> Result<i32> {
+    let setup = (|| -> Result<_> {
+        let dir = tempfile::Builder::new()
+            .prefix("kiri-build-owner-")
+            .tempdir()?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        let db = dir.path().join("cas");
+        fs::create_dir(&db)?;
+        for n in ["objects", "entries"] {
+            fs::create_dir(db.join(n))?;
+        }
+        let _ = super::crate_requests::prepare(dir.path());
+        let path = dir.path().canonicalize()?;
+        let socket = addr(std::process::id())?;
+        let listener = UnixListener::bind_addr(&socket)?;
+        Ok((dir, path, socket, listener))
+    })();
+    let (dir, path, socket, listener) = match setup {
+        Ok(v) => v,
+        Err(e) => {
+            return match fallback.as_mut() {
+                Some(c) => Err(c.exec().into()),
+                None => Err(e),
+            }
+        }
+    };
     let signals = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
     let mut block = unsafe { std::mem::zeroed() };
     let mut pre = unsafe { std::mem::zeroed() };
