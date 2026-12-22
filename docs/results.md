@@ -16,9 +16,15 @@ These are single observations from an application-layer edit in a private Rust w
 | Target-only edit (`cargo test -p <app> --lib --no-run`) | App runnable | Through fresh named test |
 |---|---:|---:|
 | Stock Cargo, empty target, incremental off | 234.916 s | 234.933 s |
-| Kiri development worker, read-only parent products and retained app incremental state | **64.651 s** | **64.687 s** |
+| Parent-primed reader, Rust library products | 49.330 s | 49.347 s |
+| Parent-primed reader, also reusing native objects and archives | **45.096 s** | **45.115 s** |
+| Parent-primed reader, broader native command coverage | 51.161 s | 51.182 s |
 
-The reader started with an empty ordinary target, restored 142 libraries, then compiled and linked the edited harness locally in 16.305 s. Its incremental state stayed at the same physical path across builds; 197 of 256 parent object files retained their identities. The parent took 292.370 s through its fresh named test, outside the edit timer. This is a warm developer-loop result, not a transfer estimate or a comparison against warm incremental stock Cargo. A later probe-free prototype took **110.516 s** to the same runnable target: three critical libraries restored without compiler probes, but another recompiled. Removing probes alone did not improve end-to-end time.
+Each reader began with an empty ordinary target, read-only parent products and the app’s incremental state retained at a stable local path. Parent priming is outside the timer; the edited harness still compiled and linked. Stock had neither parent products nor incremental state. The best time is for this fixture, not a comparison with warm stock Cargo or a deployed runner.
+
+Broader coverage restored 202 of 206 objects and all eight archive operations for one native dependency. Its build script still ran and took 16.46 s instead of 10.83 s. The app became runnable **6.065 s later**, despite all 301 output files matching in bytes and modes.
+
+A separate whole-script experiment took **240.401 s** to runnable versus **85.592 s** with the hook disabled in the same patched Cargo. Neither build script was restored: both ran. The enabled reader also missed four Rust library products that the disabled reader restored. The **154.809 s** difference therefore includes recompilation, not just hook overhead; neither time measures successful whole-script replay.
 
 | Full workspace requested (`cargo test --workspace --no-run`) | App runnable | All workspace artifacts |
 |---|---:|---:|
