@@ -149,6 +149,8 @@ class Job:
         if not keep and self.target.exists():
             shutil.rmtree(self.target)
         self.count += 1
+        # The store that `kiri` keeps by itself starts empty each time.
+        shutil.rmtree(top / '.cache', ignore_errors=True)
         self.log.write_text('')
         events = top / f'{self.ws.name}-{self.count}.events'
         env = dict(self.stock)
