@@ -82,7 +82,8 @@ pub fn host(digests: &Digests, request: &Request, id: &Blob) -> Result<String> {
         Ok(host.context("the compiler does not name its host")?.into())
     })
 }
-/// The files that describe `target`, if it is not one that rustc knows by itself.
+/// The files that describe `target`, if it is not one that rustc knows by itself, and the
+/// programs with which it makes import libraries for Windows, as part of a library.
 pub fn described(
     digests: &Digests,
     request: &Request,
@@ -99,8 +100,20 @@ pub fn described(
                 .map(|d| request.cwd.join(d).join(format!("{target}.json"))),
         );
     }
-    let there = files.iter().filter(|p| p.is_file());
-    there.map(|p| digests.of(p)).collect()
+    files.retain(|p| p.is_file());
+    if target.contains("-windows-gnu") || !files.is_empty() {
+        let kinds = [
+            "x86_64-w64-mingw32-",
+            "i686-w64-mingw32-",
+            "aarch64-w64-mingw32-",
+            "",
+        ];
+        let names = kinds
+            .iter()
+            .flat_map(|k| ["dlltool", "as"].map(|n| format!("{k}{n}")));
+        files.extend(names.filter_map(|n| executable(request, n.as_ref()).ok()));
+    }
+    files.iter().map(|p| digests.of(p)).collect()
 }
 /// How a compiled program begins: on Linux, and on macOS for one processor or several.
 const COMPILED: [[u8; 4]; 3] = [*b"\x7fELF", *b"\xcf\xfa\xed\xfe", *b"\xca\xfe\xba\xbe"];

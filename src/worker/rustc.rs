@@ -56,25 +56,35 @@ pub fn without_state_folder(raw: &[OsString]) -> Vec<OsString> {
     }
     v
 }
-/// How the files end in which rustc leaves debug info that is not linked, and the file with
-/// all of it, which is a directory on macOS.
-pub const APART: &str = if cfg!(target_os = "macos") {
-    ".rcgu.o"
-} else {
-    ".dwo"
-};
-const WHOLE: &str = if cfg!(target_os = "macos") {
-    ".dSYM"
-} else {
-    ".dwp"
-};
-/// Where rustc leaves debug info if no argument says so.
-const USUAL: &str = if cfg!(target_os = "macos") {
-    "packed"
-} else {
-    "off"
-};
+/// What rustc does with debug info goes by the system that it compiles for.
+#[derive(Clone, Copy)]
+pub struct Debug {
+    /// How the files end in which it leaves what is not linked.
+    pub apart: &'static str,
+    /// And the file with all of it, which is a directory for Apple's systems.
+    whole: &'static str,
+    /// Where it leaves debug info if no argument says so.
+    usual: &'static str,
+}
+impl Debug {
+    fn of(target: Option<&str>) -> Self {
+        if target.map_or(cfg!(target_os = "macos"), |t| t.contains("-apple-")) {
+            Self {
+                apart: ".rcgu.o",
+                whole: ".dSYM",
+                usual: "packed",
+            }
+        } else {
+            Self {
+                apart: ".dwo",
+                whole: ".dwp",
+                usual: "off",
+            }
+        }
+    }
+}
 pub struct Unit {
+    pub debug: Debug,
     pub name: String,
     pub source: PathBuf,
     /// The source as the command names it.
@@ -91,8 +101,6 @@ pub struct Unit {
     /// A static library, which holds a copy of everything below it.
     pub bundles: bool,
     pub test: bool,
-    /// Only checked, as `cargo check` and Clippy do: nothing but metadata is made.
-    pub checked: bool,
     /// What `--target` names.
     pub target: Option<String>,
     /// A proc macro.
@@ -110,12 +118,12 @@ impl Unit {
         list.strip_suffix('d').unwrap_or(list)
     }
     /// True for a file with debug info that rustc writes beside its outputs, if asked for
-    /// split-debuginfo: one .dwo for each unit of code, or one .dwp for what was linked. On
-    /// macOS the first are the object files, which the program names.
+    /// split-debuginfo: one .dwo for each unit of code, or one .dwp for what was linked. For
+    /// Apple's systems the first are the object files, which the program names.
     pub fn debug_file(&self, name: &str) -> bool {
         let part = name.strip_prefix(self.stem());
-        let part = part.and_then(|p| p.strip_suffix(APART));
-        let whole = name.strip_suffix(WHOLE).map(str::to_owned);
+        let part = part.and_then(|p| p.strip_suffix(self.debug.apart));
+        let whole = name.strip_suffix(self.debug.whole).map(str::to_owned);
         part.is_some_and(|p| !p.contains('/')) || whole.is_some_and(|n| self.slots.contains(&n))
     }
     /// Where dependencies are. Newer Cargo lists only indirect ones for searching.
@@ -447,14 +455,15 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Result<Unit> {
     // The linker's list tells what one link read.
     ensure!(linked <= 1, "links more than one file");
     let given = source.context("no source file")?;
+    let debug = Debug::of(target.as_deref());
     Ok(Unit {
+        debug,
         source: cwd.join(&given),
         given,
         out: out.context("no output directory")?,
         slots,
         links: linked == 1,
         bundles: !checked && kinds.contains(&"staticlib"),
-        checked,
         target,
         shows_folders: shows_folders(raw, &kinds, linked == 1),
         test: kinds.contains(&"test"),
@@ -466,7 +475,7 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Result<Unit> {
             .iter()
             .rev()
             .find_map(|(_, _, o)| o.strip_prefix("split-debuginfo="))
-            .unwrap_or(USUAL)
+            .unwrap_or(debug.usual)
             != "off",
         externs: ops.externs,
         dependency: ops.dependency.into_iter().map(|p| cwd.join(p)).collect(),
@@ -592,7 +601,7 @@ mod tests {
     #[test]
     fn debug_files_go_by_the_name_of_an_output() -> Result<()> {
         let a = "--crate-name a --crate-type lib --crate-type cdylib --emit=dep-info,link -C extra-filename=-1 --out-dir /t src/lib.rs -C split-debuginfo=";
-        let of = |way| {
+        let of = |way: &str| {
             let raw: Vec<_> = format!("{a}{way}").split(' ').map(Into::into).collect();
             parse(&raw, Path::new("/w"))
         };
@@ -601,16 +610,20 @@ mod tests {
         assert!(of("off -C split-debuginfo=unpacked")?.split);
         let u = of("packed")?;
         assert!(u.split);
+        let Debug { apart, whole, .. } = u.debug;
         for (name, ours) in [
-            (&*format!("a-1.x.0-cgu.0{APART}"), true),
-            (&*format!("liba-1.{DLL_EXTENSION}{WHOLE}"), true),
-            (&*format!("a-12.x.0-cgu.0{APART}"), false),
-            (&*format!("a-1.x/../../y{APART}"), false),
+            (&*format!("a-1.x.0-cgu.0{apart}"), true),
+            (&*format!("liba-1.{DLL_EXTENSION}{whole}"), true),
+            (&*format!("a-12.x.0-cgu.0{apart}"), false),
+            (&*format!("a-1.x/../../y{apart}"), false),
             ("a-1.d", false),
             ("b.dwp", false),
         ] {
             assert_eq!(u.debug_file(name), ours, "{name}");
         }
+        let to = |t: &str| of(&format!("unpacked --target {t}"));
+        assert!(to("aarch64-apple-darwin")?.debug_file("a-1.x.0-cgu.0.rcgu.o"));
+        assert!(to("x86_64-unknown-linux-gnu")?.debug_file("a-1.x.0-cgu.0.dwo"));
         Ok(())
     }
     #[test]

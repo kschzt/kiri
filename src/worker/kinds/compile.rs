@@ -13,7 +13,7 @@ use crate::{
         pipeline::Action,
         places::{Bound, Places},
         processor,
-        rustc::{parse, state_root, values, without_state_folder, Unit, APART},
+        rustc::{parse, state_root, values, without_state_folder, Unit},
         services::Services,
         stage::Stage,
         state,
@@ -89,13 +89,9 @@ impl<'a> Compile<'a> {
         if let Some(t) = &unit.target {
             // The key has the name, and the libraries of every installed target.
             tools = key(&(tools, described(digests, given, &sys, t)?))?;
-            // A linker for another system can work differently, and so can debug files.
-            let apple = t.contains("-apple-") == cfg!(target_os = "macos");
-            let alike = !unit.links && (unit.checked || !unit.split || apple);
-            ensure!(
-                alike || *t == host(digests, given, &tools)?,
-                "argument --target {t}"
-            );
+            // A linker for another system can work differently.
+            let alike = !unit.links || *t == host(digests, given, &tools)?;
+            ensure!(alike, "argument --target {t}");
         }
         let (mut request, mut linked, mut linker_dirs) = (given.clone(), None, vec![]);
         request.watch = state_root(&given.args, &given.cwd);
@@ -130,14 +126,15 @@ impl Compile<'_> {
         if files.is_empty() || !self.unit.incremental {
             return Ok(named);
         }
-        let end = [APART.as_bytes(), b"\0"].concat();
+        let apart = self.unit.debug.apart;
+        let end = [apart.as_bytes(), b"\0"].concat();
         for n in &self.unit.slots {
             if n.ends_with(".d") || n.ends_with(".rmeta") {
                 continue;
             }
             let output = fs::read(self.unit.out.join(n))?;
             for i in memmem::find_iter(&output, &end) {
-                let path = &output[..i + APART.len()];
+                let path = &output[..i + apart.len()];
                 let path = &path[memrchr(0, path).map_or(0, |z| z + 1)..];
                 named.extend(at_end(path, self.unit.stem(), files).cloned());
             }
@@ -251,7 +248,7 @@ impl Action for Compile<'_> {
         let named = self.named(&apart)?;
         for name in &apart {
             let from = self.unit.out.join(name);
-            let wanted = match name.ends_with(APART) && !named.is_empty() {
+            let wanted = match name.ends_with(self.unit.debug.apart) && !named.is_empty() {
                 true => named.contains(name),
                 false => last_change(&from)? >= start,
             };
@@ -723,8 +720,8 @@ mod tests {
     #[test]
     fn debug_files_of_a_crate_with_a_short_name() {
         for stem in ["a.", "u.", "gu."] {
-            let name = format!("{stem}x{stem}y{stem}rcgu{APART}");
-            let files = BTreeSet::from([name.clone(), format!("{stem}other.rcgu{APART}")]);
+            let name = format!("{stem}x{stem}y{stem}rcgu.dwo");
+            let files = BTreeSet::from([name.clone(), format!("{stem}other.rcgu.dwo")]);
             let path = format!("/data.{stem}d/{name}");
             assert_eq!(at_end(path.as_bytes(), stem, &files), Some(&name));
             assert_eq!(at_end(b"/elsewhere", stem, &files), None);

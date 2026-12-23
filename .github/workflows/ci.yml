@@ -61,7 +61,7 @@ jobs:
         run: bash scripts/check-install.sh
       - name: Compare builds through Kiri with plain Cargo
         run: |
-          rustup target add aarch64-apple-darwin
+          rustup target add aarch64-apple-darwin x86_64-pc-windows-gnu
           sudo apt-get install -y --no-install-recommends strace
           features=(--locked --offline --release --features runner-worker --bin kiri-build-worker --bin kiri)
           cargo build "${features[@]}"

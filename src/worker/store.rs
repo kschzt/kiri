@@ -57,6 +57,8 @@ struct Kept {
     now: Mutex<Result<Arc<Store>, String>>,
     /// Whether somebody asks if the store answers again.
     asking: AtomicBool,
+    /// How long to wait before asking the next time.
+    pause: Mutex<Duration>,
 }
 impl Stores {
     /// `dir` is shared by all processes of this user.
@@ -109,6 +111,7 @@ impl Stores {
                 first: OnceCell::new(),
                 now: Mutex::new(Err(String::new())),
                 asking: AtomicBool::new(false),
+                pause: Mutex::default(),
             });
         }
         Ok(())
@@ -190,7 +193,13 @@ impl Stores {
         *kept.now.lock().unwrap() = Err(format!("{:#}", e.root_cause()));
         if !kept.asking.swap(true, Relaxed) {
             let tier = Arc::clone(tier);
+            // One that fails again and again is asked less and less often: each time that it
+            // is taken back, somebody may wait for it.
+            let mut next = kept.pause.lock().unwrap();
+            let pause = *next;
+            *next = PAUSE.max(pause * 2);
             runtime.spawn(async move {
+                tokio::time::sleep(pause).await;
                 let kept = tier.kept.as_ref().unwrap();
                 loop {
                     let store = tier.connect(true).await;
@@ -232,7 +241,7 @@ impl Tier {
         let store = within(LOOKUP, async {
             let store = Store::new(&self.url, &self.instance).await?;
             if ask {
-                store.whole(&Blob::bytes(b"")).await?;
+                store.answers().await?;
             }
             Ok(store)
         });
@@ -339,6 +348,16 @@ impl Store {
         let same = r.action == *entry && r.format == FORMAT;
         ensure!(same, "not the expected entry");
         Ok(Some(r))
+    }
+    /// Asks for an entry and for contents, which a server can keep in different places. It
+    /// need not have them.
+    async fn answers(&self) -> Result<()> {
+        let nothing = Blob::bytes(b"kiri asks");
+        self.lookup(&nothing).await?;
+        if let Self::Remote(r) = self {
+            r.missing(&BTreeSet::from([nothing])).await?;
+        }
+        Ok(())
     }
     /// Whether everything stored under `key` is there. A server answers for the contents
     /// of what it has.

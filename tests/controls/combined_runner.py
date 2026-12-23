@@ -712,6 +712,29 @@ def same(c, what, hits=(), misses=(), args=None):
     assert found >= set(hits) and not found & set(misses), (what, found, [(e['crate'], e['reason']) for e in c.events if 'reason' in e])
 
 
+DLLTOOL = """#!/bin/sh
+# Stands for the program with which rustc makes import libraries for Windows.
+while [ "$1" != -l ]; do shift; done
+d=$(mktemp -d); echo VERSION > "$d/import.o"; rm -f "$2"; /usr/bin/ar rcD "$2" "$d/import.o"; rm -r "$d"
+"""
+
+
+def import_library(c, target, args):
+    """What such a program makes becomes part of a library."""
+    lib, tool = c.ws / 'top/src/lib.rs', c.root / 'bin' / (target.split('-')[0] + '-w64-mingw32-dlltool')
+    before, path = lib.read_text(), c.stock['PATH']
+    lib.write_text(before + '#[link(name="kernel32", kind="raw-dylib")] extern "system" { fn GetTickCount() -> u32; }\n'
+                   'pub fn ticks() -> u32 { unsafe { GetTickCount() } }\n')
+    c.stock['PATH'] = f'{tool.parent}:{path}'
+    for version in 'one', 'two':
+        write(tool, DLLTOOL.replace('VERSION', version))
+        tool.chmod(0o755)
+        same(c, f'import library {version}', misses={'top'}, args=args)
+        same(c, f'import library {version} again', hits={'top'}, args=args)
+    lib.write_text(before)
+    c.stock['PATH'] = path
+
+
 def target_controls(shared):
     """Release builds with --target naming the host."""
     c = Case('target-' + shared.split(':')[0], facts, dict(app='app', leaf='uses'), shared)
@@ -727,16 +750,18 @@ def target_controls(shared):
     c.edit(c.ws / 'fact/src/lib.rs', '{1}', '{2}')
     same(c, 'edit', misses={'fact', 'uses', 'top'}, args=args)
     others = [p.parent.name for p in (sdk.parent / 'lib/rustlib').glob('*/lib') if p.parent.name != host]
-    for other in others:
+    for i, other in enumerate(others):
         # Checks and libraries need no linker. What runs on the host is there already.
-        for command, options in (('check', []), ('clippy', []), ('build', ['--release', '--lib'])):
+        for command, options in (('check', []), ('clippy', []), ('build', ['--lib']), ('build', ['--release', '--lib'])):
             c.cmd, args = command, [*options, '--workspace', '--target', other]
             same(c, f'first {command} for {other}', misses={'uses', 'top'}, args=args)
             same(c, f'second {command} for {other}', hits={'fact', 'uses', 'top', 'app'}, args=args)
             assert not c.phase('library_local'), c.events
-        c.edit(c.ws / 'fact/src/lib.rs', '{2}', '{3}')
+        c.edit(c.ws / 'fact/src/lib.rs', '{2}', f'{{{i + 3}}}')
         same(c, 'edit for ' + other, misses={'fact', 'uses', 'top'}, args=args)
-        c.edit(c.ws / 'fact/src/lib.rs', '{3}', '{2}')
+        c.edit(c.ws / 'fact/src/lib.rs', f'{{{i + 3}}}', '{2}')
+        if other.endswith('-windows-gnu') and shutil.which('ar'):
+            import_library(c, other, args)
     print(f'{c.root.name}: passed, other targets: {others}')
 
 
