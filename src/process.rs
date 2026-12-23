@@ -4,7 +4,11 @@ use macos as system;
 #[cfg(not(target_os = "macos"))]
 use proc as system;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{
+    fs::File,
+    io,
+    path::{Path, PathBuf},
+};
 
 /// A running process, told apart from a later one of that number.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -14,7 +18,8 @@ pub struct Process {
     pub started: String,
 }
 impl Process {
-    /// None if it has ended, or if this system does not tell.
+    /// None if it has ended, also if its parent has not noticed yet, or if this system does
+    /// not tell.
     pub fn read(pid: u32) -> Option<Self> {
         let (parent, started) = system::parent_and_start(pid)?;
         Some(Self {
@@ -22,6 +27,9 @@ impl Process {
             parent,
             started,
         })
+    }
+    pub fn runs(&self) -> bool {
+        Self::read(self.pid).is_some_and(|now| now.started == self.started)
     }
     /// The file it runs.
     pub fn program(&self) -> Option<PathBuf> {
@@ -44,19 +52,42 @@ impl Process {
         found
     }
     pub fn signal(&self, sig: i32) {
-        if Self::read(self.pid).is_some_and(|now| now.started == self.started) {
+        if self.runs() {
             unsafe { libc::kill(self.pid as i32, sig) };
         }
     }
 }
 
+/// The file that this process runs, on Linux also after it was replaced or removed.
+pub fn own_program() -> io::Result<PathBuf> {
+    system::own_program()
+}
+/// Give `f` a short name of `folder`. A socket's name has room for about 100 bytes.
+pub fn briefly<T>(folder: &Path, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+    system::briefly(&File::open(folder)?, f)
+}
+
 #[cfg(not(target_os = "macos"))]
 mod proc {
-    use std::{fs, path::PathBuf};
+    use std::{
+        fs::{self, File},
+        io,
+        os::fd::AsRawFd,
+        path::{Path, PathBuf},
+    };
+    pub fn own_program() -> io::Result<PathBuf> {
+        Ok("/proc/self/exe".into())
+    }
+    pub fn briefly<T>(folder: &File, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+        f(format!("/proc/self/fd/{}", folder.as_raw_fd()).as_ref())
+    }
     pub fn parent_and_start(pid: u32) -> Option<(u32, String)> {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
-        let parent = fields.nth(1)?.parse().ok()?;
+        if matches!(fields.next()?, "Z" | "X") {
+            return None;
+        }
+        let parent = fields.next()?.parse().ok()?;
         Some((parent, fields.nth(17)?.into()))
     }
     pub fn program(pid: u32) -> Option<PathBuf> {
@@ -83,7 +114,30 @@ mod proc {
 }
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::{ffi::OsString, mem, os::unix::ffi::OsStringExt, path::PathBuf, ptr};
+    use std::{
+        env,
+        ffi::OsString,
+        fs::File,
+        io, mem,
+        os::{fd::AsRawFd, unix::ffi::OsStringExt},
+        path::{Path, PathBuf},
+        ptr,
+    };
+    pub fn own_program() -> io::Result<PathBuf> {
+        env::current_exe()
+    }
+    extern "C" {
+        /// This thread's own working directory; -1 ends that.
+        fn pthread_fchdir_np(fd: i32) -> i32;
+    }
+    pub fn briefly<T>(folder: &File, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+        if unsafe { pthread_fchdir_np(folder.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let done = f(".".as_ref());
+        unsafe { pthread_fchdir_np(-1) };
+        done
+    }
     /// From sys/proc_info.h, like the number of the question.
     #[repr(C)]
     struct Named {

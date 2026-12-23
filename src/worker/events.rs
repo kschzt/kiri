@@ -1,46 +1,29 @@
-//! What the worker tells people and tools: the metrics file, and one line per Cargo run.
-use super::{executor::Request, services::Marks};
+//! What the worker tells people and tools: the metrics file, and one line per session.
+use super::executor::Request;
 use crate::Blob;
 use serde_json::{json, Value};
 use std::{env, fs::File, io::Write, path::PathBuf, sync::Mutex};
 
 pub struct Events {
     metrics: Option<PathBuf>,
-    marks: Marks,
-    /// In a session, which has no terminal: the first thing to tell the user.
-    said: Option<Mutex<String>>,
+    /// The first thing to tell the user. Empty when it was told.
+    said: Mutex<Option<String>>,
 }
 impl Events {
-    pub fn from_env(marks: Marks) -> Self {
+    pub fn from_env() -> Self {
         Self {
             metrics: env::var_os("KIRI_NATIVE_METRICS").map(Into::into),
-            marks,
-            said: None,
+            said: Mutex::default(),
         }
     }
-    pub fn for_session() -> Self {
-        let said = Some(Mutex::default());
-        Self {
-            said,
-            ..Self::from_env(Marks::default())
-        }
+    /// Tell the user something, once in each session.
+    pub fn say(&self, reason: String) {
+        self.said.lock().unwrap().get_or_insert(reason);
     }
-    /// What a session has to tell since the last time it was asked.
+    /// What nobody has told the user yet.
     pub fn take_said(&self) -> String {
-        let said = self.said.as_ref().map(|s| s.lock().unwrap());
-        said.map(|mut s| std::mem::take(&mut *s))
-            .unwrap_or_default()
-    }
-    /// Tell the user something, once in each Cargo run.
-    pub fn say(&self, request: &Request, reason: &str) {
-        // Cargo hides what its version and configuration probes print.
-        let seen = self.said.is_some() || request.args.iter().any(|a| a == "--out-dir");
-        if seen && self.marks.set("said") {
-            match &self.said {
-                Some(said) => *said.lock().unwrap() = reason.to_owned(),
-                None => eprintln!("kiri: {reason}"),
-            }
-        }
+        let mut said = self.said.lock().unwrap();
+        said.as_mut().map(std::mem::take).unwrap_or_default()
     }
     /// Append an event about a whole session.
     pub fn note_session(&self, event: Value) {

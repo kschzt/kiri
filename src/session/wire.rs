@@ -1,4 +1,5 @@
 //! What the session and the processes that Cargo starts say to each other.
+use super::server::{reach, tell};
 use crate::worker::{
     executor::{local, Request},
     print, Streams,
@@ -7,19 +8,26 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     io::{self, Read, Write},
     os::unix::{net::UnixStream, process::ExitStatusExt},
-    path::Path,
     process::ExitStatus,
 };
 
-/// Names the session's socket to the processes that Cargo starts.
+/// Names the socket of a `kiri` command's session to the processes below it.
 pub const ENDPOINT: &str = "KIRI_SESSION";
 
+#[derive(Serialize, Deserialize)]
+pub enum Ask {
+    Do(Request),
+    /// The build has ended. The answer is what to tell the user and how many results are not
+    /// stored yet, and when they are, what else to tell.
+    End,
+}
 #[derive(Serialize, Deserialize)]
 pub enum Reply {
     /// There is no result: run this and send its exit status, both streams and what it took.
     Run(Request),
-    /// The raw exit status. What a restored command printed is not printed yet.
-    Done(i32, Option<Streams>),
+    /// The raw exit status. What a restored command printed is not printed yet, nor is
+    /// Kiri's own line for the user.
+    Done(i32, Option<Streams>, String),
     /// Its results are not reused: Cargo's process runs it.
     NotReused,
 }
@@ -36,11 +44,11 @@ pub fn recv<T: DeserializeOwned>(from: &mut UnixStream) -> io::Result<T> {
     Ok(serde_json::from_slice(&body)?)
 }
 
-/// Let the session do `request`. None: there is no session, or it went away before
-/// anything ran. Some(None): it does not reuse the results of such commands.
-pub fn ask(request: &Request) -> Option<Option<ExitStatus>> {
-    let mut session = UnixStream::connect(Path::new(request.var(ENDPOINT)?)).ok()?;
-    send(&mut session, request).ok()?;
+/// Let the session do `request`. None: run it as it is. There is no session, it went away
+/// before anything ran, or it does not reuse the results of such commands.
+pub fn ask(request: &Request) -> Option<ExitStatus> {
+    let mut session = reach()?;
+    send(&mut session, &Ask::Do(request.clone())).ok()?;
     let mut ran = None;
     loop {
         match recv(&mut session) {
@@ -51,12 +59,13 @@ pub fn ask(request: &Request) -> Option<Option<ExitStatus>> {
                 // If the session is gone, the result is only not stored.
                 let _ = send(&mut session, &run);
             }
-            Ok(Reply::Done(status, restored)) => {
+            Ok(Reply::Done(status, restored, said)) => {
                 restored.map_or(Ok(()), |s| print(&s)).ok()?;
-                return Some(Some(ExitStatus::from_raw(status)));
+                tell(&said);
+                return Some(ExitStatus::from_raw(status));
             }
-            Ok(Reply::NotReused) => return Some(None),
-            Err(_) => return ran.map(Some),
+            Ok(Reply::NotReused) => return None,
+            Err(_) => return ran,
         }
     }
 }

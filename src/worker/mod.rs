@@ -2,7 +2,7 @@
 mod asked;
 mod depinfo;
 mod digest;
-mod events;
+pub mod events;
 pub mod executor;
 mod files;
 mod kinds;
@@ -19,7 +19,7 @@ mod stage;
 mod state;
 mod store;
 mod toolchain;
-use executor::{background, local, propagate, Request, Run};
+use executor::{propagate, Request, Run};
 use kinds::{launcher, recognise, Kind};
 use pipeline::Action;
 use services::Services;
@@ -64,7 +64,6 @@ pub fn entry() -> io::Result<i32> {
         return native_tool::run(&args);
     }
     let mut request = Request::from_process()?;
-    let services = Services::from_process();
     // Exactly like running the command.
     if off(request.var(SWITCH)) {
         return Err(request.command().exec());
@@ -75,40 +74,19 @@ pub fn entry() -> io::Result<i32> {
         request.env.remove(OsStr::new(WRAPPER));
     }
     // Cargo's questions about the compiler are not worth a session's time.
-    let asked = if request.script || request.args.iter().any(|a| a == "--out-dir") {
-        crate::session::ask(&request)
-    } else {
-        None
-    };
-    let answer = match asked {
-        Some(answer) => answer,
-        None => {
-            let mut alone = Alone::default();
-            let served = serve(&services, &request, &mut alone)?;
-            served.then_some(alone.0)
-        }
-    };
-    match answer {
+    let compiles = request.script || request.operand("--out-dir").is_some();
+    match compiles.then(|| crate::session::ask(&request)).flatten() {
         Some(status) => propagate(status),
-        None if launcher::program(&request).is_none() => Err(request.command().exec()),
-        None => {
-            let status = request.command().status()?;
-            if status.success() {
-                launcher::place(&services, &request);
-            }
-            propagate(status)
-        }
+        None => Err(request.command().exec()),
     }
 }
 
-/// Who asked for a command: Cargo's process itself, or a session on its behalf.
+/// Who asked for a command.
 pub trait Host {
     /// Run it now, as there is no result to restore.
     fn run(&mut self, request: &Request) -> io::Result<Run>;
     /// Cargo may go on. A command that ran has already printed its output.
     fn done(&mut self, status: ExitStatus, restored: Option<Streams>) -> io::Result<()>;
-    /// Do this when Cargo no longer waits.
-    fn later(&mut self, work: impl FnOnce());
 }
 /// Reuse the command's result. False: nothing was done, as its results are not reused.
 pub fn serve(services: &Services, request: &Request, host: &mut impl Host) -> io::Result<bool> {
@@ -118,6 +96,13 @@ pub fn serve(services: &Services, request: &Request, host: &mut impl Host) -> io
             launcher::place(services, request)
         })?,
         Kind::Script(action) => reuse(services, &*action, host, || ())?,
+        Kind::Other if launcher::program(request).is_some() => {
+            let status = host.run(request)?.status;
+            if status.success() {
+                launcher::place(services, request);
+            }
+            host.done(status, None)?;
+        }
         Kind::Other => return Ok(false),
     }
     Ok(true)
@@ -134,24 +119,9 @@ fn reuse<A: Action>(
     }
     host.done(done.status, done.restored)?;
     if let Some(upload) = done.upload {
-        host.later(|| upload.publish());
+        upload.publish();
     }
     Ok(())
-}
-/// This process serves only this command.
-#[derive(Default)]
-struct Alone(ExitStatus);
-impl Host for Alone {
-    fn run(&mut self, request: &Request) -> io::Result<Run> {
-        local(request)
-    }
-    fn done(&mut self, status: ExitStatus, restored: Option<Streams>) -> io::Result<()> {
-        self.0 = status;
-        restored.map_or(Ok(()), |s| print(&s))
-    }
-    fn later(&mut self, work: impl FnOnce()) {
-        background(work);
-    }
 }
 pub fn print((out, err): &Streams) -> io::Result<()> {
     io::stderr().write_all(err)?;
@@ -161,6 +131,7 @@ pub fn print((out, err): &Streams) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use executor::local;
     use std::{os::unix::fs::PermissionsExt, process::Command, thread};
 
     /// Cargo may start a program as soon as it is there, while the session starts tools
@@ -179,8 +150,8 @@ mod tests {
         fs::set_permissions(&rustc, PermissionsExt::from_mode(0o755)).unwrap();
         let services = Services {
             digests: digest::Digests::new(Some(dir.clone())),
-            stores: store::Stores::at(&dir.join("store")),
-            events: events::Events::for_session(),
+            stores: store::Stores::at(&format!("file://{}/store", dir.display())),
+            events: events::Events::from_env(),
         };
         let build = |out: &Path| {
             fs::create_dir_all(out).unwrap();
@@ -232,9 +203,6 @@ mod tests {
         fn done(&mut self, status: ExitStatus, _: Option<Streams>) -> io::Result<()> {
             assert!(status.success());
             Ok(())
-        }
-        fn later(&mut self, work: impl FnOnce()) {
-            work();
         }
     }
 }

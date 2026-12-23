@@ -1,6 +1,6 @@
 # The worker
 
-`kiri build` needs none of this page: it sets the worker up by itself. Use the worker directly when something else starts Cargo, such as a CI system you can't change. Every compile is then looked up on its own; there is no session and no lookup for the whole request.
+`kiri build` needs none of this page: it sets the worker up by itself. Use the worker directly when something else starts Cargo, such as a CI system you can't change. The first compile then starts the same session that `kiri build` has, and it ends with Cargo. Two things only `kiri` can do: look up the whole request before Cargo starts, and wait for the last uploads. When Cargo ends, nothing of Kiri is left that could make your job wait, so on a machine that disappears at once, the last results may not be stored. Use `kiri` there if you can.
 
 This page is also the reference for what is restored, what the keys cover and what they can't see. If your workspace uses `libgit2-sys`, you can separately [prebuild libgit2](static-libgit2.md); that is optional.
 
@@ -8,7 +8,7 @@ This page is also the reference for what is restored, what the keys cover and wh
 
 Build `kiri-build-worker` with `--features runner-worker` and give it to Cargo as `RUSTC_WRAPPER`. It is one file with no helper programs. The same environment works for every Rust project; the worker never looks at a crate, package or path name to decide what to do. Run Cargo as usual.
 
-Unlike `kiri build`, the worker has no store of its own. Set `KIRI_STORE_URL`, `KIRI_LOCAL_STORE` or both; without them it only runs the compiler.
+Like `kiri build`, it keeps a [local store](cache.md#local-and-shared-stores) in your cache folder unless you name one. In CI with a shared store it keeps none.
 
 | Variable | Meaning |
 |---|---|
@@ -43,9 +43,9 @@ A run is not stored in these cases, each of which could give a wrong build later
 
 **Faster test edits.** To compile the tests of the package you are editing without optimization, say so to Cargo, for example with `[profile.test.package.NAME]` and `opt-level = 0` in its configuration. Kiri keeps whatever level Cargo passes.
 
-**Publishing.** Compiler messages reach Cargo as they appear, so dependents start as early as in a plain build. A compiled library or a script's result is uploaded by a background process after Cargo has moved on. If the machine goes away first, it is simply missing next time. Stored files contain the values that `env!` and `option_env!` read, and whatever build scripts printed or left in `OUT_DIR`, so give secrets to programs at run time.
+**Publishing.** Compiler messages reach Cargo as they appear, so dependents start as early as in a plain build. The session uploads a result after Cargo has moved on. If the machine goes away first, it is simply missing next time. Stored files contain the values that `env!` and `option_env!` read, and whatever build scripts printed or left in `OUT_DIR`, so give secrets to programs at run time.
 
-**Scratch.** File digests are remembered in Kiri's cache folder, `~/.cache/kiri/digests` on Linux, and per-run markers in `$TMPDIR/kiri-runner-UID`. Deleting either costs only hashing time. On a runner that keeps its target directory, keep the digests as well.
+**Scratch.** File digests are remembered in Kiri's cache folder, `~/.cache/kiri/digests` on Linux, and running sessions listen in `$TMPDIR/kiri-runner-UID`. Deleting the digests costs only hashing time; without the folder of a running session, the next compile starts another. On a runner that keeps its target directory, keep the digests as well.
 
 **Failures.** An entry is written only after all its files are stored, and every file is checked when read, so an interrupted upload is a miss. A library whose sources change while it compiles is not published. A store that is missing, silent or damaged means a local compile. After that, compiles go on without the store. The build session keeps asking it, less often each time it fails again, and uses it as soon as it answers. The worker prints one `kiri:` line per Cargo run with the first reason. Compiler errors, exit codes and test verdicts are Cargo's and rustc's own.
 

@@ -1,19 +1,25 @@
-//! One session per `kiri` command. Every compile that Cargo starts asks it, so what is
-//! slow to set up is set up once: the store connection, digests, the compiler's identity.
+//! One session for each build. Every compile that Cargo starts asks it, so what is slow to
+//! set up is set up once: the store connection, digests, the compiler's identity.
 //!
-//! It is a process of its own, because uploads may go on after the command has ended.
-use super::wire::{recv, send, Reply};
-use crate::process::Process;
-use crate::worker::{
-    executor::{when_idle, Request, Run},
-    limit, serve,
-    services::{ci, Services},
-    Host, Streams,
+//! It belongs to a process: to the `kiri` command or, if something else started Cargo, to
+//! that Cargo. The first compile starts it, as a process of its own, because uploads may go
+//! on after the build has ended.
+use super::wire::{recv, send, Ask, Reply, ENDPOINT};
+use crate::{
+    process::{briefly, Process},
+    worker::{
+        events::Events,
+        executor::{when_idle, Request, Run},
+        limit, serve,
+        services::{ci, folder, Services},
+        Host, Streams,
+    },
 };
 use anyhow::Result;
 use std::{
-    cell::RefCell,
-    env, fs, io,
+    env,
+    fs::{self, File},
+    io,
     os::{
         fd::{AsRawFd, RawFd},
         unix::{
@@ -23,74 +29,119 @@ use std::{
     },
     panic::{catch_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
-    process::ExitStatus,
+    process::{id, ExitStatus},
     sync::{Condvar, Mutex},
     thread,
+    time::Duration,
 };
-use tempfile::TempDir;
 
-/// The command's end of the session.
-pub(super) struct Session {
-    endpoint: PathBuf,
-    link: UnixStream,
+/// Where the session of `owner` listens.
+fn endpoint(owner: &Process) -> Option<PathBuf> {
+    Some(folder()?.join(format!("{}-{}", owner.pid, owner.started)))
+}
+/// Where the session of this `kiri` command will listen.
+pub(super) fn own() -> Option<PathBuf> {
+    endpoint(&Process::read(id())?)
+}
+/// The owner of the session for this process, and where that listens.
+fn place() -> Option<(Process, PathBuf)> {
+    let named = || {
+        let path = PathBuf::from(env::var_os(ENDPOINT)?);
+        let (pid, started) = path.file_name()?.to_str()?.split_once('-')?;
+        let owner = Process::read(pid.parse().ok()?)?;
+        (owner.started == started).then_some((owner, path))
+    };
+    named().or_else(|| {
+        let cargo = cargo()?;
+        let path = endpoint(&cargo)?;
+        Some((cargo, path))
+    })
+}
+/// The Cargo process that started this one. Another wrapper, or a build script, may stand
+/// between them.
+fn cargo() -> Option<Process> {
+    let cargo = env::var_os("CARGO").and_then(|p| fs::canonicalize(p).ok());
+    let found = above().find(|p| cargo.is_some() && p.program() == cargo);
+    found.or_else(|| above().next())
+}
+/// The processes that this one runs below, the nearest first.
+fn above() -> impl Iterator<Item = Process> {
+    let parent = Process::read(std::os::unix::process::parent_id());
+    std::iter::successors(parent, |p| Process::read(p.parent))
 }
 
-impl Session {
-    /// Call this before starting any thread: it forks.
-    pub(super) fn start() -> Result<Self> {
-        let dir = tempfile::Builder::new().prefix("kiri-").tempdir()?;
-        let endpoint = dir.path().join("session");
-        let listener = UnixListener::bind(&endpoint)?;
-        let (link, theirs) = UnixStream::pair()?;
-        match unsafe { libc::fork() } {
-            -1 => return Err(io::Error::last_os_error().into()),
-            0 => {
-                detach(&[listener.as_raw_fd(), theirs.as_raw_fd()]);
-                // If it cannot start, every compile does its work by itself.
-                if let Ok(services) = Services::for_session() {
-                    listen(&services, &listener, theirs, dir);
-                }
-                unsafe { libc::_exit(0) }
-            }
-            _ => {}
+/// The session for this process, which starts it if nobody has. Only one thread may exist,
+/// as this forks.
+pub(super) fn reach() -> Option<UnixStream> {
+    let (owner, path) = place()?;
+    connect(&path).or_else(|_| start(owner, &path)).ok()
+}
+fn connect(path: &Path) -> io::Result<UnixStream> {
+    named(path, |p| UnixStream::connect(p))
+}
+fn start(owner: Process, path: &Path) -> io::Result<UnixStream> {
+    let turn = File::create(path.with_file_name("starting"))?;
+    turn.lock()?;
+    // Someone else may have been quicker.
+    if let Ok(session) = connect(path) {
+        return Ok(session);
+    }
+    let _ = fs::remove_file(path); // Of a session that was killed.
+    let listener = named(path, |p| UnixListener::bind(p))?;
+    let session = connect(path)?;
+    drop(turn);
+    // Whether the owner is a `kiri` command, which can tell the user something at its end.
+    let command = env::var_os(ENDPOINT).is_some_and(|p| p == path);
+    let cargo = above().find(|p| command && p.parent == owner.pid);
+    match unsafe { libc::fork() } {
+        -1 => {
+            let _ = fs::remove_file(path);
+            Err(io::Error::last_os_error())
         }
-        let _ = dir.keep(); // the session removes it
-        Ok(Self { endpoint, link })
-    }
-
-    pub(super) fn endpoint(&self) -> &Path {
-        &self.endpoint
-    }
-
-    /// Cargo runs. It ends with this command, however that ends.
-    pub(super) fn started(&mut self, cargo: Option<&Process>) {
-        let _ = send(&mut self.link, &cargo);
-    }
-
-    /// Cargo has ended. A machine that runs CI may be gone in a moment, so wait
-    /// there until the store has everything; elsewhere the session goes on alone.
-    pub(super) fn finish(mut self) {
-        let _ = (|| -> Result<()> {
-            send(&mut self.link, &())?;
-            let (said, left): (String, usize) = recv(&mut self.link)?;
-            tell(&said);
-            if ci() && left > 0 {
-                let s = if left == 1 { "" } else { "s" };
-                tell(&format!("saving {left} result{s} to the store"));
-                tell(&recv::<String>(&mut self.link)?);
+        0 => {
+            detach(listener.as_raw_fd());
+            // Without services everybody sees that the session is gone.
+            if let Ok(services) = Services::new() {
+                listen(&services, &listener, &owner, cargo, path);
             }
-            Ok(())
-        })();
+            unsafe { libc::_exit(0) }
+        }
+        _ => Ok(session),
     }
 }
-fn tell(text: &str) {
+fn named<T>(path: &Path, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+    let (folder, name) = path
+        .parent()
+        .zip(path.file_name())
+        .ok_or(io::ErrorKind::NotFound)?;
+    briefly(folder, |short| f(&short.join(name)))
+}
+
+/// Cargo has ended, so tell its session. A machine that runs CI may be gone in a moment, so
+/// wait there until the store has everything; elsewhere the session goes on alone.
+pub(super) fn finish(path: &Path) {
+    let _ = (|| -> Result<()> {
+        // There is none if nothing was compiled.
+        let mut session = connect(path)?;
+        send(&mut session, &Ask::End)?;
+        let (said, left): (String, usize) = recv(&mut session)?;
+        tell(&said);
+        if ci() && left > 0 {
+            let s = if left == 1 { "" } else { "s" };
+            tell(&format!("saving {left} result{s} to the store"));
+            tell(&recv::<String>(&mut session)?);
+        }
+        Ok(())
+    })();
+}
+pub(super) fn tell(text: &str) {
     if !text.is_empty() {
         eprintln!("kiri: {text}");
     }
 }
 
 /// Keep nothing of the caller's: a pipe, a lock or a directory it waits for.
-fn detach(keep: &[RawFd]) {
+fn detach(keep: RawFd) {
     unsafe {
         libc::setsid();
         // Results that wait for their upload are open files.
@@ -101,7 +152,7 @@ fn detach(keep: &[RawFd]) {
         }
     }
     let _ = env::set_current_dir("/");
-    if let Ok(null) = fs::File::options().read(true).write(true).open("/dev/null") {
+    if let Ok(null) = File::options().read(true).write(true).open("/dev/null") {
         for fd in 0..3 {
             unsafe { libc::dup2(null.as_raw_fd(), fd) };
         }
@@ -112,7 +163,7 @@ fn detach(keep: &[RawFd]) {
         .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
         .collect();
     for fd in open {
-        if fd > 2 && !keep.contains(&fd) {
+        if fd > 2 && fd != keep {
             unsafe { libc::close(fd) };
         }
     }
@@ -123,91 +174,112 @@ struct State {
     served: u32,
     restored: u32,
     active: usize,
+    /// The `kiri` command, once its Cargo has ended.
+    command: Option<UnixStream>,
 }
+/// How often to look whether the owner still runs.
+const LOOK: Duration = Duration::from_millis(100);
 
-/// Ends the process when the command has ended and all uploads are done.
-fn listen(services: &Services, listener: &UnixListener, mut command: UnixStream, dir: TempDir) {
+/// Ends the process when its owner has ended and all uploads are done.
+/// `cargo`: the one that a `kiri` command runs.
+fn listen(
+    services: &Services,
+    listener: &UnixListener,
+    owner: &Process,
+    cargo: Option<Process>,
+    path: &Path,
+) {
     let (state, changed) = (&Mutex::new(State::default()), &Condvar::new());
+    let command = cargo.is_some();
     thread::scope(|scope| {
         scope.spawn(move || {
             for conn in listener.incoming() {
-                let mut s = state.lock().unwrap();
                 let Ok(conn) = conn else { continue };
-                s.served += 1;
-                s.active += 1;
                 scope.spawn(move || {
-                    // Whatever goes wrong, Cargo's process sees the end of the stream
-                    // and does the work itself.
-                    let _ = catch_unwind(AssertUnwindSafe(|| {
-                        answer(services, conn, || state.lock().unwrap().restored += 1)
-                    }));
-                    state.lock().unwrap().active -= 1;
+                    answer(services, conn, state, command);
                     changed.notify_all();
                 });
             }
         });
-        let cargo = recv::<Option<Process>>(&mut command);
-        let asked = cargo.is_ok() && recv::<()>(&mut command).is_ok();
-        if let (Ok(Some(cargo)), false) = (cargo, asked) {
+        let mut s = state.lock().unwrap();
+        while s.command.is_none() && owner.runs() {
+            s = changed.wait_timeout(s, LOOK).unwrap().0;
+        }
+        let _ = fs::remove_file(path);
+        let mut command = s.command.take();
+        if let (None, Some(cargo)) = (&command, cargo) {
+            // `kiri` was killed. Linux has ended its Cargo then, macOS has not.
             cargo.signal(libc::SIGKILL);
         }
-        let mut s = state.lock().unwrap();
-        if asked {
-            let _ = send(&mut command, &(services.events.take_said(), s.active));
+        if let Some(command) = &mut command {
+            let _ = send(command, &(services.events.take_said(), s.active));
         }
         while s.active > 0 {
             s = changed.wait(s).unwrap();
         }
-        let event = serde_json::json!({"phase":"session","pid":std::process::id(),"served":s.served,"restored":s.restored});
+        let event = serde_json::json!({"phase":"session","pid":id(),"served":s.served,"restored":s.restored});
         services.events.note_session(event);
         drop(s);
-        let _ = send(&mut command, &services.events.take_said());
-        drop(dir);
+        if let Some(command) = &mut command {
+            let _ = send(command, &services.events.take_said());
+        }
+        drop(command);
         when_idle(limit::keep);
         // The listener still waits. Whoever connects now finds no session.
         unsafe { libc::_exit(0) }
     });
 }
 
-fn answer(services: &Services, conn: UnixStream, restored: impl FnMut()) -> Result<()> {
-    let conn = RefCell::new(Some(conn));
-    let mut asker = Asker { conn, restored };
-    let request = asker.recv()?;
-    if !serve(services, &request, &mut asker)? {
-        asker.send(&Reply::NotReused)?;
+fn answer(services: &Services, mut conn: UnixStream, state: &Mutex<State>, command: bool) {
+    let request = match recv(&mut conn) {
+        Ok(Ask::Do(request)) => request,
+        Ok(Ask::End) => {
+            state.lock().unwrap().command = Some(conn);
+            return;
+        }
+        Err(_) => return,
+    };
+    let mut asker = Asker {
+        conn: Some(conn),
+        state,
+        // Cargo hides what a build script prints.
+        shown: (!command && !request.script).then_some(&services.events),
+    };
+    {
+        let mut s = state.lock().unwrap();
+        s.served += 1;
+        s.active += 1;
     }
-    Ok(())
+    // Whatever goes wrong, Cargo's process sees the end of the stream and does the work itself.
+    let _ = catch_unwind(AssertUnwindSafe(move || {
+        if !serve(services, &request, &mut asker)? {
+            asker.send(&Reply::NotReused)?;
+        }
+        io::Result::Ok(())
+    }));
+    state.lock().unwrap().active -= 1;
 }
 /// The process that Cargo started for one command.
-struct Asker<F> {
-    conn: RefCell<Option<UnixStream>>,
-    restored: F,
+struct Asker<'a> {
+    conn: Option<UnixStream>,
+    state: &'a Mutex<State>,
+    /// If the user sees what it prints: what to tell.
+    shown: Option<&'a Events>,
 }
-impl<F> Asker<F> {
-    fn send(&self, reply: &Reply) -> io::Result<()> {
-        send(
-            self.conn
-                .borrow_mut()
-                .as_mut()
-                .ok_or(io::ErrorKind::NotConnected)?,
-            reply,
-        )
+impl Asker<'_> {
+    fn conn(&mut self) -> io::Result<&mut UnixStream> {
+        Ok(self.conn.as_mut().ok_or(io::ErrorKind::NotConnected)?)
     }
-    fn recv<T: serde::de::DeserializeOwned>(&self) -> io::Result<T> {
-        recv(
-            self.conn
-                .borrow_mut()
-                .as_mut()
-                .ok_or(io::ErrorKind::NotConnected)?,
-        )
+    fn send(&mut self, reply: &Reply) -> io::Result<()> {
+        send(self.conn()?, reply)
     }
 }
-impl<F: FnMut()> Host for Asker<F> {
+impl Host for Asker<'_> {
     /// It owns the terminal, the signals and Cargo's job tokens, so it starts the
     /// compiler. If it goes away, so does this run.
     fn run(&mut self, request: &Request) -> io::Result<Run> {
         self.send(&Reply::Run(request.clone()))?;
-        let (status, stdout, stderr, cost) = self.recv()?;
+        let (status, stdout, stderr, cost) = recv(self.conn()?)?;
         Ok(Run {
             status: ExitStatus::from_raw(status),
             stdout,
@@ -217,13 +289,11 @@ impl<F: FnMut()> Host for Asker<F> {
     }
     fn done(&mut self, status: ExitStatus, restored: Option<Streams>) -> io::Result<()> {
         if restored.is_some() {
-            (self.restored)();
+            self.state.lock().unwrap().restored += 1;
         }
-        self.send(&Reply::Done(status.into_raw(), restored))?;
+        let said = self.shown.map(Events::take_said).unwrap_or_default();
+        self.send(&Reply::Done(status.into_raw(), restored, said))?;
         self.conn.take();
         Ok(())
-    }
-    fn later(&mut self, work: impl FnOnce()) {
-        work();
     }
 }

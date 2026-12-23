@@ -1,4 +1,4 @@
-//! One session per `kiri` command, from start to finish, with the installed program.
+//! One session for each build, from start to finish, with the installed program.
 #![cfg(unix)]
 use std::{
     fs,
@@ -64,6 +64,164 @@ fn events(p: &Path) -> Vec<serde_json::Value> {
     text.lines()
         .filter_map(|l| serde_json::from_str(l).ok())
         .collect()
+}
+
+/// How many requests each session served, and its process.
+fn sessions(log: &Path) -> Vec<(u64, String)> {
+    let events = events(log).into_iter().filter(|e| e["phase"] == "session");
+    let session = |e: serde_json::Value| (e["served"].as_u64().unwrap(), e["pid"].to_string());
+    events.map(session).collect()
+}
+/// Cargo with Kiri as its wrapper, as another tool would start it.
+fn cargo(dir: &Path, log: &Path) -> Command {
+    with_wrapper("cargo", dir, log)
+}
+fn with_wrapper(program: &str, dir: &Path, log: &Path) -> Command {
+    let mut c = Command::new(program);
+    c.current_dir(dir);
+    for (k, v) in kiri(dir).get_envs() {
+        match v {
+            Some(v) => c.env(k, v),
+            None => c.env_remove(k),
+        };
+    }
+    c.env("RUSTC_WRAPPER", KIRI).env("KIRI_NATIVE_METRICS", log);
+    c
+}
+
+#[test]
+fn the_plain_wrapper_has_the_same_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().canonicalize().unwrap().join("app");
+    package(&app, "app", "[dependencies]\nleaf={path='../leaf'}\n");
+    package(&app.with_file_name("leaf"), "leaf", "");
+    write(&app.with_file_name("leaf/src/lib.rs"), "pub fn f() {}");
+    write(&app.join("build.rs"), "fn main() {}");
+    write(&app.join("src/main.rs"), "fn main() { leaf::f() }");
+    let build = |run: u32, by_kiri: bool| {
+        let _ = fs::remove_dir_all(app.join("target"));
+        let log = app.with_file_name(format!("events{run}"));
+        let mut c = if by_kiri {
+            kiri(&app)
+        } else {
+            cargo(&app, &log)
+        };
+        let c = c.arg("build").env("KIRI_NATIVE_METRICS", &log);
+        // Not in the package, whose files the build script could read.
+        let c = c.env("XDG_CACHE_HOME", app.with_file_name("cache"));
+        assert!(c.status().unwrap().success());
+        eventually("the session does not end", || !sessions(&log).is_empty());
+        // The build script, its run, leaf and app.
+        let all = sessions(&log);
+        assert_eq!(all.iter().map(|s| s.0).collect::<Vec<_>>(), [4]);
+        eventually("the session process stays", || !alive(&all[0].1));
+        let mut all = events(&log).into_iter();
+        all.find(|e| e["phase"] == "session").unwrap()["restored"].clone()
+    };
+    // Whoever fills the store, the other one restores from it.
+    assert_eq!(build(1, false), 0);
+    assert_eq!(build(2, true), 4);
+    assert_eq!(build(3, false), 4);
+}
+
+/// Also a killed Cargo ends its session, which stores first what was compiled.
+#[test]
+fn the_session_ends_with_its_cargo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let test = "[[test]]\nname='t'\npath='t.rs'\nharness=false\n";
+    package(&dir, "sleeper", test);
+    write(&dir.join("t.rs"), SLEEPER);
+    let log = dir.join("events");
+    let mut c = cargo(&dir, &log);
+    c.args(["test", "--test", "t"]).stderr(Stdio::null());
+    let mut child = c.spawn().unwrap();
+    let ids = dir.join("ids");
+    eventually("the test does not start", || ids.exists());
+    let stored = || {
+        let all = events(&log).into_iter();
+        all.filter(|e| e["phase"] == "library_published").count() == 1
+    };
+    eventually("the test is not stored", stored);
+    // It would have seen by now that its Cargo has ended.
+    sleep(Duration::from_millis(500));
+    assert!(sessions(&log).is_empty());
+    child.kill().unwrap(); // Nobody asks yet how it ended.
+    eventually("the session does not end", || !sessions(&log).is_empty());
+    let (served, pid) = sessions(&log).remove(0);
+    assert_eq!(served, 1);
+    eventually("the session process stays", || !alive(&pid));
+    child.wait().unwrap();
+    for pid in fs::read_to_string(ids).unwrap().split(' ') {
+        unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
+    }
+}
+
+#[test]
+fn wrappers_that_start_together_share_a_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    write(&dir.join("lib.rs"), "");
+    fs::create_dir(dir.join("out")).unwrap();
+    for round in 0..10 {
+        let log = dir.join(format!("events{round}"));
+        // The shell takes Cargo's place.
+        let all = format!(
+            "for i in $(seq 32); do {KIRI} rustc --crate-name l$i --crate-type lib lib.rs \
+             --emit=dep-info,metadata,link -C extra-filename=-$i --out-dir out & done; wait"
+        );
+        let mut shell = with_wrapper("sh", &dir, &log);
+        assert!(shell.args(["-c", &all]).status().unwrap().success());
+        eventually("the session does not end", || !sessions(&log).is_empty());
+        sleep(Duration::from_millis(50));
+        let served: Vec<_> = sessions(&log).iter().map(|s| s.0).collect();
+        assert_eq!(served, [32], "round {round}");
+    }
+}
+
+#[test]
+fn two_builds_have_two_sessions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = ["one", "two"].map(|n| tmp.path().canonicalize().unwrap().join(n));
+    let log = tmp.path().join("events");
+    let builds: Vec<_> = dirs.iter().map(|d| {
+        package(d, "app", "");
+        write(&d.join("src/lib.rs"), "");
+        // Both are at work until the other one is too.
+        let wait = "fn main() {
+            std::fs::write(\"started\", \"\").unwrap();
+            while !(std::path::Path::new(\"../one/started\").exists() && std::path::Path::new(\"../two/started\").exists()) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }";
+        write(&d.join("build.rs"), wait);
+        cargo(d, &log).arg("build").spawn().unwrap()
+    }).collect();
+    for mut b in builds {
+        assert!(b.wait().unwrap().success());
+    }
+    eventually("the sessions do not end", || sessions(&log).len() == 2);
+    let served: Vec<_> = sessions(&log).iter().map(|s| s.0).collect();
+    assert_eq!(served, [3, 3]);
+}
+
+/// Without a session a compile is Cargo's own.
+#[test]
+fn a_build_needs_no_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().canonicalize().unwrap().join("app");
+    package(&app, "app", "");
+    write(&app.join("build.rs"), "fn main() {}");
+    write(&app.join("src/lib.rs"), "");
+    let log = app.join("events");
+    // Kiri's folder cannot be made there.
+    let temporary = app.join("tmp");
+    let uid = unsafe { libc::geteuid() };
+    write(&temporary.join(format!("kiri-runner-{uid}")), "");
+    let mut c = cargo(&app, &log);
+    c.arg("build").env("TMPDIR", &temporary);
+    assert!(c.status().unwrap().success());
+    assert!(!log.exists());
 }
 
 #[test]
@@ -157,9 +315,7 @@ fn one_session_serves_the_whole_build_and_then_ends() {
         assert_eq!(session["restored"], 2 - seen.len());
         for endpoint in &seen {
             assert_eq!(*endpoint, seen[0]);
-            eventually("the session leaves files", || {
-                !Path::new(endpoint).parent().unwrap().exists()
-            });
+            eventually("the session leaves files", || !Path::new(endpoint).exists());
         }
         let parent = fs::read_to_string(dir.join("parent")).unwrap();
         for p in parent.lines() {
@@ -454,9 +610,11 @@ fn only_what_changed_is_compiled_and_tests_always_run() {
             "{out:?}"
         );
         assert_eq!(out.status.code(), Some(code));
-        let session = || events(&log).into_iter().find(|e| e["phase"] == "session");
-        eventually("the session does not end", || session().is_some());
-        assert_eq!(session().unwrap()["served"], served, "run {runs}");
+        // Without a compile there is no session.
+        let ended = || served == 0 || !sessions(&log).is_empty();
+        eventually("the session does not end", ended);
+        let found: u64 = sessions(&log).iter().map(|s| s.0).sum();
+        assert_eq!(found, served, "run {runs}");
     };
     test("one", 0, 2);
     test("one", 0, 0);

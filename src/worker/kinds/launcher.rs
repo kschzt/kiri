@@ -6,7 +6,7 @@
 //! stores and runs the program when they have no answer. With the worker off, it just
 //! runs the program. See docs/runner-rollout.md.
 use crate::worker::{executor::Request, files::wait_for_writers, services::Services};
-use crate::Blob;
+use crate::{process::own_program, Blob};
 use anyhow::{Context, Result};
 use serde_json::json;
 use std::{
@@ -62,7 +62,8 @@ fn launcher(services: &Services, request: &Request, program: &Path) -> Result<()
     if cfg!(target_os = "macos") {
         checked(services, program, &t)?;
     } else {
-        fs::copy(env::current_exe()?, &t)?;
+        // Its own file may be gone: a session can start from a launcher that is compiled anew.
+        fs::copy(own_program()?, &t)?;
     }
     fs::set_permissions(&t, mode)?;
     wait_for_writers(&t);
@@ -76,7 +77,7 @@ fn launcher(services: &Services, request: &Request, program: &Path) -> Result<()
 /// The first start of every new file takes macOS a tenth of a second or two, more than most
 /// scripts run. So keep the launcher of each program, and put the same file there again.
 fn checked(services: &Services, program: &Path, to: &Path) -> Result<()> {
-    let own = env::current_exe()?;
+    let own = own_program()?;
     let name = Blob::of(&("launcher", program))?.hash;
     let kept = services.digests.folder().map(|d| d.join(name));
     let same = |kept: &PathBuf| fs::read(kept).is_ok_and(|b| Some(b) == fs::read(&own).ok());
