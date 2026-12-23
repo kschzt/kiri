@@ -107,6 +107,26 @@ impl<'a> Compile<'a> {
         })
     }
 }
+impl Compile<'_> {
+    /// Which of these files with debug info the finished outputs name. Only asked with
+    /// incremental state: elsewhere the times tell.
+    fn named(&self, files: &BTreeMap<String, bool>) -> Result<BTreeSet<String>> {
+        let mut named = BTreeSet::new();
+        if files.is_empty() || !self.unit.incremental {
+            return Ok(named);
+        }
+        for n in &self.unit.slots {
+            if n.ends_with(".d") || n.ends_with(".rmeta") {
+                continue;
+            }
+            let output = fs::read(self.unit.out.join(n))?;
+            for s in output.split(|b| *b == 0).filter(|s| s.ends_with(b".dwo")) {
+                named.extend(files.keys().find(|f| s.ends_with(f.as_bytes())).cloned());
+            }
+        }
+        Ok(named)
+    }
+}
 impl Action for Compile<'_> {
     type Reads = Inputs;
     const LIST: &'static str = "inputs.json";
@@ -155,16 +175,26 @@ impl Action for Compile<'_> {
                 stage.hold(n, &from)?;
             }
         }
-        let apart = self.unit.split.then(|| fs::read_dir(&self.unit.out));
-        for e in apart.transpose()?.into_iter().flatten() {
-            let e = e?;
-            let name = e.file_name();
-            let Some(name) = name.to_str().filter(|n| self.unit.debug_file(n)) else {
-                continue;
+        let mut apart = BTreeMap::new();
+        if self.unit.split {
+            for e in fs::read_dir(&self.unit.out)? {
+                let e = e?;
+                let name = e.file_name().into_string().ok();
+                if let Some(name) = name.filter(|n| self.unit.debug_file(n)) {
+                    apart.insert(name, newest(&e.metadata()?) >= start);
+                }
+            }
+        }
+        // Many can be from earlier compiles, and their times do not tell: with incremental
+        // state rustc links them again. Code that it reuses still names its old file.
+        let named = self.named(&apart)?;
+        for (name, new) in &apart {
+            let wanted = match name.ends_with(".dwo") && !named.is_empty() {
+                true => named.contains(name),
+                false => *new,
             };
-            // Older ones are left from earlier builds.
-            if newest(&e.metadata()?) >= start {
-                stage.hold(name, &e.path())?;
+            if wanted {
+                stage.hold(name, &self.unit.out.join(name))?;
             }
         }
         if let Some(list) = &self.linked {
