@@ -131,7 +131,8 @@ pub fn load(
             let names = names(place.pieces.len());
             let files = db.restore(&entry, &names, |_| false, dir);
             let without = Duration::from_millis(place.ms);
-            let files = worthwhile(files, dir, place.packed(), without).await?;
+            let moved = || db.moved();
+            let files = worthwhile(files, dir, place.packed(), without, moved).await?;
             if files.is_none() {
                 return Ok(None);
             }
@@ -178,21 +179,29 @@ pub fn load(
 /// Wait for `files`, which put `size` bytes into `dir`, unless the rest would take longer than
 /// half of a compile `without` them. Other loads may share the store's connection and be done
 /// soon, so this goes by what arrives now, and says nothing about the next load.
+/// `moved` counts what the connection does. If it does nothing, the store hangs. If only this
+/// load gets nothing, it may be waiting for its turn, and that can be worth more time.
 async fn worthwhile<T>(
     files: impl Future<Output = Result<T>>,
     dir: &Path,
     size: u64,
     without: Duration,
+    moved: impl Fn() -> Option<u64>,
 ) -> Result<T> {
     let mut files = pin!(files);
     let other = arrived(dir);
-    let began = Instant::now();
+    let began = tokio::time::Instant::now();
     let mut seen = VecDeque::from([(began, 0)]);
+    let mut last = (began, moved());
     loop {
         if let Ok(done) = timeout(LOOK, &mut files).await {
             return done;
         }
-        let now = Instant::now();
+        let now = tokio::time::Instant::now();
+        if last.1.is_none() || last.1 != moved() {
+            last = (now, moved());
+        }
+        ensure!(now - last.0 < LOOKUP, "the store sends nothing");
         // A file that gets its name just now can be missing from the list.
         let have = arrived(dir)
             .saturating_sub(other)
@@ -205,7 +214,7 @@ async fn worthwhile<T>(
         }
         // The speed of the last quarter, so that a short pause does not count for much.
         seen.push_back((now, have));
-        while now - seen[1].0 >= without / 4 {
+        while now - seen[1].0 > without / 4 {
             seen.pop_front();
         }
         let (time, came) = (now - seen[0].0, have - seen[0].1);
@@ -308,4 +317,64 @@ pub fn store(services: &Services, request: &Request, command: &Blob, cost: &Cost
 fn name(p: &Path) -> Result<String> {
     let n = p.file_name().and_then(|n| n.to_str());
     Ok(n.context("folder name")?.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, future::pending};
+    use tokio::time::sleep;
+
+    const LONG: Duration = Duration::from_secs(400);
+
+    /// How long a load that never gets anything goes on.
+    async fn nothing(moved: impl Fn() -> Option<u64>) -> Duration {
+        let (dir, began) = (tempfile::tempdir().unwrap(), tokio::time::Instant::now());
+        let load = worthwhile(pending::<Result<()>>(), dir.path(), 9, LONG, moved);
+        load.await.unwrap_err();
+        began.elapsed()
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_store_that_hangs_is_given_up_soon_and_a_queue_later() {
+        let silent = nothing(|| Some(7)).await;
+        assert!(silent >= LOOKUP && silent < LOOKUP * 2, "{silent:?}");
+        let turns = Cell::new(0);
+        let queued = nothing(|| Some(turns.replace(turns.get() + 1))).await;
+        assert!(queued >= LONG / 4 && queued < LONG / 3, "{queued:?}");
+    }
+    /// Get `size` bytes, so many in each tenth of a second.
+    async fn arrives(size: u64, speed: impl Fn(u64) -> u64) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = File::create(dir.path().join("0"))?;
+        let mut have = 0;
+        let files = async {
+            for i in 0.. {
+                sleep(Duration::from_millis(100)).await;
+                have += speed(i);
+                file.set_len(have.min(size))?;
+                if have >= size {
+                    break;
+                }
+            }
+            Ok(())
+        };
+        worthwhile(files, dir.path(), size, LONG, || None).await
+    }
+    #[tokio::test(start_paused = true)]
+    async fn a_load_goes_on_if_the_rest_is_worth_it() {
+        // 190 s with this share of the line, and 250 s.
+        assert!(arrives(1900, |_| 1).await.is_ok());
+        assert!(arrives(2500, |_| 1).await.is_err());
+        // Others are done soon, or there is a pause.
+        assert!(arrives(9000, |i| if i < 100 { 5 } else { 50 })
+            .await
+            .is_ok());
+        assert!(arrives(5000, |i| 5 * u64::from(!(300..450).contains(&i)))
+            .await
+            .is_ok());
+        // The line fails in the middle.
+        assert!(arrives(5000, |i| if i < 300 { 5 } else { 0 })
+            .await
+            .is_err());
+    }
 }
