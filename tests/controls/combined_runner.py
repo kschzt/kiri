@@ -772,7 +772,7 @@ def incremental(shared):
 
     # rustc does not see that a file changed which only the assembler reads, so such a library
     # is only stored if it is not incremental.
-    blob = c.ws / 'low/blob'
+    blob = c.root / 'blob'
     edited.write_text('core::arch::global_asm!(".pushsection .rodata", ".globl control_blob", "control_blob: .incbin \\"%s\\"", ".popsection");\nextern "C" { static control_blob: u8; }\npub const VALUE: u64 = 1;\npub fn odd(x: u64)->u64 {x + unsafe{control_blob} as u64}\n' % blob)
     for content in 'AB':
         blob.write_text(content)
