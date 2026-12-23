@@ -4,7 +4,7 @@ Crates that use `git2` depend on `libgit2-sys`, whose build script normally comp
 
 This is optional and separate from Kiri's caches. It only helps if your lockfile contains `libgit2-sys` 0.18.8+1.9.7 and your builds often start without a retained target; a warm Cargo target already keeps the compiled library. `libz-sys` is a separate crate and may still compile zlib. We have not published a timing for this change, and the [runner results](results.md#linux-runner-first-build-after-an-app-edit) do not measure it.
 
-**Status:** verified on native x86-64 Linux only. The scripts accept ARM64, but acceptance has not run there. Do not treat an ARM64 prefix as qualified until it has.
+**Status:** verified on native x86-64 and ARM64 Linux. Build and accept a separate prefix on each architecture.
 
 **Do not use it if you need Git over HTTPS or SSH.** The library is built without either transport. Enabling the `https` or `ssh` Cargo feature does not add them back, because the build script no longer compiles libgit2. The experimental SHA-256 ABI is off too.
 
@@ -28,7 +28,7 @@ Run this against the prefix at its final location in the image:
 
 It needs `cc`, `pkg-config`, `readelf`, Python 3 and Cargo, with `libgit2-sys` 0.18.8 and its dependencies already in the offline Cargo cache. Require exit 0 and a final `accepted:` line. A failed check exits nonzero and says what was wrong or missing. The script links and runs a C program that creates a repository, then builds and runs a fresh Cargo test. It checks the version, that the build script compiled no files, and that nothing depends on `libgit2.so`.
 
-The x86-64 acceptance used Ubuntu 24.04, GCC 13.3.0, CMake 3.31.6, and both Rust 1.94.0 and 1.100.1.
+Acceptance passed with Rust 1.94.0 and 1.100.1 on both architectures, using Ubuntu 24.04 and GCC 13.3.0, with CMake 3.31.6 on x86-64 and 3.28.3 on ARM64.
 
 ## Turn it on
 
