@@ -362,7 +362,10 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
             .position(|w| *w == "kind")
             .and_then(|i| w.get(i + 1));
         let types: &[&str] = match kind {
-            Some(&"Unconditional" | &"Conditional") => &["rmeta", "rlib"],
+            // Before Rust 1.94 these were called Explicit and Implicit.
+            Some(&"Unconditional" | &"Conditional" | &"Explicit" | &"Implicit") => {
+                &["rmeta", "rlib"]
+            }
             Some(&"MacrosOnly") => &["so"],
             _ => bail!("unknown crate listing"),
         };

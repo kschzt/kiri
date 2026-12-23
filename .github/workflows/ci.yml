@@ -91,6 +91,9 @@ jobs:
             echo "$control started at $(date -u +%T)"
             python3 -I "tests/controls/$control.py" "$CARGO_TARGET_DIR/release/kiri-build-worker" "$RUST_BIN"
           done
+          # A project may pin an older compiler than Kiri itself needs.
+          rustup toolchain install 1.90.0 --profile minimal
+          python3 -I tests/controls/host_links.py "$CARGO_TARGET_DIR/release/kiri-build-worker" "$(rustc +1.90.0 --print sysroot)/bin" first
           date -u +%T
       - name: Compare a public project with plain Cargo
         if: matrix.toolchain == 'pinned'
