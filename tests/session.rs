@@ -11,7 +11,7 @@ use std::{
         },
     },
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -368,6 +368,77 @@ fn a_signal_to_kiri_alone_ends_everything() {
 }
 
 /// It cannot pass that signal on.
+/// The Cargo or the session that this `kiri` started.
+fn child_of(kiri: &Child, cargo: bool) -> String {
+    let mut all = Command::new("ps");
+    all.args(["-ax", "-o", "pid=,ppid=,comm="]);
+    let all = String::from_utf8(all.output().unwrap().stdout).unwrap();
+    let kiri = kiri.id().to_string();
+    let mut all = all
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>());
+    let found = all.find(|p| p[1] == kiri && p[2].ends_with("cargo") == cargo);
+    found.expect("it runs")[0].to_owned()
+}
+fn kill(pids: &[i32], sig: i32) {
+    for p in pids {
+        unsafe { libc::kill(*p, sig) };
+    }
+}
+/// `kiri test` with nothing to compile, and the processes of its test, which runs until they
+/// are killed.
+fn long_test(dir: &Path) -> (Child, Vec<i32>) {
+    let test = "[[test]]\nname='t'\npath='t.rs'\nharness=false\n";
+    package(dir, "sleeper", test);
+    write(&dir.join("t.rs"), SLEEPER);
+    let start = |more: &[&str]| {
+        let mut c = kiri(dir);
+        c.args(["test", "--test", "t"]).args(more);
+        c.env("CI", "true").stderr(Stdio::null()).spawn().unwrap()
+    };
+    assert!(start(&["--no-run"]).wait().unwrap().success());
+    let child = start(&[]);
+    let ids = dir.join("ids");
+    eventually("the test does not start", || ids.exists());
+    let ids = fs::read_to_string(ids).unwrap();
+    (child, ids.split(' ').map(|p| p.parse().unwrap()).collect())
+}
+#[test]
+fn cargo_ends_with_kiri_when_everything_is_fresh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut child, ids) = long_test(tmp.path());
+    let (cargo, session) = (child_of(&child, true), child_of(&child, false));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    eventually("Cargo stays", || !alive(&cargo));
+    eventually("the session stays", || !alive(&session));
+    kill(&ids, libc::SIGKILL);
+}
+/// Someone cleans up temporary files during a build.
+#[test]
+fn a_session_without_a_name_is_replaced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let (app, log) = (dir.join("app"), dir.join("events"));
+    package(&app, "app", "");
+    write(&app.join("src/lib.rs"), "");
+    let clean = "fn main() {
+        let session = std::env::var(\"KIRI_SESSION\").unwrap();
+        std::fs::remove_dir_all(std::path::Path::new(&session).parent().unwrap()).unwrap();
+    }";
+    write(&app.join("build.rs"), clean);
+    let temporary = dir.join("tmp");
+    fs::create_dir(&temporary).unwrap();
+    let mut build = kiri(&app);
+    build.arg("build").env("TMPDIR", &temporary);
+    build.env("CI", "true").env("KIRI_NATIVE_METRICS", &log);
+    assert!(build.status().unwrap().success());
+    // The script and the library, one in each session, and `kiri` waited for both.
+    let stored = events(&log);
+    let stored = stored.iter().filter(|e| e["phase"] == "library_published");
+    assert_eq!(stored.count(), 2);
+    eventually("a session does not end", || sessions(&log).len() == 2);
+}
 #[test]
 fn cargo_ends_when_kiri_is_killed() {
     let tmp = tempfile::tempdir().unwrap();
@@ -382,15 +453,7 @@ fn cargo_ends_when_kiri_is_killed() {
         .unwrap();
     let started = tmp.path().join("started");
     eventually("the script does not start", || started.exists());
-    let mut all = Command::new("ps");
-    all.args(["-ax", "-o", "pid=,ppid=,comm="]);
-    let all = String::from_utf8(all.output().unwrap().stdout).unwrap();
-    let kiri = child.id().to_string();
-    let mut all = all
-        .lines()
-        .map(|l| l.split_whitespace().collect::<Vec<_>>());
-    let cargo = all.find(|p| p[1] == kiri && p[2].ends_with("cargo"));
-    let cargo = cargo.expect("Cargo runs")[0].to_owned();
+    let cargo = child_of(&child, true);
     assert!(alive(&cargo));
     child.kill().unwrap();
     child.wait().unwrap();

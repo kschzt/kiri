@@ -4,20 +4,32 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs,
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::Command,
 };
 
-/// Where the session of this command will listen, if it has one.
-pub(super) struct Attached(Option<PathBuf>);
+/// The session of this command, if it has one.
+pub(super) struct Attached {
+    /// Where it listens.
+    path: Option<PathBuf>,
+    /// The one that this command started, also when its name is gone.
+    started: Option<UnixStream>,
+}
 impl Attached {
     pub(super) fn new(cargo: &mut Command, args: &[OsString]) -> Self {
         signals::end_together(cargo);
-        Self(attach(cargo, args))
+        let (path, started) = (attach(cargo, args), None);
+        Self { path, started }
+    }
+    /// Cargo runs. While this command has one thread, as it forks.
+    pub(super) fn start(&mut self, cargo: u32) {
+        let path = self.path.as_deref();
+        self.started = path.and_then(|p| server::start_for(cargo, p));
     }
     pub(super) fn finish(self) {
-        if let Some(session) = self.0 {
-            server::finish(&session);
+        if let Some(path) = self.path {
+            server::finish(&path, self.started);
         }
     }
 }
