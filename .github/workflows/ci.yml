@@ -61,6 +61,7 @@ jobs:
         run: bash scripts/check-install.sh
       - name: Compare builds through Kiri with plain Cargo
         run: |
+          rustup target add aarch64-apple-darwin
           sudo apt-get install -y --no-install-recommends strace
           features=(--locked --offline --release --features runner-worker --bin kiri-build-worker --bin kiri)
           cargo build "${features[@]}"
@@ -113,5 +114,6 @@ jobs:
       - name: Compare builds through Kiri with plain Cargo
         run: |
           xcodebuild -version
+          rustup target add x86_64-unknown-linux-gnu
           cargo build --locked --offline --release --features runner-worker --bin kiri
           python3 -I "tests/controls/${{ matrix.control }}.py" "$CARGO_TARGET_DIR/release/kiri" "$RUST_BIN"
