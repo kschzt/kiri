@@ -427,7 +427,7 @@ def facts(ws, n):
     write(ws / 'tracked.txt', '1')
     package(ws / 'uses', 'uses', [('mac', '../mac')], 'build="build.rs"\ndescription="one"')
     write(ws / 'uses/data/a', '')
-    write(ws / 'uses/build.rs', 'fn main() {println!("cargo::rerun-if-changed=data\\ncargo:rerun-if-changed=../declared.txt\\ncargo::rerun-if-changed=../declared\\ncargo::rerun-if-env-changed=DECLARED\\ncargo::rustc-env=FROM_SCRIPT={}", std::fs::read_to_string("../script.txt").unwrap())}\n')
+    write(ws / 'uses/build.rs', 'fn main() {println!("cargo::rerun-if-changed=data\\ncargo:rerun-if-changed=../declared.txt\\ncargo::rerun-if-changed=../declared\\ncargo::rerun-if-changed=../script.txt\\ncargo::rerun-if-env-changed=DECLARED\\ncargo::rustc-env=FROM_SCRIPT={}", std::fs::read_to_string("../script.txt").unwrap())}\n')
     write(ws / 'script.txt', '1')
     write(ws / 'declared.txt', '1')
     write(ws / 'declared/a', '1')

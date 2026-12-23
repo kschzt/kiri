@@ -29,11 +29,15 @@ mod object_inputs;
 mod owner;
 mod runner;
 mod runtime_identity;
+mod script_runs;
 mod tool_cache;
 mod tool_selection;
 pub fn entry() -> io::Result<i32> {
     let _app = app_phase::begin();
     let _unit = clock::Unit::begin();
+    if env::args_os().nth(1).is_some_and(|a| a == script_runs::RUN) {
+        return script_runs::run(env::args_os().skip(2).collect());
+    }
     if let Some(on) = runner::mode() {
         let mut a = env::args_os().skip(1);
         if let Some(tool) = a
