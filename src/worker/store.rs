@@ -349,13 +349,18 @@ impl Store {
         ensure!(same, "not the expected entry");
         Ok(Some(r))
     }
-    /// Asks for an entry and for contents, which a server can keep in different places. It
-    /// need not have them.
+    /// Stores something and reads it back: a server can keep entries, contents and the list
+    /// of what it has in different places, and each of them can hang. One that refuses has
+    /// answered.
     async fn answers(&self) -> Result<()> {
-        let nothing = Blob::bytes(b"kiri asks");
-        self.lookup(&nothing).await?;
+        let dir = tempfile::tempdir()?;
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        let asks = Blob::bytes(b"kiri asks");
+        fs::write(&from, b"kiri asks")?;
+        self.lookup(&asks).await?;
         if let Self::Remote(r) = self {
-            r.missing(&BTreeSet::from([nothing])).await?;
+            let _ = r.put(&[(asks.clone(), from)].into()).await;
+            self.fetch(&[(asks, to)].into()).await?;
         }
         Ok(())
     }

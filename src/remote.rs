@@ -550,9 +550,10 @@ impl Remote {
             key.validate()?;
         }
         let keys: Vec<_> = files.keys().cloned().collect();
-        let groups: Vec<Vec<Blob>> = stream::iter(keys.chunks(512))
+        let chunks: Vec<Vec<Blob>> = keys.chunks(512).map(<[_]>::to_vec).collect();
+        let groups: Vec<Vec<Blob>> = stream::iter(chunks)
             .map(|chunk| async move {
-                let missing: p::Missing = self.unary(FIND, self.many(chunk)).await?;
+                let missing: p::Missing = self.unary(FIND, self.many(&chunk)).await?;
                 let mut selected = BTreeSet::new();
                 for d in missing.digests {
                     let key = p::Digest::parse(Some(d))?;
