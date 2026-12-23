@@ -68,6 +68,8 @@ There are two keys because the inputs are known only after a run. The **selector
 
 The build comes first. A finished library is hashed at once, because the next compiles need its digest for their keys. Making the key of the finished command, and filling a local store, then only get the processor and disk time that nobody else wants (on Linux). The exchange with a shared store has normal priority: its time limits must measure the store, not a delay of Kiri's own.
 
+Two steps of an action concern speed only. `prepare` runs just before the command and may fill a folder with what makes it quicker; `keep` runs after the result was stored and saves that for others. A compile uses them for rustc's incremental state. Neither may change the result: if the command crashes over what `prepare` brought, it runs again without.
+
 **An action** is a command whose result can be stored. `trait Action` lists what is particular to its kind:
 
 | Kind | Stored files | What it read |
@@ -86,6 +88,7 @@ Cargo starts build scripts itself. After one was compiled or restored, `kinds/la
 | `store.rs` | the local store, which is compressed, and the shared one; the entry format, time limits, skipping a store that does not answer |
 | `limit.rs` | the size of Kiri's own local store, and what is deleted first |
 | `digest.rs` | the memory of file digests, and `key`, through which every selector and key is made |
+| `state.rs` | rustc's incremental state: filling an empty folder before a compile, storing it after one |
 | `events.rs` | the metrics file, and one `kiri:` line per Cargo run |
 | `services.rs` | putting these together, and facts shared by one Cargo run |
 | `stage.rs` | the files of one result, on their way to or from a store |
@@ -93,7 +96,6 @@ Cargo starts build scripts itself. After one was compiled or restored, `kinds/la
 | `toolchain.rs`, `linker.rs` | the identity of compilers, C tools and linkers; what a link read |
 | `rustc.rs`, `depinfo.rs` | reading rustc's arguments and its dep-info |
 | `processor.rs` | this machine's processor, for commands that ask for "native" code |
-| `state.rs` | storing incremental state, and filling an empty state folder from a store |
 
 `native_tool.rs` is a separate, optional helper for C compilers and does not use the pipeline.
 

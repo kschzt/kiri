@@ -4,6 +4,7 @@
 //! group. When the store is too large, what the latest build of every group used stays
 //! before what the build before it used, and so on. So edits replace each other, and
 //! never the dependencies, which Cargo does not ask for while their target is there.
+//! rustc's incremental state is large and only saves time, so it goes one build earlier.
 use super::store;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -39,8 +40,11 @@ pub fn folder() -> Option<PathBuf> {
 #[derive(Serialize, Deserialize)]
 pub struct Filed {
     pub group: String,
-    /// The entry that leads to it: the list of what the command read.
+    /// The other entry that belongs to it: the list of what the command read.
     pub list: String,
+    /// By how many builds it counts as older than it is.
+    #[serde(default)]
+    pub after: usize,
 }
 /// Bring Kiri's own folder back to its size. For a session that has done its work.
 pub fn keep() {
@@ -86,11 +90,11 @@ fn dead<'a>(dir: &Path, all: &'a [Files; 3], target: u64) -> Vec<&'a (PathBuf, f
         let filed = filed.and_then(|b| serde_json::from_slice::<Filed>(&b).ok());
         if let (Some(filed), Ok(used), Some(name)) = (filed, m.modified(), p.file_name()) {
             let group = groups.entry(filed.group).or_default();
-            group.push((used, name.into(), filed.list.into()));
+            group.push((used, name.into(), filed.list.into(), filed.after));
         }
     }
     let (mut keep, mut left) = (BTreeSet::new(), target);
-    for (_, name, list) in order(groups.into_values()) {
+    for (_, name, list, _) in order(groups.into_values()) {
         let both = [&name, &list].map(|e| store::needs(dir, e));
         let [Ok(result), Ok(reads)] = both else {
             continue;
@@ -121,8 +125,8 @@ fn dead<'a>(dir: &Path, all: &'a [Files; 3], target: u64) -> Vec<&'a (PathBuf, f
     })
     .collect()
 }
-/// A build, a result that it used last, and the list that leads to the result.
-type Used = (SystemTime, OsString, OsString);
+/// A build, a result that it used last, and the rest of `Filed`.
+type Used = (SystemTime, OsString, OsString, usize);
 /// What to keep first.
 fn order(groups: impl Iterator<Item = Vec<Used>>) -> Vec<Used> {
     let mut all = Vec::new();
@@ -130,7 +134,7 @@ fn order(groups: impl Iterator<Item = Vec<Used>>) -> Vec<Used> {
         group.sort_by_key(|(build, ..)| Reverse(*build));
         // One build can use many of a group, such as the doctests of a file.
         for (newer, used) in group.chunk_by(|a, b| a.0 == b.0).enumerate() {
-            all.extend(used.iter().map(|u| (newer, Reverse(u.0), u.clone())));
+            all.extend(used.iter().map(|u| (newer + u.3, Reverse(u.0), u.clone())));
         }
     }
     all.sort();
@@ -158,11 +162,13 @@ mod tests {
     fn what_the_latest_build_used_stays_together() {
         let used = |build, name: &str| {
             let at = SystemTime::UNIX_EPOCH + Duration::from_secs(build);
-            (at, name.into(), "".into())
+            (at, name.into(), "".into(), 0)
         };
         let file = vec![used(3, "b2"), used(2, "a1"), used(3, "a2"), used(2, "b1")];
-        let groups = [file, vec![used(1, "dependency")]];
+        let mut state = used(3, "state");
+        state.3 = 1;
+        let groups = [file, vec![used(1, "dependency")], vec![state]];
         let names: Vec<_> = order(groups.into_iter()).into_iter().map(|u| u.1).collect();
-        assert_eq!(names, ["a2", "b2", "dependency", "a1", "b1"]);
+        assert_eq!(names, ["a2", "b2", "dependency", "state", "a1", "b1"]);
     }
 }

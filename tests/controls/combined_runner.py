@@ -33,6 +33,15 @@ if '--crate-name' in a and '___' not in a:
         f.write(json.dumps(a) + '\\n')
 os.execv(RUSTC, [RUSTC, *a])
 '''
+# Crashes when `low` has incremental state and the file `crash` says when to.
+CRASH = '''import glob, subprocess
+root = [v[12:] for v in a if v.startswith('incremental=')]
+flag = os.path.dirname(os.path.realpath(sys.argv[0])) + '/crash'
+if root and 'low' in a and os.path.exists(flag) and glob.glob(root[0] + '/low-*/s-*-*-*'):
+    if open(flag).read() == 'late':
+        subprocess.run([RUSTC, *a], check=True)
+    sys.exit(101)
+'''
 
 
 def write(p, text):
@@ -1025,6 +1034,111 @@ def selections(shared):
     print(f'{c.root.name}: passed; {c.count} cargo runs')
 
 
+def states(shared):
+    """A machine with an empty target goes on from the state that another one stored."""
+    c = Case('states-' + shared.split(':')[0], chain, dict(app='app', leaf='low'), shared)
+    write(c.root / 'home/config.toml', '')
+    edited, show, state = c.ws / 'low/src/edited.rs', ['-p', 'app', '--', '--nocapture'], c.target / 'debug/incremental'
+    good, crates = edited.read_text(), {'low', 'mid', 'high', 'app'}
+
+    def build(what, loaded, rc=0, **extra):
+        """On an empty target: what plain Cargo says, and state loaded for these crates."""
+        want = c.run(rc=rc, args=show)
+        got = c.run(extra, rc, args=show)
+        assert re.findall('^total .*', got.stdout, re.M) == re.findall('^total .*', want.stdout, re.M), what
+        assert not notices(got) and loaded in (None, c.phase('state_loaded')), (what, c.events)
+        return got
+
+    build('first build', set())
+    assert c.phase('state_stored') == crates, c.events
+    # The library and the test of `app` each have their own.
+    stored = [e for e in c.events if e['phase'] == 'state_stored']
+    assert len(stored) == 5 and all(e['bytes'] and e['compile_cpu_ms'] for e in stored), stored
+    build('nothing changed', set())
+    assert not c.argv
+    for value in '23':
+        edited.write_text(good.replace('1', value))
+        build('edit', crates)
+        assert set(c.compiled(False)) == crates and c.harnesses() == 1
+        assert sum(e['phase'] == 'state_loaded' for e in c.events) == 5
+    # Cargo's folder is left alone when it has state.
+    edited.write_text(good.replace('1', '4'))
+    before = objects(state)
+    c.run({}, keep=True, args=show)
+    assert not c.phase('state_loaded') and len(before & objects(state)) > 10
+    # Very different sources, and a compiler error.
+    lib = c.ws / 'low/src/lib.rs'
+    text = lib.read_text()
+    lib.write_text(text.replace('pub mod m3', 'pub mod other').replace('m3::run', 'other::run').replace('k.to_string()', 'String::new()'))
+    build('another version', crates)
+    lib.write_text(text)
+    edited.write_text(good + 'pub fn broken()->i32 {"text"}\n')
+    build('compiler error', {'low'}, 101)
+    # Damaged in the store: compiled without.
+    if shared.startswith('file:'):
+        store = c.root / 'damaged'
+        store.mkdir(mode=0o700)
+        edited.write_text(good.replace('1', '5'))
+        c.run(dict(KIRI_STORE_URL=f'file://{store}'), args=show)
+        for p in (store / 'objects').iterdir():
+            p.write_bytes(p.read_bytes()[:-9] + bytes(9))
+        edited.write_text(good.replace('1', '6'))
+        want = c.run(args=show)
+        got = c.run(dict(KIRI_STORE_URL=f'file://{store}'), args=show)
+        assert re.findall('^total .*', got.stdout, re.M) == re.findall('^total .*', want.stdout, re.M)
+        assert not c.phase('state_loaded') and set(c.compiled(False)) == crates
+    # rustc does not see that a file changed which only the assembler reads, and would go on
+    # with the old object. The state of such a compile is not stored.
+    blob = c.root / 'blob'
+    edited.write_text('core::arch::global_asm!(".pushsection .rodata", ".globl control_blob", "control_blob: .incbin \\"%s\\"", ".popsection");\nextern "C" { static control_blob: u8; }\npub const VALUE: u64 = 1;\npub fn odd(x: u64)->u64 {x + unsafe{control_blob} as u64}\n#[inline(never)] pub fn blob()->u64 {(unsafe{control_blob}) as u64}\n' % blob)
+    above = lib.read_text()
+    lib.write_text(above.replace('edited::VALUE +', 'edited::blob() +'))
+    for content in 'ABA':
+        blob.write_text(content)
+        build('assembler include', None)
+        assert 'low' in c.phase('state_loaded') and 'low' not in c.phase('state_stored'), c.events
+    lib.write_text(above)
+    # The compiler crashes over the state from the store, before or after it told Cargo that
+    # the metadata is ready. Without that state it works, and the store gets a new one.
+    shim, crash = c.root / 'rustc', c.root / 'crash'
+    plain = shim.read_text()
+    shim.write_text(plain.replace('os.execv', CRASH.replace('RUSTC', repr(str(sdk / 'rustc'))) + 'os.execv'))
+    edited.write_text(good)
+    build('another compiler', set())
+    for value, when in ('8', 'early'), ('9', 'late'):
+        edited.write_text(good.replace('1', value))
+        crash.write_text(when)
+        build(when, crates)
+        assert c.phase('library_crash') == {'low'} and 'low' in c.phase('state_stored'), c.events
+        crash.unlink()
+        edited.write_text(good.replace('1', value + '0'))
+        build('after a crash', crates)
+        assert not c.phase('library_crash')
+    # Over state of its own it crashes as with plain Cargo.
+    crash.write_text('early')
+    edited.write_text(good.replace('1', '11'))
+    c.run({}, 101, keep=True, args=show)
+    assert not c.phase('library_crash')
+    crash.unlink()
+    shim.write_text(plain)
+    # Without incremental compiles there is no state.
+    edited.write_text(good.replace('1', '7'))
+    c.run(dict(CARGO_INCREMENTAL='0'), args=show)
+    assert not any(e['phase'].startswith('state') for e in c.events)
+    # Checking has state of its own. A warning in code that did not change comes from it.
+    # The constants take a while: state of a compile that is done in a moment is not stored.
+    c.cmd, warnings = 'check', lambda q: sorted(re.findall('^warning.*', q.stderr, re.M))
+    libs = {c.ws / n / 'src/lib.rs': (c.ws / n / 'src/lib.rs').read_text() for n in crates}
+    for value, loaded in ('12', set()), ('13', crates):
+        for p, t in libs.items():
+            p.write_text(t + '#[allow(long_running_const_eval)] pub const SLOW: u64 = {let (mut x, mut i) = (%s, 0); while i < 300_000 {x = x ^ (x << 1) ^ i; i += 1;} x};\n' % value)
+        want = c.run(args=['-p', 'app'])
+        got = c.run({}, args=['-p', 'app'])
+        assert warnings(got) == warnings(want) and len(warnings(want)) > 4, (warnings(want), warnings(got))
+        assert c.phase('state_loaded') == loaded and c.phase('state_stored') == crates, c.events
+    print(f'{c.root.name}: passed; {c.count} cargo runs')
+
+
 def located(ws, n):
     """low -> mid -> app. The test prints where functions of `low` panic."""
     write(ws / 'Cargo.toml', '[workspace]\nresolver="2"\nmembers=["low","mid","app"]\nexclude=["target"]\n')
@@ -1269,6 +1383,7 @@ try:
         watched(url)
         incremental(url)
         selections(url)
+        states(url)
         shared_edits(url)
         control(f'{kind}-first', many, {r: r + '_a' for r in ROLES}, url)
         control(f'{kind}-renamed', many, dict(zip(ROLES, ('oak', 'elm', 'ash', 'fir', 'yew', 'bay', 'bud', 'fig'))), url)
