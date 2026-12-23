@@ -29,8 +29,27 @@ fn driver(raw: &[OsString]) -> Result<PathBuf> {
         .next_back();
     incremental_local::executable(OsStr::new(named.unwrap_or("cc")))
 }
-/// Contents of the driver and of each linker it could start, in search order.
-pub(super) fn programs(raw: &[OsString], sys: &Path) -> Result<Blob> {
+/// Directories named by `-L` arguments, for the driver or for the linker.
+fn search_args(raw: &[OsString]) -> Vec<PathBuf> {
+    let mut words = link_args(raw)
+        .into_iter()
+        .flat_map(|a| a.strip_prefix("-Wl,").unwrap_or(a).split(','));
+    let mut dirs = vec![];
+    while let Some(w) = words.next() {
+        let named = ["--library-path=", "--library-path", "-L"]
+            .iter()
+            .find_map(|p| w.strip_prefix(p));
+        match named {
+            Some("") => dirs.extend(words.next().map(PathBuf::from)),
+            Some(d) => dirs.push(d.into()),
+            None => (),
+        }
+    }
+    dirs
+}
+/// Contents of the driver and of each linker it could start, in search order, and the
+/// directories in which they look for libraries.
+pub(super) fn programs(raw: &[OsString], sys: &Path) -> Result<(Blob, Vec<PathBuf>)> {
     let driver = driver(raw)?;
     let mut names = vec!["ld".to_owned(), "collect2".to_owned()];
     let mut dirs = vec![];
@@ -44,11 +63,22 @@ pub(super) fn programs(raw: &[OsString], sys: &Path) -> Result<Blob> {
     }
     let o = Command::new(&driver)
         .arg("-print-search-dirs")
+        .args(link_args(raw))
         .env("LC_ALL", "C")
         .output()?;
     let text = String::from_utf8_lossy(&o.stdout);
-    if let Some(v) = text.lines().find_map(|l| l.strip_prefix("programs: =")) {
-        dirs.extend(env::split_paths(v));
+    let listed = |kind: &str| -> Vec<PathBuf> {
+        let line = text.lines().find_map(|l| l.strip_prefix(kind));
+        line.into_iter().flat_map(env::split_paths).collect()
+    };
+    dirs.extend(listed("programs: ="));
+    let mut libraries = search_args(raw);
+    // The driver counts `-B` and LIBRARY_PATH in, but not what is built into GNU ld.
+    for d in listed("libraries: =") {
+        if let Ok(rest) = d.strip_prefix("/usr/lib") {
+            libraries.push(Path::new("/usr/local/lib").join(rest));
+        }
+        libraries.push(d);
     }
     dirs.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
     let mut files = vec![driver];
@@ -89,7 +119,7 @@ pub(super) fn programs(raw: &[OsString], sys: &Path) -> Result<Blob> {
         "LD_RUN_PATH",
     ]
     .map(env::var_os);
-    Blob::of(&("kiri/linker/1", files, vars))
+    Ok((Blob::of(&("kiri/linker/1", files, vars))?, libraries))
 }
 /// The rustc argument that makes the linker list what it read, or an error if this
 /// linker cannot. The list does not change the linked file.
@@ -161,6 +191,25 @@ pub(super) fn consumed(u: &Unit, sys: &Path, list: &str) -> Result<BTreeSet<Path
     }
     Ok(found)
 }
+/// Every file that has the name of a linked one and is where the linker looks. It took
+/// the first that fits, and its own list does not say what it would have preferred.
+pub(super) fn candidates(u: &Unit, linked: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
+    let mut names = BTreeSet::new();
+    for n in linked.iter().filter_map(|p| p.file_name()?.to_str()) {
+        names.insert(n.to_owned());
+        // `-lx` means libx.so or libx.a.
+        let stem = n.split_once(".so").map(|v| v.0).or(n.strip_suffix(".a"));
+        names.extend(
+            stem.iter()
+                .flat_map(|s| [format!("{s}.so"), format!("{s}.a")]),
+        );
+    }
+    let mut found = BTreeSet::new();
+    for d in u.linker_dirs.iter().map(|d| u.cwd.join(d)) {
+        found.extend(names.iter().map(|n| d.join(n)).filter(|p| p.is_file()));
+    }
+    found
+}
 /// Library names in a search directory. A new one can take the place of the file
 /// that was linked; the contents of that file are keyed separately.
 pub(super) fn names(dir: &Path) -> BTreeSet<OsString> {
@@ -202,5 +251,19 @@ mod tests {
         .map(Into::into)
         .into();
         assert_eq!(choosing(&raw), ["-fuse-ld=mold", "-B/x"]);
+    }
+    #[test]
+    fn search_directories_in_every_spelling() {
+        let raw: Vec<OsString> = [
+            "-Clink-args=-L/a -L /b",
+            "-Clink-arg=-Wl,-L/d,-L,/e,--library-path=/f",
+            "-Clink-arg=-L",
+            "-Clink-arg=/c",
+            "-Clink-arg=-lz",
+        ]
+        .map(Into::into)
+        .into();
+        let want = ["/a", "/b", "/d", "/e", "/f", "/c"].map(PathBuf::from);
+        assert_eq!(search_args(&raw), want);
     }
 }

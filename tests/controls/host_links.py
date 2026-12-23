@@ -258,6 +258,33 @@ def control(label, make, names):
     changed('C runtime directory', count, lambda: runtime('one!'), nothing, RUSTFLAGS=flag)
     changed('C runtime object', count, lambda: runtime('two!'), nothing, RUSTFLAGS=flag)
 
+    # A library of the same name appears in a directory the linker searches earlier.
+    probe = c.root / 'probe'
+    late, early = probe / 'late', probe / 'early'
+
+    def library(where, value):
+        where.mkdir(parents=True, exist_ok=True)
+        write(probe / 'p.c', f'int control_probe(void) {{ return {value}; }}\n')
+        subprocess.run(['cc', '-fPIC', '-c', 'p.c', '-o', 'p.o'], cwd=probe, check=True)
+        subprocess.run(['ar', 'crsD', str(where / 'libcontrolprobe.a'), 'p.o'], cwd=probe, check=True)
+
+    def linker_script():
+        library(probe / 'elsewhere', 3)
+        write(early / 'libcontrolprobe.so', f'GROUP ( {probe}/elsewhere/libcontrolprobe.a )\n')
+    library(late, 1)
+    whole = '-Clink-arg=-Wl,--no-gc-sections,--whole-archive,-lcontrolprobe,--no-whole-archive'
+    forms = {'LIBRARY_PATH': '', '-L': '-Clink-arg=-L{}', '-L in two arguments': '-Clink-arg=-L -Clink-arg={}',
+             '-L for the linker': '-Clink-arg=-Wl,-L,{}', '-B': '-Clink-arg=-B{}'}
+    for form, flag in forms.items():
+        shutil.rmtree(early, ignore_errors=True)
+        early.mkdir()
+        extra = dict(RUSTFLAGS=' '.join([flag.format(early), flag.format(late), whole]))
+        if not flag:
+            extra['LIBRARY_PATH'] = f'{early}:{late}'
+        changed('later directory, ' + form, count, nothing, nothing, **extra)
+        changed('earlier directory, ' + form, count, lambda: library(early, 2), nothing, **extra)
+    changed('linker script instead of an archive', count, linker_script, nothing, **extra)
+
     # A linker that cannot list its inputs: an ordinary build, nothing stored.
     tool(cc, '#!/bin/sh\ncase "$*" in *--help*) exit 0;; *--dependency-file*) exit 1;; esac\nexec /usr/bin/cc "$@"\n')
     for _ in range(2):

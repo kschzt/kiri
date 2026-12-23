@@ -295,6 +295,8 @@ struct Unit {
     search: Vec<(String, PathBuf)>,
     /// A proc macro or a program: the linker's inputs belong in the key too.
     links: bool,
+    /// Where the linker looks for libraries.
+    linker_dirs: Vec<PathBuf>,
 }
 impl Unit {
     /// Where dependencies are. Newer Cargo lists only indirect ones for searching.
@@ -459,6 +461,7 @@ fn parse(raw: &[OsString]) -> Option<Unit> {
             ],
         },
         links,
+        linker_dirs: vec![],
         externs: ops.externs,
         dependency: ops.dependency.into_iter().map(|p| cwd.join(p)).collect(),
         search: ops
@@ -771,13 +774,15 @@ fn product(u: &Unit, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
             .iter()
             .map(|p| Ok((p, digest(p)?)))
             .collect::<Result<Vec<_>>>()?;
+        let candidates = host_link::candidates(u, &inputs.linked);
         let names: Vec<_> = u
             .search
             .iter()
             .map(|(k, d)| (k, d, host_link::names(d)))
             .collect();
-        let kind = "kiri/runner-link/product/1";
-        return Blob::of(&(kind, selector, files, extra, vars, externs, linked, names));
+        let kind = "kiri/runner-link/product/2";
+        let linked = (linked, candidates, names);
+        return Blob::of(&(kind, selector, files, extra, vars, externs, linked));
     }
     let search = u
         .search
@@ -868,7 +873,8 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
     let (sys, mut id) = compiler(tool)?;
     let mut report = None;
     if u.links {
-        let programs = host_link::programs(raw, &sys)?;
+        let (programs, dirs) = host_link::programs(raw, &sys)?;
+        u.linker_dirs = dirs;
         let list = tempfile::NamedTempFile::new()?.into_temp_path();
         report = Some((host_link::report(raw, &programs, &list)?, list));
         id = Blob::of(&(id, programs))?;
@@ -1172,6 +1178,7 @@ fn unchanged(u: &Unit, inputs: &Inputs, mut old: Listing, start: (i64, i64)) -> 
     let mut built: Vec<PathBuf> = u.externs.iter().map(|(_, p)| p.clone()).collect();
     built.extend(inputs.macros.iter().cloned());
     built.extend(inputs.linked.iter().cloned());
+    built.extend(host_link::candidates(u, &inputs.linked));
     for (k, dir) in u.search.iter().filter(|_| !u.links) {
         if let Some(found) = libraries(k, dir)? {
             built.push(dir.clone());
