@@ -53,6 +53,7 @@ pub struct Unit {
     /// A static library, which holds a copy of everything below it.
     pub bundles: bool,
     pub test: bool,
+    pub incremental: bool,
 }
 impl Unit {
     /// Where dependencies are. Newer Cargo lists only indirect ones for searching.
@@ -132,6 +133,13 @@ fn json_messages(arg: &str) -> bool {
             )
         })
     })
+}
+/// Whether a changed native library `-l` names causes a miss. Those in the search
+/// directories are keyed if they have the usual endings, which others may lack only
+/// if the name is given verbatim.
+fn keyed(library: &str) -> bool {
+    let name = library.rsplit(['=', ':']).next().unwrap_or(library);
+    !library.contains("verbatim") || [".a", ".so", ".o"].iter().any(|e| name.ends_with(e))
 }
 struct SearchOperands {
     dependency: Vec<PathBuf>,
@@ -224,7 +232,7 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Option<Unit> {
             "--emit=dep-info,metadata,link" => emit = Some(true),
             "--emit=dep-info,link" => emit = Some(false),
             "-l" => {
-                if it.next()?.contains("verbatim") {
+                if !keyed(it.next()?) {
                     return None;
                 }
             }
@@ -257,7 +265,7 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Option<Unit> {
             "-g" | "-O" => {}
             "-Z" if known_unstable(it.next()?) => {}
             w if w.starts_with("-Z") && known_unstable(&w[2..]) => {}
-            w if w.starts_with("-l") && !w.contains("verbatim") => {}
+            w if w.starts_with("-l") && keyed(&w[2..]) => {}
             w if json_messages(w) => {}
             w if w.starts_with("-C") && known_codegen(&w[2..]) => {}
             w if [
@@ -324,6 +332,9 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Option<Unit> {
         links: linked == 1,
         bundles: kinds.contains(&"staticlib"),
         test: kinds.contains(&"test"),
+        incremental: codegen(raw)
+            .iter()
+            .any(|(_, _, o)| o.starts_with("incremental=")),
         externs: ops.externs,
         dependency: ops.dependency.into_iter().map(|p| cwd.join(p)).collect(),
         search: ops
@@ -356,11 +367,12 @@ mod tests {
             "-C split-debuginfo=packed",
             "-C profile-use=/x",
             "-Zunstable",
-            "-l static:+verbatim=x.a",
+            "-l static:+verbatim=x.bin",
             "--target x86_64-unknown-linux-musl",
         ] {
             assert!(of(&format!("{base} {extra}")).is_none(), "{extra}");
         }
+        assert!(of(&format!("{base} -l static:+verbatim=x.a")).is_some());
         let apart = "-Z embed-metadata=no --extern b=/t/libb.rlib --extern b=/t/libb.rmeta";
         let u = of(&format!("{base} {apart}")).unwrap();
         assert_eq!(u.externs.len(), 2);

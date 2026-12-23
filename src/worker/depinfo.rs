@@ -161,9 +161,11 @@ pub fn parse(bytes: &[u8]) -> Result<DepInfo> {
     );
     Ok(result)
 }
-/// Assembler includes and verbatim native library names name files that rustc
-/// does not put in the depfile. LLVM accepts directives in any letter case.
-pub fn unreported(b: &[u8]) -> Result<()> {
+/// Whether a source, or the metadata of a library, can make rustc read files that it
+/// does not report: assembler includes, which LLVM accepts in any letter case. An error
+/// if it names a verbatim native library: only libraries with the usual endings are
+/// keyed, so another one could change without a miss.
+pub fn unreported(b: &[u8]) -> Result<bool> {
     let has = |word: &[u8], next: &[u8]| {
         let mut rest = b;
         while let Some(i) = rest.iter().position(|c| c.eq_ignore_ascii_case(&word[0])) {
@@ -179,22 +181,19 @@ pub fn unreported(b: &[u8]) -> Result<()> {
         }
         false
     };
-    ensure!(
-        !has(b".incbin", b"") && !has(b".include", b" \t\"\\") && !has(b"+verbatim", b""),
-        "an input may name files the depfile omits"
-    );
-    Ok(())
+    ensure!(!has(b"+verbatim", b""), "a verbatim native library name");
+    Ok(has(b".incbin", b"") || has(b".include", b" \t\"\\"))
 }
-/// Fails if a library can make its users read files that rustc does not report.
-pub fn reported(digests: &Digests, p: &Path) -> Result<()> {
+/// The same for a finished library, which can export a macro.
+pub fn exports_unreported(digests: &Digests, p: &Path) -> Result<bool> {
     let m = fs::metadata(p)?;
-    // Only a clean result is remembered. Change the name together with the rule.
-    let name = ("unreported/2", p, stamp(&m));
-    digests.remembered(&name, settled(&m), || {
-        unreported(&fs::read(p)?)?;
-        Ok(Blob::bytes(b""))
+    // Change the name together with the rule.
+    let name = ("unreported/3", p, stamp(&m));
+    let answer = |found: bool| Blob::bytes(&[found as u8]);
+    let found = digests.remembered(&name, settled(&m), || {
+        Ok(answer(unreported(&fs::read(p)?)?))
     })?;
-    Ok(())
+    Ok(found == answer(true))
 }
 
 #[cfg(test)]
@@ -269,10 +268,10 @@ mod tests {
             ".IncBin \"x\"",
             " .include \"x\"",
             " .INCLUDE\t\"x\"",
-            "+verbatim",
         ] {
-            assert!(unreported(s.as_bytes()).is_err());
+            assert!(unreported(s.as_bytes()).unwrap());
         }
-        assert!(unreported(b"#include <x> a.includes(b) include_str!()").is_ok());
+        assert!(unreported(b"+verbatim").is_err());
+        assert!(!unreported(b"#include <x> a.includes(b) include_str!()").unwrap());
     }
 }

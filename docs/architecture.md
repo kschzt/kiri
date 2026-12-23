@@ -70,7 +70,7 @@ There are two keys because the inputs are known only after a run. The **selector
 
 | Kind | Stored files | What it read |
 |---|---|---|
-| `kinds/compile.rs`: library, macro, program | dep-info and what rustc made | dep-info and loaded crates; with macros, the package; when linking, the linker's own list, and where a library of the same name would be found first |
+| `kinds/compile.rs`: library, macro, program | dep-info and what rustc made | dep-info and loaded crates; with macros or assembler includes, the package; when linking, the linker's own list, and where a library of the same name would be found first |
 | `kinds/script_run.rs`: running a build script | `OUT_DIR` as one file | its `rerun-if-*` lines, or the package |
 
 Cargo starts build scripts itself. After one was compiled or restored, `kinds/launcher.rs` puts a copy of Kiri in its place, so that the start reaches Kiri.
