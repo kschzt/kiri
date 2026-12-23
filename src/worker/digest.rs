@@ -42,6 +42,16 @@ pub fn settled(m: &fs::Metadata) -> bool {
 }
 /// A shorter file is read faster than looked up.
 const SMALL: u64 = 64 << 10;
+/// Ask the system to read all of a file now. On a slow disk, one request after another
+/// takes several times as long.
+fn ahead(f: &File) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_WILLNEED);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = f;
+}
 /// The memory of digests that were already made.
 pub struct Digests {
     dir: Option<PathBuf>,
@@ -152,6 +162,7 @@ impl Digests {
         ensure!(m.is_file(), "input is not a regular file");
         let stamp = stamp(&m);
         let read = || -> Result<Blob> {
+            ahead(&f);
             let b = Blob::read(&f)?;
             let now = f.metadata()?;
             // Not ctime: hard links to finished files come and go all the time.
