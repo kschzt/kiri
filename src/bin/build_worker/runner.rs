@@ -392,6 +392,11 @@ impl Unit {
         self.dependency.iter().map(PathBuf::as_path).chain(direct)
     }
 }
+/// With `embed-metadata=no` the metadata is only in the file beside the library. Cargo
+/// then names both files for each dependency, so both are in the key.
+fn known_unstable(o: &str) -> bool {
+    o.starts_with("threads=") || o.starts_with("embed-metadata=")
+}
 /// Options that neither read files nor add outputs. The full argument list is in
 /// the key, so this only has to reject options whose effect is not bound there.
 fn known_codegen(o: &str) -> bool {
@@ -490,8 +495,9 @@ fn parse(raw: &[OsString]) -> Option<Unit> {
                     suffix = Some(s.to_owned());
                 }
             }
+            "-Z" if known_unstable(it.next()?) => {}
             "-g" | "-O" => {}
-            w if w.starts_with("-Zthreads=") => {}
+            w if w.starts_with("-Z") && known_unstable(&w[2..]) => {}
             w if w.starts_with("-l") && !w.contains("verbatim") => {}
             w if rust_inputs::json_messages(w) => {}
             w if w.starts_with("-C") && known_codegen(&w[2..]) => {}
@@ -1200,12 +1206,18 @@ fn observed(u: &Unit, tool: &OsStr, sys: &Path) -> Result<Inputs> {
     };
     let mut list = String::new();
     for p in &roots {
+        // The library then has no metadata of its own.
+        let metadata = p.with_extension("rmeta");
+        let apart = *p != metadata && roots.contains(&metadata);
         if p.extension() == Some(OsStr::new("so")) {
             inputs.macros.insert(p.clone());
             continue;
         }
         if u.links {
             reported(p)?;
+        }
+        if apart {
+            continue;
         }
         let o = Command::new(tool)
             .env("RUSTC_BOOTSTRAP", "1")
@@ -1370,6 +1382,11 @@ mod tests {
                 "{extra}"
             );
         }
+        let apart = "-Z embed-metadata=no --extern b=/t/libb.rlib --extern b=/t/libb.rmeta";
+        let u = parse(&words(&format!("{base} {apart}"))).unwrap();
+        assert_eq!(u.externs.len(), 2);
+        let twice = "--extern b=/t/libb.rlib --extern b=/u/libb.rlib";
+        assert!(parse(&words(&format!("{base} {twice}"))).is_none());
         assert!(parse(&words(&base.replace("lib --emit", "proc-macro --emit"))).is_none());
         let link = base.replace(",metadata", "");
         let of = |kind| parse(&words(&link.replace("type lib", kind)));
