@@ -1,4 +1,4 @@
-"""Results that two folders share, on Linux with a C compiler:
+"""Results that two folders share, on Linux or macOS with a C compiler:
 
     python3 -I two_folders.py WORKER SDK_BIN [--jobs N] [--public CHECKOUT_A CHECKOUT_B CARGO_HOME [CARGO_ARG...]]
 
@@ -20,6 +20,9 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from machine import CRS, MAC, TEMPORARY, running
+
 args = sys.argv[1:]
 worker, sdk = (Path(a).resolve(strict=True) for a in args[:2])
 args = args[2:]
@@ -28,9 +31,10 @@ front = worker if worker.name == 'kiri' else sdk / 'cargo'
 jobs = '4'
 if args[:1] == ['--jobs']:
     jobs, args = args[1], args[2:]
-# PR_SET_CHILD_SUBREAPER: what a child leaves running becomes ours.
-ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)
-top = Path(tempfile.mkdtemp(prefix='two-folders.')).resolve()
+if not MAC:
+    # PR_SET_CHILD_SUBREAPER: what a child leaves running becomes ours.
+    ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)
+top = Path(tempfile.mkdtemp(prefix='two-folders.', dir=TEMPORARY)).resolve()
 
 
 def write(p, text):
@@ -88,7 +92,7 @@ fn main() {
     println!("cargo:rustc-link-search=native={out}");
     println!("cargo:rustc-link-lib=static=nativec");
 }
-''', src__lib_rs='extern "C" {fn native_c(a: i32)->i32;}\npub fn one()->i32 {unsafe{native_c(1)}}\n')
+'''.replace('crsD', CRS).replace('"-gz=zlib", ', '' if MAC else '"-gz=zlib", '), src__lib_rs='extern "C" {fn native_c(a: i32)->i32;}\npub fn one()->i32 {unsafe{native_c(1)}}\n')
     # The same for a build script.
     package(v / 'digests', 'digests', build_rs=HASH + 'fn main() {println!("cargo:rerun-if-changed=build.rs"); println!("cargo:rustc-env=DIGEST={}", h(std::env::var("OUT_DIR").unwrap()));}\n',
             src__lib_rs='pub fn hash()->&\'static str {env!("DIGEST")}\n')
@@ -134,7 +138,7 @@ fn main() {
     b = top / 'some-other/and-longer-folder'
     shutil.copytree(a, b)
     feature = '+sse3' if os.uname().machine == 'x86_64' else '+crc'
-    options = f'-Ctarget-cpu=native -Ctarget-feature={feature} -Cforce-frame-pointers=yes -Clinker=cc -Clink-arg=-Wl,--as-needed'
+    options = f'-Ctarget-cpu=native -Ctarget-feature={feature} -Cforce-frame-pointers=yes -Clinker=cc -Clink-arg=-Wl,{"-dead_strip" if MAC else "--as-needed"}'
     other = top / 'home-of-b'
     shutil.copytree(home, other)
     write(other / 'config.toml', (home / 'config.toml').read_text().replace(str(home), str(other)))
@@ -163,6 +167,10 @@ fn main() {
     # Metadata only in a file of its own, which nightly Cargo does by default.
     apart = [o for name, o in (('-Z no-embed-metadata', '-Zno-embed-metadata'), ('-Z embed-metadata', '-Zembed-metadata=no')) if name in unstable]
     runs += [([o], '', [*libraries, 'reads']) for o in apart]
+    if MAC:
+        # What is linked there names its object files, which are in the target directory.
+        # A library does not.
+        runs = [(extra, flags, [n for n in shared if n != 'reads'] or (libraries if 'split' in extra else [])) for extra, flags, shared in runs]
     return a, b, home, other, runs
 
 
@@ -189,7 +197,7 @@ def build(ws, home, extra, flags, store=None):
     shutil.rmtree(target, ignore_errors=True)
     events = top / 'events'
     events.unlink(missing_ok=True)
-    env = dict(PATH=f'{sdk}:/usr/bin:/bin', HOME=str(top), CARGO_HOME=str(home), RUSTC=str(sdk / 'rustc'), CARGO_INCREMENTAL='0', CARGO_BUILD_JOBS=jobs, TMPDIR=str(top), RUSTFLAGS=flags)
+    env = dict(PATH=f'{sdk}:/usr/bin:/bin', HOME=str(top), CARGO_HOME=str(home), RUSTC=str(sdk / 'rustc'), CARGO_INCREMENTAL='0', CARGO_BUILD_JOBS=jobs, TMPDIR=str(top), RUSTFLAGS=flags, ZERO_AR_DATE='1')
     if extra and extra[0].startswith('-Z'):
         env['RUSTC_BOOTSTRAP'] = '1'
     env.update({k: v for k, v in os.environ.items() if k.startswith('CARGO_PROFILE_') or k == 'RUSTC_BOOTSTRAP'})
@@ -207,6 +215,8 @@ def build(ws, home, extra, flags, store=None):
             os.wait()
     except ChildProcessError:
         pass
+    while MAC and store and running(program=worker):
+        time.sleep(0.1)
     # Seconds that passed, and seconds of processor time.
     took = round(wall, 1), round(spent() - before, 1)
     seen = [json.loads(l) for l in events.read_text().splitlines()] if events.exists() else []
@@ -292,10 +302,10 @@ def main():
         for n in shared:
             assert n not in crates(second, 'library_miss'), n
         if args[:1] != ['--public'] and 'check' not in extra:
-            assert ('split' in extra) == any(n.endswith('.dwo') for n in got)
+            assert ('split' in extra) == any(n.endswith('.dwo') for n in got) or MAC
             # With `rpath`, nightly programs don't find it under plain Cargo either.
             library = str(next((sdk.parent / 'lib/rustlib').glob('*/lib')))
-            made = subprocess.run([b / 'target' / (extra[-1].strip('-') if extra and not extra[0].startswith('-Z') else 'debug') / 'app'], capture_output=True, text=True, env=dict(LD_LIBRARY_PATH=library)).stdout
+            made = subprocess.run([b / 'target' / (extra[-1].strip('-') if extra and not extra[0].startswith('-Z') else 'debug') / 'app'], capture_output=True, text=True, env={'DYLD_LIBRARY_PATH' if MAC else 'LD_LIBRARY_PATH': library}).stdout
             assert str(a) + '/' not in made and str(b / 'target') in made, made
     if args[:1] != ['--public']:
         turns(home)

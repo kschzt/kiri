@@ -87,7 +87,7 @@ jobs:
       fail-fast: false
       matrix:
         toolchain: [1.100.1, 1.94.0]
-        control: [host_links, combined_runner, script_runs]
+        control: [host_links, combined_runner, script_runs, two_folders]
     runs-on: macos-15
     timeout-minutes: 60
     env:
