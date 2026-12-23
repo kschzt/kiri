@@ -3,7 +3,12 @@ use super::{
     tree::{insert, Inputs},
     wire as x,
 };
-use crate::{execution::wire as w, proto::Digest, remote::Remote, Blob};
+use crate::{
+    execution::wire as w,
+    proto::Digest,
+    remote::{wide, Remote},
+    Blob,
+};
 use anyhow::{bail, ensure, Context, Result};
 use prost::Message;
 use std::{
@@ -80,9 +85,9 @@ async fn follow(
 
 impl Client {
     pub async fn connect(endpoint: &str, instance: &str, salt: &str) -> Result<Self> {
-        let channel = tonic::transport::Endpoint::from_shared(endpoint.to_owned())?
+        let endpoint = tonic::transport::Endpoint::from_shared(endpoint.to_owned())?;
+        let channel = wide(endpoint)
             .connect_timeout(Duration::from_secs(12))
-            .http2_adaptive_window(true)
             .connect()
             .await
             .context("connect to the remote execution service")?;
