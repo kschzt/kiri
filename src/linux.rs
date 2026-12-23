@@ -341,7 +341,7 @@ async fn compare(start: Instant) -> Result<bool> {
     Ok(true)
 }
 
-async fn linux_run(start: Instant, argv: &[String], args: &[String]) -> Result<bool> {
+async fn linux_run(start: Instant, args: &[String]) -> Result<bool> {
     if let Some(op @ ("enable" | "status" | "disable")) = args.first().map(String::as_str) {
         ensure!(
             args.len() == 1,
@@ -352,15 +352,15 @@ async fn linux_run(start: Instant, argv: &[String], args: &[String]) -> Result<b
             return project_config::run(op);
         }
         #[cfg(not(all(feature = "native-wrapper", target_os = "linux")))]
-        bail!("project configuration requires Linux and the native-wrapper feature");
+        bail!("`enable`, `status` and `disable` are not in this build of Kiri. They need the experimental `native-wrapper` Cargo feature.");
     }
     if args.first().is_some_and(|s| s == "sdk") {
         return sdk::run(&args[1..]);
     }
-    if argv == ["compare"] || argv == ["kiri", "compare"] {
+    if args == ["compare"] {
         return compare(start).await;
     }
-    let (explain, mut req) = explain::parse(argv.to_vec())?;
+    let (explain, mut req) = explain::parse(args.to_vec())?;
     let policy = Policy::load()?;
     if req.op == "test" {
         if let Some(cache) = &policy.test_cache {

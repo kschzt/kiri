@@ -94,7 +94,9 @@ pub(super) async fn run(args: &[String]) -> Result<bool> {
     };
     let mut cmd = tokio::process::Command::from(cargo);
     cmd.process_group(0).kill_on_drop(true);
-    let mut child = cmd.spawn()?;
+    let mut child = cmd.spawn().context(
+        "could not start Cargo. Install Rust from https://rustup.rs or add cargo to PATH",
+    )?;
     // Dropping Cargo alone leaves its wrapper, compiler or test running. Keep
     // its unreaped PID reserved while the guard owns the process group.
     let mut group = Group(child.id().context("missing Cargo process")? as libc::pid_t);

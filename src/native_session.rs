@@ -122,7 +122,9 @@ pub async fn run(args: &[String], issuer: Option<HostIssuer>) -> Result<bool> {
         }
     }
     cmd.process_group(0).kill_on_drop(true);
-    let mut child = cmd.spawn()?;
+    let mut child = cmd.spawn().context(
+        "could not start Cargo. Install Rust from https://rustup.rs or add cargo to PATH",
+    )?;
     let pid = child.id().context("missing Cargo process")? as libc::pid_t;
     // Created before any fallible post-spawn work; guards drop before Child.
     let mut group = Group(if lease.is_none() { pid } else { 0 });

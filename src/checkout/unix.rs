@@ -14,7 +14,7 @@ pub(super) const HOST: &str = "aarch64-unknown-linux-gnu";
 pub(super) fn unprivileged() -> Result<()> {
     ensure!(
         unsafe { libc::geteuid() } != 0,
-        "local builds require an unprivileged user"
+        "Kiri does not run builds as root. Use an ordinary account, or run Cargo directly."
     );
     Ok(())
 }
@@ -28,13 +28,15 @@ pub(super) fn normal_path(path: &Path) -> Result<PathBuf> {
 }
 
 pub(super) fn private(dir: &Path) -> Result<()> {
-    let meta = dir.symlink_metadata()?;
+    let meta = dir
+        .symlink_metadata()
+        .context("cannot open the private directory. Create it with `mkdir -m 700 DIR` and pass its absolute path")?;
     ensure!(
         normal_path(dir).is_ok()
             && meta.is_dir()
             && meta.uid() == unsafe { libc::geteuid() }
             && meta.mode() & 0o777 == 0o700,
-        "use a private owned canonical 0700 cache directory"
+        "the private directory must belong to you, have mode 0700 and be given as an absolute path without symlinks. Try `chmod 700 DIR` and pass \"$(cd DIR && pwd -P)\"."
     );
     #[cfg(target_os = "macos")]
     {
@@ -52,7 +54,7 @@ pub(super) fn private(dir: &Path) -> Result<()> {
                 && listing.stdout.starts_with(b"drwx------")
                 && listing.stdout.ends_with(b"\n")
                 && listing.stdout.iter().filter(|&&b| b == b'\n').count() == 1,
-            "use a private directory without extended ACLs"
+            "the private directory has extended ACLs. Remove them with `chmod -N DIR`, or choose another directory."
         );
     }
     Ok(())
@@ -86,7 +88,7 @@ pub(super) fn separate(root: &Path, cache: &Path) -> Result<()> {
     for (parent, child) in [(root, cache), (cache, root)] {
         let id = workspace_id(parent)?;
         for p in child.ancestors() {
-            ensure!(workspace_id(p)? != id, "cache must be outside checkout");
+            ensure!(workspace_id(p)? != id, "the private directory must be outside checkout: choose one that neither contains the project nor is inside it");
         }
     }
     Ok(())

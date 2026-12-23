@@ -11,6 +11,8 @@ cargo kiri local "$HOME/kiri-private" test --verbose
 
 Supported options: `--workspace`, `--all-targets`, `--lib`, `--bins`, `--tests`, `--all-features`, `--no-default-features`, `--release`, `--verbose`, `--message-format=json`. Cargo validates combinations. No configuration, wrapper or target-directory arguments. No implicit local mode on missing or broken policy, a remote miss or failed authentication. The runner policy directory, a proof role or an offline-proof binary prevents this mode, even when requested explicitly.
 
+When Kiri refuses a request, it prints one `kiri:` line saying what to change and exits with status 1 before running a build. Otherwise you get Cargo's own output and exit status. `local` does not use `KIRI_STORE_URL`; if it is set, Kiri says so once.
+
 ## Why did my second build recompile?
 
 Run the **same request** again with `--verbose`. Read Kiri's target selection first, then Cargo's output for the crate you care about:
