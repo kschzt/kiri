@@ -65,11 +65,11 @@ pub fn run<'a, A: Action>(
     let began = Instant::now();
     let selector = action.selector();
     if let Ok(selector) = &selector {
-        if let Some(streams) = lookup(services, action, selector, began) {
+        if let Some((streams, copy)) = lookup(services, action, selector, began) {
             return Ok(Done {
                 status: ExitStatus::default(),
                 restored: Some(streams),
-                upload: None,
+                upload: copy.map(Upload::Copied),
             });
         }
     }
@@ -83,7 +83,7 @@ pub fn run<'a, A: Action>(
         let (selector, before, start) = ready?;
         let mut stage = Stage::new()?;
         action.collect(&mut stage)?;
-        anyhow::Ok(Upload {
+        anyhow::Ok(Upload::Ran(Ran {
             services,
             action,
             selector,
@@ -92,7 +92,7 @@ pub fn run<'a, A: Action>(
             run,
             stage,
             times: times.clone(),
-        })
+        }))
     });
     let upload = upload.and_then(|u| {
         u.map_err(|e| {
@@ -107,8 +107,52 @@ pub fn run<'a, A: Action>(
         upload,
     })
 }
-/// A result that is not stored yet. Its files are out of the build's way.
-pub struct Upload<'a, A: Action> {
+/// A result that is not stored yet, or not in the nearest store. Its files are out of the
+/// build's way.
+pub enum Upload<'a, A: Action> {
+    Ran(Ran<'a, A>),
+    Copied(Copied<'a, A>),
+}
+impl<A: Action> Upload<'_, A> {
+    /// All that takes time after a command. If this never happens, the next job misses.
+    pub fn publish(self) {
+        match self {
+            Self::Ran(u) => u.publish(),
+            Self::Copied(u) => u.publish(),
+        }
+    }
+}
+pub struct Copied<'a, A: Action> {
+    services: &'a Services,
+    action: &'a A,
+    selector: Blob,
+    key: Blob,
+    streams: Streams,
+    stage: Stage,
+}
+impl<A: Action> Copied<'_, A> {
+    /// Best effort: the next job here need not ask the shared store.
+    fn publish(self) {
+        let stores = &self.services.stores;
+        let _turn = stores.turn(&self.key);
+        if let Some(tier) = stores.tiers().first() {
+            let _ = block_on(async {
+                let near = tier.open().await?;
+                let (selector, key) = (&self.selector, &self.key);
+                publish(
+                    self.action,
+                    &near,
+                    selector,
+                    key,
+                    &self.stage,
+                    &self.streams,
+                )
+                .await
+            });
+        }
+    }
+}
+pub struct Ran<'a, A: Action> {
     services: &'a Services,
     action: &'a A,
     selector: Blob,
@@ -118,9 +162,9 @@ pub struct Upload<'a, A: Action> {
     stage: Stage,
     times: Value,
 }
-impl<A: Action> Upload<'_, A> {
-    /// Store it, unless its inputs changed. If this never happens, the next job misses.
-    pub fn publish(self) {
+impl<A: Action> Ran<'_, A> {
+    /// Store it, unless its inputs changed.
+    fn publish(self) {
         let (services, action) = (self.services, self.action);
         let (began, mut times) = (Instant::now(), self.times.clone());
         let what = match self.store() {
@@ -160,12 +204,12 @@ impl<A: Action> Upload<'_, A> {
         Ok(key)
     }
 }
-fn lookup<A: Action>(
-    services: &Services,
-    action: &A,
+fn lookup<'a, A: Action>(
+    services: &'a Services,
+    action: &'a A,
     selector: &Blob,
     began: Instant,
-) -> Option<Streams> {
+) -> Option<(Streams, Option<Copied<'a, A>>)> {
     let tiers = services.stores.tiers();
     for (i, tier) in tiers.iter().enumerate() {
         let found = block_on(async {
@@ -188,20 +232,30 @@ fn lookup<A: Action>(
             let Some(streams) = within(TRANSFER, hit).await? else {
                 return Ok(None);
             };
-            if i > 0 {
-                // Best effort: the next job here need not ask the shared store.
-                if let Ok(near) = tiers[0].open().await {
-                    let _ = publish(action, &near, selector, &key, &stage, &streams).await;
+            let copy = (i > 0).then(|| -> Result<_> {
+                let mut held = Stage::new()?;
+                fs::copy(dir.join(A::LIST), held.join(A::LIST))?;
+                for n in action.names() {
+                    held.hold(n, &dir.join(n))?;
                 }
-            }
+                Ok(Copied {
+                    services,
+                    action,
+                    selector: selector.clone(),
+                    key: key.clone(),
+                    streams: streams.clone(),
+                    stage: held,
+                })
+            });
+            let copy = copy.and_then(Result::ok);
             action.install(dir)?;
-            Ok(Some((key, streams)))
+            Ok(Some((key, streams, copy)))
         });
         match found {
-            Ok(Some((key, streams))) => {
+            Ok(Some((key, streams, copy))) => {
                 let more = json!({"tier":tier.name,"key":key.hash,"ms":ms(began)});
                 tell(services, action, "hit", more);
-                return Some(streams);
+                return Some((streams, copy));
             }
             Ok(None) => tell(services, action, "miss", json!({"tier":tier.name})),
             Err(e) => failed(services, action, tier, &e),
