@@ -322,13 +322,18 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
     assert crates(rows, 'library_hit') >= checked, reasons(rows)
 
     # With state from a store a compile is quicker here than on a worker without.
+    # The state of a compile that takes only a moment may not be stored, or not loaded.
     code, messages, _, rows = ws.build(remote=False, incremental=True)
-    assert code == 0 and any(r.get('phase') == 'state_stored' for r in rows), (messages, reasons(rows))
+    kept = crates(rows, 'state_stored')
+    assert code == 0 and kept, (messages, reasons(rows))
     ws.write('plain/src/part.rs', f'pub const X: i32 = 7; // {uuid.uuid4()}\n')
     time.sleep(2.1)
     code, messages, _, rows = ws.build(remote=True, incremental=True)
     assert code == 0 and output(ws).startswith('7 '), messages
-    assert 'plain' in crates(rows, 'state_loaded') & crates(rows, 'library_remote_declined'), reasons(rows)
+    loaded = crates(rows, 'state_loaded')
+    assert loaded and loaded <= crates(rows, 'library_remote_declined'), reasons(rows)
+    asked = loaded | crates(rows, 'state_not_loaded')
+    assert kept & crates(rows, 'library_miss') <= asked, (kept, asked, reasons(rows))
 
 print(f'remote runs: {len(expected)} compiles and {len(ran)} build scripts ({runs}) run remotely and restored locally,',
       'bytes equal plain Cargo' if same_paths else f'at other paths, {len(differ)} files differ')
