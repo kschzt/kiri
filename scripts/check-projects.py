@@ -159,7 +159,7 @@ class Project:
             e |= {"RUSTC_WRAPPER": str(self.opt.worker), "RUSTC": shutil.which("rustc"),
                   "KIRI_STORE_URL": f"file://{self.dir}/{arm}/store",
                   "KIRI_NATIVE_METRICS": f"{self.dir}/metrics"}
-        if arm in ("no-incremental", "plain-here"):
+        if arm in ("no-incremental", "plain-here-no-incremental"):
             e["CARGO_INCREMENTAL"] = "0"
         return e
 
@@ -285,7 +285,8 @@ def digests(target):
 def compare_bytes(p, state, args, arm="no-incremental"):
     """Plain Cargo twice and Kiri once, at the same path."""
     target, builds = p.at(arm) / "target", []
-    for side in ("plain-here", "plain-here", arm):
+    here = "plain-here" + ("-no-incremental" if arm == "no-incremental" else "")
+    for side in (here, here, arm):
         p.run("bytes-" + state, side, args)
         builds.append(digests(target))
     one, two, mine = builds
@@ -295,7 +296,7 @@ def compare_bytes(p, state, args, arm="no-incremental"):
         kept = p.logs / f"different-{state}"
         for side in ("kiri", "plain"):
             if side == "plain":
-                p.run("bytes-" + state, "plain-here", args)
+                p.run("bytes-" + state, here, args)
                 three = digests(target)
             for f in changed[:20]:
                 if (target / f).exists():
@@ -317,7 +318,7 @@ def survey(p):
     for name in ["build"] if p.opt.quick else COMMANDS:
         if name in s.get("skip", []):
             continue
-        # A release build is not incremental, so both arms would be alike.
+        # A release build is seldom incremental, so both arms would be alike.
         arms = ARMS[:1] if name == "release" else ARMS
         plain = p.run(name, "plain", command(s, name))
         for arm in arms:
