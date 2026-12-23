@@ -1,28 +1,29 @@
-# Kiri roadmap
+# Roadmap
 
-The first 1.0 milestone is an ordinary edit: start with only the parent revision cached and an empty target, reuse verified unchanged compiler outputs, rebuild affected units, and reach the same fresh test verdict as plain Cargo. Measure time through that verdict against both clean Cargo and a retained target. Cross-compilation is a post-1.0 goal.
+Kiri should make any Rust project build faster, with no setup: on one laptop, with a shared cache, or with remote workers. The [design](docs/architecture.md) is the same for all three.
 
-A second 1.0 release criterion is a **substantial, repeatable wall-time win over stock Bazel** on representative Rust workspace builds using NativeLink, at matched worker capacity. The engineering target is **2× as fast** (at most half Bazel’s time to the same usable artifact); this is a target, not a result. Report cold, exact-revision restore into an empty runner, and parent-only edit separately. Match the requested products, compiler configuration and correctness checks, disclose all local work, and keep plain Cargo as an independent control. Neither a favorable single-product pilot nor the existing unmatched whole-workspace times clear this gate.
+## Before 1.0
 
-## Compatibility today
+In this order, because reuse has to be complete before speed can follow:
 
-| Workflow | Public client | Limit |
-| --- | --- | --- |
-| Build Kiri and run regular tests | Linux ARM64 and x86-64, pinned Rust and minimum 1.94 | CI on Apple Silicon and Windows x64 checks only the packaged `local` command. |
-| Local builds | [`cargo kiri local`](docs/checkout.md) | Keeps a private Cargo target directory; it is not an artifact cache. The `--cargo-owned` workspace mode does not run on x86-64 Linux. |
-| Restore from a local store | The [experimental worker](README.md) | Not for shared or production results. |
-| Per-unit reuse | The [combined worker](docs/runner-rollout.md#combined-worker) | Linux only. |
-| Shared cache | Native REAPI storage client | The [results](docs/results.md) include trials with Buildbarn and NativeLink storage on configured Linux ARM64 runners. Repeatable performance still needs proof. |
-| Distributed compilation | [`kiri-re`](docs/remote-execution.md), an experiment | Linux only. |
+1. **The session.** `kiri build` stays in charge of the whole build, with a local store that needs no configuration.
+2. **Every kind of work.** Test programs, `cargo check`, Clippy, C-compatible and dynamic libraries, examples, benches and documentation, beside the libraries, macros, programs and build-script runs that are reused already.
+3. **Remote building inside the same build.** A miss can run on any standard REAPI service and is stored under the same key as a local run. The separate `kiri-re` command goes away.
+4. **The whole request first.** A build that is already known is restored at once, and Cargo runs its tests.
+5. **Faster edits.** Compiler state kept between builds for the crates being edited, where it doesn't change optimized code.
+6. **An answer to "why was this compiled?"** Which input changed, in Cargo's terms.
+7. **macOS**, with the same experience as Linux.
 
-See the [benchmarks](docs/results.md) for what was measured, including unpublished prototypes and failed comparisons.
+## What 1.0 has to show
 
-## Next milestones
+- **Correct:** the same result and test verdicts as plain Cargo, for edits that must miss as well as for hits.
+- **Never slower in daily use** than plain Cargo with a warm target directory.
+- **Faster than plain Cargo** after an edit on an empty runner, on several public projects.
+- **Faster than Bazel** on the same project and hardware. The target is half of Bazel's time for a cold build, for restoring the same revision on an empty machine, and for a build after an edit, each reported separately. It is a target, not a result; the [results](docs/results.md) show where we stand.
+- **Complete:** a list of what still compiles locally on real projects, and what it costs.
 
-1. **Use an ordinary checkout.** Include uncommitted edits. Keep host-local results separate from trusted shared artifacts.
-2. **Explain each decision.** Show whether a request hit, missed or bypassed the cache, what was fetched and which work ran. Distinguish an unknown cause from a known changed input.
-3. **Reuse more after edits.** Qualify one dependency chain end to end: publish a parent, start the edited reader with an empty target, and show that a downstream compiler uses the restored product. A changed input or feature must miss and match clean Cargo. For `--extern` and `-L` inputs, the key and compiler must see the same files, directory membership and absent paths. A read-only view over backing files that another build can change is not sufficient. Keep the action local until those inputs can be bounded.
-4. **Reduce local I/O.** Avoid reading and copying verified outputs twice. Preserve independent exports and detect corruption even when timestamps match. Compare with a retained Cargo target.
-5. **Qualify shared builds.** Demonstrate independent read-only restores, then [remote execution](docs/remote-execution.md) on workers that verify the requested environment. Test eviction and failure as well as hits.
+## After 1.0
 
-For ways to help, see [Contributing](CONTRIBUTING.md).
+Cross-compilation, and the cache on Windows. Until then `kiri` runs plain Cargo on Windows.
+
+To help, see [Contributing](CONTRIBUTING.md).
