@@ -197,8 +197,8 @@ class Case:
 
 
 def text(q):
-    """rustc's own part of stderr. Units finish in any order."""
-    return sorted(s for s in q.stderr.splitlines() if not re.match(' *(Compiling|warning: build failed)', s))
+    """rustc's own part of stderr. Units finish in any order, and after a failure Cargo may or may not name a second one."""
+    return sorted(s for s in q.stderr.splitlines() if not re.match(' *(Compiling|warning: build failed|error: could not compile)', s))
 
 
 def notices(q):
