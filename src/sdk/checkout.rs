@@ -209,7 +209,7 @@ fn discover(root: &Path, location: &str) -> Result<Project> {
         matches!(lock.version, 3 | 4) && !lock.package.is_empty(),
         "unsupported or empty Cargo.lock"
     );
-    let (mut crates, mut locals, mut native) = (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
+    let (mut crates, mut locals) = (BTreeMap::new(), BTreeMap::new());
     for p in lock.package {
         ensure!(
             name_ok(&p.name)
@@ -237,14 +237,6 @@ fn discover(root: &Path, location: &str) -> Result<Project> {
                     .is_none(),
                 "duplicate versioned package directory"
             );
-            if p.name.ends_with("-sys")
-                || matches!(
-                    p.name.as_str(),
-                    "cc" | "pkg-config" | "cmake" | "bindgen" | "system-deps"
-                )
-            {
-                native.insert(p.name);
-            }
         } else {
             ensure!(
                 locals.insert(p.name, p.version).is_none(),
@@ -370,22 +362,10 @@ fn discover(root: &Path, location: &str) -> Result<Project> {
         packages.keys().eq(locals.keys()),
         "unmapped local lock package; check workspace membership/path inputs"
     );
-    // A lock includes non-selected targets/features. These are review probes,
-    // not package-manager commands or an assertion the closure is complete.
-    let pkg_config_candidates: BTreeSet<_> = native
-        .iter()
-        .filter_map(|s| match s.as_str() {
-            "gtk-sys" => Some("gtk+-3.0"),
-            "webkit2gtk-sys" => Some("webkit2gtk-4.1"),
-            "soup3-sys" => Some("libsoup-3.0"),
-            "javascriptcore-rs-sys" => Some("javascriptcoregtk-4.1"),
-            _ => None,
-        })
-        .collect();
     let recipe = json!({"format":"kiri-checkout-sdk-v1", "assembly_recipe":RECIPE, "target":TARGET,
         "workspace":relative(root,&ws)?, "release":release, "components":components,
         "checkout_file_sha256":inputs.files, "local_packages":packages, "registry_archive_sha256":crates,
-        "native_review_candidates":native, "pkg_config_review_candidates":pkg_config_candidates, "local_build_scripts":scripts,
+        "local_build_scripts":scripts,
         "supplies":null, "compile_link_test_qualified":false});
     Ok(Project { recipe, crates })
 }
