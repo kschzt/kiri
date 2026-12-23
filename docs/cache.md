@@ -31,13 +31,15 @@ For your own crates, Cargo usually asks rustc to compile incrementally: rustc ke
 
 On a new machine the folder is empty, and a first edit deep in the project would compile everything above it from nothing. So Kiri also stores the state, as one more output of the compile. When a crate has to be compiled and its folder is empty, Kiri loads the state that the last build of that crate with the same command and compiler stored, and rustc continues from there.
 
-- **An old state can't cause a wrong result.** rustc checks it against the present sources and compiles again whatever changed. It costs time, nothing else.
+- **rustc checks an old state** against the present sources and compiles again whatever changed. It misses one thing, also under plain Cargo: a file that inline assembly includes with `.incbin` or `.include`. Kiri doesn't store incremental results of crates that do this.
 - **State is large and changes with every edit.** It is stored after a compile that took long, not after each one, and loaded only when that is quicker than compiling without it.
 - **Incremental results have their own keys.** rustc divides the code differently when it compiles incrementally, so optimized programs can run a little slower. A build that didn't ask for that doesn't get such a result.
 
 ## Local and shared stores
 
 The local store is asked first, then the shared one. What comes from the shared store is kept locally as well.
+
+Local files are compressed with zstd, which takes about a quarter of the space for test programs. The store stays under 10 GB: older versions of the same result go first, then what hasn't been used for longest. If a file is gone, that is an ordinary miss. If its contents are damaged, Kiri compiles and stores a good copy in its place.
 
 A shared store is any service that speaks the [Remote Execution API](https://github.com/bazelbuild/remote-apis): its action cache holds the entries, its content-addressable store the files. The entries are Kiri's own, so other clients of the same service don't share results with Kiri. They aren't commands for a worker either.
 
