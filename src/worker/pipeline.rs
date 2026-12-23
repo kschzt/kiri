@@ -15,6 +15,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::ExitStatus,
+    sync::Arc,
     time::Instant,
 };
 
@@ -357,7 +358,7 @@ fn tell<A: Action>(services: &Services, action: &A, what: &str, more: Value) {
     }
     services.events.note(action.request(), event);
 }
-fn failed<A: Action>(services: &Services, action: &A, tier: &Tier, e: &anyhow::Error) {
+fn failed<A: Action>(services: &Services, action: &A, tier: &Arc<Tier>, e: &anyhow::Error) {
     services.stores.failed(tier, e);
     let (tier, reason) = (tier.name, format!("{e:#}"));
     let text = format!("{tier} store problem, compiling instead: {reason}");
