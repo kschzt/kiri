@@ -21,7 +21,7 @@ The arm "kiri" leaves Cargo's settings as a developer has them. The arm "no-incr
 CARGO_INCREMENTAL=0. Each has its own store. The network is used only to fetch.
 WORKDIR/results has every action and the compiler output.
 """
-import argparse, collections, hashlib, json, os, re, shlex, shutil, statistics, subprocess, sys, time, tomllib
+import argparse, collections, hashlib, json, os, platform, re, shlex, shutil, statistics, subprocess, sys, time, tomllib
 from pathlib import Path
 
 COMMANDS = {"build": "build", "test": "test --no-fail-fast", "check": "check", "clippy": "clippy", "release": "build --release"}
@@ -64,17 +64,15 @@ def actions(log, tree):
                     else "binary" if types == ["bin"] else "+".join(types))
             package = Path(after("--out-dir").removesuffix("/out"))
             package = package.parent.name if re.fullmatch(r"[0-9a-f]{16}", package.name) else re.sub(r"-[0-9a-f]{16}$", "", package.name)
-            found.append(dict(kind=kind, name=name, input=source.replace(f"{tree}/", ""), package=package, test="--test" in a, why=refused(a, kind)))
+            found.append(dict(kind=kind, name=name, input=source.replace(f"{tree}/", ""), package=package, test="--test" in a, why=refused(a)))
     return found
 
 
-def refused(a, kind):
+def refused(a):
     """The worker does not report commands it never tries, so say it here."""
     codegen = [a[i + 1] for i in range(len(a) - 1) if a[i] == "-C"] + [w[2:] for w in a if re.match(r"-C.", w)]
-    if kind in ("clippy", "check"):
-        return "only metadata is asked for"
-    if "--target" in a:
-        return "--target"
+    if "--target" in a and not a[a.index("--target") + 1].startswith(platform.machine() + "-unknown-linux-"):
+        return "--target for another platform"
     for c in codegen:
         if re.match(r"split-debuginfo=(?!off)|profile-|save-temps|llvm-args|remark|passes", c):
             return "codegen option " + c.split("=/")[0]
