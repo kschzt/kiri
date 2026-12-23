@@ -2,7 +2,7 @@
 //! libraries, keep incremental state for the test harnesses of the packages the
 //! user asked for, and exec rustc with untouched arguments for everything else. See docs/runner-rollout.md.
 use super::{
-    completion::{self, Completion, Layout},
+    completion::{self, Completion},
     editable::installed_event as note,
     incremental_local, rust_inputs, tool_cache,
     verified_store::Backend,
@@ -16,14 +16,16 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs::{self, File},
-    io::{self, Write},
+    io::{self, BufRead, BufReader, Write},
+    os::fd::AsRawFd,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
         fs::MetadataExt,
-        process::{CommandExt, ExitStatusExt},
+        process::CommandExt,
     },
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, ExitStatus, Stdio},
+    sync::OnceLock,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 #[path = "../../trusted_unit_dep_info.rs"]
@@ -45,10 +47,15 @@ pub(super) fn mode() -> Option<bool> {
 }
 /// A marker shared by every compiler that one Cargo process starts.
 fn once_per_cargo(what: &str) -> Option<PathBuf> {
-    let parent = unsafe { libc::getppid() };
-    let stat = fs::read_to_string(format!("/proc/{parent}/stat")).ok()?;
-    let started = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?;
-    Some(memo_dir()?.join(format!("{what}-{parent}-{started}")))
+    // Kept, because a background upload soon has another parent.
+    static CARGO: OnceLock<Option<String>> = OnceLock::new();
+    let cargo = CARGO.get_or_init(|| {
+        let parent = unsafe { libc::getppid() };
+        let stat = fs::read_to_string(format!("/proc/{parent}/stat")).ok()?;
+        let started = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?;
+        Some(format!("{parent}-{started}"))
+    });
+    Some(memo_dir()?.join(format!("{what}-{}", cargo.as_ref()?)))
 }
 fn say(reason: &str) {
     // Cargo hides what its version and configuration probes print.
@@ -495,7 +502,7 @@ fn compiler(tool: &OsStr) -> Result<(PathBuf, Blob)> {
     let front = digest(&incremental_local::executable(tool)?)?;
     let o = Command::new(tool)
         .args(["--crate-name", "___", "--print=sysroot", "--print=cfg"])
-        .stdin(std::process::Stdio::null())
+        .stdin(Stdio::null())
         .output()?;
     ensure!(o.status.success(), "cannot query the compiler");
     let end = o.stdout.iter().position(|b| *b == b'\n');
@@ -578,47 +585,56 @@ struct Inputs {
     /// Loaded proc macros, also those reached through a dependency.
     macros: BTreeSet<PathBuf>,
 }
-/// Variables that this package's build script set for its compile.
-fn script_variables() -> BTreeSet<String> {
-    let dir = env::var_os("OUT_DIR").and_then(|d| Some(Path::new(&d).parent()?.to_owned()));
-    let text = dir.and_then(|d| {
-        fs::read_to_string(d.join("output"))
-            .or_else(|_| fs::read_to_string(d.join("run/stdout")))
+/// What a macro may read without reporting it: the files of the package being
+/// compiled, and the files and variables its build script told Cargo to watch.
+fn macro_inputs() -> Result<(BTreeSet<PathBuf>, BTreeSet<String>)> {
+    let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").context("manifest directory")?);
+    let script = env::var_os("OUT_DIR").and_then(|d| {
+        let dir = Path::new(&d).parent()?;
+        fs::read_to_string(dir.join("output"))
+            .or_else(|_| fs::read_to_string(dir.join("run/stdout")))
             .ok()
     });
-    text.unwrap_or_default()
-        .lines()
-        .filter_map(|l| {
-            l.strip_prefix("cargo::")
-                .or_else(|| l.strip_prefix("cargo:"))
-        })
-        .filter_map(|l| Some(l.strip_prefix("rustc-env=")?.split_once('=')?.0.to_owned()))
-        .collect()
-}
-/// The files of the package being compiled. Macros read manifests, templates and
-/// migrations from there, often without reporting them.
-fn package() -> Result<Vec<PathBuf>> {
-    let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").context("manifest directory")?);
-    let (mut found, mut todo) = (Vec::new(), vec![root]);
-    while let Some(dir) = todo.pop() {
-        for e in fs::read_dir(dir)? {
-            let e = e?;
-            let (p, name) = (e.path(), e.file_name());
-            if name.as_bytes().starts_with(b".") {
-                continue;
-            }
-            if !e.file_type()?.is_dir() {
-                found.push(p);
-            } else if name != "target"
-                && !p.join("CACHEDIR.TAG").exists()
-                && !p.join("Cargo.toml").exists()
-            {
-                todo.push(p);
-            }
-        }
+    let script = script.unwrap_or_default();
+    let declared = |key: &str| {
+        script
+            .lines()
+            .filter_map(|l| {
+                l.strip_prefix("cargo::")
+                    .or_else(|| l.strip_prefix("cargo:"))
+            })
+            .filter_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+            .collect::<Vec<_>>()
+    };
+    let mut files = BTreeSet::new();
+    for p in declared("rerun-if-changed") {
+        walk(root.join(p), false, &mut files)?;
     }
-    found.sort();
-    Ok(found)
+    walk(root, true, &mut files)?;
+    let vars = declared("rerun-if-env-changed").into_iter().map(Into::into);
+    Ok((files, vars.collect()))
+}
+/// Missing files are listed too. Follows links; a directory met again is listed by name.
+fn walk(root: PathBuf, package: bool, found: &mut BTreeSet<PathBuf>) -> Result<()> {
+    let (mut seen, mut todo) = (BTreeSet::new(), vec![root]);
+    while let Some(p) = todo.pop() {
+        if !p.is_dir() || !seen.insert(p.canonicalize()?) {
+            found.insert(p);
+            continue;
+        }
+        let mut inside = fs::read_dir(&p)?
+            .map(|e| Ok(e?.path()))
+            .collect::<io::Result<Vec<_>>>()?;
+        inside.sort();
+        todo.extend(inside.into_iter().filter(|p| {
+            let hidden = p
+                .file_name()
+                .is_some_and(|n| n.as_bytes().starts_with(b"."));
+            let other = package && (hidden || p.join("Cargo.toml").exists());
+            !other && !p.join("CACHEDIR.TAG").exists()
+        }));
+    }
+    Ok(())
 }
 /// Files in non-dependency `-L` directories, where rustc may find a static library to bundle.
 fn libraries(kind: &str, dir: &Path) -> Result<Option<BTreeMap<PathBuf, Blob>>> {
@@ -672,11 +688,13 @@ fn product(u: &Unit, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
     let mut names = inputs.env.clone();
     let mut extra = Vec::new();
     if !inputs.macros.is_empty() {
-        for p in package()?.into_iter().chain(inputs.macros.clone()) {
+        let (read, vars) = macro_inputs()?;
+        for p in read.into_iter().chain(inputs.macros.clone()) {
             let b = p.is_file().then(|| digest(&p)).transpose()?;
-            extra.push((p, b));
+            let dir = p.is_dir().then(|| p.canonicalize()).transpose()?;
+            extra.push((p, b, dir));
         }
-        names.extend(script_variables());
+        names.extend(vars);
         names.extend(
             env::vars_os()
                 .filter_map(|(k, _)| k.into_string().ok())
@@ -752,9 +770,12 @@ async fn publish(
     key: &Blob,
     inputs: &Inputs,
     streams: (&[u8], &[u8]),
+    guard: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    db.publish(&key.hash, &u.slots, &u.out, streams.0, streams.1, None)
-        .await?;
+    db.publish_guarded(
+        &key.hash, &u.slots, &u.out, streams.0, streams.1, None, guard,
+    )
+    .await?;
     let t = tempfile::tempdir()?;
     let p = t.path().join(LIST);
     fs::write(&p, serde_json::to_vec(inputs)?)?;
@@ -822,7 +843,7 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
                     // Best effort: the next job on this runner need not ask the shared store.
                     let _ = rt.block_on(async {
                         let db = Backend::new(&stores[0].1, true).await?;
-                        publish(&db, &u, &sel, &key, &inputs, (&o, &e)).await
+                        publish(&db, &u, &sel, &key, &inputs, (&o, &e), || Ok(())).await
                     });
                 }
                 note(json!({"phase":"library_hit","crate":u.name,"tier":tier,"key":key.hash}));
@@ -842,38 +863,101 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
     let marker = tempfile::NamedTempFile::new()?;
     let start = marker.as_file().metadata()?;
     let start = (start.mtime(), start.mtime_nsec());
-    let mut cmd = Command::new(tool);
-    cmd.args(raw);
-    let done = outcome.run(cmd, Layout::Native(u.out.clone()), &u.slots)?;
-    if done.status.success() {
-        let published = (|| -> Result<Blob> {
-            let inputs = observed(&u, tool, &sys)?;
-            let key = product(&u, &sel, &inputs)?;
-            unchanged(&u, &inputs, start)?;
-            // Asked again: the lookup may have found a store that does not answer.
-            for (tier, url) in &self::stores() {
-                let sent = rt.block_on(async {
-                    let db = open(url).await?;
-                    let streams = (&done.stdout[..], &done.stderr[..]);
-                    within(TRANSFER, publish(&db, &u, &sel, &key, &inputs, streams)).await
-                });
-                if let Err(e) = sent {
-                    store_failed(tier, &u.name, &e);
-                    return Err(e);
-                }
-            }
-            Ok(key)
-        })();
-        note(match published {
-            Ok(k) => json!({"phase":"library_published","crate":u.name,"key":k.hash}),
-            Err(e) => {
-                json!({"phase":"library_local","crate":u.name,"reason":format!("{e:#}")})
-            }
-        });
+    let (status, stdout, stderr) = compile(tool, raw)?;
+    if !status.success() {
+        return completion::propagate(status).map(Some).map_err(Into::into);
     }
-    Ok(Some(done.status.code().unwrap_or_else(|| {
-        128 + done.status.signal().unwrap_or(1)
-    })))
+    // Cargo need not wait for the upload. If this process dies, the next job misses.
+    let made = outputs(&u);
+    drop(rt);
+    if !background() {
+        return Ok(Some(0));
+    }
+    let published = (|| -> Result<Blob> {
+        let made = made?;
+        let inputs = observed(&u, tool, &sys)?;
+        let key = product(&u, &sel, &inputs)?;
+        unchanged(&u, &inputs, start)?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        // Asked again: the lookup may have found a store that does not answer.
+        for (tier, url) in &self::stores() {
+            let sent = rt.block_on(async {
+                let db = open(url).await?;
+                let same = || {
+                    ensure!(outputs(&u)? == made, "a later build replaced the outputs");
+                    Ok(())
+                };
+                within(
+                    TRANSFER,
+                    publish(&db, &u, &sel, &key, &inputs, (&stdout, &stderr), same),
+                )
+                .await
+            });
+            if let Err(e) = sent {
+                store_failed(tier, &u.name, &e);
+                return Err(e);
+            }
+        }
+        Ok(key)
+    })();
+    note(match published {
+        Ok(k) => json!({"phase":"library_published","crate":u.name,"key":k.hash}),
+        Err(e) => json!({"phase":"library_local","crate":u.name,"reason":format!("{e:#}")}),
+    });
+    unsafe { libc::_exit(0) }
+}
+/// Run rustc and pass its messages on as they come: Cargo starts dependents as soon
+/// as it hears that the metadata is ready. Also returns a copy of both streams.
+fn compile(tool: &OsStr, raw: &[OsString]) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    fn pass(from: impl io::Read, mut to: impl Write) -> Vec<u8> {
+        let (mut from, mut all) = (BufReader::new(from), Vec::new());
+        loop {
+            let old = all.len();
+            if !matches!(from.read_until(b'\n', &mut all), Ok(n) if n > 0) {
+                return all;
+            }
+            let _ = to.write_all(&all[old..]).and_then(|()| to.flush());
+        }
+    }
+    let mut child = Command::new(tool)
+        .args(raw)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let (stdout, stderr) = std::thread::scope(|s| {
+        let out = s.spawn(|| pass(out, io::stdout()));
+        let err = pass(err, io::stderr());
+        (out.join().unwrap_or_default(), err)
+    });
+    Ok((child.wait()?, stdout, stderr))
+}
+/// Identity of the files rustc just wrote. Cargo links them elsewhere, which moves ctime.
+fn outputs(u: &Unit) -> Result<Vec<(u64, u64, i64, i64)>> {
+    u.slots
+        .iter()
+        .map(|n| {
+            let m = fs::metadata(u.out.join(n))?;
+            Ok((m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
+        })
+        .collect()
+}
+/// Continue in a child that Cargo does not wait for. True in that child. Without a
+/// child, nothing is published. Only this thread exists when it is called.
+fn background() -> bool {
+    let Ok(null) = File::options().read(true).write(true).open("/dev/null") else {
+        return false;
+    };
+    let _ = once_per_cargo("said");
+    if unsafe { libc::fork() } != 0 {
+        return false;
+    }
+    for fd in 0..3 {
+        unsafe { libc::dup2(null.as_raw_fd(), fd) };
+    }
+    true
 }
 
 /// The inputs of the compile that just finished, or an error if they may be incomplete.
@@ -884,17 +968,6 @@ fn observed(u: &Unit, tool: &OsStr, sys: &Path) -> Result<Inputs> {
             == u.slots.iter().map(|n| u.out.join(n)).collect(),
         "unexpected compiler outputs"
     );
-    // The depfile is one of the stored files and spells out these values.
-    let script = script_variables();
-    for (k, v) in &d.env {
-        ensure!(
-            v.is_none()
-                || package_variable(k)
-                || k == "CARGO_PRIMARY_PACKAGE"
-                || script.contains(k),
-            "source reads a private environment variable"
-        );
-    }
     let mut inputs = Inputs {
         files: d.files.into_iter().map(|p| u.cwd.join(p)).collect(),
         env: d.env.into_keys().collect(),
@@ -969,7 +1042,7 @@ fn observed(u: &Unit, tool: &OsStr, sys: &Path) -> Result<Inputs> {
 fn unchanged(u: &Unit, inputs: &Inputs, start: (i64, i64)) -> Result<()> {
     let mut sources = inputs.files.clone();
     if !inputs.macros.is_empty() {
-        sources.extend(package()?);
+        sources.extend(macro_inputs()?.0);
     }
     for p in sources.into_iter().filter(|p| p.exists()) {
         let other = other_module(&p).filter(|p| p.exists());
@@ -1052,10 +1125,9 @@ mod tests {
             "-C incremental=/x",
             "-Cincremental=/x",
             "-C target-cpu=native",
-            "-C lto=thin",
+            "-C split-debuginfo=packed",
             "-C profile-use=/x",
             "-Zunstable",
-            "--extern m=/t/libm.so",
             "-l static:+verbatim=x.a",
             "--target x86_64-unknown-linux-musl",
         ] {

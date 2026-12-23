@@ -135,9 +135,27 @@ class Case:
         q = subprocess.run([sdk / 'cargo', 'test', '--offline', '--locked', *(args or ['-p', self.n['app']])],
                            cwd=self.ws, env=env, capture_output=True, text=True)
         assert rc is None or q.returncode == rc, (self.count, extra, q.returncode, q.stdout[-1500:], q.stderr[-3000:])
+        self.settle()
         self.argv = [json.loads(s) for s in log.read_text().splitlines()] if log.exists() else []
         self.events = [json.loads(s) for s in events.read_text().splitlines()] if events.exists() else []
         return q
+
+    def settle(self):
+        """Wait for uploads that go on after Cargo has ended."""
+        mine, deadline = f'KIRI_RUN_ID={self.count}\0'.encode(), time.time() + 120
+        home = f'HOME={self.root}\0'.encode()
+
+        def busy():
+            for p in Path('/proc').glob('[0-9]*'):
+                try:
+                    env = (p / 'environ').read_bytes()
+                    if mine in env and home in env and b'Z' not in (p / 'stat').read_bytes().rsplit(b')', 1)[1][:3]:
+                        return True
+                except OSError:
+                    pass
+        while busy():
+            assert time.time() < deadline, 'upload does not end'
+            time.sleep(0.01)
 
     def compiled(self, harness):
         return sorted(a[a.index('--crate-name') + 1] for a in self.argv if ('--test' in a) == harness)
@@ -222,6 +240,16 @@ def key_controls(shared):
     config.write_text(saved)
     part.write_text(source)
 
+    # Variables the source reads, also when unset.
+    text = lib.read_text()
+    lib.write_text(text + 'pub const OWN: Option<&str> = option_env!("CONTROL_OWN");\n')
+    for value in ('one', '', 'two'):
+        stale(f'variable {value!r}', lambda: c.stock.update(CONTROL_OWN=value))
+        c.run({})
+        assert 'unit' in c.phase('library_hit')
+    del c.stock['CONTROL_OWN']
+    lib.write_text(text)
+
     # Assembler directives work in any letter case.
     text = lib.read_text()
     for word, before, after in (('.incbin', 'A', 'B'), ('.INCBIN', 'A', 'B'), ('.include', '.byte 1', '.byte 2'), ('.INCLUDE', '.byte 1', '.byte 2')):
@@ -258,13 +286,14 @@ def key_controls(shared):
     # A writer that dies while it uploads leaves nothing that a reader accepts.
     if shared.startswith('file:'):
         lib.write_text(text + 'pub static BIG: [u8; 1 << 25] = [7; 1 << 25];\n')
-        entries, cut = top / 'shared/entries', 0
+        events, cut = c.root / 'cut.events', 0
         for turn in range(8):
             part.write_text(source + '//' + 'x' * turn)  # A new key each time.
             c.run()
-            stock, before = c.libraries(), len(list(entries.iterdir()))
+            stock = c.libraries()
+            events.write_text('')
             shutil.rmtree(c.target)
-            env = dict(c.stock, **c.on, CONTROL_LOG=os.devnull)
+            env = dict(c.stock, **c.on, CONTROL_LOG=os.devnull, KIRI_NATIVE_METRICS=str(events))
             q = subprocess.Popen([sdk / 'cargo', 'test', '--offline'], cwd=c.ws, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
             while q.poll() is None and not any(p.stat().st_size > 1 << 25 for p in c.target.rglob(f'lib{c.n["leaf"]}*.rlib')):
                 time.sleep(0.002)
@@ -272,7 +301,8 @@ def key_controls(shared):
             if q.poll() is None:
                 os.killpg(q.pid, signal.SIGKILL)
             q.wait()
-            cut += len(list(entries.iterdir())) == before
+            rows = [json.loads(s) for s in events.read_text().splitlines()]
+            cut += not any(e['phase'] == 'library_published' and e['crate'] == c.n['leaf'] for e in rows)
             c.run({})
             assert c.libraries() == stock, 'wrong restore: interrupted writer'
         assert cut, 'no writer was interrupted'
@@ -306,9 +336,40 @@ def key_controls(shared):
     print(f'{c.root.name}: passed')
 
 
+def pipeline(shared):
+    """Dependents start while a library they need is still generating code."""
+    c = Case('early-' + shared.split(':')[0], single, dict(app='report', middle='shape', leaf='unit'), shared)
+    real, log = c.root / 'rustc', c.root / 'log'
+    # A compiler that reports metadata, then stays busy until the dependent has started.
+    real.write_text(f'''#!/usr/bin/python3 -I
+import os, subprocess, sys, time
+a = sys.argv[1:]
+name = a[a.index('--crate-name') + 1] if '--crate-name' in a else ''
+open({str(log)!r}, 'a').write(f'start {{name}}\\n')
+if name == 'unit':
+    q = subprocess.Popen([{str(sdk / 'rustc')!r}, *a], stderr=subprocess.PIPE)
+    for line in q.stderr:
+        os.write(2, line)
+        if b'.rmeta' in line:
+            end = time.time() + 20
+            while 'start shape' not in open({str(log)!r}).read() and time.time() < end:
+                time.sleep(0.01)
+            open({str(log)!r}, 'a').write('end unit\\n')
+    sys.exit(q.wait())
+os.execv({str(sdk / 'rustc')!r}, ['rustc', *a])
+''')
+    for extra in (None, {}):
+        log.write_text('')
+        c.run(extra)
+        rows = log.read_text().splitlines()
+        assert rows.index('start shape') < rows.index('end unit'), ('dependents wait for the whole library', extra)
+    assert c.phase('library_published') >= {'unit', 'shape'}
+    print(f'{c.root.name}: passed')
+
+
 def facts(ws, n):
     """fact -> mac (proc macro) -> uses (build script) -> top -> app"""
-    write(ws / 'Cargo.toml', '[workspace]\nresolver="2"\nmembers=["*"]\nexclude=["target"]\n' + PROFILE)
+    write(ws / 'Cargo.toml', '[workspace]\nresolver="2"\nmembers=["*"]\nexclude=["target","declared","elsewhere"]\n' + PROFILE)
     package(ws / 'fact', 'fact')
     write(ws / 'fact/src/lib.rs', 'pub fn fact()->i32 {1}\n')
     package(ws / 'mac', 'mac', [('fact', '../fact')], '[lib]\nproc-macro=true\n[features]\nmore=[]')
@@ -318,7 +379,8 @@ def facts(ws, n):
     let mut names: Vec<_> = std::fs::read_dir(format!("{d}/data")).unwrap().map(|e| e.unwrap().file_name()).collect();
     names.sort();
     let tracked = format!("{d}/../tracked.txt");
-    let v = format!("{} {} source-1 {names:?} {:?} {:?} {:?}", fact::fact(), cfg!(feature = "more"),
+    let quiet = ["../declared.txt", "../declared/a", "link/a"].map(|p| std::fs::read_to_string(format!("{d}/{p}")).ok());
+    let v = format!("{quiet:?} {:?} {} {} source-1 {names:?} {:?} {:?} {:?}", std::env::var("DECLARED"), fact::fact(), cfg!(feature = "more"),
         std::fs::read_to_string(format!("{d}/Cargo.toml")).unwrap(), std::env::var("CARGO_PKG_DESCRIPTION"), std::fs::read_to_string(&tracked).unwrap());
     format!("pub const FACTS: &str = {v:?}; const _: &str = include_str!({tracked:?});").parse().unwrap()
 }
@@ -326,8 +388,13 @@ def facts(ws, n):
     write(ws / 'tracked.txt', '1')
     package(ws / 'uses', 'uses', [('mac', '../mac')], 'build="build.rs"\ndescription="one"')
     write(ws / 'uses/data/a', '')
-    write(ws / 'uses/build.rs', 'fn main() {println!("cargo::rerun-if-changed=data\\ncargo::rustc-env=FROM_SCRIPT={}", std::fs::read_to_string("../script.txt").unwrap())}\n')
+    write(ws / 'uses/build.rs', 'fn main() {println!("cargo::rerun-if-changed=data\\ncargo:rerun-if-changed=../declared.txt\\ncargo::rerun-if-changed=../declared\\ncargo::rerun-if-env-changed=DECLARED\\ncargo::rustc-env=FROM_SCRIPT={}", std::fs::read_to_string("../script.txt").unwrap())}\n')
     write(ws / 'script.txt', '1')
+    write(ws / 'declared.txt', '1')
+    write(ws / 'declared/a', '1')
+    write(ws / 'elsewhere/a', '1')
+    (ws / 'uses/link').symlink_to('../elsewhere')
+    (ws / 'uses/data/loop').symlink_to('..')
     write(ws / 'uses/src/lib.rs', 'pub use mac::Facts;\n#[derive(Facts)] pub struct S;\npub fn facts()->String {format!("{FACTS} {}", env!("FROM_SCRIPT"))}\n')
     package(ws / 'top', 'top', [('uses', '../uses')])
     write(ws / 'top/data/a', '')
@@ -351,6 +418,11 @@ def macro_controls(shared):
             ('macro dependency', change('fact/src/lib.rs', '{1}', '{2}'), set()),
             ('macro feature', change('uses/Cargo.toml', '"../mac"', '"../mac",features=["more"]'), set()),
             ('new file in the package', lambda: write(ws / 'uses/data/b', ''), set()),
+            ('file the build script watches', change('declared.txt', '1', '2'), set()),
+            ('directory the build script watches', change('declared/a', '1', '2'), set()),
+            ('variable the build script watches', lambda: c.stock.update(DECLARED='1'), set()),
+            ('linked directory in the package', change('elsewhere/a', '1', '2'), set()),
+            ('file under a directory named target', lambda: write(ws / 'uses/data/target/c', ''), set()),
             ('variable from the build script', lambda: write(ws / 'script.txt', '2'), set()),
             ('file of another package', lambda: write(ws / 'app/data/b', ''), {'uses', 'top'})):
         c.run({})
@@ -514,6 +586,7 @@ try:
     stores = [('file', f'file://{top}/shared')] + ([('reapi', remote)] if remote else [])
     (top / 'shared').mkdir(mode=0o700)
     for kind, url in stores:
+        pipeline(url)
         key_controls(url)
         macro_controls(url)
         control(f'{kind}-first', many, {r: r + '_a' for r in ROLES}, url)
