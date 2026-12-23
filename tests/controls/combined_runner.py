@@ -1087,6 +1087,13 @@ def states(shared):
         got = c.run(dict(KIRI_STORE_URL=f'file://{store}'), args=show)
         assert re.findall('^total .*', got.stdout, re.M) == re.findall('^total .*', want.stdout, re.M)
         assert not c.phase('state_loaded') and set(c.compiled(False)) == crates
+        # That stored it again. Without the packed pieces the list alone is of no use.
+        for p in (store / 'objects').iterdir():
+            if p.suffix != '.zst':
+                p.unlink()
+        edited.write_text(good.replace('1', '16'))
+        c.run(dict(KIRI_STORE_URL=f'file://{store}'), args=show)
+        assert not c.phase('state_loaded') and c.phase('state_stored') == crates, c.events
     # rustc does not see that a file changed which only the assembler reads, and would go on
     # with the old object. The state of such a compile is not stored.
     blob = c.root / 'blob'

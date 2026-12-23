@@ -8,6 +8,7 @@ mod kinds;
 pub mod limit;
 mod linker;
 mod native_tool;
+mod pieces;
 mod pipeline;
 mod processor;
 mod rustc;

@@ -14,7 +14,7 @@ use std::{
     ffi::OsStr,
     fs::{self, File},
     future::Future,
-    io::{self, Write},
+    io::{self, Read, Write},
     os::{fd::AsRawFd, unix::fs::PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
@@ -242,8 +242,7 @@ impl Store {
         let done = match self {
             Self::Directory(d) => objects.iter().try_for_each(|(b, to)| {
                 b.validate()?;
-                let from = zstd::Decoder::new(File::open(object(d, b))?)?;
-                let made = Blob::read(Copying(from, File::create(to)?))?;
+                let made = Blob::read(Copying(open(d, b)?, File::create(to)?))?;
                 ensure!(made == *b, "corrupt object");
                 Ok(())
             }),
@@ -285,7 +284,7 @@ impl Store {
         objects.extend([r.stdout, r.stderr]);
         match self {
             Self::Directory(d) => {
-                let all = || objects.iter().all(|b| holds(&object(d, b), b));
+                let all = || objects.iter().all(|b| holds(d, b));
                 Ok(when_idle(all))
             }
             Self::Remote(r) => Ok(r.missing(&objects).await?.is_empty()),
@@ -415,7 +414,7 @@ impl Store {
 pub fn needs(d: &Path, name: &OsStr) -> Result<Vec<PathBuf>> {
     let manifest: Blob = serde_json::from_slice(&fs::read(d.join("entries").join(name))?)?;
     let at = object(d, &manifest);
-    let r: Record = serde_json::from_reader(zstd::Decoder::new(File::open(&at)?)?)?;
+    let r: Record = serde_json::from_reader(open(d, &manifest)?)?;
     let files = r.files.iter().map(|f| &f.contents);
     let files = files.chain([&r.stdout, &r.stderr]).map(|b| object(d, b));
     Ok(files.chain([at]).collect())
@@ -424,12 +423,17 @@ pub fn needs(d: &Path, name: &OsStr) -> Result<Vec<PathBuf>> {
 /// a crash is made again.
 fn keep(d: &Path, entry: &Blob, manifest: &Blob, objects: &BTreeMap<Blob, PathBuf>) -> Result<()> {
     for (b, f) in objects {
-        let place = object(d, b);
-        if !holds(&place, b) {
-            let mut made = tempfile::NamedTempFile::new_in(d.join("objects"))?;
-            zstd::stream::copy_encode(File::open(f)?, &mut made, 1)?;
-            made.persist(place)?;
+        if holds(d, b) {
+            continue;
         }
+        let mut made = tempfile::NamedTempFile::new_in(d.join("objects"))?;
+        let packed = is_packed(f)?;
+        if packed {
+            io::copy(&mut File::open(f)?, &mut made)?;
+        } else {
+            zstd::stream::copy_encode(File::open(f)?, &mut made, 1)?;
+        }
+        made.persist(place(d, b, packed))?;
     }
     let mut made = tempfile::NamedTempFile::new_in(d.join("entries"))?;
     made.write_all(&sorted(manifest)?)?;
@@ -443,17 +447,42 @@ fn name(b: &Blob) -> String {
     format!("{}-{}", b.hash, b.size)
 }
 /// Where a local store keeps an object, compressed. Reading that is faster than reading
-/// the object itself, unless it is in memory already.
-fn object(store: &Path, b: &Blob) -> PathBuf {
-    store.join("objects").join(name(b) + ".zst")
+/// the object itself, unless it is in memory already. One that is `packed` stays as it is.
+fn place(store: &Path, b: &Blob, packed: bool) -> PathBuf {
+    let end = if packed { "" } else { ".zst" };
+    store.join("objects").join(name(b) + end)
 }
-fn holds(p: &Path, b: &Blob) -> bool {
-    let read = || Blob::read(zstd::Decoder::new(File::open(p)?)?);
+fn object(store: &Path, b: &Blob) -> PathBuf {
+    let packed = place(store, b, true);
+    let there = packed.exists();
+    if there {
+        packed
+    } else {
+        place(store, b, false)
+    }
+}
+fn open(store: &Path, b: &Blob) -> io::Result<Box<dyn io::Read>> {
+    match File::open(place(store, b, true)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let f = File::open(place(store, b, false))?;
+            Ok(Box::new(zstd::Decoder::new(f)?))
+        }
+        f => Ok(Box::new(f?)),
+    }
+}
+fn holds(store: &Path, b: &Blob) -> bool {
+    let read = || Blob::read(open(store, b)?);
     read().is_ok_and(|x| x == *b)
+}
+/// Whether a file is zstd itself. Compressing it again would only take time.
+fn is_packed(file: &Path) -> io::Result<bool> {
+    let mut start = Vec::new();
+    File::open(file)?.take(4).read_to_end(&mut start)?;
+    Ok(start == 0xFD2F_B528_u32.to_le_bytes())
 }
 /// Reads the first and writes it to the second.
 struct Copying<R>(R, File);
-impl<R: io::Read> io::Read for Copying<R> {
+impl<R: Read> Read for Copying<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.0.read(buf)?;
         self.1.write_all(&buf[..n])?;
