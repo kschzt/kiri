@@ -192,14 +192,53 @@ fn harness(tool: &OsStr, raw: &[OsString], depfile: &Path) -> io::Result<i32> {
     if fast {
         opt0(&mut args);
     }
+    let mut outcome = Completion::Ready;
+    let attempt = cached(tool, &without_state(&args), &mut outcome, |extra| {
+        compile_harness(tool, &args, depfile, extra)
+    });
+    let mut plain = None;
+    let done = outcome.finish(attempt, || {
+        plain = Some(compile_harness(tool, &args, depfile, None));
+        io::Error::other("compiled without a store")
+    });
+    let code = match plain {
+        Some(compiled) => completion::propagate(compiled?.0)?,
+        None => done?,
+    };
+    if code == 0 {
+        if let Err(e) = record_settings(depfile) {
+            eprintln!("kiri: cannot update {}: {e}", depfile.display());
+            return Ok(1);
+        }
+    }
+    Ok(code)
+}
+/// The arguments without a state directory, which does not change what is built.
+fn without_state(args: &[OsString]) -> Vec<OsString> {
+    let mut v = args.to_vec();
+    while let Some((i, prefix, _)) = codegen(&v)
+        .into_iter()
+        .find(|(_, _, o)| o.starts_with("incremental="))
+    {
+        v.drain(if prefix.is_empty() { i - 1 } else { i }..=i);
+    }
+    v
+}
+/// Compile a harness with its kept state, if there is a place for it.
+fn compile_harness(
+    tool: &OsStr,
+    args: &[OsString],
+    depfile: &Path,
+    extra: Option<&OsStr>,
+) -> Compiled {
     let stock = || {
         let mut c = Command::new(tool);
-        c.args(&args);
+        c.args(args).args(extra);
         c
     };
     let root = env::var_os("KIRI_INCREMENTAL_ROOT").filter(|v| !v.is_empty());
     let prepared = root.as_ref().and_then(|root| {
-        let mut args = args.clone();
+        let mut args = args.to_vec();
         if !incremental_local::requested(&args) {
             // prepare() replaces this value.
             args.push("-Cincremental=state".into());
@@ -213,12 +252,12 @@ fn harness(tool: &OsStr, raw: &[OsString], depfile: &Path) -> io::Result<i32> {
             .ok()
     });
     let event = |state: Option<&str>| {
-        note(json!({"phase":"selected_harness","opt0":fast,"state_key":state,"published":false}))
+        note(json!({"phase":"selected_harness","state_key":state,"published":false}))
     };
-    let status = match prepared {
+    match prepared {
         None => {
             event(None);
-            stock().status()?
+            run_streaming(&mut stock())
         }
         Some((mut cmd, _lock, key)) => {
             let dir = PathBuf::from(root.unwrap()).join(&key.hash);
@@ -228,8 +267,9 @@ fn harness(tool: &OsStr, raw: &[OsString], depfile: &Path) -> io::Result<i32> {
             let marker = dir.join(".kiri.plain");
             let plain = marker.exists();
             event((!plain).then_some(&key.hash));
-            let mut status = if plain { stock() } else { cmd }.status()?;
-            if status.success() {
+            cmd.args(extra);
+            let mut done = run_streaming(&mut if plain { stock() } else { cmd })?;
+            if done.0.success() {
                 match harness_sources(depfile) {
                     Ok(()) if plain => {
                         let _ = fs::remove_file(&marker);
@@ -244,21 +284,14 @@ fn harness(tool: &OsStr, raw: &[OsString], depfile: &Path) -> io::Result<i32> {
                             io::stdout().write_all(&o.stdout)?;
                             io::stderr().write_all(&o.stderr)?;
                         }
-                        status = o.status;
+                        done = (o.status, done.1, done.2);
                     }
                     Err(_) => (),
                 }
             }
-            status
-        }
-    };
-    if status.success() {
-        if let Err(e) = record_settings(depfile) {
-            eprintln!("kiri: cannot update {}: {e}", depfile.display());
-            return Ok(1);
+            Ok(done)
         }
     }
-    completion::propagate(status)
 }
 
 /// Remove rustc's session directories; the lock file stays.
@@ -293,10 +326,11 @@ struct Unit {
     externs: Vec<(String, PathBuf)>,
     dependency: Vec<PathBuf>,
     search: Vec<(String, PathBuf)>,
-    /// A proc macro or a program: the linker's inputs belong in the key too.
+    /// A proc macro, program or test harness: the linker's inputs belong in the key too.
     links: bool,
     /// Where the linker looks for libraries.
     linker_dirs: Vec<PathBuf>,
+    test: bool,
 }
 impl Unit {
     /// Where dependencies are. Newer Cargo lists only indirect ones for searching.
@@ -368,6 +402,7 @@ fn parse(raw: &[OsString]) -> Option<Unit> {
             "--crate-name" if name.is_none() => name = Some(it.next()?.to_owned()),
             "--out-dir" if out.is_none() => out = Some(cwd.join(it.next()?)),
             "--crate-type" if kind.is_none() => kind = Some(it.next()?),
+            "--test" if kind.is_none() => kind = Some("test"),
             "--emit=dep-info,metadata,link" | "--emit=dep-info,link" => emit = Some(w),
             "-l" => {
                 if it.next()?.contains("verbatim") {
@@ -435,7 +470,7 @@ fn parse(raw: &[OsString]) -> Option<Unit> {
     }
     let links = match (kind?, emit?) {
         ("lib" | "rlib", "--emit=dep-info,metadata,link") => false,
-        ("proc-macro" | "bin", "--emit=dep-info,link") => true,
+        ("proc-macro" | "bin" | "test", "--emit=dep-info,link") => true,
         _ => return None,
     };
     let mut a = a.clone();
@@ -453,7 +488,7 @@ fn parse(raw: &[OsString]) -> Option<Unit> {
         out: out?,
         slots: match kind? {
             "proc-macro" => vec![format!("{stem}.d"), format!("lib{stem}.so")],
-            "bin" => vec![format!("{stem}.d"), stem],
+            "bin" | "test" => vec![format!("{stem}.d"), stem],
             _ => vec![
                 format!("{stem}.d"),
                 format!("lib{stem}.rmeta"),
@@ -462,6 +497,7 @@ fn parse(raw: &[OsString]) -> Option<Unit> {
         },
         links,
         linker_dirs: vec![],
+        test: kind? == "test",
         externs: ops.externs,
         dependency: ops.dependency.into_iter().map(|p| cwd.join(p)).collect(),
         search: ops
@@ -623,7 +659,7 @@ struct Inputs {
 }
 /// What a macro may read without reporting it: the files of the package being
 /// compiled, and the files and variables its build script told Cargo to watch.
-fn macro_inputs(source: &Path) -> Result<(BTreeSet<PathBuf>, BTreeSet<String>)> {
+fn macro_inputs(u: &Unit) -> Result<(BTreeSet<PathBuf>, BTreeSet<String>)> {
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").context("manifest directory")?);
     let script = env::var_os("OUT_DIR").and_then(|d| {
         let dir = Path::new(&d).parent()?;
@@ -647,9 +683,9 @@ fn macro_inputs(source: &Path) -> Result<(BTreeSet<PathBuf>, BTreeSet<String>)> 
         walk(root.join(p), false, &mut files)?;
     }
     walk(root.clone(), true, &mut files)?;
-    // These only matter to a target that is in them, such as an example.
+    // These only matter to tests and to a target that is in them, such as an example.
     for dir in ASIDE.map(|d| root.join(d)) {
-        if env::current_dir()?.join(source).starts_with(&dir) {
+        if u.test || u.cwd.join(&u.source).starts_with(&dir) {
             walk(dir, true, &mut files)?;
         }
     }
@@ -660,8 +696,8 @@ const ASIDE: [&str; 3] = ["tests", "benches", "examples"];
 type Listing = BTreeMap<PathBuf, Option<(u64, u64)>>;
 /// The same files, each with the inode it is now, so that a deleted file, a renamed
 /// directory or a retargeted link shows although no remaining file is newer.
-fn listing(source: &Path) -> Listing {
-    let files = macro_inputs(source).map(|v| v.0).unwrap_or_default();
+fn listing(u: &Unit) -> Listing {
+    let files = macro_inputs(u).map(|v| v.0).unwrap_or_default();
     files
         .into_iter()
         .map(|p| {
@@ -748,7 +784,7 @@ fn product(u: &Unit, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
     let mut names = inputs.env.clone();
     let mut extra = Vec::new();
     if !inputs.macros.is_empty() {
-        let (read, vars) = macro_inputs(&u.source)?;
+        let (read, vars) = macro_inputs(u)?;
         for p in read.into_iter().chain(inputs.macros.clone()) {
             let b = p.is_file().then(|| digest(&p)).transpose()?;
             let dir = p.is_dir().then(|| p.canonicalize()).transpose()?;
@@ -862,7 +898,20 @@ async fn publish(
         .await?;
     Ok(())
 }
+type Compiled = io::Result<(ExitStatus, Vec<u8>, Vec<u8>)>;
 fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<Option<i32>> {
+    cached(tool, raw, outcome, |extra| {
+        run_streaming(Command::new(tool).args(raw).args(extra))
+    })
+}
+/// Restore the unit that `raw` describes, or run `compile`, which adds the given
+/// argument if there is one, and publish what it made.
+fn cached(
+    tool: &OsStr,
+    raw: &[OsString],
+    outcome: &mut Completion,
+    compile: impl FnOnce(Option<&OsStr>) -> Compiled,
+) -> Result<Option<i32>> {
     let Some(mut u) = parse(raw) else {
         return Ok(None);
     };
@@ -946,19 +995,18 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
             outcome.restore_missed();
         }
     }
-    let listed = listing(&u.source);
+    let listed = listing(&u);
     // Same clock as the files it is compared with.
     let start = tempfile::tempfile()?.metadata()?;
     let start = (start.mtime(), start.mtime_nsec());
-    let mut args = raw.to_vec();
-    args.extend(report.iter().map(|(arg, _)| arg.clone()));
-    let (status, stdout, stderr) = run_streaming(Command::new(tool).args(&args))?;
+    let (status, stdout, stderr) = compile(report.as_ref().map(|(arg, _)| arg.as_os_str()))?;
     if !status.success() {
         return completion::propagate(status).map(Some).map_err(Into::into);
     }
     let read = report.map(|(_, list)| fs::read_to_string(&list));
     if u.links {
-        // A build script's launcher may take the program's place during the upload.
+        // These change after the compile: a build script's launcher takes the place
+        // of the program, and a harness's depfile gets the settings.
         let Ok(dir) = host_link::keep(&u) else {
             return Ok(Some(0));
         };
@@ -978,6 +1026,7 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
         }
         let key = product(&u, &sel, &inputs)?;
         unchanged(&u, &inputs, listed, start)?;
+        let _turn = turn();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -1015,7 +1064,7 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
 }
 /// Run rustc or a build script and pass its messages on as they come: Cargo starts dependents as soon
 /// as it hears that the metadata is ready. Also returns a copy of both streams.
-pub(super) fn run_streaming(cmd: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+pub(super) fn run_streaming(cmd: &mut Command) -> Compiled {
     fn pass(from: impl io::Read, mut to: impl Write) -> Vec<u8> {
         let (mut from, mut all) = (BufReader::new(from), Vec::new());
         loop {
@@ -1060,10 +1109,18 @@ pub(super) fn background() -> bool {
     }
     true
 }
+/// Wait until fewer than eight uploads run. Test programs can take longer to upload
+/// than to compile, and would otherwise pile up and slow the build down.
+fn turn() -> Option<File> {
+    let slot = memo_dir()?.join(format!("upload.{}", std::process::id() % 8));
+    let f = File::options().create(true).append(true).open(slot).ok()?;
+    unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+    Some(f)
+}
 
 /// The inputs of the compile that just finished, or an error if they may be incomplete.
 fn observed(u: &Unit, tool: &OsStr, sys: &Path) -> Result<Inputs> {
-    let d = dep::parse(&fs::read(u.out.join(&u.slots[0]))?)?;
+    let d = dep::parse(&fs::read(u.upload.join(&u.slots[0]))?)?;
     ensure!(
         d.outputs.iter().cloned().collect::<BTreeSet<_>>()
             == u.slots.iter().map(|n| u.out.join(n)).collect(),
@@ -1156,7 +1213,7 @@ fn reported(p: &Path) -> Result<()> {
 /// Called after the inputs were digested: anything written since just before the
 /// compiler started may not be what it read.
 fn unchanged(u: &Unit, inputs: &Inputs, mut old: Listing, start: (i64, i64)) -> Result<()> {
-    let mut now = listing(&u.source);
+    let mut now = listing(u);
     if inputs.macros.is_empty() {
         old.retain(|p, _| inputs.files.contains(p));
         now.retain(|p, _| inputs.files.contains(p));

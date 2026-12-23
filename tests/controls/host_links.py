@@ -1,4 +1,4 @@
-"""Proc macros and build-script programs in combined runner mode, on Linux with a C compiler:
+"""Proc macros, build-script programs, binaries and test harnesses in combined runner mode, on Linux with a C compiler:
 
     python3 -I host_links.py WORKER SDK_BIN
 
@@ -96,7 +96,7 @@ class Case:
                           RUSTC=str(shim), LC_ALL='C', TMPDIR=str(self.root))
         self.on = dict(RUSTC_WRAPPER=str(worker), KIRI_STORE_URL=f'file://{self.root}/store')
 
-    def run(self, on=True, rc=0, keep=False, **extra):
+    def run(self, on=True, rc=0, keep=False, args=None, **extra):
         """cargo test, normally from an empty target; return (exit code, linked files).
 
         A build script's launcher counts as the program it starts.
@@ -108,17 +108,18 @@ class Case:
         env = dict(self.stock, CONTROL_LOG=str(log), KIRI_RUN_ID=str(self.count), **extra)
         if on:
             env.update(self.on, KIRI_NATIVE_METRICS=str(events), **extra)
-        q = self.q = subprocess.run([sdk / 'cargo', 'test', '--offline', '--lib', '-p', self.n['app']], cwd=self.ws, env=env, capture_output=True, text=True)
+        q = self.q = subprocess.run([sdk / 'cargo', 'test', '--offline', *(args or ['--lib', '-p', self.n['app']])], cwd=self.ws, env=env, capture_output=True, text=True)
         assert rc is None or q.returncode == rc, (self.count, q.returncode, q.stdout[-1500:], q.stderr[-3000:])
         self.settle()
         argv = [json.loads(s) for s in log.read_text().splitlines()] if log.exists() else []
         kind = lambda a: a[a.index('--crate-type') + 1] if '--crate-type' in a else 'test'
         self.links = [a[a.index('--crate-name') + 1] for a in argv if kind(a) in ('proc-macro', 'bin')]
+        self.tests = sorted(a[a.index('--crate-name') + 1] for a in argv if '--test' in a)
         self.others = [a[a.index('--crate-name') + 1] for a in argv if kind(a) == 'lib']
         self.events = [json.loads(s) for s in events.read_text().splitlines()] if events.exists() else []
         files, self.launchers = {}, set()
         for p in self.target.rglob('*'):
-            if p.is_file() and p.stat().st_mode & 0o100 and not p.name.startswith(self.n['app']) and p.suffix != '.program':
+            if p.is_file() and p.stat().st_mode & 0o100 and (args or not p.name.startswith(self.n['app'])) and p.suffix != '.program':
                 data = p.read_bytes()
                 if data == LAUNCHER:
                     self.launchers.add(str(p))
@@ -299,11 +300,126 @@ def control(label, make, names):
     print(f'{label}: passed; {count} links restored, {changes} changes missed and matched Cargo, {c.count} cargo runs')
 
 
+def tests(ws, n):
+    """leaf -> middle -> app with a binary and an integration test; alone uses nothing."""
+    write(ws / 'Cargo.toml', '[workspace]\nresolver="2"\nmembers=["*"]\nexclude=["target"]\n')
+    for name, needs in ((n['leaf'], None), (n['middle'], n['leaf']), (n['app'], n['middle']), (n['alone'], None)):
+        package(ws / name, name, f'[dependencies]\n{needs}={{path="../{needs}"}}' if needs else '')
+        write(ws / name / 'src/lib.rs', f'pub fn n()->i32 {{{f"{needs}::n()" if needs else 5}}}\n#[test] fn inside() {{assert_eq!(n(), 5);}}\n')
+    write(ws / n['app'] / 'src/bin/tool.rs', f'fn main() {{println!("{{}}", {n["app"]}::n());}}\n')
+    write(ws / n['app'] / 'tests/outside.rs', f'''#[test] fn outside() {{
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_tool")).output().unwrap();
+    assert_eq!(String::from_utf8(o.stdout).unwrap(), format!("{{}}\\n", {n["app"]}::n()));
+    std::fs::write(concat!(env!("CARGO_TARGET_TMPDIR"), "/x"), "").unwrap();
+}}
+''')
+    return dict(app=ws / n['app'], leaf=ws / n['leaf'] / 'src/lib.rs', script=None)
+
+
+def executables(label, names):
+    c = Case(label, tests, names)
+    n, leaf, lib = names, c.at['leaf'], c.at['app'] / 'src/lib.rs'
+    every = dict(args=['--workspace', '--tests', '--no-fail-fast'])
+    alone, linked = [n['alone']], sorted([n['leaf'], n['middle'], n['app'], 'outside', 'tool'])
+
+    def verdicts():
+        return sorted(s for s in c.q.stdout.splitlines() if re.match(r'test \S+ \.\.\. ', s))
+    stock = c.run(on=False, **every)
+    said = verdicts()
+    assert len(said) == 5 and c.tests == sorted(alone + linked) and c.links == ['tool'], (said, c.tests, c.links)
+    assert c.run(**every) == stock and c.tests == sorted(alone + linked)
+    assert c.run(**every) == stock and not c.tests and not c.links and verdicts() == said, (c.tests, c.links, c.local())
+
+    # A changed library: every program that links it is built again, and no other.
+    text = leaf.read_text()
+    leaf.write_text(text.replace(' 5}', ' 6}').replace('{5}', '{6}'))
+    want = c.run(on=False, rc=101, **every)
+    failed = verdicts()
+    assert c.run(rc=101, **every) == want and verdicts() == failed != said
+    assert c.tests == linked and c.links == ['tool'], (c.tests, c.links)
+    assert c.run(rc=101, **every) == want and verdicts() == failed and not c.tests and not c.links
+    leaf.write_text(text)
+    # Only the top crate changed.
+    old = lib.read_text()
+    lib.write_text(old + '// edited\n')
+    want = c.run(on=False, **every)
+    assert c.run(**every) == want and c.tests == sorted([n['app'], 'outside', 'tool']), c.tests
+    lib.write_text(old)
+
+    # Kept incremental state. What it builds is stored and behaves the same; what
+    # was built without it is as good for a job that has state.
+    state = dict(every, KIRI_INCREMENTAL_ROOT=str(c.root / 'state'))
+    assert c.run(**state) == stock and not c.tests
+    for extra in ('// one\n', '// two\n'):
+        lib.write_text(old + extra + '#[test] fn more() {assert_eq!(n(), 5);}\n')
+        c.run(**state)
+        assert c.tests == sorted([n['app'], 'outside', 'tool']) and len(verdicts()) == 6
+        assert any((c.root / 'state').iterdir())
+        for again in (state, every):
+            c.run(**again)
+            assert not c.tests and len(verdicts()) == 6 and 'FAILED' not in c.q.stdout, (c.tests, c.local())
+    lib.write_text(old + '#[test] fn more() {assert_eq!(n(), 6);}\n')
+    for again, compiled in ((state, True), (every, False)):
+        c.run(rc=101, **again)
+        assert bool(c.tests) == compiled and 'more ... FAILED' in c.q.stdout
+    lib.write_text(old)
+
+    # The opt-level switch has its own entries, and a kept target notices it.
+    fast = dict(every, KIRI_HARNESS_OPT0='1', CARGO_PROFILE_TEST_OPT_LEVEL='2')
+    slow = dict(every, CARGO_PROFILE_TEST_OPT_LEVEL='2')
+    for job in (fast, slow):
+        c.run(**job)
+        assert c.tests == sorted(alone + linked)
+        first = {p: h for p, h in c.run(**job)[1].items()}
+        assert not c.tests
+        job['want'] = first
+    want = {id(j): j.pop('want') for j in (fast, slow)}
+    assert want[id(fast)] != want[id(slow)]
+    for job in (fast, slow, fast):
+        assert c.run(keep=True, **job)[1] == want[id(job)] and not c.tests
+
+    # A macro that reads files next to the tests and examples of its caller.
+    app = c.at['app']
+    package(c.ws / 'reads', 'reads', '[lib]\nproc-macro=true\n')
+    write(c.ws / 'reads/src/lib.rs', '''use proc_macro::TokenStream;
+#[proc_macro] pub fn read(name: TokenStream)->TokenStream {
+    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    let name = name.to_string(); let name = name.trim_matches('"');
+    std::fs::read_to_string(format!("{dir}/{name}")).unwrap().parse().unwrap()
+}
+''')
+    manifest = app / 'Cargo.toml'
+    manifest.write_text(manifest.read_text() + '\n[dev-dependencies]\nreads={path="../reads"}\n')
+    lib.write_text(old + '#[test] fn data() {assert_eq!(reads::read!("tests/data"), 1);}\n')
+    write(app / 'examples/show.rs', '#[test] fn unused() {}\nfn main() {assert_eq!(reads::read!("examples/data"), 1);}\n')
+    write(app / 'tests/data', '1')
+    write(app / 'examples/data', '1')
+    c.run(**every)
+    c.run(**every)
+    assert not c.tests and 'data ... ok' in c.q.stdout, (c.tests, c.local())
+    write(app / 'tests/data', '2')
+    c.run(rc=101, **every)
+    assert n['app'] in c.tests and 'data ... FAILED' in c.q.stdout, 'stale harness'
+    write(app / 'tests/data', '1')
+    build = dict(args=['--workspace', '--no-run'])  # builds examples as programs
+    c.run(**build)
+    assert 'show' in c.links
+    c.run(**build)
+    assert 'show' not in c.links, c.local()
+    write(app / 'examples/data', '2')
+    c.run(**build)
+    assert 'show' in c.links, 'stale example'
+    lib.write_text(old)
+    print(f'{label}: passed; {len(alone + linked)} harnesses restored, {c.count} cargo runs')
+
+
 ROLES = ('words', 'native', 'macro', 'generated', 'app')
 try:
     control('first', many, {r: r + '_a' for r in ROLES})
     control('renamed', many, dict(zip(ROLES, ('oak', 'elm', 'ash', 'fir', 'yew'))))
     control('unrelated', single, dict(app='report', words='unit', macro='shape'))
+    executables('harnesses', dict(leaf='leaf_a', middle='middle_a', app='app_a', alone='alone_a'))
+    executables('harnesses-renamed', dict(leaf='oak', middle='elm', app='ash', alone='fir'))
 except BaseException:
     print('kept', top, file=sys.stderr)
     raise
