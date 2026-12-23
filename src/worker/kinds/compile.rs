@@ -425,8 +425,11 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
         };
     }
     let sdk = library_dirs(&c.sys)?;
-    let dependency: Vec<PathBuf> = u.library_dirs().map(Into::into).collect();
-    let mut count = 0;
+    let mut dependency: Vec<PathBuf> = u.library_dirs().map(Into::into).collect();
+    let mut seen = BTreeSet::new();
+    dependency.retain(|d| seen.insert(d.clone()));
+    // Dependencies share most of the crates below them.
+    let mut found = BTreeSet::new();
     for line in list.lines().filter(|l| !l.trim().is_empty()) {
         let w: Vec<_> = line.split_whitespace().collect();
         let kind = w
@@ -441,7 +444,9 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
             Some(&"MacrosOnly") => &["so"],
             _ => bail!("unknown crate listing"),
         };
-        count += 1;
+        if !found.insert((w[1], types)) {
+            continue;
+        }
         let find = |dirs: &[PathBuf]| {
             dirs.iter()
                 .flat_map(|d| types.iter().map(|x| d.join(format!("lib{}.{x}", w[1]))))
@@ -463,7 +468,7 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
             None => ensure!(find(&sdk).is_some(), "loaded crate not found: {}", w[1]),
         }
     }
-    ensure!(count > 0 || last, "unknown crate listing");
+    ensure!(!found.is_empty() || last, "unknown crate listing");
     Ok(inputs)
 }
 /// Called after the inputs were digested: anything written since just before the
