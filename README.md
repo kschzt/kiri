@@ -10,30 +10,27 @@ The default design uses Cargo’s `RUSTC_WRAPPER` mechanism: Cargo invokes Kiri 
 
 Use a private disk store for one developer, or a shared REAPI store such as NativeLink for a team. Trust only the people or jobs allowed to write results: checking a digest detects changed bytes, not a dishonest writer. The intended default does not require remote workers or a sandbox. See [compiler inputs and writer trust](docs/cache.md#the-ordinary-compiler-cache-design) for the limits.
 
-**Available today:** the experiment below restores a library from a private store on x86-64 or ARM64 Linux. The local walkthrough keeps a Cargo build directory. They are not a general-purpose compiler cache that can be enabled in an arbitrary checkout by setting a store URL.
+**Available today:** on Linux, Cargo can use Kiri as its compiler wrapper, with a store on disk or a shared one. It restores libraries, proc macros, binaries and the results of build scripts. What it cannot restore is built as usual.
 
 ## Try a restore on Linux (experimental)
 
-Edit an app, delete its `target/`, and see its unchanged library come back from a private store while the test runs again. You need x86-64 or ARM64 Linux, Git, GCC, binutils and Rust installed with rustup. You do not need a server. On macOS, use the [local walkthrough](#try-it-locally-on-linux-or-macos) instead; it keeps a build directory rather than restoring into an empty one.
+Edit an app, delete its `target/`, and see its unchanged library come back from a store while the test runs again. You need x86-64 or ARM64 Linux, Git, GCC and Rust installed with rustup. On macOS, use the [local walkthrough](#try-it-locally-on-linux-or-macos) instead; it keeps a build directory rather than restoring into an empty one.
 
-In a fresh Bash shell, build the worker from this repository:
+In a fresh shell, build the worker and point it at a store:
 
 ```sh
 git clone https://github.com/kschzt/kiri.git
 cd kiri
-cargo build --locked --release --features isolated-depfile-experiment --bin kiri-build-worker
-worker="$PWD/target/release/kiri-build-worker"
+cargo build --locked --release --features runner-worker --bin kiri-build-worker
+export RUSTC_WRAPPER="$PWD/target/release/kiri-build-worker"
+export KIRI_STORE_URL="file://$HOME/.cache/kiri-store"
+export CARGO_INCREMENTAL=0
 ```
 
-Create an app that uses a small library, then build and test it as the **writer**:
+Create an app that uses a small library, and test it:
 
 ```sh
-rustup toolchain install 1.94.0 --profile minimal --no-self-update
-export RUSTUP_TOOLCHAIN=1.94.0
-export RUSTC="$(rustup which rustc)"
-export CARGO_INCREMENTAL=0
 demo=$(mktemp -d)
-export KIRI_NATIVE_METRICS="$demo/events.jsonl"
 cd "$demo"
 cargo new --bin --vcs none app
 cargo new --lib --vcs none leaf
@@ -41,17 +38,16 @@ printf 'leaf = { path = "../leaf" }\n' >> app/Cargo.toml
 printf 'pub fn answer() -> u32 { 40 }\n' > leaf/src/lib.rs
 printf 'fn main() {}\n#[test] fn first() { assert_eq!(leaf::answer() + 1, 41); }\n' > app/src/main.rs
 cd app
-mkdir -m 700 store
-"$worker" --project-run writer "$PWD/store" -- cargo test
+cargo test
 ```
 
-In the same shell, edit **only the app**, delete the whole target directory, and run as a **reader**:
+Now edit **only the app**, delete the whole target directory, and test again:
 
 ```sh
 printf 'fn main() {}\n#[test] fn edited() { assert_eq!(leaf::answer() + 2, 42); }\n' > src/main.rs
 rm -r target
-"$worker" --project-run reader "$PWD/store" -- cargo test
-grep descriptor_hit "$KIRI_NATIVE_METRICS" | grep -oE '"(crate|phase)":"[^"]*"'
+KIRI_NATIVE_METRICS="$demo/events.jsonl" cargo test
+grep library_hit "$demo/events.jsonl" | grep -oE '"(crate|phase)":"[^"]*"'
 ```
 
 The new test runs and passes, and the last command shows that `leaf` was restored:
@@ -60,34 +56,14 @@ The new test runs and passes, and the last command shows that `leaf` was restore
 test edited ... ok
 ...
 "crate":"leaf"
-"phase":"descriptor_hit"
+"phase":"library_hit"
 ```
 
-Cargo still prints `Compiling leaf`, because it asked for that compile; Kiri supplied the stored output instead of starting the compiler. If the last command prints nothing, `leaf` was compiled normally. To check that a changed library is not reused, edit `leaf/src/lib.rs` and run the reader again: no new hit appears.
+Cargo still prints `Compiling leaf`, because it asked for that compile; Kiri supplied the stored output instead of starting the compiler. If you edit `leaf/src/lib.rs` as well, `leaf` is compiled again. To return to plain Cargo, start a new shell.
 
-This is a trial of one private store on one machine, not a setup for shared builds. The store can [miss some compiler inputs](#optional-linux-runner-worker), so delete it when you finish. To return to plain Cargo, start a new shell.
+The [worker guide](docs/runner-rollout.md) lists all settings, what is restored and the known limits. `scripts/build-linux-worker.sh aarch64` cross-builds the worker for older distributions, with a glibc 2.17 floor.
 
-## Optional Linux runner worker
-
-Runner operators can build the separate `kiri-build-worker` binary. Developers submit their normal build to the configured runner; **do not install the worker or set cache credentials on builder seats**. This option does not change `cargo kiri` or Cargo profiles.
-
-```sh
-cargo build --locked --release --features runner-worker --bin kiri-build-worker
-```
-
-This default worker delegates to the original command. The **isolated depfile experiment** requires a separate build with `--features isolated-depfile-experiment`. Run it with `kiri-build-worker --project-run writer|reader STORE -- cargo test`, with a store inside the project; see [project mode](docs/runner-rollout.md#project-mode). A reader hit installs compiler outputs, never a test verdict. An empty target with the same logical paths distinguishes a restore from Cargo retaining an artifact. This experiment has no network store backend; the [combined worker](docs/runner-rollout.md#combined-worker) does.
-
-**Do not use the experiment for shared or production results.** Depfiles can omit assembler `.incbin` inputs and files, environment values or missing paths observed by proc macros. Matching digests prove which bytes were installed, not that every compiler input was captured. Never promote these experimental records into a production cache. A library compiled with `-L native` directories is published only when its finished rlib shows that rustc copied no native archive into it; otherwise it stays local.
-
-For an already-incremental compile, the worker keeps the product local. Both worker builds can keep its incremental state across builds, without a product store. Set `RUSTC_WRAPPER` to the worker, `RUSTC` to the absolute path of the compiler, and `KIRI_INCREMENTAL_ROOT` to a separate, persistent, canonical, runner-owned 0700 directory on local storage. If that directory is missing or unsafe, the original compiler command runs unchanged. Keep this same physical directory across parent and edited builds. The worker changes only the incremental-state argument, not the compiler-visible output, linker or depfile paths. A per-unit lock survives compiler exec; incompatible argument, workspace, target and profile identities get separate state. Rustc decides what is reusable and Cargo still runs the requested tests. Do not delete the directory while any builds use it.
-
-To test the worker on an isolated Linux runner, run `cargo test --locked --release --features isolated-depfile-experiment --bin kiri-build-worker`. The public control `tests/controls/local_incremental.py` takes the release worker and SDK `bin` directory as arguments. It uses an external `strace` to count compiler invocations; the worker does not start a tracer. `tests/controls/project_edit.py` takes the worker, Cargo and rustc. `tests/controls/native_cc_ar.py` takes the worker alone.
-
-The worker supports native x86-64 and ARM64 GNU/Linux with a Debian-style GCC. `scripts/build-linux-worker.sh aarch64` cross-builds it with a glibc 2.17 floor, and `scripts/check-worker-native.sh WORKER` is a self-contained acceptance run to repeat on the actual host. Products are keyed by architecture, compiler, flags and tool contents. Project mode always compiles test harnesses and binaries locally.
-
-The same ELF caches a build script's C objects and archives: run it as `kiri-build-worker --native-tool cc /usr/bin/cc -- ARGS` (or `ar /usr/bin/ar`), or through a link named `kiri-native-tool` without `--native-tool`. Set `KIRI_NATIVE_CACHE_DIR` to any directory to turn it on; every run restores what is there and adds what it had to build. Anything it does not recognize runs unchanged.
-
-See the [rollout guide](docs/runner-rollout.md) before enabling the worker on a runner.
+The same program caches a build script's C objects and archives: run it as `kiri-build-worker --native-tool cc /usr/bin/cc -- ARGS` (or `ar /usr/bin/ar`), or through a link named `kiri-native-tool` without `--native-tool`. Set `KIRI_NATIVE_CACHE_DIR` to any directory to turn it on. Anything it does not recognize runs unchanged.
 
 ## Results
 
@@ -120,14 +96,13 @@ cargo install --locked --path . --bin kiri --bin cargo-kiri
 
 `cargo kiri --help` lists what each command does on your platform. `kiri` takes the same commands as `cargo kiri`.
 
-For a first run, make a small library and give Kiri a private directory outside the checkout:
+For a first run, make a small library and give Kiri a directory outside the checkout:
 
 ```sh
 cd "$(mktemp -d)"
 cargo new --lib hello-kiri
 cd hello-kiri
-mkdir -m 700 ../kiri-targets
-cargo kiri local "$(cd ../kiri-targets && pwd -P)" test --verbose
+cargo kiri local ../kiri-targets test --verbose
 ```
 
 Run the last command again without editing the project. Look for `local retained` from Kiri and `Fresh hello-kiri` from Cargo: Kiri selected the same target directory, and Cargo reused the compiled library. The tests run both times. Editing `src/lib.rs` in this example selects a different target in default local mode; to keep one target across edits, see [Using an existing workspace](#using-an-existing-workspace). You don’t need a server or credentials, and you can go back to `cargo test` at any point.
@@ -139,11 +114,10 @@ For a trusted workspace with a lockfile, `--cargo-owned` keeps a build directory
 ```sh
 export PATH="$(rustc +1.100.1 --print sysroot)/bin:$PATH"
 cargo fetch --locked
-mkdir -m 700 "$HOME/kiri-private"
-cargo kiri local --cargo-owned "$HOME/kiri-private" test --workspace --verbose
+cargo kiri local --cargo-owned "$HOME/kiri-targets" test --workspace --verbose
 ```
 
-Choose a new private directory on first use; keep it for subsequent runs. Local mode runs your project’s code on your machine and uses Cargo offline. It’s for checkouts you trust. If you already keep a warm `target/`, plain Cargo may be faster. See [local builds](docs/checkout.md) for supported options and configuration.
+Keep the directory for later runs. Local mode runs your project’s code on your machine and uses Cargo offline. It’s for checkouts you trust. If you already keep a warm `target/`, plain Cargo may be faster. See [local builds](docs/checkout.md) for supported options and configuration.
 
 ## Platform support
 

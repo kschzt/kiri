@@ -133,7 +133,7 @@ class Job:
         (bin / 'cc').chmod(0o755)
         self.stock = dict(PATH=f'{bin}:{sdk}:/usr/bin:/bin', HOME=str(top), CARGO_HOME=str(home), RUSTC=str(sdk / 'rustc'),
                           LC_ALL='C', TMPDIR=str(top / 'tmp'), CARGO_INCREMENTAL='0')
-        self.on = dict(RUSTC_WRAPPER=str(worker), KIRI_RUNNER_MODE='combined', KIRI_STORE_URL=url,
+        self.on = dict(RUSTC_WRAPPER=str(worker), KIRI_STORE_URL=url,
                        KIRI_STORE_INSTANCE=instance)
         (top / 'tmp').mkdir(exist_ok=True)
 

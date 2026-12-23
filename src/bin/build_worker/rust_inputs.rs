@@ -5,13 +5,6 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-#[derive(Clone, Debug)]
-pub(crate) struct Invocation {
-    pub cwd: PathBuf,
-    pub source: PathBuf,
-    pub outputs: Vec<PathBuf>,
-    pub externs: Vec<(String, PathBuf)>,
-}
 /// `--json` values that only choose which messages rustc writes to stderr. Stored
 /// results replay stderr, and the whole argument stays in the key. Anything else,
 /// such as timings, is left to rustc.
@@ -37,16 +30,6 @@ pub(crate) struct SearchOperands {
     pub scopes: Vec<(String, PathBuf)>,
     pub externs: Vec<(String, PathBuf)>,
 }
-pub(crate) fn operands(args: &[String]) -> Result<SearchOperands> {
-    let all = every_operand(args)?;
-    // These callers do not bind what a proc macro reads.
-    ensure!(
-        all.externs.iter().all(|(_, p)| normal(p)),
-        "unsupported explicit extern"
-    );
-    Ok(all)
-}
-/// Also accepts proc macros.
 pub(crate) fn every_operand(args: &[String]) -> Result<SearchOperands> {
     let mut dirs = vec![];
     let mut scopes = vec![];
@@ -143,7 +126,7 @@ mod search_roles {
             };
             a.extend(["-L".into(), x.clone(), format!("-L{x}")]);
         }
-        let r = operands(&a)?;
+        let r = every_operand(&a)?;
         assert_eq!(
             r.scopes.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
             [
@@ -162,7 +145,7 @@ mod search_roles {
             ]
         );
         assert_eq!(r.dependency.len(), 6);
-        ensure!(operands(&["-L".into()]).is_err());
+        ensure!(every_operand(&["-L".into()]).is_err());
         Ok(())
     }
 }

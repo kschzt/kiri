@@ -119,7 +119,7 @@ class Case:
         write(self.root / 'home/config.toml', '[build]\nincremental=false\n')
         self.stock = dict(PATH=f'{sdk}:/usr/bin:/bin', HOME=str(self.root), CARGO_HOME=str(self.root / 'home'),
                           RUSTC=str(shim), LC_ALL='C', TMPDIR=str(self.root))
-        self.on = dict(RUSTC_WRAPPER=str(worker), KIRI_RUNNER_MODE='combined', KIRI_STORE_URL=shared, KIRI_STORE_INSTANCE=instance,
+        self.on = dict(RUSTC_WRAPPER=str(worker), KIRI_STORE_URL=shared, KIRI_STORE_INSTANCE=instance,
                        KIRI_INCREMENTAL_ROOT=str(self.state))
         subprocess.run([sdk / 'cargo', 'generate-lockfile', '--offline'], cwd=self.ws, env=self.stock, check=True, capture_output=True)
 

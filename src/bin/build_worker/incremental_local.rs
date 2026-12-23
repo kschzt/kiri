@@ -45,15 +45,6 @@ pub fn executable(tool: &OsStr) -> Result<PathBuf> {
         })
         .context("compiler not found")
 }
-/// Only explicit runner jobs get state. Never rewrite a workspace-wrapper command.
-/// Use absolute RUSTC on the runner so a PATH change cannot select another tool.
-pub fn enabled(tool: &OsStr) -> bool {
-    env::var_os("KIRI_INCREMENTAL_ROOT").is_some_and(|p| !p.is_empty())
-        && env::var_os("CARGO_MANIFEST_DIR").is_some()
-        && Path::new(tool).is_absolute()
-        && env::var_os("RUSTC").as_deref() == Some(tool)
-        && env::var_os("RUSTC_WORKSPACE_WRAPPER").is_none_or(|v| v.is_empty())
-}
 /// Keep the lock alive through exec. Every fallible state operation happens
 /// before any compiler launch, allowing the original argv to be used on failure.
 pub fn prepare(tool: &OsStr, a: &[OsString]) -> Result<(Command, File, Blob)> {

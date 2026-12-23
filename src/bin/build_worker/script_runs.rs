@@ -99,7 +99,7 @@ fn launcher(rustc: &OsStr, program: &Path) -> Result<()> {
          # Placed by kiri-build-worker; the program Cargo compiled is beside this file.\n\
          kiri_program=\"${{0%/*}}\"/{}\n\
          [ -x \"$kiri_program\" ] || kiri_program={}\n\
-         if [ \"$KIRI_RUNNER_MODE\" = combined ] && [ -x {worker} ]; then\n  \
+         if [ \"${{KIRI_RUNNER_MODE-combined}}\" = combined ] && [ -x {worker} ]; then\n  \
          exec {worker} {RUN} {} \"$kiri_program\" \"$@\"\n\
          fi\n\
          exec \"$kiri_program\" \"$@\"\n",

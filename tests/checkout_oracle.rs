@@ -5,7 +5,7 @@
 mod libtest;
 
 use anyhow::{ensure, Context, Result};
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+use std::{fs, path::Path, process::Command};
 
 // Each test leaves an independent execution witness, including the failing one.
 // Keep the admitted source free of external compile-time input markers.
@@ -339,6 +339,7 @@ fn locked_workspace_matches_clean_cargo() -> Result<()> {
     let runner = root.join("probe-runner");
     let marker = root.join("probe-runner.ran");
     fs::write(&runner, "#!/bin/sh\ntouch \"$0.ran\"\nexit 42\n")?;
+    use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&runner, fs::Permissions::from_mode(0o700))?;
     let inactive = "[target.'cfg(all(target_os = \"windows\", target_env = \"msvc\"))']\nrustflags=['--invalid']\n[target.wasm32-wasip1]\nrunner='./probe-runner'\n[target.riscv64gc-unknown-linux-gnu]\nrunner=['./probe-runner']\nrustflags='--invalid'\n";
     fs::write(&config, inactive)?;

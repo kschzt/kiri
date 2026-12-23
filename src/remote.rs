@@ -205,7 +205,7 @@ pub async fn channel(url: &str) -> Result<Channel> {
             .tls_config(ClientTlsConfig::new().with_native_roots())?
     } else {
         let host = url.strip_prefix("grpc://").with_context(|| {
-            format!("unknown address {url}; use grpc://, grpcs:// or reapi+unix://")
+            format!("unknown address {url}; use file://, grpc://, grpcs:// or reapi+unix://")
         })?;
         Endpoint::from_shared(format!("http://{host}"))?
     };

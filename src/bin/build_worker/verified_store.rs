@@ -1,4 +1,4 @@
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use cargo_kiri::{remote::Remote, Blob};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
