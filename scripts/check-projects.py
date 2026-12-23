@@ -283,18 +283,19 @@ def compare(p, plain, mine):
 
 def digests(target):
     paths, programs = [], {}
+    # Older Cargo has two names for a script, build-script-build and build_script_build-HASH.
+    crate = lambda path: (path.parent, re.sub(r"[-_][0-9a-f]{16}$", "", path.name).replace("-", "_"))
     for folder, inner, files in os.walk(target):
         inner[:] = [d for d in inner if d not in ("incremental", ".fingerprint", "cargo-timings")]
         for path in (Path(folder, f) for f in files if f != ".rustc_info.json"):
             # Kiri puts a launcher in a build script's place and the script beside it.
-            # Cargo makes hard links to the launcher.
             if path.name.endswith(".program"):
-                programs[path.with_suffix("").stat().st_ino] = path
+                programs[crate(path.with_suffix(""))] = path
             elif not path.is_symlink():
                 paths.append(path)
     found = {}
     for path in paths:
-        content = programs.get(path.stat().st_ino, path).read_bytes()
+        content = programs.get(crate(path), path).read_bytes()
         if path.name in ("stdout", "stderr", "output"):
             # Scripts that compile C in parallel print the same lines in any order.
             content = b"\n".join(sorted(content.splitlines()))
