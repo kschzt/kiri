@@ -9,7 +9,7 @@ cargo kiri local "$HOME/kiri-private" check
 cargo kiri local "$HOME/kiri-private" test --verbose
 ```
 
-Supported options: `--workspace`, `--all-targets`, `--lib`, `--bins`, `--tests`, `--all-features`, `--no-default-features`, `--release`, `--verbose`, `--message-format=json`. Cargo validates combinations. No configuration, wrapper or target-directory arguments. No implicit local mode on missing or broken policy, a remote miss or failed authentication. The runner policy directory, a proof role or an offline-proof binary prevents this mode, even when requested explicitly.
+Supported options: `--workspace`, `--all-targets`, `--lib`, `--bins`, `--tests`, `--all-features`, `--no-default-features`, `--release`, `--verbose`, `--message-format=json`. Cargo validates combinations. No configuration, wrapper or target-directory arguments.
 
 When Kiri refuses a request, it prints one `kiri:` line saying what to change and exits with status 1 before running a build. Otherwise you get Cargo's own output and exit status. `local` does not use `KIRI_STORE_URL`; if it is set, Kiri says so once.
 
@@ -34,7 +34,7 @@ Expect a **safe miss**, not reuse across checkouts. Even with identical sources,
 
 The path can affect the program itself. After changing the binary in both copies to print `env!("CARGO_MANIFEST_DIR")`, we ran each binary and compared its output to plain Cargo built with an empty target in the same checkout. Both Kiri modes printed the correct local directory in each copy. Default `local` reported `uncached reason=external-input-marker` and compiled on every request. `--cargo-owned` retained each checkout's target, but Cargo recompiled the edit and reported `Fresh` only on the unchanged repeat.
 
-The [configured Linux ARM64 runner](architecture.md) is a different workflow: it exposes the selected snapshot at `/src` and the target at `/target` inside the sandbox. These logical paths do not make a native target portable. This Mac trial did not test a configured shared-cache hit, byte-identical binaries, or two-location behavior on Linux or Windows.
+This Mac trial did not test a configured shared-cache hit, byte-identical binaries, or two-location behavior on Linux or Windows.
 
 ## What gets reused
 

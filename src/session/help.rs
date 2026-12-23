@@ -1,14 +1,6 @@
 //! Help, version and unknown commands, answered before anything is built.
 use std::{io::Write, process::ExitCode};
 
-const COMMANDS: &[&str] = if cfg!(target_os = "linux") {
-    &[
-        "local", "explain", "compare", "sdk", "enable", "status", "disable",
-    ]
-} else {
-    &["local"]
-};
-
 const INTRO: &str = "\
 Kiri runs Rust builds through Cargo.
 
@@ -22,16 +14,6 @@ const CARGO: &str = "  \
   build, check, test [Cargo arguments]
       Run that Cargo command with your arguments. Kiri does not save or restore
       compiled code here; Cargo's own target directory works as usual.
-";
-
-const RUNNER: &str = "      \
-      On an ARM64 runner configured for Kiri's shared cache, they use that cache.
-  explain build|check|test [arguments]
-      Configured runners only: also say why the cache did or did not help.
-  compare
-      Configured runners only: time one download chosen by the operator.
-  sdk doctor|lock|build|verify|checkout-...
-      Prepare the fixed toolchain image for such a runner (ARM64).
 ";
 
 const LOCAL: &str = "  \
@@ -61,9 +43,6 @@ fn help() -> String {
     if cfg!(unix) {
         text += CARGO;
     }
-    if cfg!(target_os = "linux") {
-        text += RUNNER;
-    }
     text += LOCAL;
     if crate::checkout::CARGO_OWNED {
         text += OWNED;
@@ -81,7 +60,7 @@ pub(super) fn answer(args: &[String]) -> Option<ExitCode> {
         Some("help" | "-h" | "--help") => help(),
         Some("-V" | "--version") => concat!("kiri ", env!("CARGO_PKG_VERSION"), "\n").to_owned(),
         Some("build" | "check" | "test") if cfg!(unix) => return None,
-        Some(op) if COMMANDS.contains(&op) => {
+        Some("local") => {
             let mut own = args.iter().take_while(|a| *a != "--");
             if !own.any(|a| a == "-h" || a == "--help") {
                 return None;

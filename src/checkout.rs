@@ -1,11 +1,12 @@
 //! Host-trust disk reuse. A key selects a Cargo target, never a build or test verdict.
+use crate::Blob;
 use anyhow::{ensure, Context, Result};
-use cargo_kiri::Blob;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
+    process::ExitStatus,
 };
 use tokio::process::Command;
 
@@ -28,21 +29,6 @@ pub(crate) const CARGO_OWNED: bool = cfg!(any(
 const CONFIG_REFUSED: &str = "`local` does not support this Cargo configuration file (.cargo/config.toml in the project, a parent directory or Cargo's home). Run Cargo directly.";
 const ROOT_CONFIG_REFUSED: &str = "unsupported root Cargo config. See https://github.com/kschzt/kiri/blob/main/docs/checkout.md for what `local --cargo-owned` accepts, or run Cargo directly.";
 const OPTION_REFUSED: &str = "unsupported local operation or option. Use build, check or test with the flags listed in https://github.com/kschzt/kiri/blob/main/docs/checkout.md, or run Cargo directly.";
-
-pub(crate) fn allow_checkout() -> Result<()> {
-    unprivileged()?;
-    ensure!(
-        !cfg!(any(feature = "offline-proof", feature = "managed-runner"))
-            && env::var_os("KIRI_PROOF_ROLE").is_none(),
-        "proof roles cannot use local mode"
-    );
-    #[cfg(unix)]
-    ensure!(
-        absent(Path::new("/etc/gl-hermetic/kiri")),
-        "this machine is configured as a Kiri runner, which does not allow `local`"
-    );
-    Ok(())
-}
 
 fn absent(path: &Path) -> bool {
     matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
@@ -609,8 +595,8 @@ fn local_options<'a>(
     Ok((package, target))
 }
 
-pub async fn run(args: &[String]) -> Result<bool> {
-    allow_checkout()?;
+pub async fn run(args: &[String]) -> Result<ExitStatus> {
+    unprivileged()?;
     let cargo_owned = args.first().is_some_and(|s| s == "--cargo-owned");
     let [directory, op, flags @ ..] = &args[usize::from(cargo_owned)..] else {
         anyhow::bail!("`local` needs a private directory and then build, check or test. For example: mkdir -m 700 ~/kiri-targets && cargo kiri local ~/kiri-targets test");
@@ -709,11 +695,7 @@ pub async fn run(args: &[String]) -> Result<bool> {
             let _ = dir.keep();
         }
     }
-    if status.success() {
-        Ok(true)
-    } else {
-        Err(anyhow::Error::msg(status))
-    }
+    Ok(status)
 }
 
 #[cfg(test)]

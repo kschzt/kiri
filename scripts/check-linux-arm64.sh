@@ -1,9 +1,9 @@
 #!/bin/sh
-# Ordinary offline checks. See docs/qualification.md for the separate runner gates.
+# Ordinary offline checks.
 set -eu
 
 die() { printf 'check-linux-arm64: %s\n' "$*" >&2; exit 1; }
-[ "$#" -eq 0 ] || die 'expected no arguments; all three feature modes are required'
+[ "$#" -eq 0 ] || die 'expected no arguments; both feature modes are required'
 [ "$(uname -s)/$(uname -m)" = Linux/aarch64 ] || die 'requires native Linux ARM64'
 [ "$(id -u)" != 0 ] || die 'run as a non-root user'
 case ${RUST_BIN:-} in
@@ -37,4 +37,3 @@ check_mode() {
 }
 check_mode default
 check_mode remote-execution --features remote-execution
-check_mode offline-proof --features offline-proof
