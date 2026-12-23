@@ -346,20 +346,29 @@ def executables(label, names):
     assert c.run(**every) == want and c.tests == sorted([n['app'], 'outside', 'tool']), c.tests
     lib.write_text(old)
 
-    # Kept incremental state. What it builds is stored and behaves the same; what
-    # was built without it is as good for a job that has state.
+    # Kept incremental state. rustc then builds a different program, so jobs with
+    # state, wherever it is, and jobs without state each have their own.
     state = dict(every, KIRI_INCREMENTAL_ROOT=str(c.root / 'state'))
-    assert c.run(**state) == stock and not c.tests
+    elsewhere = dict(every, KIRI_INCREMENTAL_ROOT=str(c.root / 'elsewhere'))
+    c.run(**state)
+    assert c.tests == sorted(alone + linked) and verdicts() == said
+    c.run(**elsewhere)
+    assert not c.tests and verdicts() == said, (c.tests, c.local())
+    assert c.run(**every) == stock and not c.tests
+    # Without a usable place for state, rustc keeps none.
+    (c.root / 'file').touch()
+    unusable = dict(every, KIRI_INCREMENTAL_ROOT=str(c.root / 'file'))
+    assert c.run(**unusable) == stock and not c.tests
     for extra in ('// one\n', '// two\n'):
         lib.write_text(old + extra + '#[test] fn more() {assert_eq!(n(), 5);}\n')
         c.run(**state)
         assert c.tests == sorted([n['app'], 'outside', 'tool']) and len(verdicts()) == 6
         assert any((c.root / 'state').iterdir())
-        for again in (state, every):
+        for again, compiled in ((elsewhere, False), (every, True), (every, False)):
             c.run(**again)
-            assert not c.tests and len(verdicts()) == 6 and 'FAILED' not in c.q.stdout, (c.tests, c.local())
+            assert bool(c.tests) == compiled and len(verdicts()) == 6 and 'FAILED' not in c.q.stdout, (c.tests, c.local())
     lib.write_text(old + '#[test] fn more() {assert_eq!(n(), 6);}\n')
-    for again, compiled in ((state, True), (every, False)):
+    for again, compiled in ((state, True), (elsewhere, False), (every, True)):
         c.run(rc=101, **again)
         assert bool(c.tests) == compiled and 'more ... FAILED' in c.q.stdout
     lib.write_text(old)

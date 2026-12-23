@@ -33,6 +33,7 @@ use std::{
 mod host_link;
 
 const MODE: &str = "KIRI_RUNNER_MODE";
+const PLAIN: &str = ".kiri.plain";
 const OPT0: &str = "KIRI_HARNESS_OPT0";
 pub(super) const LOOKUP: Duration = Duration::from_secs(3);
 pub(super) const TRANSFER: Duration = Duration::from_secs(300);
@@ -192,13 +193,23 @@ fn harness(tool: &OsStr, raw: &[OsString], depfile: &Path) -> io::Result<i32> {
     if fast {
         opt0(&mut args);
     }
+    let state = State::prepare(tool, &args);
+    let incremental =
+        state.as_ref().is_some_and(|s| !s.plain) || incremental_local::requested(&args);
     let mut outcome = Completion::Ready;
-    let attempt = cached(tool, &without_state(&args), &mut outcome, |extra| {
-        compile_harness(tool, &args, depfile, extra)
-    });
+    let mut state = Some(state);
+    let mut compile = |extra: Option<&OsStr>| {
+        compile_harness(tool, &args, depfile, state.take().flatten(), extra)
+    };
+    let attempt = cached(
+        tool,
+        &shared_args(&args, incremental),
+        &mut outcome,
+        &mut compile,
+    );
     let mut plain = None;
     let done = outcome.finish(attempt, || {
-        plain = Some(compile_harness(tool, &args, depfile, None));
+        plain = Some(compile(None));
         io::Error::other("compiled without a store")
     });
     let code = match plain {
@@ -213,8 +224,9 @@ fn harness(tool: &OsStr, raw: &[OsString], depfile: &Path) -> io::Result<i32> {
     }
     Ok(code)
 }
-/// The arguments without a state directory, which does not change what is built.
-fn without_state(args: &[OsString]) -> Vec<OsString> {
+/// The arguments as they go into the key. Only whether rustc keeps incremental state
+/// matters there, because it then splits the code differently, not where the state is.
+fn shared_args(args: &[OsString], incremental: bool) -> Vec<OsString> {
     let mut v = args.to_vec();
     while let Some((i, prefix, _)) = codegen(&v)
         .into_iter()
@@ -222,13 +234,57 @@ fn without_state(args: &[OsString]) -> Vec<OsString> {
     {
         v.drain(if prefix.is_empty() { i - 1 } else { i }..=i);
     }
+    if incremental {
+        v.push("-Cincremental=".into());
+    }
     v
+}
+/// The kept state of one harness, locked for this process.
+struct State {
+    cmd: Command,
+    _lock: File,
+    key: Blob,
+    dir: PathBuf,
+    /// Its sources need a compile without state; see compile_harness.
+    plain: bool,
+}
+impl State {
+    fn prepare(tool: &OsStr, args: &[OsString]) -> Option<Self> {
+        let root = env::var_os("KIRI_INCREMENTAL_ROOT").filter(|v| !v.is_empty())?;
+        let mut args = args.to_vec();
+        if !incremental_local::requested(&args) {
+            // prepare() replaces this value.
+            args.push("-Cincremental=state".into());
+        }
+        let _ = fs::create_dir_all(&root);
+        match incremental_local::prepare(tool, &args) {
+            Ok((cmd, _lock, key)) => {
+                let dir = PathBuf::from(root).join(&key.hash);
+                let plain = dir.join(PLAIN).exists();
+                Some(Self {
+                    cmd,
+                    _lock,
+                    key,
+                    dir,
+                    plain,
+                })
+            }
+            Err(e) => {
+                say(&format!("incremental state unavailable: {e}"));
+                note(
+                    json!({"phase":"incremental_local_fallback","reason":"state_unavailable","published":false}),
+                );
+                None
+            }
+        }
+    }
 }
 /// Compile a harness with its kept state, if there is a place for it.
 fn compile_harness(
     tool: &OsStr,
     args: &[OsString],
     depfile: &Path,
+    state: Option<State>,
     extra: Option<&OsStr>,
 ) -> Compiled {
     let stock = || {
@@ -236,36 +292,25 @@ fn compile_harness(
         c.args(args).args(extra);
         c
     };
-    let root = env::var_os("KIRI_INCREMENTAL_ROOT").filter(|v| !v.is_empty());
-    let prepared = root.as_ref().and_then(|root| {
-        let mut args = args.to_vec();
-        if !incremental_local::requested(&args) {
-            // prepare() replaces this value.
-            args.push("-Cincremental=state".into());
-        }
-        let _ = fs::create_dir_all(root);
-        incremental_local::prepare(tool, &args)
-            .map_err(|e| {
-                say(&format!("incremental state unavailable: {e}"));
-                note(json!({"phase":"incremental_local_fallback","reason":"state_unavailable","published":false}))
-            })
-            .ok()
-    });
     let event = |state: Option<&str>| {
         note(json!({"phase":"selected_harness","state_key":state,"published":false}))
     };
-    match prepared {
+    match state {
         None => {
             event(None);
             run_streaming(&mut stock())
         }
-        Some((mut cmd, _lock, key)) => {
-            let dir = PathBuf::from(root.unwrap()).join(&key.hash);
+        Some(State {
+            mut cmd,
+            _lock,
+            key,
+            dir,
+            plain,
+        }) => {
             // rustc cannot see that a file read by the assembler changed, and would
             // reuse the old object. The marker only saves the first of two compiles:
             // the check below runs either way.
-            let marker = dir.join(".kiri.plain");
-            let plain = marker.exists();
+            let marker = dir.join(PLAIN);
             event((!plain).then_some(&key.hash));
             cmd.args(extra);
             let mut done = run_streaming(&mut if plain { stock() } else { cmd })?;
@@ -382,6 +427,8 @@ fn known_codegen(o: &str) -> bool {
         "target-cpu" => v != "native",
         // Other values add output files.
         "split-debuginfo" => v == "off",
+        // Without a path: see shared_args().
+        "incremental" => v.is_empty(),
         _ => false,
     }
 }
@@ -1324,6 +1371,22 @@ mod tests {
             &link.replace("type lib", "type proc-macro --extern proc_macro"),
         ));
         assert_eq!(m.unwrap().slots, ["a-1.d", "liba-1.so"]);
+    }
+    #[test]
+    fn state_counts_but_not_its_place() {
+        let plain = words("--test -C metadata=1");
+        let mut kept = plain.clone();
+        kept.push("-Cincremental=".into());
+        for spelling in [
+            "",
+            "-C incremental=/x",
+            "-Cincremental=/y",
+            "--codegen=incremental=/z",
+        ] {
+            let a = words(&format!("--test {spelling} -C metadata=1"));
+            assert_eq!(shared_args(&a, false), plain);
+            assert_eq!(shared_args(&a, true), kept);
+        }
     }
     #[test]
     fn unreported_file_reads_are_found() {
