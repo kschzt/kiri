@@ -883,7 +883,16 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
     // Same clock as the files it is compared with.
     let start = tempfile::tempfile()?.metadata()?;
     let start = (start.mtime(), start.mtime_nsec());
-    let elsewhere = remote::library(&rt, &stores, tool, &sys, raw, &u).unwrap_or_else(|e| {
+    let elsewhere = rt.block_on(async {
+        let client = remote::connect(&stores).await?;
+        match client {
+            Some(client) => remote::library(&client, tool, &sys, raw, &u)
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
+    });
+    let elsewhere = elsewhere.unwrap_or_else(|e: anyhow::Error| {
         note(json!({"phase":"remote_declined","crate":u.name,"reason":format!("{e:#}")}));
         None
     });
@@ -951,6 +960,8 @@ fn compile(tool: &OsStr, raw: &[OsString]) -> io::Result<(ExitStatus, Vec<u8>, V
         }
     }
     let mut child = Command::new(tool)
+        // A worker remaps its own root away, and rustc records that. Same bytes here.
+        .arg("--remap-path-prefix=/=/")
         .args(raw)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

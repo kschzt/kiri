@@ -15,17 +15,11 @@ const SWITCH: &str = "KIRI_REMOTE_EXECUTION";
 const OUT: &str = ".kiri/out";
 /// The script's own exit code, for a result that would differ from a local one.
 const UNLIKE_LOCAL: i32 = 125;
+const NO_START: i32 = 124;
 type Done = (ExitStatus, Vec<u8>, Vec<u8>);
 
-/// None: compile here instead. Nothing has been printed or installed then.
-pub(super) fn library(
-    rt: &tokio::runtime::Runtime,
-    stores: &[(&'static str, String)],
-    tool: &OsStr,
-    sys: &Path,
-    raw: &[OsString],
-    u: &Unit,
-) -> Result<Option<Done>> {
+/// The connection that remote compiles use, if they are switched on.
+pub(super) async fn connect(stores: &[(&'static str, String)]) -> Result<Option<Client>> {
     if env::var_os(SWITCH).is_none_or(|v| v != "1") {
         return Ok(None);
     }
@@ -33,6 +27,19 @@ pub(super) fn library(
     let Some(socket) = shared.and_then(|(_, url)| url.strip_prefix("reapi+unix://")) else {
         return Ok(None);
     };
+    let instance = env::var("KIRI_STORE_INSTANCE").unwrap_or_default();
+    let store = Remote::connect_unix(Path::new(socket), &instance, true);
+    Ok(Some(Client::over(within(LOOKUP, store).await?)))
+}
+
+/// An error: compile here instead. Nothing has been printed or installed then.
+pub(super) async fn library(
+    client: &Client,
+    tool: &OsStr,
+    sys: &Path,
+    raw: &[OsString],
+    u: &Unit,
+) -> Result<Done> {
     // Any other program may add arguments of its own.
     let real = incremental_local::executable(tool)?.canonicalize()?;
     let rustc = sys.join("bin/rustc");
@@ -40,15 +47,6 @@ pub(super) fn library(
         real == rustc.canonicalize()? || real.file_name() == Some(OsStr::new("rustup")),
         "RUSTC is not the toolchain's own compiler"
     );
-    rt.block_on(async {
-        let instance = env::var("KIRI_STORE_INSTANCE").unwrap_or_default();
-        let store = Remote::connect_unix(Path::new(socket), &instance, true);
-        let client = Client::over(within(LOOKUP, store).await?);
-        run(&client, sys, raw, u).await
-    })
-}
-
-async fn run(client: &Client, sys: &Path, raw: &[OsString], u: &Unit) -> Result<Option<Done>> {
     let package = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").context("manifest directory")?);
     let out_dir = env::var_os("OUT_DIR").map(PathBuf::from);
     let mut files: BTreeSet<PathBuf> = toolchain(sys)?.into_keys().collect();
@@ -82,6 +80,8 @@ async fn run(client: &Client, sys: &Path, raw: &[OsString], u: &Unit) -> Result<
     let roots = Roots(roots.collect::<Option<_>>().context("non-UTF-8 path")?);
 
     let mut sent = environment()?;
+    // Whether variables keep the paths of this machine, for code that embeds them.
+    let mut as_here = false;
     loop {
         let mut inputs = Inputs::default();
         inputs.dir(&u.cwd)?;
@@ -95,19 +95,28 @@ async fn run(client: &Client, sys: &Path, raw: &[OsString], u: &Unit) -> Result<
             inputs.local.insert(blob, p.clone());
         }
         let tmp = tempfile::tempdir()?;
-        let script = script(sys, raw, u, &roots, &sent)?;
+        let script = script(sys, raw, u, &roots, &sent, as_here)?;
         let done = client.run(&script, inputs, OUT, tmp.path()).await?;
         if done.exit != 0 {
             let text = String::from_utf8_lossy(&done.stderr);
-            ensure!(done.exit != UNLIKE_LOCAL, "{}", text.trim());
+            if done.exit == UNLIKE_LOCAL && !as_here {
+                as_here = true;
+                continue;
+            }
             // rustc ends with 1 after reporting errors in the source.
             ensure!(done.exit == 1, "worker cannot run rustc: {}", text.trim());
+            let named = named_files(&text, &u.cwd);
+            let before = files.len();
+            files.extend(named);
+            if files.len() > before {
+                continue;
+            }
             if let Some(what) = lacking(&text, &sent) {
                 bail!("the worker may lack an input ({what}): {}", text.trim());
             }
             show(&done.stdout, &done.stderr)?;
             let status = ExitStatus::from_raw(done.exit << 8);
-            return Ok(Some((status, done.stdout, done.stderr)));
+            return Ok((status, done.stdout, done.stderr));
         }
         let made = tempfile::tempdir_in(&u.out)?;
         let mut fetch = BTreeMap::new();
@@ -139,7 +148,7 @@ async fn run(client: &Client, sys: &Path, raw: &[OsString], u: &Unit) -> Result<
             json!({"phase":"library_remote","crate":u.name,"action":done.action.hash,
             "cached":done.cached,"worker":done.metadata.worker}),
         );
-        return Ok(Some((ExitStatus::from_raw(0), done.stdout, done.stderr)));
+        return Ok((ExitStatus::from_raw(0), done.stdout, done.stderr));
     }
 }
 fn show(stdout: &[u8], stderr: &[u8]) -> Result<()> {
@@ -196,6 +205,12 @@ fn environment() -> Result<BTreeMap<String, String>> {
         })
         .collect())
 }
+/// Files here that the messages quote, such as one included from another directory.
+fn named_files(text: &str, cwd: &Path) -> Vec<PathBuf> {
+    let quoted = text.split('`').skip(1).step_by(2);
+    let files = quoted.map(|p| cwd.join(p)).filter(|p| p.is_file());
+    files.collect()
+}
 /// What an error mentions that only this machine may have.
 fn lacking(text: &str, sent: &BTreeMap<String, String>) -> Option<String> {
     let file = ["os error", "No such file", "file not found"];
@@ -220,10 +235,19 @@ fn script(
     u: &Unit,
     roots: &Roots,
     vars: &BTreeMap<String, String>,
+    as_here: bool,
 ) -> Result<String> {
     let text = |p: &Path| p.to_str().map(str::to_owned).context("non-UTF-8 path");
     let mut words = vec!["env -i PATH=/usr/bin:/bin HOME=\"$K/tmp\" TMPDIR=\"$K/tmp\"".to_owned()];
-    words.extend(vars.iter().map(|(k, v)| roots.word(&format!("{k}={v}"))));
+    words.extend(vars.iter().map(|(k, v)| {
+        let pair = format!("{k}={v}");
+        // Generated code is included through OUT_DIR, so that must lead somewhere.
+        if as_here && k != "OUT_DIR" {
+            quote(&pair)
+        } else {
+            roots.word(&pair)
+        }
+    }));
     words.push(format!("\"$R\"{}", quote(&text(&sys.join("bin/rustc"))?)));
     words.push("\"--remap-path-prefix=$R/=/\"".into());
     let mut args = raw.iter().map(|a| a.to_str().unwrap_or_default());
@@ -241,7 +265,7 @@ fn script(
     let out = text(&u.out)?.replace(['\\', '&', '|'], "\\$0");
     Ok(format!(
         "R=$(pwd -P); K=$R/.kiri; O=$R/{OUT}\n\
-         mkdir -p \"$K/tmp\" \"$O\" && cd \"$R\"{cwd} || exit {UNLIKE_LOCAL}\n\
+         mkdir -p \"$K/tmp\" \"$O\" && cd \"$R\"{cwd} || exit {NO_START}\n\
          client() {{ sed -e \"s|$O|\"{out}\"|g\" -e \"s|$R/|/|g\" \"$1\"; }}\n\
          {words} >\"$K/stdout\" 2>\"$K/stderr\"; rc=$?\n\
          if [ $rc = 0 ] && grep -qF -- \"$R\" \"$O\"/*.rmeta \"$O\"/*.rlib; then\n\
