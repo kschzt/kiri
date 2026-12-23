@@ -530,3 +530,57 @@ fn a_wrapper_can_be_named_on_the_command_line() {
     // Only a test's name.
     assert!(!notice(&["test", "rustc-wrapper"]));
 }
+
+/// An edit on an empty target goes on from the state in the store. When the store gets too
+/// large, state goes before the results.
+#[test]
+#[cfg(target_os = "linux")]
+fn state_goes_before_results() {
+    use cargo_kiri::worker::limit::trim;
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().canonicalize().unwrap().join("app");
+    package(&app, "app", "");
+    let functions: String = (0..3000)
+        .map(|n| format!("pub fn f{n}(x: u32) -> u32 {{ x + {n} }}\n"))
+        .collect();
+    let store = app.join("cache/kiri/store");
+    let build = |edit: u32| {
+        write(
+            &app.join("src/lib.rs"),
+            &format!("{functions}pub fn edit() -> u32 {{ {edit} }}"),
+        );
+        let _ = fs::remove_dir_all(app.join("target"));
+        let log = app.join("events");
+        let _ = fs::remove_file(&log);
+        let out = kiri(&app)
+            .arg("build")
+            .env("CARGO_INCREMENTAL", "1")
+            .env("CI", "true")
+            .env("KIRI_NATIVE_METRICS", &log)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let phases = events(&log)
+            .into_iter()
+            .map(|e| e["phase"].as_str().unwrap().to_owned());
+        phases
+            .filter(|p| p.starts_with("state") || p == "library_hit")
+            .collect::<Vec<_>>()
+    };
+    let size = || -> u64 {
+        let files = fs::read_dir(store.join("objects")).unwrap();
+        files.map(|f| f.unwrap().metadata().unwrap().len()).sum()
+    };
+    assert_eq!(build(1), ["state_stored"]);
+    assert_eq!(build(2)[0], "state_loaded");
+    // The state of the first build leads nowhere now, so it goes before anything else.
+    let both = size();
+    trim(&store, 0, both).unwrap();
+    assert!(size() < both);
+    assert_eq!(build(2), ["library_hit"]);
+    // Enough for the latest result, but not for its state too.
+    trim(&store, 0, size() / 2).unwrap();
+    assert_eq!(build(2), ["library_hit"]);
+    assert_eq!(build(3), ["state_stored"]);
+    assert_eq!(build(4)[0], "state_loaded");
+}

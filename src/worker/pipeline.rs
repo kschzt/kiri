@@ -1,17 +1,22 @@
 //! The one way a result is reused: key, lookup and restore, or run and publish.
 //! See docs/architecture.md.
 use super::{
-    executor::{when_idle, Request, Run},
+    executor::{announces, crashed, when_idle, Cost, Request, Run},
     files::{self, Time},
     services::Services,
     stage::Stage,
     store::{within, Store, Streams, Tier, LOOKUP, TRANSFER},
 };
 use crate::Blob;
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{ensure, Result};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
-use std::{fs, io, path::Path, process::ExitStatus, time::Instant};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::ExitStatus,
+    time::Instant,
+};
 
 /// A command whose result can be stored, and what is particular to its kind.
 pub trait Action: Sync {
@@ -55,6 +60,15 @@ pub trait Action: Sync {
     /// changed since `start`, just before the run.
     fn unchanged(&self, before: Self::Before, start: Time, reads: &Self::Reads) -> Result<()>;
 
+    /// Just before a run: fill a folder with what makes it quicker. It must not change the
+    /// result.
+    fn prepare(&self) -> Option<PathBuf> {
+        None
+    }
+    /// Only after the result was stored: keep what makes a later run quicker. `replace`:
+    /// what is stored now made the command crash.
+    fn keep(&self, _: &Cost, _replace: bool) {}
+
     /// Put the restored files in place, which are listed with their digests. `stage` is on the
     /// same file system.
     fn install(&self, stage: &Path, reads: &Self::Reads, files: &[(String, Blob)]) -> Result<()>;
@@ -72,7 +86,7 @@ pub struct Done<'a, A: Action> {
 pub fn run<'a, A: Action>(
     services: &'a Services,
     action: &'a A,
-    execute: impl FnOnce(&Request) -> io::Result<Run>,
+    mut execute: impl FnMut(&Request) -> io::Result<Run>,
 ) -> io::Result<Done<'a, A>> {
     let began = Instant::now();
     let selector = action.selector();
@@ -86,9 +100,21 @@ pub fn run<'a, A: Action>(
         }
     }
     let ready = selector.and_then(|s| Ok((s, action.before()?, files::now()?)));
+    let filled = action.prepare();
     let looked = ms(began);
     let began = Instant::now();
-    let run = execute(action.request())?;
+    let mut run = execute(action.request())?;
+    let crash = filled.filter(|_| crashed(run.status));
+    if let Some(folder) = &crash {
+        // Without what came from the store there would have been no crash. Cargo may have
+        // started dependents already.
+        let _ = fs::remove_dir_all(folder);
+        let mut request = action.request().clone();
+        request.announced = run.stderr.split(|b| *b == b'\n').any(announces);
+        tell(services, action, "crash", json!({"run_ms":ms(began)}));
+        run = execute(&request)?;
+    }
+    let replace = crash.is_some();
     let status = run.status;
     let mut times = json!({"run_ms":ms(began),"own_ms":looked});
     let upload = status.success().then(|| {
@@ -102,6 +128,7 @@ pub fn run<'a, A: Action>(
             before,
             start,
             run,
+            replace,
             stage,
             times: times.clone(),
         }))
@@ -171,6 +198,7 @@ pub struct Ran<'a, A: Action> {
     before: A::Before,
     start: Time,
     run: Run,
+    replace: bool,
     stage: Stage,
     times: Value,
 }
@@ -179,7 +207,10 @@ impl<A: Action> Ran<'_, A> {
     fn publish(self) {
         let (services, action) = (self.services, self.action);
         let (began, mut times) = (Instant::now(), self.times.clone());
-        let what = match self.store() {
+        let (cost, replace) = (self.run.cost.clone(), self.replace);
+        let stored = self.store();
+        let good = stored.is_ok();
+        let what = match stored {
             Ok(key) => {
                 times["key"] = json!(key.hash);
                 times["upload_ms"] = json!(ms(began));
@@ -191,6 +222,11 @@ impl<A: Action> Ran<'_, A> {
             }
         };
         tell(services, action, what, times);
+        // Not after a run that read something it did not report: whoever went on from it
+        // would not notice a change there either.
+        if good {
+            action.keep(&cost, replace);
+        }
     }
     fn store(self) -> Result<Blob> {
         let (action, stores, stage) = (self.action, &self.services.stores, &self.stage);
@@ -214,24 +250,11 @@ impl<A: Action> Ran<'_, A> {
         let _turn = stores.turn(&key);
         fs::write(stage.join(A::LIST), serde_json::to_vec(&reads)?)?;
         let streams = (self.run.stdout, self.run.stderr);
-        // Asked again: the lookup may have found a store that does not answer.
-        let tiers = stores.tiers();
-        let mut stored = Err(anyhow!("no store answers"));
-        for tier in tiers {
-            let sent = stores.block_on(async {
-                let db = tier.open().await?;
-                let sent = publish(action, &db, &self.selector, &key, stage, &streams);
-                within(TRANSFER, sent).await
-            });
-            // One that has it is enough, and one that fails does not stop the others.
-            if let Err(e) = &sent {
-                failed(self.services, action, tier, e);
-            }
-            if stored.is_err() {
-                stored = sent;
-            }
-        }
-        stored.map(|()| key)
+        // Asks again which there are: the lookup may have found one that does not answer.
+        let send =
+            async |db: &Store| publish(action, db, &self.selector, &key, stage, &streams).await;
+        stores.everywhere(send, |tier, e| failed(self.services, action, tier, e))?;
+        Ok(key)
     }
 }
 fn lookup<'a, A: Action>(
@@ -314,7 +337,7 @@ async fn publish<A: Action>(
     stage: &Stage,
     streams: &Streams,
 ) -> Result<()> {
-    db.file(&action.group()?, key, selector)?;
+    db.file(&action.group()?, key, selector, 0)?;
     if !db.whole(key).await.unwrap_or(false) {
         let added = stage.names()?.into_iter().filter(|n| action.may_add(n));
         let names: Vec<_> = action.names().iter().cloned().chain(added).collect();

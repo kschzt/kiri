@@ -3,7 +3,7 @@ use crate::{
     worker::{
         depinfo::{self, exports_unreported, unreported},
         digest::{key, Digests},
-        executor::{Request, Run},
+        executor::{Cost, Request, Run},
         files::{
             generated, libraries, listing, macro_inputs, modified, newest, wait_for_writers,
             Listing, Time,
@@ -11,9 +11,10 @@ use crate::{
         linker,
         pipeline::Action,
         processor,
-        rustc::{parse, without_state_folder, Unit},
+        rustc::{parse, state_root, without_state_folder, Unit},
         services::Services,
         stage::Stage,
+        state,
         toolchain::{compiler, host, library_dirs, part_of},
     },
     Blob,
@@ -85,6 +86,7 @@ impl<'a> Compile<'a> {
             ensure!(*t == host(digests, given, &tools)?, "argument --target {t}");
         }
         let (mut request, mut linked, mut linker_dirs) = (given.clone(), None, vec![]);
+        request.watch = state_root(&given.args, &given.cwd);
         if unit.links {
             let (programs, dirs) = linker::programs(digests, given, &sys)?;
             linker_dirs = dirs.iter().map(|d| given.cwd.join(d)).collect();
@@ -126,6 +128,10 @@ impl Compile<'_> {
         }
         Ok(named)
     }
+    /// What the state of this command is stored under.
+    fn state(&self) -> Result<Blob> {
+        command(self, "kiri/state/1", None)
+    }
 }
 impl Action for Compile<'_> {
     type Reads = Inputs;
@@ -154,10 +160,10 @@ impl Action for Compile<'_> {
     fn selector(&self) -> Result<Blob> {
         // Branches differ in which files they have; each gets its own input list.
         let source = self.services.digests.of(&self.unit.source)?;
-        selector(self, Some(source))
+        command(self, SELECTOR, Some(source))
     }
     fn group(&self) -> Result<Blob> {
-        selector(self, None)
+        command(self, SELECTOR, None)
     }
     fn key(&self, selector: &Blob, reads: &Inputs) -> Result<Blob> {
         product(self, selector, reads)
@@ -217,6 +223,15 @@ impl Action for Compile<'_> {
     fn unchanged(&self, before: Listing, start: Time, reads: &Inputs) -> Result<()> {
         unchanged(self, reads, before, start)
     }
+    fn prepare(&self) -> Option<PathBuf> {
+        let root = self.request.watch.as_ref()?;
+        state::load(self.services, self.given, &self.state().ok()?, root)
+    }
+    fn keep(&self, cost: &Cost, replace: bool) {
+        if let (Some(_), Ok(command)) = (&self.request.watch, self.state()) {
+            state::store(self.services, self.given, &command, cost, replace);
+        }
+    }
     fn install(&self, stage: &Path, reads: &Inputs, files: &[(String, Blob)]) -> Result<()> {
         let (slots, apart) = files.split_at(self.unit.slots.len());
         for (n, _) in apart {
@@ -232,8 +247,9 @@ impl Action for Compile<'_> {
 }
 const LINKED: &str = "linked";
 
-/// Everything known before reading the input list, which it locates.
-fn selector(c: &Compile, source: Option<Blob>) -> Result<Blob> {
+const SELECTOR: &str = "kiri/runner-library/selector/3";
+/// The command and its tools, whatever the sources contain now.
+fn command(c: &Compile, kind: &str, source: Option<Blob>) -> Result<Blob> {
     let u = &c.unit;
     // Variables rustc itself reads. Source-level env!() reads are listed in the
     // depfile and bound by value; product() adds those a proc macro commonly reads.
@@ -248,14 +264,7 @@ fn selector(c: &Compile, source: Option<Blob>) -> Result<Blob> {
         .into_iter()
         .filter(|a| !a.as_bytes().starts_with(b"--diagnostic-width="))
         .collect();
-    let key = key(&(
-        "kiri/runner-library/selector/3",
-        &c.tools,
-        args,
-        source,
-        &u.cwd,
-        vars,
-    ))?;
+    let key = key(&(kind, &c.tools, args, source, &u.cwd, vars))?;
     processor::bind(key, c.given.args.iter().filter_map(|a| a.to_str()))
 }
 /// What Clippy reads without reporting it.
