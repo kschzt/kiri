@@ -27,6 +27,7 @@ use std::{
     fs,
     os::unix::{ffi::OsStrExt, fs::symlink},
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 pub struct Compile<'a> {
@@ -41,6 +42,8 @@ pub struct Compile<'a> {
     tools: Blob,
     /// Where the linker looks for libraries.
     linker_dirs: Vec<PathBuf>,
+    /// How long it took to identify the tools, in milliseconds.
+    identified: u64,
     /// Where the linker lists what it read.
     linked: Option<tempfile::TempPath>,
 }
@@ -64,7 +67,7 @@ pub fn recognise<'a>(services: &'a Services, request: &'a Request) -> Option<Com
 }
 impl<'a> Compile<'a> {
     fn new(services: &'a Services, given: &'a Request, unit: Unit) -> Result<Self> {
-        let digests = &services.digests;
+        let (began, digests) = (Instant::now(), &services.digests);
         let (sys, mut tools) = compiler(digests, given, &given.program)?;
         let (mut request, mut linked, mut linker_dirs) = (given.clone(), None, vec![]);
         if unit.links {
@@ -84,6 +87,7 @@ impl<'a> Compile<'a> {
             sys,
             tools,
             linker_dirs,
+            identified: began.elapsed().as_millis() as u64,
             linked,
         })
     }
@@ -105,8 +109,12 @@ impl Action for Compile<'_> {
     fn may_add(&self, name: &str) -> bool {
         self.unit.debug_file(name)
     }
+    fn read_by_compiles(&self) -> bool {
+        let library = |n: &String| [".rlib", ".rmeta", ".so"].iter().any(|e| n.ends_with(e));
+        self.unit.slots.iter().any(library)
+    }
     fn event(&self, what: &str) -> Value {
-        json!({"phase":format!("library_{what}"),"crate":self.unit.name})
+        json!({"phase":format!("library_{what}"),"crate":self.unit.name,"identify_ms":self.identified})
     }
     fn selector(&self) -> Result<Blob> {
         // Branches differ in which files they have; each gets its own input list.
@@ -248,14 +256,16 @@ fn assembles(c: &Compile, inputs: &Inputs) -> Result<BTreeSet<PathBuf>> {
 fn product(c: &Compile, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
     let (u, digests) = (&c.unit, &c.services.digests);
     ensure!(inputs.files.contains(&u.source), "wrong input list");
-    let files = inputs
+    let externs = u.externs.iter().map(|(_, p)| p);
+    let known = digests.all(inputs.files.iter().chain(externs).chain(&inputs.linked))?;
+    let files: Vec<_> = inputs
         .files
         .iter()
         .map(|p| {
             let other = other_module(p).is_some_and(|p| p.exists());
-            Ok((p, digests.of(p)?, other))
+            (p, &known[p], other)
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect();
     let mut names = inputs.env.clone();
     let mut extra = Vec::new();
     if !inputs.macros.is_empty() {
@@ -278,21 +288,13 @@ fn product(c: &Compile, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
     }
     let vars: Vec<_> = names.iter().map(|k| (k, c.given.var(k))).collect();
     // An extern's metadata carries the hashes of everything below it.
-    let externs = u
-        .externs
-        .iter()
-        .map(|(n, p)| Ok((n, p, digests.of(p)?)))
-        .collect::<Result<Vec<_>>>()?;
+    let externs: Vec<_> = u.externs.iter().map(|(n, p)| (n, p, &known[p])).collect();
     let search = || -> Result<Vec<_>> {
         let found = |(k, d)| Ok((k, d, libraries(digests, k, d)?));
         u.search.iter().map(|(k, d)| found((k, d))).collect()
     };
     if u.links || u.bundles {
-        let linked = inputs
-            .linked
-            .iter()
-            .map(|p| Ok((p, digests.of(p)?)))
-            .collect::<Result<Vec<_>>>()?;
+        let linked: Vec<_> = inputs.linked.iter().map(|p| (p, &known[p])).collect();
         let names: Vec<_> = u
             .search
             .iter()
