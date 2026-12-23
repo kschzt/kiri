@@ -8,8 +8,10 @@ use std::{
     fs::File,
     io::{self, BufRead, BufReader, Write},
     os::{fd::AsRawFd, unix::process::ExitStatusExt},
+    panic::resume_unwind,
     path::PathBuf,
     process::{self, Command, ExitStatus, Stdio},
+    thread,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -141,6 +143,22 @@ pub fn propagate(s: ExitStatus) -> io::Result<i32> {
     }
     // Still here: the signal is ignored for this process.
     Ok(128 + sig)
+}
+/// Do `work` with only the processor and disk time that nobody else wants: Cargo is
+/// compiling the next crates now. It needs a thread of its own, as a thread that gave up
+/// its priority cannot take it back.
+pub fn when_idle<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    let idle = || {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let param = libc::sched_param { sched_priority: 0 };
+            libc::sched_setscheduler(0, libc::SCHED_IDLE, &param);
+            // This thread, idle class.
+            libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13);
+        }
+        work()
+    };
+    thread::scope(|s| s.spawn(idle).join()).unwrap_or_else(|e| resume_unwind(e))
 }
 /// Do `work` in a child that Cargo does not wait for, if there can be one. Only this
 /// thread may exist when it is called.
