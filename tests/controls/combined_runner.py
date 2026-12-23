@@ -1,4 +1,4 @@
-"""Combined runner mode, on Linux with a C compiler:
+"""Combined runner mode, on Linux or macOS with a C compiler:
 
     python3 -I combined_runner.py WORKER SDK_BIN [reapi+unix:///SOCKET INSTANCE]
 
@@ -20,11 +20,14 @@ import tempfile
 import threading
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from machine import *
+
 worker, sdk = (Path(a).resolve(strict=True) for a in sys.argv[1:3])
 # `kiri` starts Cargo itself; any other name is only the compiler wrapper.
 front = worker if worker.name == 'kiri' else sdk / 'cargo'
 remote, instance = sys.argv[3:5] if len(sys.argv) > 3 else (None, '')
-top = Path(tempfile.mkdtemp(prefix='combined-runner.')).resolve()
+top = Path(tempfile.mkdtemp(prefix='combined-runner.', dir=TEMPORARY)).resolve()
 
 SHIM = '''#!/usr/bin/python3 -I
 import json, os, sys
@@ -63,12 +66,12 @@ ARCHIVE = '''use std::process::Command;
 fn main() {
     let out = std::env::var("OUT_DIR").unwrap();
     assert!(Command::new("cc").args(["-O2", "-c", "c.c", "-o"]).arg(format!("{out}/c.o")).status().unwrap().success());
-    assert!(Command::new("ar").args(["crsD"]).arg(format!("{out}/libcontrolc.a")).arg(format!("{out}/c.o")).status().unwrap().success());
+    assert!(Command::new("ar").env("ZERO_AR_DATE", "1").args(["CRS"]).arg(format!("{out}/libcontrolc.a")).arg(format!("{out}/c.o")).status().unwrap().success());
     println!("cargo::rerun-if-changed=c.c");
     println!("cargo::rustc-link-search=native={out}");
     println!("cargo::rustc-link-lib=static=controlc");
 }
-'''
+'''.replace('CRS', CRS)
 
 
 def many(ws, n):
@@ -94,7 +97,7 @@ def many(ws, n):
     write(ws / n['above'] / 'src/lib.rs', f'pub fn one()->i32 {{{n["expands"]}::from_file!()}}\n')
     package(ws / n['asm'], n['asm'])
     write(ws / n['asm'] / 'blob.bin', 'A')
-    write(ws / n['asm'] / 'src/lib.rs', 'core::arch::global_asm!(".pushsection .rodata", ".globl control_blob", "control_blob: .incbin \\"%s\\"", ".popsection");\nextern "C" { static control_blob: u8; }\npub fn blob()->u8 {unsafe{control_blob}}\n' % (ws / n['asm'] / 'blob.bin'))
+    write(ws / n['asm'] / 'src/lib.rs', 'core::arch::global_asm!(".pushsection ' + RODATA + '", ".globl ' + C + 'control_blob", "' + C + 'control_blob: .incbin \\"%s\\"", ".popsection");\nextern "C" { static control_blob: u8; }\npub fn blob()->u8 {unsafe{control_blob}}\n' % (ws / n['asm'] / 'blob.bin'))
     package(ws / n['app'], n['app'], [(n[r], f'../{n[r]}') for r in ('middle', 'clib', 'above', 'asm')])
     write(ws / n['app'] / 'src/lib.rs', f'''pub fn total()->i32 {{{n["middle"]}::number() + {n["clib"]}::seven() + {n["above"]}::one()}}
 #[cfg(test)] mod tests {{
@@ -127,7 +130,13 @@ def members(rlib):
         if name == b'//':
             long = body
         elif name != b'/':
-            name = long[int(name[1:]):].split(b'/\n')[0] if name[1:].isdigit() else name.rstrip(b'/')
+            if name.startswith(b'#1/'):  # macOS: the name comes before the contents.
+                n = int(name[3:])
+                name, body = body[:n].rstrip(b'\0'), body[n:]
+            else:
+                name = long[int(name[1:]):].split(b'/\n')[0] if name[1:].isdigit() else name.rstrip(b'/')
+            if name.startswith(b'__.SYMDEF'):
+                continue
             name, body = (re.sub(rb'\.\w+\.rcgu\.o', b'', b) for b in (name, body))
             found.append((name, hashlib.sha256(body).hexdigest()))
     return sorted(found)
@@ -160,7 +169,7 @@ class Case:
         self.count += 1
         self.turn = self.turn if again else 0 if self.steady else self.count
         # The store that `kiri` keeps by itself starts empty each time.
-        shutil.rmtree(self.root / '.cache', ignore_errors=True)
+        empty_own_store(self.root)
         log, events = self.root / f'{self.count}.rustc', self.root / f'{self.count}.events'
         env = dict(self.stock, CONTROL_LOG=str(log), KIRI_RUN_ID=str(self.count), CONTROL_TURN=str(self.turn))
         if extra is not None:
@@ -185,18 +194,8 @@ class Case:
 
     def settle(self):
         """Wait for uploads that go on after Cargo has ended."""
-        mine, deadline = f'KIRI_RUN_ID={self.count}\0'.encode(), time.time() + 120
-        home = f'HOME={self.root}\0'.encode()
-
-        def busy():
-            for p in Path('/proc').glob('[0-9]*'):
-                try:
-                    env = (p / 'environ').read_bytes()
-                    if mine in env and home in env and b'Z' not in (p / 'stat').read_bytes().rsplit(b')', 1)[1][:3]:
-                        return True
-                except OSError:
-                    pass
-        while busy():
+        deadline = time.time() + 120
+        while running((f'KIRI_RUN_ID={self.count}', f'HOME={self.root}')):
             assert time.time() < deadline, 'upload does not end'
             time.sleep(0.01)
 
@@ -228,7 +227,8 @@ class Case:
 
 def text(q):
     """rustc's own part of stderr. Units finish in any order, and after a failure Cargo may or may not name a second one."""
-    return sorted(s for s in q.stderr.splitlines() if not re.match(' *(Compiling|Checking|Finished|warning: build failed|error: could not compile)', s))
+    err = re.sub(r'dyld\[\d+\]', 'dyld', q.stderr)
+    return sorted(s for s in err.splitlines() if not re.match(' *(Compiling|Checking|Finished|warning: build failed|error: could not compile)', s))
 
 
 def notices(q):
@@ -310,7 +310,7 @@ int main(int n, char **a) {{
     for word, before, after in (('.incbin', 'A', 'B'), ('.INCBIN', 'A', 'B'), ('.include', '.byte 1', '.byte 2'), ('.INCLUDE', '.byte 1', '.byte 2')):
         blob = c.leaf / 'blob'
         blob.write_text(before)
-        lib.write_text(text + f'core::arch::global_asm!(".pushsection .rodata", "{word} \\"{blob}\\"", ".popsection");\n')
+        lib.write_text(text + f'core::arch::global_asm!(".pushsection {RODATA}", "{word} \\"{blob}\\"", ".popsection");\n')
         stale(word, lambda: blob.write_text(after))
         c.run({})
         assert 'unit' in c.phase('library_hit')
@@ -318,7 +318,7 @@ int main(int n, char **a) {{
     blob, listed = c.ws / 'assets/blob', c.ws / 'assets/list.s'
     write(blob, 'A')
     write(listed, '.incbin "assets/blob"\n')
-    lib.write_text(text + 'core::arch::global_asm!(".pushsection .rodata", ".include \\"assets/list.s\\"", ".popsection");\n')
+    lib.write_text(text + 'core::arch::global_asm!(".pushsection ' + RODATA + '", ".include \\"assets/list.s\\"", ".popsection");\n')
     stale('a file that an included file names', lambda: blob.write_text('B'))
     stale('an included file outside the package', lambda: listed.write_text('.incbin "assets/blob"\n.byte 1\n'))
     c.run({})
@@ -329,7 +329,7 @@ int main(int n, char **a) {{
     made.write_text('A')
     script_file = c.leaf / 'build.rs'
     script_file.write_text(f'fn main() {{let made = {json.dumps(str(made))}; println!("cargo::rerun-if-changed={{made}}"); std::fs::copy(made, std::env::var("OUT_DIR").unwrap() + "/blob").unwrap();}}\n')
-    lib.write_text(text + 'core::arch::global_asm!(".pushsection .rodata", concat!(".incbin \\"", env!("OUT_DIR"), "/blob\\""), ".popsection");\n')
+    lib.write_text(text + 'core::arch::global_asm!(".pushsection ' + RODATA + '", concat!(".incbin \\"", env!("OUT_DIR"), "/blob\\""), ".popsection");\n')
     stale('.incbin of OUT_DIR', lambda: made.write_text('B'))
     c.run({})
     assert 'unit' in c.phase('library_hit')
@@ -346,8 +346,8 @@ int main(int n, char **a) {{
     def archive(n):
         d = c.root / 'native/libsub'
         write(d / 'c.c', f'int control_c(void) {{return {n};}}\n')
-        for cmd in (['cc', '-c', 'c.c', '-o', 'c.o'], ['ar', 'crsD', 'controlc.a', 'c.o']):
-            subprocess.run(cmd, cwd=d, check=True)
+        subprocess.run(['cc', '-c', 'c.c', '-o', 'c.o'], cwd=d, check=True)
+        static_library('controlc.a', 'c.o', cwd=d)
     archive(7)
     lib.write_text(text + '#[link(name="sub/controlc", kind="static")] extern "C" { pub fn control_c()->i32; }\n')
     c.stock['RUSTFLAGS'] = f'-L native={c.root}/native'
@@ -420,7 +420,7 @@ int main(int n, char **a) {{
     # A harness that includes a file of its package through the assembler.
     lib, blob = c.app / 'src/lib.rs', c.app / 'blob'
     blob.write_text('A')
-    lib.write_text('core::arch::global_asm!(".pushsection .rodata", ".globl control_blob", "control_blob: .IncBin \\"%s\\"", ".popsection");\nextern "C" { static control_blob: u8; }\n#[test] fn blob() {assert_eq!(unsafe{control_blob}, b\'A\');}\n' % blob + lib.read_text())
+    lib.write_text('core::arch::global_asm!(".pushsection ' + RODATA + '", ".globl ' + C + 'control_blob", "' + C + 'control_blob: .IncBin \\"%s\\"", ".popsection");\nextern "C" { static control_blob: u8; }\n#[test] fn blob() {assert_eq!(unsafe{control_blob}, b\'A\');}\n' % blob + lib.read_text())
     c.run({})
     assert 'blob ... ok' in c.run({}, again=True).stdout and c.harnesses() == 0
     blob.write_text('B')
@@ -552,16 +552,31 @@ def sources():
         c.run({})
         assert c.libraries() == stock and c.phase('library_hit') >= libs, 'the store was not repaired'
 
-    way = ['unshare', '-rm']
-    if not shutil.which(way[0]) or subprocess.run([*way, 'true'], capture_output=True).returncode:
+    full = c.root / 'full'
+    full.mkdir()
+    shutil.rmtree(c.target)
+    env = {**c.stock, **c.on, 'CONTROL_LOG': os.devnull, 'KIRI_STORE_URL': f'file://{full}'}
+    way, command = ['unshare', '-rm'], [str(sdk / 'cargo'), 'test', '--offline', '--locked']
+    if MAC:
+        image = c.root / 'full.dmg'
+        subprocess.run(['hdiutil', 'create', '-quiet', '-size', '1m', '-fs', 'HFS+', '-volname', 'control', image], check=True)
+        subprocess.run(['hdiutil', 'attach', '-quiet', '-nobrowse', '-mountpoint', full, image], check=True)
+        with open(full / 'filler', 'wb', buffering=0) as f:
+            try:
+                while f.write(b'x' * 4096):
+                    pass
+            except OSError:
+                pass
+        way = []
+    elif not shutil.which(way[0]) or subprocess.run([*way, 'true'], capture_output=True).returncode:
         print('full disk: not tested, needs a mount namespace')
+        way = None
     else:
-        full = c.root / 'full'
-        full.mkdir()
-        shutil.rmtree(c.target)
-        env = {**c.stock, **c.on, 'CONTROL_LOG': os.devnull, 'KIRI_STORE_URL': f'file://{full}'}
-        q = subprocess.run([*way, 'sh', '-ec', 'mount -t tmpfs -o size=64k,mode=700 none "$0"; exec "$@"', str(full),
-                            str(sdk / 'cargo'), 'test', '--offline', '--locked'], cwd=c.ws, env=env, capture_output=True, text=True)
+        way += ['sh', '-ec', 'mount -t tmpfs -o size=64k,mode=700 none "$0"; exec "$@"', str(full)]
+    if way is not None:
+        q = subprocess.run([*way, *command], cwd=c.ws, env=env, capture_output=True, text=True)
+        if MAC:
+            subprocess.run(['hdiutil', 'detach', '-quiet', '-force', full], check=True)
         assert q.returncode == 0 and 'verdict ... ok' in q.stdout and c.libraries() == stock, q.stderr
     print(f'{c.root.name}: passed')
 
@@ -655,9 +670,9 @@ def dynamic(ws, n):
     write(ws / 'Cargo.toml', '[workspace]\nresolver="2"\nmembers=["*"]\nexclude=["target"]\n' + PROFILE)
     package(ws / 'low', 'low')
     write(ws / 'low/src/lib.rs', """#[macro_export] macro_rules! blob {() => {
-    core::arch::global_asm!(".pushsection .rodata", concat!(".incbin \\"", env!("OUT_DIR"), "/blob\\""), ".popsection");
+    core::arch::global_asm!(".pushsection SECTION", concat!(".incbin \\"", env!("OUT_DIR"), "/blob\\""), ".popsection");
 }}
-""")
+""".replace('SECTION', RODATA))
     package(ws / 'dy', 'dy', [('low', '../low')], '[lib]\ncrate-type=["dylib"]')
     write(ws / 'dy/src/lib.rs', 'pub use low::blob;\n')
     # Neither the package nor what its script declares shows which file the script makes.
@@ -867,7 +882,7 @@ def incremental(shared):
 
     def commands():
         """What rustc was asked, without the request for the linker's list of inputs."""
-        return sorted([x for x in a if 'dependency-file' not in x] for a in c.argv)
+        return sorted([x for x in a if 'dependency-file' not in x and '-dependency_info' not in x] for a in c.argv)
 
     def both(what, rc=0, restored=False, fresh=False):
         """The same build on the target that plain Cargo keeps and on the one the worker keeps."""
@@ -965,7 +980,7 @@ def incremental(shared):
     # rustc does not see that a file changed which only the assembler reads, so such a library
     # is only stored if it is not incremental.
     blob = c.root / 'blob'
-    edited.write_text('core::arch::global_asm!(".pushsection .rodata", ".globl control_blob", "control_blob: .incbin \\"%s\\"", ".popsection");\nextern "C" { static control_blob: u8; }\npub const VALUE: u64 = 1;\npub fn odd(x: u64)->u64 {x + unsafe{control_blob} as u64}\n' % blob)
+    edited.write_text('core::arch::global_asm!(".pushsection ' + RODATA + '", ".globl ' + C + 'control_blob", "' + C + 'control_blob: .incbin \\"%s\\"", ".popsection");\nextern "C" { static control_blob: u8; }\npub const VALUE: u64 = 1;\npub fn odd(x: u64)->u64 {x + unsafe{control_blob} as u64}\n' % blob)
     for content in 'AB':
         blob.write_text(content)
         c.run({}, args=show)
@@ -1100,7 +1115,7 @@ def states(shared):
     # rustc does not see that a file changed which only the assembler reads, and would go on
     # with the old object. The state of such a compile is not stored.
     blob = c.root / 'blob'
-    edited.write_text('core::arch::global_asm!(".pushsection .rodata", ".globl control_blob", "control_blob: .incbin \\"%s\\"", ".popsection");\nextern "C" { static control_blob: u8; }\npub const VALUE: u64 = 1;\npub fn odd(x: u64)->u64 {x + unsafe{control_blob} as u64}\n#[inline(never)] pub fn blob()->u64 {(unsafe{control_blob}) as u64}\n' % blob)
+    edited.write_text('core::arch::global_asm!(".pushsection ' + RODATA + '", ".globl ' + C + 'control_blob", "' + C + 'control_blob: .incbin \\"%s\\"", ".popsection");\nextern "C" { static control_blob: u8; }\npub const VALUE: u64 = 1;\npub fn odd(x: u64)->u64 {x + unsafe{control_blob} as u64}\n#[inline(never)] pub fn blob()->u64 {(unsafe{control_blob}) as u64}\n' % blob)
     above = lib.read_text()
     lib.write_text(above.replace('edited::VALUE +', 'edited::blob() +'))
     for content in 'ABA':
@@ -1250,6 +1265,23 @@ pub fn own(v: Option<u32>)->u32 {
 """)
 
 
+def lines(program):
+    """The lines of located.rs in its debug information."""
+    if not MAC:
+        rows = subprocess.run(['objdump', '--dwarf=decodedline', program], capture_output=True, text=True, check=True).stdout
+        return sorted(set(re.findall(r'^located\.rs +(\d+) ', rows, re.M)))
+    # The program only names the object files, and this reads them.
+    apart = program.with_name('lines.dSYM')
+    q = subprocess.run(['dsymutil', program, '-o', apart], capture_output=True, text=True, check=True)
+    assert 'warning' not in q.stderr, q.stderr
+    rows, found = subprocess.run(['dwarfdump', '--debug-line', apart], capture_output=True, text=True, check=True).stdout, set()
+    shutil.rmtree(apart)
+    for table in rows.split('debug_line[')[1:]:
+        files = {n for n, name in re.findall(r'file_names\[ *(\d+)\]:\s+name: "(.*)"', table) if name.endswith('located.rs')}
+        found |= {line for line, file in re.findall(r'^0x\w+ +(\d+) +\d+ +(\d+) ', table, re.M) if file in files}
+    return sorted(found)
+
+
 def shared_edits(shared):
     """Results from one machine's earlier state, restored by machines with none or with other state."""
     c = Case('shared-' + shared.split(':')[0], located, dict(app='app', leaf='low'), shared)
@@ -1260,8 +1292,7 @@ def shared_edits(shared):
     def places(q):
         """Panic locations, and the lines of `low` in the debug information of the test."""
         test = c.ws / re.search(r'Running unittests .*\((.*)\)', q.stderr)[1]
-        rows = subprocess.run(['objdump', '--dwarf=decodedline', test], capture_output=True, text=True, check=True).stdout
-        found = re.findall('^at .*', q.stdout, re.M), sorted(set(re.findall(r'^located\.rs +(\d+) ', rows, re.M)))
+        found = re.findall('^at .*', q.stdout, re.M), lines(test)
         assert len(found[0]) == 5 and found[1], found
         return found
 

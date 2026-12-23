@@ -1,4 +1,4 @@
-"""Proc macros, build-script programs, binaries and test harnesses in combined runner mode, on Linux with a C compiler:
+"""Proc macros, build-script programs, binaries and test harnesses in combined runner mode, on Linux or macOS with a C compiler:
 
     python3 -I host_links.py WORKER SDK_BIN [CASE...]
 
@@ -16,10 +16,13 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from machine import *
+
 worker, sdk = (Path(a).resolve(strict=True) for a in sys.argv[1:3])
 # `kiri` starts Cargo itself; any other name is only the compiler wrapper.
 front = worker if worker.name == 'kiri' else sdk / 'cargo'
-top = Path(tempfile.mkdtemp(prefix='host-links.')).resolve()
+top = Path(tempfile.mkdtemp(prefix='host-links.', dir=TEMPORARY)).resolve()
 
 LAUNCHER = worker.read_bytes()
 SHIM = '''#!/usr/bin/python3 -I
@@ -48,12 +51,12 @@ ARCHIVE = '''use std::process::Command;
 fn main() {
     let out = std::env::var("OUT_DIR").unwrap();
     assert!(Command::new("cc").args(["-fPIC", "-c", "c.c", "-o"]).arg(format!("{out}/c.o")).status().unwrap().success());
-    assert!(Command::new("ar").args(["crsD"]).arg(format!("{out}/libcontrolc.a")).arg(format!("{out}/c.o")).status().unwrap().success());
+    assert!(Command::new("ar").env("ZERO_AR_DATE", "1").args(["CRS"]).arg(format!("{out}/libcontrolc.a")).arg(format!("{out}/c.o")).status().unwrap().success());
     println!("cargo::rerun-if-changed=c.c");
     println!("cargo::rustc-link-search=native={out}");
     println!("cargo::rustc-link-lib=static:-bundle=controlc");
 }
-'''
+'''.replace('CRS', CRS)
 
 
 def write(p, text):
@@ -121,7 +124,7 @@ class Case:
             shutil.rmtree(self.target, ignore_errors=True)
         self.count += 1
         # The store that `kiri` keeps by itself starts empty each time.
-        shutil.rmtree(self.root / '.cache', ignore_errors=True)
+        empty_own_store(self.root)
         log, events = self.root / f'{self.count}.rustc', self.root / f'{self.count}.events'
         env = dict(self.stock, CONTROL_LOG=str(log), KIRI_RUN_ID=str(self.count), **extra)
         if on:
@@ -153,18 +156,8 @@ class Case:
 
     def settle(self):
         """Wait for uploads that go on after Cargo has ended."""
-        mine, home = f'KIRI_RUN_ID={self.count}\0'.encode(), f'HOME={self.root}\0'.encode()
         deadline = time.time() + 120
-
-        def busy():
-            for p in Path('/proc').glob('[0-9]*'):
-                try:
-                    env = (p / 'environ').read_bytes()
-                    if mine in env and home in env and b'Z' not in (p / 'stat').read_bytes().rsplit(b')', 1)[1][:3]:
-                        return True
-                except OSError:
-                    pass
-        while busy():
+        while running((f'KIRI_RUN_ID={self.count}', f'HOME={self.root}')):
             assert time.time() < deadline, 'upload does not end'
             time.sleep(0.01)
 
@@ -218,7 +211,7 @@ def library(where, value):
     where.mkdir(parents=True, exist_ok=True)
     write(where.parent / 'p.c', f'int control_probe(void) {{ return {value}; }}\n')
     subprocess.run(['cc', '-fPIC', '-c', 'p.c', '-o', 'p.o'], cwd=where.parent, check=True)
-    subprocess.run(['ar', 'crsD', str(where / 'libcontrolprobe.a'), 'p.o'], cwd=where.parent, check=True)
+    static_library(where / 'libcontrolprobe.a', 'p.o', cwd=where.parent)
 
 
 def searches(probe):
@@ -226,8 +219,14 @@ def searches(probe):
     late, early = probe / 'late', probe / 'early'
     library(late, 1)
     whole = '-Clink-arg=-Wl,--no-gc-sections,--whole-archive,-lcontrolprobe,--no-whole-archive'
+    if MAC:
+        whole = '-Clink-arg=-Wl,-all_load,-lcontrolprobe'
     forms = {'LIBRARY_PATH': '', '-L': '-Clink-arg=-L{}', '-L in two arguments': '-Clink-arg=-L -Clink-arg={}',
              '-L for the linker': '-Clink-arg=-Wl,-L,{}', '-B': '-Clink-arg=-B{}'}
+    if MAC:
+        # Its linker takes the folder in the same argument, and -B is only for programs.
+        del forms['-B']
+        forms['-L for the linker'] = '-Clink-arg=-Wl,-L{}'
     for form, flag in forms.items():
         shutil.rmtree(early, ignore_errors=True)
         early.mkdir()
@@ -235,6 +234,42 @@ def searches(probe):
         if not flag:
             extra['LIBRARY_PATH'] = f'{early}:{late}'
         yield form, extra
+
+
+def system_linux(c):
+    """Changes to what every program is linked with."""
+    crt = c.root / 'crt'
+    crt.mkdir()
+    found = subprocess.run(['cc', '-print-file-name=crti.o'], capture_output=True, text=True, check=True).stdout.strip()
+
+    def runtime(data):
+        (c.root / 'data').write_text(data)
+        subprocess.run(['objcopy', '--add-section', f'.control={c.root}/data', '--set-section-flags', '.control=alloc,readonly', found, str(crt / 'crti.o')], check=True)
+    flag = f'-Clink-arg=-B{crt}'
+    yield 'C runtime directory', lambda: runtime('one!'), dict(RUSTFLAGS=flag)
+    yield 'C runtime object', lambda: runtime('two!'), dict(RUSTFLAGS=flag)
+
+
+def system_mac(c):
+    """The same: the version for which programs are built, and the system libraries."""
+    yield 'deployment target', lambda: None, dict(MACOSX_DEPLOYMENT_TARGET='13.0')
+    # The toolchain's strip program needs this, and rustup sets it.
+    yield 'libraries of the tools', lambda: None, dict(DYLD_FALLBACK_LIBRARY_PATH=str(sdk.parent / 'lib'))
+    real = Path(subprocess.run(['xcrun', '--show-sdk-path'], capture_output=True, text=True, check=True).stdout.strip())
+    copy = c.root / 'sdk/MacOSX.sdk'
+    copy.mkdir(parents=True)
+    for p in real.iterdir():
+        (copy / p.name).symlink_to(p)
+    settings = copy / 'SDKSettings.json'
+    text = settings.read_text()
+    settings.unlink()
+    settings.write_text(text)
+    yield 'system libraries elsewhere', lambda: None, dict(SDKROOT=str(copy))
+    version = json.loads(text)['Version']
+    yield 'version of the system libraries', lambda: settings.write_text(text.replace(f'"{version}"', '"14.4"')), dict(SDKROOT=str(copy))
+    other = Path('/Library/Developer/CommandLineTools')
+    if other.is_dir() and other not in real.parents:
+        yield 'other developer tools', lambda: None, dict(DEVELOPER_DIR=str(other))
 
 
 def control(label, make, names):
@@ -277,9 +312,10 @@ def control(label, make, names):
         edit('static library', at['c'], 'return 2', 'return 3', 1)
         edit('feature', at['manifest'], f'path="../{names["words"]}"', f'path="../{names["words"]}", features=["loud"]', 2)
 
+    option = [f'-Wl,-headerpad,0x{n}00' for n in (8, 9, 10)] if MAC else [f'-Wl,--build-id={k}' for k in ('none', 'md5', 'uuid -Wl,--build-id=md5')]
     # The linker: its arguments, itself, and the files only it knows about.
     nothing = lambda: None
-    changed('linker argument', count, nothing, nothing, RUSTFLAGS='-Clink-arg=-Wl,--build-id=none')
+    changed('linker argument', count, nothing, nothing, RUSTFLAGS=f'-Clink-arg={option[0]}')
     cc = c.root / 'bin/cc'
     script = '#!/bin/sh\nexec /usr/bin/cc "$@"%s\n'
     path = f'{c.root}/bin:' + c.stock['PATH']
@@ -288,35 +324,33 @@ def control(label, make, names):
         write(p, text)
         p.chmod(0o755)
     changed('linker found first in PATH', count, lambda: tool(cc, script % ''), nothing, PATH=path)
-    changed('contents of that linker', count, lambda: tool(cc, script % ' -Wl,--build-id=md5'), nothing, PATH=path)
+    changed('contents of that linker', count, lambda: tool(cc, script % f' {option[1]}'), nothing, PATH=path)
     named = c.root / 'other-cc'
     flag = f'-Clinker={named}'
     changed('named linker', count, lambda: tool(named, script % ''), nothing, RUSTFLAGS=flag)
-    changed('contents of the named linker', count, lambda: tool(named, script % ' -Wl,--build-id=uuid -Wl,--build-id=md5'), nothing, RUSTFLAGS=flag)
-    crt = c.root / 'crt'
-    crt.mkdir()
-    found = subprocess.run(['cc', '-print-file-name=crti.o'], capture_output=True, text=True, check=True).stdout.strip()
-
-    def runtime(data):
-        (c.root / 'data').write_text(data)
-        subprocess.run(['objcopy', '--add-section', f'.control={c.root}/data', '--set-section-flags', '.control=alloc,readonly', found, str(crt / 'crti.o')], check=True)
-    flag = f'-Clink-arg=-B{crt}'
-    changed('C runtime directory', count, lambda: runtime('one!'), nothing, RUSTFLAGS=flag)
-    changed('C runtime object', count, lambda: runtime('two!'), nothing, RUSTFLAGS=flag)
+    changed('contents of the named linker', count, lambda: tool(named, script % f' {option[2]}'), nothing, RUSTFLAGS=flag)
+    system = system_mac if MAC else system_linux
+    for what, change, extra in system(c):
+        changed(what, count, change, nothing, **extra)
 
     # A library of the same name appears in a directory the linker searches earlier.
     probe = c.root / 'probe'
 
-    def linker_script():
-        library(probe / 'elsewhere', 3)
-        write(probe / 'early/libcontrolprobe.so', f'GROUP ( {probe}/elsewhere/libcontrolprobe.a )\n')
+    def preferred():
+        early = probe / 'early'
+        if MAC:
+            write(early / 'p.c', 'int control_probe(void) { return 3; }\n')
+            subprocess.run(['cc', '-dynamiclib', 'p.c', '-install_name', str(early / 'libcontrolprobe.dylib'), '-o', 'libcontrolprobe.dylib'], cwd=early, check=True)
+        else:
+            library(probe / 'elsewhere', 3)
+            write(early / 'libcontrolprobe.so', f'GROUP ( {probe}/elsewhere/libcontrolprobe.a )\n')
     for form, extra in searches(probe):
         changed('later directory, ' + form, count, nothing, nothing, **extra)
         changed('earlier directory, ' + form, count, lambda: library(probe / 'early', 2), nothing, **extra)
-    changed('linker script instead of an archive', count, linker_script, nothing, **extra)
+    changed('shared library instead of an archive' if MAC else 'linker script instead of an archive', count, preferred, nothing, **extra)
 
     # A linker that cannot list its inputs: an ordinary build, nothing stored.
-    tool(cc, '#!/bin/sh\ncase "$*" in *--help*) exit 0;; *--dependency-file*) exit 1;; esac\nexec /usr/bin/cc "$@"\n')
+    tool(cc, '#!/bin/sh\ncase "$*" in *--help*) exit 0;; *--dependency-file*|*-dependency_info*) exit 1;; esac\nexec /usr/bin/cc "$@"\n')
     for _ in range(2):
         assert c.run(PATH=path) == stock and len(c.links) == count
     # A compiler error is the compiler's.
@@ -481,13 +515,13 @@ def libraries():
     c = Case('libraries', make, names)
     # Cargo puts a second name of some of these in target/debug.
     made = lambda: {str(p.relative_to(c.target)): hashlib.sha256(p.read_bytes()).hexdigest()
-                    for p in (c.target / 'debug').rglob('lib*') if p.suffix in ('.a', '.so', '.rlib')}
+                    for p in (c.target / 'debug').rglob('lib*') if p.suffix in ('.a', SHARED, '.rlib')}
 
     def build(on=True):
         c.run(on, command='build', args=['--workspace'])
         return made(), sum(a[a.index('--crate-name') + 1] in kinds for a in c.argv)
     stock, count = build(False)
-    assert count == 4 and {Path(p).suffix for p in stock} == {'.a', '.so', '.rlib'}, stock
+    assert count == 4 and {Path(p).suffix for p in stock} == {'.a', SHARED, '.rlib'}, stock
     assert build() == (stock, 4)
     assert build() == (stock, 0), c.local()
     # The Rust library below them, then C code that only a linker or an archive reads.
@@ -499,7 +533,7 @@ def libraries():
         stock = want[0]
     # The library itself is used, not only compared.
     script = 'import ctypes, sys; print(ctypes.CDLL(sys.argv[1]).only_shared_answer())'
-    shared = c.target / 'debug/libonly_shared.so'
+    shared = c.target / f'debug/libonly_shared{SHARED}'
     got = subprocess.run([sys.executable, '-I', '-c', script, shared], capture_output=True, text=True, check=True)
     assert got.stdout == '44\n', got
     # A test with its own main. Cargo passes no crate type for it.
@@ -527,10 +561,11 @@ def debug_info(way):
     def build(on=True, **extra):
         c.run(on, command='build', args=['--workspace'], **extra)
         files = {str(p.relative_to(c.target)): hashlib.sha256(p.read_bytes()).hexdigest()
-                 for p in c.target.rglob('*') if p.suffix in ('.dwo', '.dwp', '.so', '.rlib') or p.name == 'all' and p.is_file()}
+                 for p in c.target.rglob('*') if p.is_file() and (p.suffix in ('.dwo', '.dwp', '.o', SHARED, '.rlib') or p.name == 'all' or '.dSYM' in str(p))}
         return files, sum('--out-dir' in a for a in c.argv)
     stock, count = build(False)
-    assert any(p.endswith('.dwo' if way == 'unpacked' else '.dwp') for p in stock), stock
+    apart = dict(unpacked='.rcgu.o', packed='/DWARF/all') if MAC else dict(unpacked='.dwo', packed='.dwp')
+    assert any(p.endswith(apart[way]) or apart[way] + '-' in p for p in stock), stock
     assert build() == (stock, count) and build() == (stock, 0), c.local()
     source = c.ws / 'lower/src/lib.rs'
     source.write_text('pub fn word()->i32 {41}\npub fn other()->i32 {1}\n')
@@ -560,16 +595,100 @@ def debug_info(way):
             seen.append(units(build(on, keep=keep, CARGO_INCREMENTAL='1')[0]))
     files, compiled = build(CARGO_INCREMENTAL='1')
     assert not compiled and units(files) == seen[1] == seen[3], (units(files) ^ seen[1], c.local())
-    named = {Path(os.fsdecode(n)) for p in (c.target / 'debug').glob('*all*') if p.is_file()
-             for n in re.findall(rb'/[^\0]*?\.dwo(?=\0)', p.read_bytes())}
+    # On macOS an object file, or a library with the name of its member. A program names the
+    # toolchain's too, which are not on this machine.
+    pattern = rb'/[^\0]*?(?:\.rcgu\.o|\.rlib)(?=[\0(])' if MAC else rb'/[^\0]*?\.dwo(?=\0)'
+    named = {Path(os.fsdecode(n)) for p in (c.target / 'debug').glob('*all*') if p.is_file() and p.suffix != '.rlib'
+             for n in re.findall(pattern, p.read_bytes())}
+    named = {n for n in named if c.root in n.parents}
     missing = [n for n in named if not n.exists()]
     assert way == 'packed' or named and not missing, missing
     # Nothing of earlier compiles comes with it, unless reused code still names it.
-    outputs = b''.join(p.read_bytes() for p in c.target.rglob('*all*') if p.is_file() and p.suffix in ('', '.so'))
+    outputs = b''.join(p.read_bytes() for p in c.target.rglob('*all*') if p.is_file() and p.suffix in ('', SHARED))
     outputs += b''.join(p.read_bytes() for p in c.target.rglob('*.rlib'))
-    extra = [p.name for p in c.target.rglob('*.dwo') if 'incremental' not in p.parts and p.name.encode() not in outputs]
+    extra = [p.name for p in c.target.rglob('*.rcgu.o' if MAC else '*.dwo') if 'incremental' not in p.parts and p.name.encode() not in outputs]
     assert not extra, extra
+    if MAC:
+        # What debuggers and backtraces read, from what was restored.
+        program = c.target / 'debug/all'
+        q = subprocess.run(['lldb', '-b', '-o', 'image lookup -vn all::main', program], capture_output=True, text=True, check=True)
+        assert 'main.rs:1' in q.stdout and 'warning' not in q.stderr, (q.stdout, q.stderr)
     print(f'debug info, {way}: passed; {c.count} cargo runs')
+
+
+def default_debug_info():
+    """rustc's own choice for debug info that Cargo does not know of: a .dSYM on macOS."""
+    def make(ws, n):
+        package(ws, 'all', '[workspace]\n')
+        write(ws / 'src/main.rs', 'fn main() {}\n')
+    c = Case('debug-default', make, dict(app='all'))
+
+    def build(on=True):
+        c.run(on, command='build', args=['--release'], RUSTFLAGS='-g')
+        return {str(p.relative_to(c.target)): hashlib.sha256(p.read_bytes()).hexdigest() for p in c.target.rglob('*')
+                if p.is_file() and (p.name == 'all' or '.dSYM' in str(p))}
+    stock = build(False)
+    assert any('.dSYM' in p for p in stock) == MAC, stock
+    assert build() == stock and c.links
+    got = build()
+    assert got == stock and not c.links, ('wrong restore: debug info', set(stock) - set(got), c.local())
+    print(f'debug info, default: passed; {c.count} cargo runs')
+
+
+def apple():
+    """What only Apple's linkers and clang do."""
+    def make(ws, n):
+        package(ws, 'prog', '[workspace]\n')
+        write(ws / 'src/main.rs', '#[no_mangle] pub extern "C" fn one()->i32 {1}\n#[no_mangle] pub extern "C" fn two()->i32 {2}\n'
+              '#[used] static BOTH: [extern "C" fn()->i32; 2] = [one, two];\nfn main() {}\n')
+    c = Case('apple', make, dict(app='prog'))
+    wrong = []
+
+    def build(on=True, **extra):
+        return c.run(on, command='build', args=['--workspace'], **extra)[1]
+
+    def changed(what, first, second, **extra):
+        first()
+        old = build(**extra)
+        assert build(**extra) == old and not c.links, (what, 'not restored', c.local())
+        second()
+        want = build(False, **extra)
+        assert want != old, (what, 'changes nothing')
+        if build(**extra) != want:
+            wrong.append(what)
+        else:
+            assert build(**extra) == want and not c.links, (what, c.local())
+
+    # The newer linkers do not list these files.
+    named, response = c.ws / 'named', c.ws / 'response'
+    for option, a, b in (('-exported_symbols_list', '_main\n_one\n', '_main\n_one\n_two\n'), ('-unexported_symbols_list', '_one\n', '_one\n_two\n'),
+                         ('-order_file', '_one\n_two\n', '_two\n_one\n'), ('-exported_symbol,_*,-alias_list', '_one _uno\n', '_one _dos\n')):
+        changed(option, lambda: named.write_text(a), lambda: named.write_text(b), RUSTFLAGS=f'-Clink-arg=-Wl,{option},{named}')
+    changed('relative', lambda: named.write_text('_one\n'), lambda: named.write_text('_one\n_two\n'),
+            RUSTFLAGS=' '.join('-Clink-arg=' + a for a in ('-Xlinker', '-unexported_symbols_list', '-Xlinker', 'named')))
+    response.write_text(f'-Wl,-unexported_symbols_list,{named}\n')
+    changed('in a response file', lambda: named.write_text('_one\n'), lambda: named.write_text('_one\n_two\n'), RUSTFLAGS=f'-Clink-arg=@{response}')
+
+    # clang starts ld64.NAME for -fuse-ld=NAME.
+    real = subprocess.run(['xcrun', '-f', 'ld'], capture_output=True, text=True, check=True).stdout.strip()
+    mine = c.root / 'bin/ld64.mine'
+
+    def linker(more):
+        write(mine, f'#!/bin/sh\nexec {real} "$@" {more}\n')
+        mine.chmod(0o755)
+    changed('-fuse-ld', lambda: linker(''), lambda: linker('-no_uuid'), RUSTFLAGS='-Clink-arg=-fuse-ld=mine', PATH=f'{mine.parent}:' + c.stock['PATH'])
+
+    # /tmp is a link, and the linker lists a program's own objects by the name it was given.
+    c.target = Path('/tmp') / f'{top.name}.target'
+    try:
+        there = dict(CARGO_TARGET_DIR=str(c.target))
+        old = build(**there)
+        if build(**there) != old or c.links:
+            wrong.append(f'not stored below a link: {c.links}')
+    finally:
+        shutil.rmtree(c.target, ignore_errors=True)
+    assert not wrong, ('wrong restores', wrong, c.local())
+    print(f'only Apple: passed; {c.count} cargo runs')
 
 
 ROLES = ('words', 'native', 'macro', 'generated', 'app')
@@ -582,7 +701,10 @@ cases = dict(
     metadata=separate_metadata,
     libraries=libraries,
     packed=lambda: debug_info('packed'),
-    unpacked=lambda: debug_info('unpacked'))
+    unpacked=lambda: debug_info('unpacked'),
+    default=default_debug_info)
+if MAC:
+    cases['apple'] = apple
 try:
     for case in sys.argv[3:] or cases:
         cases[case]()
