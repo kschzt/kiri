@@ -77,7 +77,6 @@ chmod +a "everyone allow list" "$work/cache"
 reject cargo kiri local "$work/cache" test
 chmod -N "$work/cache"
 reject env RUSTC_WRAPPER=/bin/false cargo kiri local --cargo-owned "$work/cache" test
-reject env KIRI_PROOF_ROLE=reader cargo kiri local "$work/cache" test
 mkdir .cargo
 printf '[build]\ntarget-dir="inside"\n' > .cargo/config.toml
 reject cargo kiri local --cargo-owned "$work/cache" test

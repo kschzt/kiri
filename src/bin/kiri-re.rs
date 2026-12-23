@@ -1,11 +1,11 @@
 //! Experimental: stock Cargo with every compile, link and build script on REAPI workers.
-#[cfg(any(not(target_os = "linux"), feature = "offline-proof"))]
+#[cfg(not(target_os = "linux"))]
 fn main() -> std::process::ExitCode {
-    eprintln!("remote execution requires Linux without offline-proof");
+    eprintln!("remote execution requires Linux");
     std::process::ExitCode::FAILURE
 }
 
-#[cfg(all(target_os = "linux", not(feature = "offline-proof")))]
+#[cfg(target_os = "linux")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args = std::env::args_os().skip(1).map(|a| a.into_string());

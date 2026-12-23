@@ -1,5 +1,4 @@
 //! Real Cargo in a private, unconfigured user environment. No SDK or server.
-#![cfg(not(feature = "offline-proof"))]
 use anyhow::{ensure, Result};
 use std::{
     fs,
@@ -8,18 +7,11 @@ use std::{
     process::Command,
 };
 
-fn invoke(root: &Path, cache: &Path, op: &str, code: i32, role: bool) -> Result<String> {
-    Ok(run(root, cache, op, code, role, &["--verbose"])?.0)
+fn invoke(root: &Path, cache: &Path, op: &str, code: i32) -> Result<String> {
+    Ok(run(root, cache, op, code, &["--verbose"])?.0)
 }
 
-fn run(
-    root: &Path,
-    cache: &Path,
-    op: &str,
-    code: i32,
-    role: bool,
-    flags: &[&str],
-) -> Result<(String, String)> {
+fn run(root: &Path, cache: &Path, op: &str, code: i32, flags: &[&str]) -> Result<(String, String)> {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cargo-kiri"));
     cmd.current_dir(root)
         .env_clear()
@@ -34,9 +26,6 @@ fn run(
         }
     }
     cmd.env("CARGO_HOME", root.parent().unwrap().join("empty-home"));
-    if role {
-        cmd.env("KIRI_PROOF_ROLE", "reader");
-    }
     let out = cmd.output()?;
     let log = String::from_utf8_lossy(&out.stderr);
     ensure!(
@@ -106,7 +95,7 @@ fn unrelated_or_stale_rlib_does_not_qualify() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires unprivileged user, host Cargo and no runner policy"]
+#[ignore = "requires unprivileged user, host Cargo"]
 fn checkout_dirty_retained_and_fallback() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let base = dir.path().canonicalize()?;
@@ -132,9 +121,8 @@ fn checkout_dirty_retained_and_fallback() -> Result<()> {
     let original = "pub fn value() -> u32 { 1 }";
     fs::write(&leaf, original)?;
     fs::write(root.join(".env"), "ignored")?;
-    invoke(&root, &cache, "test", 1, true)?;
     ensure!(fs::read_dir(&cache)?.next().is_none());
-    let test = |code| invoke(&root, &cache, "test", code, false);
+    let test = |code| invoke(&root, &cache, "test", code);
     let cold = test(0)?;
     let entries = fs::read_dir(&cache)?.collect::<std::io::Result<Vec<_>>>()?;
     ensure!(entries.len() == 1, "expected one initial target: {cold}");
@@ -152,13 +140,13 @@ fn checkout_dirty_retained_and_fallback() -> Result<()> {
     );
     fs::write(root.join("fail-now"), "")?;
     let note = "Reusing the target directory, not a test result.";
-    let (quiet, harness) = run(&root, &cache, "test", 101, false, &[])?;
+    let (quiet, harness) = run(&root, &cache, "test", 101, &[])?;
     ensure!(
         quiet.contains("local retained") && !quiet.contains(note),
         "{quiet}"
     );
     ensure!(harness.contains("test check ... FAILED"), "{harness}");
-    let (runtime, harness) = run(&root, &cache, "test", 101, false, &["--verbose"])?;
+    let (runtime, harness) = run(&root, &cache, "test", 101, &["--verbose"])?;
     ensure!(
         runtime.contains("local retained") && runtime.contains("Fresh diskprobe"),
         "{runtime}"
@@ -180,7 +168,6 @@ fn checkout_dirty_retained_and_fallback() -> Result<()> {
         &cache,
         "build",
         0,
-        false,
         &["--verbose", "--message-format=json"],
     )?;
     // The upstream runner uses --nocapture. Preserve both sides of the layout
@@ -203,7 +190,7 @@ fn checkout_dirty_retained_and_fallback() -> Result<()> {
     ensure!(artifact.metadata()?.len() == 0);
     // Reclaim just the reported target; neither the private parent nor other keys.
     fs::remove_dir_all(&target)?;
-    let (rebuilt, report) = run(&root, &cache, "build", 0, false, &["--message-format=json"])?;
+    let (rebuilt, report) = run(&root, &cache, "build", 0, &["--message-format=json"])?;
     ensure!(
         rebuilt
             .lines()
@@ -211,13 +198,13 @@ fn checkout_dirty_retained_and_fallback() -> Result<()> {
         "{rebuilt}"
     );
     verify_rlib(&report, &source, &target)?;
-    let (_, verdict) = run(&root, &cache, "test", 0, false, &[])?;
+    let (_, verdict) = run(&root, &cache, "test", 0, &[])?;
     ensure!(
         verdict.lines().any(|l| l == "test check ... ok"),
         "{verdict}"
     );
     let check_reason = |code, reason: &str| -> Result<String> {
-        let log = invoke(&root, &cache, "check", code, false)?;
+        let log = invoke(&root, &cache, "check", code)?;
         let prefix = format!("KIRI local uncached reason={reason} target=");
         ensure!(log.lines().any(|line| line.starts_with(&prefix)), "{log}");
         Ok(log)
@@ -242,8 +229,8 @@ fn checkout_dirty_retained_and_fallback() -> Result<()> {
     check_reason(101, "metadata-unavailable")?;
     let alias = base.join("alias");
     symlink(&cache, &alias)?;
-    invoke(&root, &alias, "build", 1, false)?;
+    invoke(&root, &alias, "build", 1)?;
     fs::set_permissions(&cache, fs::Permissions::from_mode(0o755))?;
-    invoke(&root, &cache, "build", 1, false)?;
+    invoke(&root, &cache, "build", 1)?;
     Ok(())
 }

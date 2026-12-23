@@ -1,6 +1,6 @@
 //! Action input trees, and the placeholders that stand in for outputs left in CAS.
 use super::wire as x;
-use crate::{execution::action::insert, Blob};
+use crate::Blob;
 use anyhow::{Context, Result};
 use prost::Message;
 use std::{
@@ -10,6 +10,12 @@ use std::{
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
+
+pub fn insert(blobs: &mut BTreeMap<Blob, Vec<u8>>, bytes: Vec<u8>) -> Blob {
+    let digest = Blob::bytes(&bytes);
+    blobs.insert(digest.clone(), bytes);
+    digest
+}
 
 const MARK: &str = "kiri-re-output v1 ";
 const STUB_LIMIT: u64 = 4096;

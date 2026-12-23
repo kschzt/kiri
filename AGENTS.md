@@ -12,7 +12,7 @@ Cargo decides what needs building. Kiri should reuse a verified result, run an e
 
 1. Reproduce the issue and state the expected Cargo result. Use [CONTRIBUTING.md](CONTRIBUTING.md) to find the code that owns the decision, its tests, and the relevant check commands.
 2. Exercise the boundary you changed. For reuse, test both a valid hit and an edit that **must miss**; a deliberately failing test should still fail by name. For remote compilation, distinguish a worker execution from a cache hit or local fallback. Building a test binary is not running its tests.
-3. Rerun the original workload. For a speed claim, record the revision, toolchain, command, what persisted, wall time to the same verdict, and work done locally and remotely. Compare developer edits with warm Cargo, not just an empty target. Include lookup, verification and transfer time. Follow the [timing guide](docs/performance.md) and update the relevant [results section](docs/results.md), including slower or refused cases.
+3. Rerun the original workload. For a speed claim, record the revision, toolchain, command, what persisted, wall time to the same verdict, and work done locally and remotely. Compare developer edits with warm Cargo, not just an empty target. Include lookup, verification and transfer time. Update the relevant [results section](docs/results.md), including slower or refused cases.
 
 ## Land the work
 

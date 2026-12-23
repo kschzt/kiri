@@ -1,5 +1,4 @@
 //! What a person sees from the two installed commands, run as they would run them.
-#![cfg(not(any(feature = "offline-proof", feature = "managed-runner")))]
 use std::{
     path::Path,
     process::{Command, Output},
@@ -46,7 +45,6 @@ fn help_and_version() {
             let help = text(&out.stdout);
             assert!(help.contains("Usage: kiri <command>") && help.contains("  local DIR"));
             assert_eq!(help.contains("  build, check, test"), cfg!(unix));
-            assert_eq!(help.contains("  sdk "), cfg!(target_os = "linux"));
         });
     }
     for flag in ["--version", "-V"] {
@@ -88,8 +86,6 @@ fn errors_are_sentences_with_a_next_step() {
         1,
         "does not support this platform",
     );
-    #[cfg(target_os = "linux")]
-    refused(&["explain", "test"], 1, "Use `build`, `check` or `test`");
 }
 
 #[cfg(unix)]
@@ -152,7 +148,6 @@ fn cargo_keeps_its_arguments_output_and_status() {
                 assert_eq!(kiri.stdout, cargo.stdout, "{kiri:?}");
                 let err = text(&kiri.stderr);
                 assert_eq!(err.matches("KIRI_STORE_URL").count(), notices, "{err}");
-                assert!(!err.contains("KIRI {"), "{err}");
             }
         }
     }

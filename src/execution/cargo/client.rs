@@ -1,11 +1,9 @@
 //! Runs one shell script as a REAPI action. No retry ever starts the command on this machine.
-use super::{tree::Inputs, wire as x};
-use crate::{
-    execution::{action::insert, wire as w},
-    proto::Digest,
-    remote::Remote,
-    Blob,
+use super::{
+    tree::{insert, Inputs},
+    wire as x,
 };
+use crate::{execution::wire as w, proto::Digest, remote::Remote, Blob};
 use anyhow::{bail, ensure, Context, Result};
 use prost::Message;
 use std::{
