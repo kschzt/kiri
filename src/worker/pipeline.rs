@@ -46,8 +46,9 @@ pub trait Action: Sync {
     /// changed since `start`, just before the run.
     fn unchanged(&self, before: Self::Before, start: Time, reads: &Self::Reads) -> Result<()>;
 
-    /// Put the restored files in place. `stage` is on the same file system.
-    fn install(&self, stage: &Path) -> Result<()>;
+    /// Put the restored files, whose digests are `contents`, in place. `stage` is on the
+    /// same file system.
+    fn install(&self, stage: &Path, reads: &Self::Reads, contents: &[Blob]) -> Result<()>;
 }
 
 /// What became of an action.
@@ -275,7 +276,7 @@ fn lookup<'a, A: Action>(
                 .iter()
                 .map(put)
                 .collect::<io::Result<Vec<_>>>()?;
-            action.install(dir)?;
+            action.install(dir, &reads, &contents)?;
             if action.read_by_compiles() {
                 // Nobody else writes to these files while Cargo waits for them.
                 for ((n, m), b) in action.names().iter().zip(&put).zip(&contents) {
