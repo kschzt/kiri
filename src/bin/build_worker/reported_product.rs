@@ -202,7 +202,7 @@ pub(super) fn run(
         .and_then(Path::parent)
         .context("cannot locate sysroot")?
         .canonicalize()?;
-    let tl = sys.join("lib/rustlib/x86_64-unknown-linux-gnu/lib");
+    let tl = sys.join(crate::host::rustlib()).join("lib");
     if super::descriptor::active() {
         if let Some(rc) = super::descriptor::lookup(r, i, tool, raw, names, outcome)? {
             return Ok(Some(rc));
@@ -229,7 +229,7 @@ pub(super) fn run(
         compiler: r.compiler.clone(),
         cc,
         prefixes: vec![prefix],
-        flags: vec!["-m64".into(), "-fuse-ld=lld".into()],
+        flags: crate::host::lld_driver_flags(),
     })?;
     ensure!(manifest.sysroot == sys);
     manifest.sdk.extend(stdlib.iter().cloned());
@@ -387,7 +387,7 @@ pub(super) fn run(
         }
         guard(&view)?;
         if let CurrentLib::Reported(o) = &view {
-            o.stock_zero(&i.outputs[1], job)?;
+            o.no_native_inputs(&i.outputs[2])?;
         }
         if producer {
             super::completion::fault("publication")?;
@@ -460,7 +460,7 @@ fn stock_product(
         compiler: r.compiler.clone(),
         cc,
         prefixes: vec![tl.parent().context("sysroot layout")?.join("bin/gcc-ld")],
-        flags: vec!["-m64".into(), "-fuse-ld=lld".into()],
+        flags: crate::host::lld_driver_flags(),
     })?;
     let runtime = mutable_current(m.nominations())?;
     let id = runtime.digest()?.clone();
@@ -480,7 +480,7 @@ fn stock_product(
         let publication = (|| -> Result<()> {
             let dep = fs::read(&i.outputs[0])?;
             view.evidence(i, &dep)?;
-            view.stock_zero(&i.outputs[1], job)?;
+            view.no_native_inputs(&i.outputs[2])?;
             ensure!(runtime.digest()? == &id);
             super::descriptor::publish(
                 r,
@@ -496,7 +496,7 @@ fn stock_product(
             )
         })();
         note(
-            serde_json::json!({"phase":"stock_product_completed","published":publication.is_ok()}),
+            serde_json::json!({"phase":"stock_product_completed","published":publication.is_ok(),"reason":publication.err().map(|e| e.to_string())}),
         );
     }
     Ok(Some(rc))
