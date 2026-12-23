@@ -564,6 +564,11 @@ def debug_info(way):
              for n in re.findall(rb'/[^\0]*?\.dwo(?=\0)', p.read_bytes())}
     missing = [n for n in named if not n.exists()]
     assert way == 'packed' or named and not missing, missing
+    # Nothing of earlier compiles comes with it, unless reused code still names it.
+    outputs = b''.join(p.read_bytes() for p in c.target.rglob('*all*') if p.is_file() and p.suffix in ('', '.so'))
+    outputs += b''.join(p.read_bytes() for p in c.target.rglob('*.rlib'))
+    extra = [p.name for p in c.target.rglob('*.dwo') if 'incremental' not in p.parts and p.name.encode() not in outputs]
+    assert not extra, extra
     print(f'debug info, {way}: passed; {c.count} cargo runs')
 
 
