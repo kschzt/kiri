@@ -5,7 +5,7 @@
 //! launcher, in the program's place and the program beside it. The launcher asks the
 //! stores and runs the program when they have no answer. With the worker off, it just
 //! runs the program. See docs/runner-rollout.md.
-use crate::worker::{executor::Request, services::Services};
+use crate::worker::{executor::Request, files::wait_for_writers, services::Services};
 use anyhow::{Context, Result};
 use serde_json::json;
 use std::{
@@ -55,10 +55,10 @@ fn launcher(request: &Request, program: &Path) -> Result<()> {
     let real = program.with_file_name(real);
     let mode = fs::metadata(program)?.permissions();
     let t = tempfile::NamedTempFile::new_in(program.parent().context("program directory")?)?;
-    // Closed before anything can start it.
     let t = t.into_temp_path();
     fs::copy(env::current_exe()?, &t)?;
     fs::set_permissions(&t, mode)?;
+    wait_for_writers(&t);
     fs::rename(program, &real)?;
     if let Err(e) = t.persist(program) {
         fs::rename(&real, program)?;

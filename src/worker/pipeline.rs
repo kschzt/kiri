@@ -5,7 +5,7 @@ use super::{
     files::{self, Time},
     services::Services,
     stage::Stage,
-    store::{block_on, within, Store, Streams, Tier, LOOKUP, TRANSFER},
+    store::{within, Store, Streams, Tier, LOOKUP, TRANSFER},
 };
 use crate::Blob;
 use anyhow::{anyhow, ensure, Result};
@@ -136,7 +136,7 @@ impl<A: Action> Copied<'_, A> {
         let stores = &self.services.stores;
         let _turn = stores.turn(&self.key);
         if let Some(tier) = stores.tiers().first() {
-            let _ = block_on(async {
+            let _ = stores.block_on(async {
                 let near = tier.open().await?;
                 let (selector, key) = (&self.selector, &self.key);
                 publish(
@@ -194,7 +194,7 @@ impl<A: Action> Ran<'_, A> {
         let tiers = stores.tiers();
         let mut stored = Err(anyhow!("no store answers"));
         for tier in tiers {
-            let sent = block_on(async {
+            let sent = stores.block_on(async {
                 let db = tier.open().await?;
                 let sent = publish(action, &db, &self.selector, &key, stage, &streams);
                 within(TRANSFER, sent).await
@@ -218,7 +218,7 @@ fn lookup<'a, A: Action>(
 ) -> Option<(Streams, Option<Copied<'a, A>>)> {
     let tiers = services.stores.tiers();
     for (i, tier) in tiers.iter().enumerate() {
-        let found = block_on(async {
+        let found = services.stores.block_on(async {
             let db = tier.open().await?;
             let stage = Stage::beside(action.out())?;
             let dir = stage.dir();

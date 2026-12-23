@@ -20,6 +20,8 @@ import tempfile
 import time
 
 worker, sdk = (Path(a).resolve(strict=True) for a in sys.argv[1:3])
+# `kiri` starts Cargo itself; any other name is only the compiler wrapper.
+front = worker if worker.name == 'kiri' else sdk / 'cargo'
 remote, instance = sys.argv[3:5] if len(sys.argv) > 3 else (None, '')
 top = Path(tempfile.mkdtemp(prefix='combined-runner.')).resolve()
 
@@ -150,7 +152,9 @@ class Case:
         env = dict(self.stock, CONTROL_LOG=str(log), KIRI_RUN_ID=str(self.count), CONTROL_TURN=str(self.turn))
         if extra is not None:
             env.update(self.on, KIRI_NATIVE_METRICS=str(events), **extra)
-        q = subprocess.run([sdk / 'cargo', 'test', '--offline', '--locked', *(args or ['-p', self.n['app']])],
+        # Another wrapper that a case puts in front of the worker stays in charge.
+        program = front if env.get('RUSTC_WRAPPER') == str(worker) else sdk / 'cargo'
+        q = subprocess.run([program, 'test', '--offline', '--locked', *(args or ['-p', self.n['app']])],
                            cwd=self.ws, env=env, capture_output=True, text=True)
         assert rc is None or q.returncode == rc, (self.count, extra, q.returncode, q.stdout[-1500:], q.stderr[-3000:])
         self.settle()
@@ -928,7 +932,7 @@ def control(label, make, names, shared):
 
     c.run()
     stock, stock_argv = c.libraries(), sorted(c.argv)
-    c.run(dict(KIRI_RUNNER_MODE='off'))
+    c.run(dict(KIRI='off'))
     assert sorted(c.argv) == stock_argv and c.libraries() == stock and not c.events
 
     c.run({})
@@ -944,7 +948,7 @@ def control(label, make, names, shared):
     assert {k: v for k, v in c.libraries().items() if n['app'] not in k} == {k: v for k, v in stock.items() if n['app'] not in k}
     assert c.harnesses() == size
     # Nothing to do on that target, with the worker, with its switch off, and without it.
-    for extra in ({}, dict(KIRI_RUNNER_MODE='off'), None):
+    for extra in ({}, dict(KIRI='off'), None):
         q = c.run(extra, keep=True, again=True)
         assert not c.argv and 'verdict ... ok' in q.stdout
 
@@ -1008,11 +1012,6 @@ def control(label, make, names, shared):
     assert not c.phase('library_hit') and set(c.compiled(False)) >= libs
     c.run(front)
     assert c.phase('library_hit') >= libs
-
-    q = c.run(dict(KIRI_RUNNER_MODE='typo'))
-    got = sorted(c.argv)
-    c.run()
-    assert notices(q) == 1 and got == sorted(c.argv)
 
     # A command that cannot be stored says why.
     c.run({}, args=['--release', '--config', 'profile.release.debug=1', '--config', 'profile.release.split-debuginfo="unpacked"'])

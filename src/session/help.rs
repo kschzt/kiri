@@ -1,31 +1,32 @@
 //! Help, version and unknown commands, answered before anything is built.
-use std::{io::Write, process::ExitCode};
+use std::{ffi::OsString, io::Write, process::ExitCode};
 
 const INTRO: &str = "\
-Kiri runs Rust builds through Cargo.
+Kiri makes any Rust project build faster, with or without RBE.
 
 Usage: kiri <command> [arguments]
-       cargo kiri <command> [arguments]
-
-Commands on this platform:
 ";
 
-const CARGO: &str = "  \
-  build, check, test [Cargo arguments]
-      Run that Cargo command with your arguments. Kiri does not save or restore
-      compiled code here; Cargo's own target directory works as usual.
+const CARGO: &str = "
+  kiri build, kiri test, kiri run, kiri clippy, ...
+      Any Cargo command, with Cargo's own arguments and output. `cargo kiri build`
+      does the same.
 ";
 
-const LOCAL: &str = "  \
-  local DIR build|check|test [flags]
+const STORE: &str = "      Set KIRI_STORE_URL to a shared store, or to file:///a/directory, and the
+      results of compiles are restored from there and saved there.
+";
+
+const LOCAL: &str = "
+  kiri local DIR build|check|test [flags]
       Run Cargo offline with a target directory kept inside DIR, an absolute path
       to a directory outside the project, created if missing. Running it again
       without edits compiles nothing; tests still run. This works for a single
       package without dependencies or a build script. Others build from scratch.
 ";
 
-const OWNED: &str = "  \
-  local --cargo-owned DIR build|check|test [flags]
+const OWNED: &str = "
+  kiri local --cargo-owned DIR build|check|test [flags]
       The same, but keeps one target directory across source edits. Needs a
       Cargo.lock and Rust 1.100.1 first on PATH.
 ";
@@ -43,6 +44,9 @@ fn help() -> String {
     if cfg!(unix) {
         text += CARGO;
     }
+    if cfg!(target_os = "linux") {
+        text += STORE;
+    }
     text += LOCAL;
     if crate::checkout::CARGO_OWNED {
         text += OWNED;
@@ -51,15 +55,14 @@ fn help() -> String {
 }
 
 /// `None` means there is a command to run. Only the words before `--` are Kiri's.
-pub(super) fn answer(args: &[String]) -> Option<ExitCode> {
-    let text = match args.first().map(String::as_str) {
+pub(super) fn answer(args: &[OsString]) -> Option<ExitCode> {
+    let text = match args.first().map(|a| a.to_string_lossy()).as_deref() {
         None => {
             eprint!("{}", help());
             return Some(ExitCode::from(2));
         }
         Some("help" | "-h" | "--help") => help(),
         Some("-V" | "--version") => concat!("kiri ", env!("CARGO_PKG_VERSION"), "\n").to_owned(),
-        Some("build" | "check" | "test") if cfg!(unix) => return None,
         Some("local") => {
             let mut own = args.iter().take_while(|a| *a != "--");
             if !own.any(|a| a == "-h" || a == "--help") {
@@ -67,8 +70,9 @@ pub(super) fn answer(args: &[String]) -> Option<ExitCode> {
             }
             help()
         }
+        Some(_) if cfg!(unix) => return None,
         Some(op) => {
-            eprintln!("kiri: `{op}` is not a Kiri command on this platform. Run `cargo kiri --help` for the list.");
+            eprintln!("kiri: `{op}` is not a Kiri command on this platform. Run `kiri --help` for the list.");
             return Some(ExitCode::from(2));
         }
     };

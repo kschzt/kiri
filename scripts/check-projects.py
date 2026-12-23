@@ -170,7 +170,7 @@ class Project:
         e |= {"CARGO_HOME": os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")), "CARGO_TERM_COLOR": "never", "CARGO_NET_OFFLINE": "true"}
         e |= {k: v.replace("$WORK", str(self.opt.work)) for k, v in self.spec.get("env", {}).items()}
         if not arm.startswith("plain"):
-            e |= {"RUSTC_WRAPPER": str(self.opt.worker), "RUSTC": shutil.which("rustc"), "KIRI_RUNNER_MODE": "combined",
+            e |= {"RUSTC_WRAPPER": str(self.opt.worker), "RUSTC": shutil.which("rustc"),
                   "KIRI_STORE_URL": f"file://{self.dir}/{arm}/store",
                   "KIRI_NATIVE_METRICS": f"{self.dir}/metrics"}
         if arm in ("no-incremental", "plain-here"):
