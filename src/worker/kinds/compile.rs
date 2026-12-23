@@ -322,8 +322,11 @@ fn product(c: &Compile, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
         let (read, vars) = macro_inputs(c.given, u)?;
         let made = assembles(c, inputs)?;
         for p in read.into_iter().chain(made).chain(inputs.macros.clone()) {
-            let b = p.is_file().then(|| digests.of(&p)).transpose()?;
-            let dir = p.is_dir().then(|| p.canonicalize()).transpose()?;
+            let kind = fs::metadata(&p).ok();
+            let is = |k: fn(&fs::Metadata) -> bool| kind.as_ref().is_some_and(k);
+            let b = is(fs::Metadata::is_file).then(|| digests.of(&p));
+            let dir = is(fs::Metadata::is_dir).then(|| p.canonicalize());
+            let (b, dir) = (b.transpose()?, dir.transpose()?);
             extra.push((p, b, dir));
         }
         names.extend(vars);
@@ -551,14 +554,11 @@ fn unchanged(c: &Compile, inputs: &Inputs, mut old: Listing, start: Time) -> Res
         now.retain(|p, _| inputs.files.contains(p));
     }
     ensure!(old == now, "package changed during compilation");
-    let mut sources = inputs.files.clone();
+    let others = inputs.files.iter().filter_map(|p| other_module(p));
+    let mut sources: BTreeSet<_> = inputs.files.iter().cloned().chain(others).collect();
     sources.extend(now.into_keys());
-    for p in sources.into_iter().filter(|p| p.exists()) {
-        let other = other_module(&p).filter(|p| p.exists());
-        for p in [Some(p), other].into_iter().flatten() {
-            let same = newest(&fs::metadata(p)?) < start;
-            ensure!(same, "source changed during compilation");
-        }
+    for m in sources.iter().filter_map(|p| fs::metadata(p).ok()) {
+        ensure!(newest(&m) < start, "source changed during compilation");
     }
     // Cargo hard-links finished libraries, which moves their ctime, so use mtime there.
     let mut built: Vec<PathBuf> = u.externs.iter().map(|(_, p)| p.clone()).collect();

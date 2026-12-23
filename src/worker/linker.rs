@@ -16,6 +16,7 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -219,8 +220,13 @@ pub fn candidates(dirs: &[PathBuf], linked: &BTreeSet<PathBuf>) -> BTreeSet<Path
                 .flat_map(|s| [format!("{s}.so"), format!("{s}.a")]),
         );
     }
-    let mut found = BTreeSet::new();
+    let (mut found, mut seen) = (BTreeSet::new(), BTreeSet::new());
     for d in dirs {
+        // The driver names most of them in several ways.
+        let same = fs::metadata(d).ok().filter(|m| m.is_dir());
+        if !same.is_some_and(|m| seen.insert((m.dev(), m.ino()))) {
+            continue;
+        }
         found.extend(names.iter().map(|n| d.join(n)).filter(|p| p.is_file()));
     }
     found

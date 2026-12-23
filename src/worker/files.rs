@@ -113,29 +113,34 @@ pub fn listing(request: &Request, unit: &Unit) -> Listing {
         .collect()
 }
 /// Missing files are listed too. Follows links; a directory met again is listed by name.
+/// Packages have many files, so a plain one costs nothing but reading the directory.
 fn walk(root: PathBuf, package: bool, found: &mut BTreeSet<PathBuf>) -> Result<()> {
-    let aside = ASIDE.map(|d| root.join(d));
-    let (mut seen, mut todo) = (BTreeSet::new(), vec![root]);
-    while let Some(p) = todo.pop() {
-        if !p.is_dir() || !seen.insert(p.canonicalize()?) {
-            found.insert(p);
+    let (mut seen, mut todo) = (BTreeSet::new(), vec![root.clone()]);
+    while let Some(dir) = todo.pop() {
+        let same = fs::metadata(&dir).ok().filter(|m| m.is_dir());
+        if !same.is_some_and(|m| seen.insert((m.dev(), m.ino()))) {
+            found.insert(dir);
             continue;
         }
-        let mut inside = fs::read_dir(&p)?
-            .map(|e| Ok(e?.path()))
-            .collect::<io::Result<Vec<_>>>()?;
+        let mut inside = vec![];
+        for e in fs::read_dir(&dir)? {
+            let (e, p) = e.map(|e| (e.file_type(), e.path()))?;
+            let name = p.file_name().unwrap_or_default();
+            let other = name.as_bytes().starts_with(b".")
+                || dir == root && ASIDE.iter().any(|a| name == *a)
+                || p.extension().is_some_and(|e| e == "md");
+            if package && other {
+                continue;
+            }
+            if e?.is_file() {
+                found.insert(p);
+            } else if !(package && p.join("Cargo.toml").exists() || p.join("CACHEDIR.TAG").exists())
+            {
+                inside.push(p);
+            }
+        }
         inside.sort();
-        todo.extend(inside.into_iter().filter(|p| {
-            let hidden = p
-                .file_name()
-                .is_some_and(|n| n.as_bytes().starts_with(b"."));
-            let other = package
-                && (hidden
-                    || aside.contains(p)
-                    || p.extension().is_some_and(|e| e == "md")
-                    || p.join("Cargo.toml").exists());
-            !other && !p.join("CACHEDIR.TAG").exists()
-        }));
+        todo.extend(inside);
     }
     Ok(())
 }

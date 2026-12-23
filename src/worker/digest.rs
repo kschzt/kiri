@@ -4,7 +4,7 @@ use crate::Blob;
 use anyhow::{ensure, Result};
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File},
     io::Write,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
@@ -45,10 +45,13 @@ const SMALL: u64 = 64 << 10;
 /// The memory of digests that were already made.
 pub struct Digests {
     dir: Option<PathBuf>,
+    /// For a session, whose commands read the same sources again and again.
+    files: Mutex<HashMap<PathBuf, (Stamp, Blob)>>,
 }
 impl Digests {
     pub fn new(dir: Option<PathBuf>) -> Self {
-        Self { dir }
+        let files = Mutex::default();
+        Self { dir, files }
     }
     /// A digest that is made once for each `key`. Losing the memory only costs time.
     /// `settled` says whether a new one may be remembered.
@@ -147,10 +150,17 @@ impl Digests {
     }
     /// The digest of a file.
     pub fn of(&self, p: &Path) -> Result<Blob> {
+        let known = |m| match self.files.lock().unwrap().get(p) {
+            Some((s, b)) if *s == stamp(&m) => Some(b.clone()),
+            _ => None,
+        };
+        if let Some(b) = fs::metadata(p).ok().and_then(known) {
+            return Ok(b);
+        }
         let f = File::open(p)?;
         let m = f.metadata()?;
         ensure!(m.is_file(), "input is not a regular file");
-        let stamp = stamp(&m);
+        let (stamp, settled) = (stamp(&m), settled(&m));
         let read = || -> Result<Blob> {
             let b = Blob::read(&f)?;
             let now = f.metadata()?;
@@ -161,9 +171,14 @@ impl Digests {
             );
             Ok(b)
         };
-        if m.len() < SMALL {
-            return read();
+        let b = match m.len() < SMALL {
+            true => read()?,
+            false => self.remembered(&("file/1", p, stamp), settled, read)?,
+        };
+        if settled {
+            let mut files = self.files.lock().unwrap();
+            files.insert(p.into(), (stamp, b.clone()));
         }
-        self.remembered(&("file/1", p, stamp), settled(&m), read)
+        Ok(b)
     }
 }
