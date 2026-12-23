@@ -51,9 +51,19 @@ Share of units that plain Cargo builds byte-identical in two checkouts with thei
 | ripgrep, release | 29 of 29 | 1 of 10 | 56% |
 | bat, dev (C code) | 139 of 140 | 1 of 3 | 93% |
 | bat, release | 164 of 164 | 2 of 3 | 95% |
-| ruff, dev | 350 of 364 | 5 of 50 | 49% |
+| ruff, dev | 350 of 369 | 5 of 50 | 49% |
 
-RESULTS
+What the prototype brings: processor seconds of a dev or release build with plain Cargo, and of the same build in a second checkout after the first filled the store (ARM64, Rust 1.94.0, 4 jobs):
+
+| Project | Plain | Second checkout | Units restored |
+|---|---|---|---|
+| ripgrep, dev | 22.5 | 9.0 | 30 of 39 |
+| ripgrep, release | 71.0 | 32.7 | 30 of 39 |
+| bat, dev | 78.8 | 30.2 | 136 of 143 |
+| bat, release | 155.8 | 39.1 | 162 of 167 |
+| ruff, dev | 410.8 | 283.7 | 342 of 409 |
+
+The host was shared, so elapsed time is not reliable there.
 
 What else could share, from the same builds:
 
@@ -72,7 +82,7 @@ Cargo 1.101 stabilised `profile.trim-paths`. When a project sets it, Cargo itsel
 | ripgrep | 1% | 20% | 100% |
 | bat | 0% | 5% | 96% |
 
-TRIM
+With `"all"`, the prototype restored 39 of 39 ripgrep units and 128 of 143 bat units into another checkout with another Cargo home. The ruff figure is still being measured.
 
 With `"object"`, metadata keeps the real paths for compiler messages, so libraries still differ. Cargo discusses `"object"` as a later default ([cargo#17586](https://github.com/rust-lang/cargo/issues/17586)); that alone would not make libraries shareable. `"all"` also changes the paths in compiler messages, so it is the project's choice. We should document it and never set it.
 
