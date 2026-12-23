@@ -23,12 +23,7 @@ pub fn recognise<'a>(services: &'a Services, request: &'a Request) -> Kind<'a> {
         let script = script_run::recognise(services, request);
         return script.map_or(Kind::Other, Kind::Script);
     }
-    // Cargo starts a workspace wrapper with rustc as its first argument.
-    let first = request.args.first();
-    if !first.is_some_and(|a| a.as_encoded_bytes().starts_with(b"-")) {
-        return Kind::Other;
-    }
-    if let Some(depfile) = harness::selected(request) {
+    if let Some(depfile) = harness::selected(request).filter(|_| !request.wrapped()) {
         return Kind::Harness(depfile);
     }
     compile::recognise(services, request).map_or(Kind::Other, |c| Kind::Compile(Box::new(c)))

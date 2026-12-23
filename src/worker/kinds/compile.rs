@@ -40,19 +40,23 @@ pub struct Compile<'a> {
     /// Where the linker lists what it read.
     linked: Option<tempfile::TempPath>,
 }
-/// None if this command cannot be stored, or there is no store.
+/// None if this command cannot be stored, or there is no store. An event tells why.
 pub fn recognise<'a>(services: &'a Services, request: &'a Request) -> Option<Compile<'a>> {
-    let unit = parse(&request.args, &request.cwd)?;
-    if services.stores.tiers().is_empty() {
+    // Not a compile: Cargo asks the compiler what it can do.
+    let name = request.operand("--crate-name")?;
+    if name == "___" || services.stores.tiers().is_empty() {
         return None;
     }
     let failed = |e: &anyhow::Error| {
         let event = json!({"phase":"library_local","reason":format!("{e:#}")});
         services.events.note(request, event);
     };
-    Compile::new(services, request, unit)
-        .inspect_err(failed)
-        .ok()
+    let compile = || {
+        ensure!(!request.wrapped(), "a workspace wrapper");
+        let unit = parse(&request.args, &request.cwd)?;
+        Compile::new(services, request, unit)
+    };
+    compile().inspect_err(failed).ok()
 }
 impl<'a> Compile<'a> {
     fn new(services: &'a Services, given: &'a Request, unit: Unit) -> Result<Self> {
