@@ -125,7 +125,8 @@ impl Action for Compile<'_> {
         let mut inputs = observed(self, stage)?;
         if self.unit.links {
             let list = fs::read_to_string(stage.join(LINKED))?;
-            inputs.linked = linker::consumed(&self.unit, &self.sys, &list)?;
+            let read = linker::consumed(&self.unit, &self.sys, &list)?;
+            inputs.linked.extend(read);
         }
         Ok(inputs)
     }
@@ -177,7 +178,7 @@ pub struct Inputs {
     env: BTreeSet<String>,
     /// Loaded proc macros, also those reached through a dependency.
     macros: BTreeSet<PathBuf>,
-    /// What the linker read.
+    /// What the linker read, or what a static library holds a copy of.
     linked: BTreeSet<PathBuf>,
 }
 /// `mod x;` is an error when both x.rs and x/mod.rs exist.
@@ -230,7 +231,11 @@ fn product(c: &Compile, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
         .iter()
         .map(|(n, p)| Ok((n, p, digests.of(p)?)))
         .collect::<Result<Vec<_>>>()?;
-    if u.links {
+    let search = || -> Result<Vec<_>> {
+        let found = |(k, d)| Ok((k, d, libraries(digests, k, d)?));
+        u.search.iter().map(|(k, d)| found((k, d))).collect()
+    };
+    if u.links || u.bundles {
         let linked = inputs
             .linked
             .iter()
@@ -244,13 +249,12 @@ fn product(c: &Compile, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
         let candidates = linker::candidates(&c.linker_dirs, &inputs.linked);
         let kind = "kiri/runner-link/product/2";
         let linked = (linked, candidates, names);
-        return key(&(kind, selector, files, extra, vars, externs, linked));
+        let link = key(&(kind, selector, files, extra, vars, externs, linked))?;
+        return match u.bundles {
+            true => key(&("kiri/runner-archive/product/1", link, search()?)),
+            false => Ok(link),
+        };
     }
-    let search = u
-        .search
-        .iter()
-        .map(|(k, d)| Ok((k, d, libraries(digests, k, d)?)))
-        .collect::<Result<Vec<_>>>()?;
     key(&(
         "kiri/runner-library/product/2",
         selector,
@@ -258,7 +262,7 @@ fn product(c: &Compile, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
         extra,
         vars,
         externs,
-        search,
+        search()?,
     ))
 }
 /// The inputs of the compile that just finished, or an error if they may be incomplete.
@@ -281,8 +285,9 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
     }
     // The new metadata lists every crate that was loaded, including proc macros
     // reached through a dependency.
-    // Macros and programs have no such list, but their direct dependencies do.
-    let roots: Vec<PathBuf> = if u.links {
+    // What was linked or bundled has no such list, but its direct dependencies do.
+    let last = u.links || u.bundles;
+    let roots: Vec<PathBuf> = if last {
         u.externs.iter().map(|(_, p)| p.clone()).collect()
     } else {
         // rustc goes by the name of the file.
@@ -296,8 +301,11 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
             inputs.macros.insert(p.clone());
             continue;
         }
-        if u.links {
+        if last {
             reported(digests, p)?;
+        }
+        if u.bundles {
+            inputs.linked.insert(p.clone());
         }
         let o = c
             .given
@@ -338,11 +346,16 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
             Some(p) if types == ["so"] => {
                 inputs.macros.insert(p);
             }
-            Some(p) => reported(digests, &p)?,
+            Some(p) => {
+                reported(digests, &p)?;
+                if u.bundles {
+                    inputs.linked.insert(p.with_extension("rlib"));
+                }
+            }
             None => ensure!(find(&sdk).is_some(), "loaded crate not found: {}", w[1]),
         }
     }
-    ensure!(count > 0 || u.links, "unknown crate listing");
+    ensure!(count > 0 || last, "unknown crate listing");
     Ok(inputs)
 }
 /// Called after the inputs were digested: anything written since just before the
@@ -369,7 +382,7 @@ fn unchanged(c: &Compile, inputs: &Inputs, mut old: Listing, start: Time) -> Res
     built.extend(inputs.macros.iter().cloned());
     built.extend(inputs.linked.iter().cloned());
     built.extend(linker::candidates(&c.linker_dirs, &inputs.linked));
-    for (k, dir) in u.search.iter().filter(|_| !u.links) {
+    for (k, dir) in u.search.iter().filter(|_| !u.links || u.bundles) {
         if let Some(found) = libraries(digests, k, dir)? {
             built.push(dir.clone());
             built.extend(found.into_keys());
