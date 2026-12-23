@@ -22,8 +22,8 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeSet,
-    ffi::OsStr,
+    collections::{BTreeMap, BTreeSet},
+    ffi::{OsStr, OsString},
     fs,
     os::unix::{ffi::OsStrExt, fs::symlink},
     path::{Path, PathBuf},
@@ -366,8 +366,9 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
             .context("unknown crate listing")?;
         list += deps;
     }
-    let sdk = library_dirs(&c.sys)?;
-    let dependency: Vec<PathBuf> = u.library_dirs().map(Into::into).collect();
+    // Newer Cargo has a directory for each crate, so look into each of them only once.
+    let sdk = names(library_dirs(&c.sys)?.iter().map(PathBuf::as_path));
+    let dependency = names(u.library_dirs());
     let mut count = 0;
     for line in list.lines().filter(|l| !l.trim().is_empty()) {
         let w: Vec<_> = line.split_whitespace().collect();
@@ -384,10 +385,9 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
             _ => bail!("unknown crate listing"),
         };
         count += 1;
-        let find = |dirs: &[PathBuf]| {
-            dirs.iter()
-                .flat_map(|d| types.iter().map(|x| d.join(format!("lib{}.{x}", w[1]))))
-                .find(|p| p.is_file())
+        let find = |all: &BTreeMap<OsString, PathBuf>| {
+            let file = |x| all.get(OsStr::new(&format!("lib{}.{x}", w[1])));
+            types.iter().find_map(file).cloned()
         };
         // A dependency can export a macro whose expansion reads files unreported.
         match find(&dependency) {
@@ -407,6 +407,17 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
     }
     ensure!(count > 0 || last, "unknown crate listing");
     Ok(inputs)
+}
+/// The files in `dirs` by name. The first of them that has a name counts.
+fn names<'a>(dirs: impl Iterator<Item = &'a Path>) -> BTreeMap<OsString, PathBuf> {
+    let mut found = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for d in dirs.filter(|d| seen.insert(*d)) {
+        for e in fs::read_dir(d).into_iter().flatten().flatten() {
+            found.entry(e.file_name()).or_insert_with(|| e.path());
+        }
+    }
+    found
 }
 /// Called after the inputs were digested: anything written since just before the
 /// compiler started may not be what it read.
