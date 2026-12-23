@@ -1,4 +1,5 @@
 //! A directory as one file: a JSON line, then the contents in that order.
+use crate::worker::files::wait_for_writers;
 use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -98,6 +99,8 @@ pub fn unpack(from: &Path, dir: &Path) -> Result<()> {
                 ensure!(n == *size, "damaged entry");
                 f.set_permissions(mode(*m))?;
                 f.set_modified(UNIX_EPOCH + Duration::new(*s, *ns))?;
+                drop(f);
+                wait_for_writers(&at(p)?);
             }
         }
     }

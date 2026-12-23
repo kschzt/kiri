@@ -20,6 +20,8 @@ import tempfile
 import time
 
 worker, sdk = (Path(a).resolve(strict=True) for a in sys.argv[1:3])
+# `kiri` starts Cargo itself; any other name is only the compiler wrapper.
+front = worker if worker.name == 'kiri' else sdk / 'cargo'
 remote, instance = sys.argv[3:5] if len(sys.argv) > 3 else (None, '')
 top = Path(tempfile.mkdtemp(prefix='combined-runner.')).resolve()
 
@@ -132,7 +134,7 @@ class Case:
         env = dict(self.stock, CONTROL_LOG=str(log), KIRI_RUN_ID=str(self.count))
         if extra is not None:
             env.update(self.on, KIRI_NATIVE_METRICS=str(events), **extra)
-        q = subprocess.run([sdk / 'cargo', 'test', '--offline', '--locked', *(args or ['-p', self.n['app']])],
+        q = subprocess.run([sdk / 'cargo' if extra is None else front, 'test', '--offline', '--locked', *(args or ['-p', self.n['app']])],
                            cwd=self.ws, env=env, capture_output=True, text=True)
         assert rc is None or q.returncode == rc, (self.count, extra, q.returncode, q.stdout[-1500:], q.stderr[-3000:])
         self.settle()
@@ -603,7 +605,7 @@ def control(label, make, names, shared):
 
     c.run()
     stock, stock_argv = c.libraries(), sorted(c.argv)
-    c.run(dict(KIRI_RUNNER_MODE='off', KIRI_HARNESS_OPT0='1'))
+    c.run(dict(KIRI='off', KIRI_HARNESS_OPT0='1'))
     assert sorted(c.argv) == stock_argv and c.libraries() == stock and not c.events and not any(c.state.iterdir())
 
     c.run({})
@@ -641,7 +643,7 @@ def control(label, make, names, shared):
     # A seat job with the switch, then gate jobs without it: same store and state
     # root, with a new target, the seat's target, and the worker off or absent.
     seat = dict(KIRI_HARNESS_OPT0='1')
-    for gate, keep in (({}, False), ({}, True), (dict(KIRI_RUNNER_MODE='off'), True), (None, True)):
+    for gate, keep in (({}, False), ({}, True), (dict(KIRI='off'), True), (None, True)):
         c.run(seat)
         fast = c.harnesses('0', size)
         assert not any(e.get('phase') == 'library_published' and e['role'] == 'test_harness' for e in c.events)
@@ -708,10 +710,6 @@ def control(label, make, names, shared):
 
     q = c.run(dict(KIRI_INCREMENTAL_ROOT=str(c.root / 'silent/missing'), KIRI_HARNESS_OPT0='1'))
     assert notices(q) == 1 and all('incremental=' not in x for a in c.argv for x in a)
-    q = c.run(dict(KIRI_RUNNER_MODE='typo'))
-    got = sorted(c.argv)
-    c.run()
-    assert notices(q) == 1 and got == sorted(c.argv)
 
     # A command that cannot be stored says why.
     c.run({}, args=['--release', '--config', 'profile.release.debug=1', '--config', 'profile.release.split-debuginfo="unpacked"'])

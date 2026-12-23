@@ -6,10 +6,35 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs, io,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::{
+        fd::AsRawFd,
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
 
+/// Call this on a file that this process wrote, before anyone may run it: a program
+/// that is open for writing does not start. A tool that another thread is starting has
+/// a copy of our open files, and keeps it for a moment even after `spawn` returns.
+pub fn wait_for_writers(p: &Path) {
+    let Ok(f) = fs::File::open(p) else { return };
+    if !f.metadata().is_ok_and(|m| m.mode() & 0o111 != 0) {
+        return;
+    }
+    let lease = |kind: libc::c_int| unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, kind) };
+    // The kernel refuses a lease as long as there is a writer. Not every file system
+    // has leases, and a writer that stays is not one of ours.
+    let start = Instant::now();
+    while lease(libc::F_RDLCK) != 0
+        && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
+        && start.elapsed() < Duration::from_secs(10)
+    {
+        thread::sleep(Duration::from_micros(100));
+    }
+    lease(libc::F_UNLCK);
+}
 /// Seconds and nanoseconds.
 pub type Time = (i64, i64);
 pub fn modified(m: &fs::Metadata) -> Time {
@@ -144,4 +169,27 @@ pub fn libraries(
         found.insert(p, b);
     }
     Ok(Some(found))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_program_is_ready_when_nobody_writes_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("program");
+        let open = fs::File::create(&p).unwrap();
+        fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let (start, writes) = (Instant::now(), Duration::from_millis(50));
+        thread::scope(|s| {
+            s.spawn(|| {
+                thread::sleep(writes);
+                drop(open);
+            });
+            wait_for_writers(&p);
+        });
+        assert!(start.elapsed() >= writes && start.elapsed() < Duration::from_secs(5));
+        let mut written = fs::File::options().write(true).open(&p).unwrap();
+        io::Write::write_all(&mut written, b"x").unwrap();
+    }
 }

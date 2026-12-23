@@ -4,10 +4,12 @@ use crate::Blob;
 use anyhow::{ensure, Result};
 use serde::Serialize;
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::Write,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -37,10 +39,36 @@ pub fn settled(m: &fs::Metadata) -> bool {
 /// The memory of digests that were already made.
 pub struct Digests {
     dir: Option<PathBuf>,
+    compilers: Option<Mutex<BTreeMap<PathBuf, (PathBuf, Blob)>>>,
 }
 impl Digests {
     pub fn new(dir: Option<PathBuf>) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            compilers: None,
+        }
+    }
+    pub fn keep_compilers(&mut self) {
+        self.compilers = Some(Mutex::default());
+    }
+    /// What `make` finds out about a compiler. A session asks once: a toolchain does
+    /// not change while it builds. `make` says whether this file is the compiler
+    /// itself; what a proxy starts depends on more than the file.
+    pub fn compiler(
+        &self,
+        file: PathBuf,
+        make: impl FnOnce() -> Result<(PathBuf, Blob, bool)>,
+    ) -> Result<(PathBuf, Blob)> {
+        let known = |k: &Mutex<BTreeMap<_, _>>| k.lock().unwrap().get(&file).cloned();
+        if let Some(found) = self.compilers.as_ref().and_then(known) {
+            return Ok(found);
+        }
+        let (sysroot, id, itself) = make()?;
+        if let (Some(kept), true) = (&self.compilers, itself) {
+            let mut kept = kept.lock().unwrap();
+            kept.insert(file, (sysroot.clone(), id.clone()));
+        }
+        Ok((sysroot, id))
     }
     /// A digest that is made once for each `key`. Losing the memory only costs time.
     pub fn remembered(

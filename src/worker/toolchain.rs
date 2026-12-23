@@ -15,7 +15,6 @@ use std::{
         fs::MetadataExt,
     },
     path::{Path, PathBuf},
-    process::Stdio,
 };
 
 /// The file that is executed when `request` starts `tool`.
@@ -45,11 +44,23 @@ pub fn library_dirs(sys: &Path) -> io::Result<Vec<PathBuf>> {
 /// proxy, so the identity has three parts: the file executed, what it reports as
 /// its configuration, and the contents of the toolchain it leads to.
 pub fn compiler(digests: &Digests, request: &Request, tool: &OsStr) -> Result<(PathBuf, Blob)> {
-    let front = digests.of(&executable(request, tool)?)?;
+    let file = executable(request, tool)?;
+    digests.compiler(file.clone(), || {
+        let (sys, id) = identity(digests, request, tool, &file)?;
+        let itself = fs::canonicalize(&file)? == fs::canonicalize(sys.join("bin/rustc"))?;
+        Ok((sys, id, itself))
+    })
+}
+fn identity(
+    digests: &Digests,
+    request: &Request,
+    tool: &OsStr,
+    file: &Path,
+) -> Result<(PathBuf, Blob)> {
+    let front = digests.of(file)?;
     let o = request
         .start(tool)
         .args(["--crate-name", "___", "--print=sysroot", "--print=cfg"])
-        .stdin(Stdio::null())
         .output()?;
     ensure!(o.status.success(), "cannot query the compiler");
     let end = o.stdout.iter().position(|b| *b == b'\n');

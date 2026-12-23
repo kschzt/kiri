@@ -4,7 +4,10 @@ use crate::{
         depinfo::{self, exports_unreported, unreported},
         digest::key,
         executor::{Request, Run},
-        files::{generated, libraries, listing, macro_inputs, modified, newest, Listing, Time},
+        files::{
+            generated, libraries, listing, macro_inputs, modified, newest, wait_for_writers,
+            Listing, Time,
+        },
         linker,
         pipeline::Action,
         rustc::{parse, Unit},
@@ -139,6 +142,7 @@ impl Action for Compile<'_> {
     }
     fn install(&self, stage: &Path) -> Result<()> {
         for n in &self.unit.slots {
+            wait_for_writers(&stage.join(n));
             fs::rename(stage.join(n), self.unit.out.join(n))?;
         }
         Ok(())

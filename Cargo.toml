@@ -60,3 +60,6 @@ hyper = { version = "=1.13.1", features = ["http2", "server"] }
 hyper-util = { version = "=0.1.22", features = ["tokio"] }
 tower = { version = "=0.4.13", features = ["util"] }
 
+# The first build on a machine hashes the toolchain: seconds instead of half a minute.
+[profile.dev.package.sha2]
+opt-level = 3

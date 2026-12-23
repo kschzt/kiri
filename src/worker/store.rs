@@ -11,8 +11,10 @@ use std::{
     io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
+use tokio::{runtime::Runtime, sync::OnceCell};
 
 pub const LOOKUP: Duration = Duration::from_secs(3);
 pub const TRANSFER: Duration = Duration::from_secs(300);
@@ -23,11 +25,14 @@ pub type Streams = (Vec<u8>, Vec<u8>);
 pub struct Stores {
     tiers: Vec<Tier>,
     marks: Marks,
+    /// In a session: the connections live on it.
+    runtime: Option<Runtime>,
 }
 pub struct Tier {
     pub name: &'static str,
     url: String,
     instance: String,
+    kept: Option<OnceCell<Arc<Store>>>,
 }
 impl Stores {
     pub fn from_env(marks: Marks) -> Self {
@@ -41,9 +46,30 @@ impl Stores {
                     name,
                     url,
                     instance: set("KIRI_STORE_INSTANCE").unwrap_or_default(),
+                    kept: None,
                 })
                 .collect(),
             marks,
+            runtime: None,
+        }
+    }
+    /// Connect once. Not for a process that forks: a runtime has threads.
+    pub fn keep_open(&mut self) -> io::Result<()> {
+        let mut runtime = tokio::runtime::Builder::new_multi_thread();
+        self.runtime = Some(runtime.worker_threads(2).enable_all().build()?);
+        for tier in &mut self.tiers {
+            tier.kept = Some(OnceCell::new());
+        }
+        Ok(())
+    }
+    pub fn block_on<T>(&self, f: impl Future<Output = Result<T>>) -> Result<T> {
+        match &self.runtime {
+            Some(runtime) => runtime.block_on(f),
+            // For one exchange: no thread of it may be left when the process forks.
+            None => tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(f),
         }
     }
     /// Those that have not failed to answer during this Cargo run, the nearest first.
@@ -59,10 +85,15 @@ impl Stores {
     }
 }
 impl Tier {
-    pub async fn open(&self) -> Result<Store> {
-        within(LOOKUP, Store::new(&self.url, &self.instance))
-            .await
-            .context(Unreachable)
+    pub async fn open(&self) -> Result<Arc<Store>> {
+        let new = || async {
+            let store = within(LOOKUP, Store::new(&self.url, &self.instance)).await;
+            store.map(Arc::new).context(Unreachable)
+        };
+        match &self.kept {
+            Some(kept) => kept.get_or_try_init(new).await.cloned(),
+            None => new().await,
+        }
     }
 }
 /// A store that does not answer, as opposed to one damaged entry.
@@ -75,13 +106,6 @@ impl std::fmt::Display for Unreachable {
 }
 pub async fn within<T>(limit: Duration, f: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::time::timeout(limit, f).await.context(Unreachable)?
-}
-/// A runtime for one exchange: no thread of it may be left when the process forks.
-pub fn block_on<T>(f: impl Future<Output = Result<T>>) -> Result<T> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(f)
 }
 
 /// The format of an entry. Change it together with `Record`.

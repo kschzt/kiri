@@ -81,14 +81,14 @@ jobs:
       - name: Check downstream package install
         if: runner.arch == 'ARM64' && matrix.toolchain == 'pinned'
         run: ./scripts/check-release-install.sh
-      - name: Publish and restore with the opt-in runner worker
+      - name: Compare builds through Kiri with plain Cargo
         run: |
           sudo apt-get install -y --no-install-recommends strace
-          features=(--locked --offline --release --features runner-worker --bin kiri-build-worker)
+          features=(--locked --offline --release --features runner-worker --bin kiri-build-worker --bin kiri)
           cargo build "${features[@]}"
           python3 -I tests/controls/native_cc_ar.py "$CARGO_TARGET_DIR/release/kiri-build-worker"
           for control in combined_runner host_links script_runs; do
             echo "$control started at $(date -u +%T)"
-            python3 -I "tests/controls/$control.py" "$CARGO_TARGET_DIR/release/kiri-build-worker" "$RUST_BIN"
+            python3 -I "tests/controls/$control.py" "$CARGO_TARGET_DIR/release/kiri" "$RUST_BIN"
           done
           date -u +%T
