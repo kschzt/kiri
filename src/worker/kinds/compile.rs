@@ -1,10 +1,10 @@
 //! Compiling a library, a proc macro or a program with rustc.
 use crate::{
     worker::{
-        depinfo::{self, reported, unreported},
+        depinfo::{self, exports_unreported, unreported},
         digest::key,
         executor::{Request, Run},
-        files::{libraries, listing, macro_inputs, modified, newest, Listing, Time},
+        files::{generated, libraries, listing, macro_inputs, modified, newest, Listing, Time},
         linker,
         pipeline::Action,
         rustc::{parse, Unit},
@@ -176,7 +176,8 @@ fn selector(c: &Compile) -> Result<Blob> {
 pub struct Inputs {
     files: BTreeSet<PathBuf>,
     env: BTreeSet<String>,
-    /// Loaded proc macros, also those reached through a dependency.
+    /// What can read files without reporting it: loaded proc macros, also those reached
+    /// through a dependency, and sources and libraries that mention assembler includes.
     macros: BTreeSet<PathBuf>,
     /// What the linker read, or what a static library holds a copy of.
     linked: BTreeSet<PathBuf>,
@@ -194,6 +195,14 @@ fn package_variable(k: &str) -> bool {
         || k.starts_with("CARGO_MANIFEST_")
         || matches!(k, "CARGO_CRATE_NAME" | "OUT_DIR")
 }
+/// Files of `OUT_DIR`, if anything mentions assembler includes.
+fn assembles(c: &Compile, inputs: &Inputs) -> Result<BTreeSet<PathBuf>> {
+    let shared = |p: &PathBuf| p.extension() == Some(OsStr::new("so"));
+    if inputs.macros.iter().all(shared) {
+        return Ok(BTreeSet::new());
+    }
+    generated(c.given)
+}
 fn product(c: &Compile, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
     let (u, digests) = (&c.unit, &c.services.digests);
     ensure!(inputs.files.contains(&u.source), "wrong input list");
@@ -209,7 +218,8 @@ fn product(c: &Compile, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
     let mut extra = Vec::new();
     if !inputs.macros.is_empty() {
         let (read, vars) = macro_inputs(c.given, &u.source)?;
-        for p in read.into_iter().chain(inputs.macros.clone()) {
+        let made = assembles(c, inputs)?;
+        for p in read.into_iter().chain(made).chain(inputs.macros.clone()) {
             let b = p.is_file().then(|| digests.of(&p)).transpose()?;
             let dir = p.is_dir().then(|| p.canonicalize()).transpose()?;
             extra.push((p, b, dir));
@@ -281,7 +291,9 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
         linked: BTreeSet::new(),
     };
     for p in &inputs.files {
-        unreported(&fs::read(p)?)?;
+        if unreported(&fs::read(p)?)? {
+            inputs.macros.insert(p.clone());
+        }
     }
     // The new metadata lists every crate that was loaded, including proc macros
     // reached through a dependency.
@@ -301,8 +313,8 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
             inputs.macros.insert(p.clone());
             continue;
         }
-        if last {
-            reported(digests, p)?;
+        if last && exports_unreported(digests, p)? {
+            inputs.macros.insert(p.clone());
         }
         if u.bundles {
             inputs.linked.insert(p.clone());
@@ -347,7 +359,9 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
                 inputs.macros.insert(p);
             }
             Some(p) => {
-                reported(digests, &p)?;
+                if exports_unreported(digests, &p)? {
+                    inputs.macros.insert(p.clone());
+                }
                 if u.bundles {
                     inputs.linked.insert(p.with_extension("rlib"));
                 }
@@ -380,6 +394,7 @@ fn unchanged(c: &Compile, inputs: &Inputs, mut old: Listing, start: Time) -> Res
     // Cargo hard-links finished libraries, which moves their ctime, so use mtime there.
     let mut built: Vec<PathBuf> = u.externs.iter().map(|(_, p)| p.clone()).collect();
     built.extend(inputs.macros.iter().cloned());
+    built.extend(assembles(c, inputs)?);
     built.extend(inputs.linked.iter().cloned());
     built.extend(linker::candidates(&c.linker_dirs, &inputs.linked));
     for (k, dir) in u.search.iter().filter(|_| !u.links || u.bundles) {

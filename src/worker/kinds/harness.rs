@@ -7,7 +7,7 @@ use crate::worker::{
     services::Services,
     state, MODE,
 };
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use serde_json::json;
 use std::{
     ffi::OsString,
@@ -159,7 +159,8 @@ pub fn compile(services: &Services, request: &Request, depfile: &Path) -> io::Re
 /// Fails if the harness's own sources name files that rustc does not report.
 fn harness_sources(request: &Request, depfile: &Path) -> Result<()> {
     for p in depinfo::parse(&fs::read(depfile)?)?.files {
-        unreported(&fs::read(request.cwd.join(p))?)?;
+        let found = unreported(&fs::read(request.cwd.join(p))?)?;
+        ensure!(!found, "an input may name files the depfile omits");
     }
     Ok(())
 }

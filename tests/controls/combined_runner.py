@@ -253,11 +253,29 @@ def key_controls(shared):
     # Assembler directives work in any letter case.
     text = lib.read_text()
     for word, before, after in (('.incbin', 'A', 'B'), ('.INCBIN', 'A', 'B'), ('.include', '.byte 1', '.byte 2'), ('.INCLUDE', '.byte 1', '.byte 2')):
-        blob = c.root / 'blob'
+        blob = c.leaf / 'blob'
         blob.write_text(before)
         lib.write_text(text + f'core::arch::global_asm!(".pushsection .rodata", "{word} \\"{blob}\\"", ".popsection");\n')
         stale(word, lambda: blob.write_text(after))
+        c.run({})
+        assert 'unit' in c.phase('library_hit')
+    # A file its build script made. The script itself does not change.
+    made = c.root / 'made'
+    made.write_text('A')
+    script_file = c.leaf / 'build.rs'
+    script_file.write_text(f'fn main() {{let made = {json.dumps(str(made))}; println!("cargo::rerun-if-changed={{made}}"); std::fs::copy(made, std::env::var("OUT_DIR").unwrap() + "/blob").unwrap();}}\n')
+    lib.write_text(text + 'core::arch::global_asm!(".pushsection .rodata", concat!(".incbin \\"", env!("OUT_DIR"), "/blob\\""), ".popsection");\n')
+    stale('.incbin of OUT_DIR', lambda: made.write_text('B'))
+    c.run({})
+    assert 'unit' in c.phase('library_hit')
+    script_file.unlink()
+    # Only the word, and a file next to it that nothing reads.
+    lib.write_text(text + '// .incbin\n')
+    c.run({})
+    c.run({})
+    assert {'unit', 'shape'} <= c.phase('library_hit')
     lib.write_text(text)
+    blob.unlink()
 
     # rustc finds the library `sub/x` as DIR/libsub/x.a.
     def archive(n):
@@ -580,8 +598,7 @@ def macro_controls(shared):
 def control(label, make, names, shared):
     c = Case(label, make, names, shared)
     n, size = names, 3 if make is many else 1
-    libs = {n['leaf'], n['middle']} | ({n[k] for k in ('clib', 'macros', 'expands', 'above')} if c.many else set())
-    local = {n['asm']} if c.many else set()
+    libs = {n['leaf'], n['middle']} | ({n[k] for k in ('clib', 'macros', 'expands', 'above', 'asm')} if c.many else set())
     lib, part = c.app / 'src/lib.rs', c.leaf / 'src/part.rs'
 
     c.run()
@@ -591,7 +608,6 @@ def control(label, make, names, shared):
 
     c.run({})
     assert c.phase('library_published') >= libs, [(e['crate'], e['reason']) for e in c.events if e.get('phase') == 'library_local']
-    assert not c.phase('library_published') & local, c.events
     assert c.libraries() == stock
     c.harnesses('2', size)
 

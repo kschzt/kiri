@@ -114,6 +114,13 @@ fn json_messages(arg: &str) -> bool {
         })
     })
 }
+/// Whether a changed native library `-l` names causes a miss. Those in the search
+/// directories are keyed if they have the usual endings, which others may lack only
+/// if the name is given verbatim.
+fn keyed(library: &str) -> bool {
+    let name = library.rsplit(['=', ':']).next().unwrap_or(library);
+    !library.contains("verbatim") || [".a", ".so", ".o"].iter().any(|e| name.ends_with(e))
+}
 struct SearchOperands {
     dependency: Vec<PathBuf>,
     scopes: Vec<(String, PathBuf)>,
@@ -203,7 +210,7 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Option<Unit> {
             "--emit=dep-info,metadata,link" => emit = Some(true),
             "--emit=dep-info,link" => emit = Some(false),
             "-l" => {
-                if it.next()?.contains("verbatim") {
+                if !keyed(it.next()?) {
                     return None;
                 }
             }
@@ -235,7 +242,7 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Option<Unit> {
             }
             "-g" | "-O" => {}
             w if w.starts_with("-Zthreads=") => {}
-            w if w.starts_with("-l") && !w.contains("verbatim") => {}
+            w if w.starts_with("-l") && keyed(&w[2..]) => {}
             w if json_messages(w) => {}
             w if w.starts_with("-C") && known_codegen(&w[2..]) => {}
             w if [
@@ -336,11 +343,12 @@ mod tests {
             "-C split-debuginfo=packed",
             "-C profile-use=/x",
             "-Zunstable",
-            "-l static:+verbatim=x.a",
+            "-l static:+verbatim=x.bin",
             "--target x86_64-unknown-linux-musl",
         ] {
             assert!(of(&format!("{base} {extra}")).is_none(), "{extra}");
         }
+        assert!(of(&format!("{base} -l static:+verbatim=x.a")).is_some());
         let link = base.replace(",metadata", "");
         let kind = |k| of(&link.replace("type lib", k));
         assert_eq!(kind("type bin").unwrap().slots, ["a-1.d", "a-1"]);
