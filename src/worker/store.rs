@@ -253,10 +253,12 @@ impl Store {
         }
     }
     /// Put the files stored under `key` into `dir`: all of them or, without a result, some.
+    /// They must be `names`, and then only those that `also` allows.
     pub async fn restore(
         &self,
         key: &Blob,
         names: &[String],
+        also: impl Fn(&str) -> bool,
         dir: &Path,
     ) -> Result<Option<Streams>> {
         let other = tempfile::tempdir_in(dir)?;
@@ -264,8 +266,12 @@ impl Store {
         let Some(r) = self.record(&entry(key)?, other.path()).await? else {
             return Ok(None);
         };
-        let same = r.files.iter().map(|f| &f.name).eq(names.iter());
-        ensure!(same, "not the expected files");
+        let (first, rest) = r.files.split_at(names.len().min(r.files.len()));
+        let same = first.iter().map(|f| &f.name).eq(names.iter());
+        ensure!(
+            same && rest.iter().all(|f| also(&f.name)),
+            "not the expected files"
+        );
         let mut objects = BTreeMap::new();
         for f in &r.files {
             objects

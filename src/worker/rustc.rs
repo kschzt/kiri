@@ -54,8 +54,18 @@ pub struct Unit {
     pub bundles: bool,
     pub test: bool,
     pub incremental: bool,
+    /// Debug info goes to files of its own; see debug_file().
+    pub split: bool,
 }
 impl Unit {
+    /// True for a file with debug info that rustc writes beside its outputs, if asked for
+    /// split-debuginfo: one .dwo for each unit of code, or one .dwp for what was linked.
+    pub fn debug_file(&self, name: &str) -> bool {
+        let unit = self.slots[0].strip_suffix('d');
+        let part = unit.and_then(|p| name.strip_prefix(p)?.strip_suffix(".dwo"));
+        let whole = || name.strip_suffix(".dwp").map(str::to_owned);
+        part.is_some_and(|p| !p.contains('/')) || whole().is_some_and(|n| self.slots.contains(&n))
+    }
     /// Where dependencies are. Newer Cargo lists only indirect ones for searching.
     pub fn library_dirs(&self) -> impl Iterator<Item = &Path> {
         let direct = self.externs.iter().filter_map(|(_, p)| p.parent());
@@ -107,7 +117,8 @@ fn known_codegen(o: &str) -> bool {
         // The key has the processor for "native".
         | "target-cpu" => true,
         // Other values add output files.
-        "split-debuginfo" => v == "off",
+        // See Unit::debug_file.
+        "split-debuginfo" => matches!(v, "off" | "packed" | "unpacked"),
         _ => false,
     }
 }
@@ -339,6 +350,9 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Result<Unit> {
         incremental: codegen(raw)
             .iter()
             .any(|(_, _, o)| o.starts_with("incremental=")),
+        split: codegen(raw)
+            .iter()
+            .any(|(_, _, o)| matches!(*o, "split-debuginfo=packed" | "split-debuginfo=unpacked")),
         externs: ops.externs,
         dependency: ops.dependency.into_iter().map(|p| cwd.join(p)).collect(),
         search: ops
@@ -368,7 +382,6 @@ mod tests {
         for extra in [
             "--test",
             "@args",
-            "-C split-debuginfo=packed",
             "-C profile-use=/x",
             "-Zunstable",
             "-l static:+verbatim=x.bin",
@@ -417,6 +430,28 @@ mod tests {
         ] {
             assert!(!json_messages(v), "{v}");
         }
+    }
+    #[test]
+    fn debug_files_go_by_the_name_of_an_output() -> Result<()> {
+        let a = "--crate-name a --crate-type lib --crate-type cdylib --emit=dep-info,link -C extra-filename=-1 --out-dir /t src/lib.rs -C split-debuginfo=";
+        let of = |way| {
+            let raw: Vec<_> = format!("{a}{way}").split(' ').map(Into::into).collect();
+            parse(&raw, Path::new("/w"))
+        };
+        assert!(!of("off")?.split);
+        let u = of("packed")?;
+        assert!(u.split);
+        for (name, ours) in [
+            ("a-1.x.0-cgu.0.rcgu.dwo", true),
+            ("liba-1.so.dwp", true),
+            ("a-12.x.0-cgu.0.rcgu.dwo", false),
+            ("a-1.x/../../y.dwo", false),
+            ("a-1.d", false),
+            ("b.dwp", false),
+        ] {
+            assert_eq!(u.debug_file(name), ours, "{name}");
+        }
+        Ok(())
     }
     #[test]
     fn kinds_and_order() -> Result<()> {
