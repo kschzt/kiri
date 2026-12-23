@@ -87,7 +87,8 @@ Cargo starts build scripts itself. After one was compiled or restored, `kinds/la
 |---|---|
 | `store.rs` | the local store, which is compressed, and the shared one; the entry format, time limits, skipping a store that does not answer |
 | `limit.rs` | the size of Kiri's own local store, and what is deleted first |
-| `digest.rs` | the memory of file digests, and `key`, through which every selector and key is made |
+| `digest.rs` | the memory of file digests, and `key`, which makes the hash of a key's parts |
+| `places.rs` | the folders that differ between checkouts: their symbols in keys, and which results depend on them |
 | `state.rs` | rustc's incremental state: filling an empty folder before a compile, storing it after one |
 | `events.rs` | the metrics file, and one `kiri:` line per Cargo run |
 | `services.rs` | putting these together, and facts shared by one Cargo run |
@@ -111,6 +112,6 @@ Cargo starts build scripts itself. After one was compiled or restored, `kinds/la
 
 - *A kind:* one file in `kinds/` that implements `Action`, and one line in `kinds::recognise`.
 - *An executor:* one file with a function from `Request` to `Run`, tried before the local one.
-- *Anything that goes into a key:* pass it through `digest::key`, paths included, and change the version string next to it.
+- *Anything that goes into a key:* pass it through `Places::key`, with sets of paths as maps, and change the version string next to it.
 
 More: [cache format](cache.md), [remote execution](remote-execution.md), [setting up runners](runner-rollout.md), [measured results](results.md).

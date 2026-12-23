@@ -25,6 +25,21 @@ A command that fails stores nothing. A test that fails later doesn't undo the co
 
 It doesn't matter where a command ran. A result from a remote worker has the same key as one from your own machine.
 
+## Another checkout or build folder
+
+A second checkout, a Git worktree or another target directory can use what the first one stored. That works for most crates from a registry or from Git, and you don't have to set anything.
+
+Some things are made again there, because a restored file must be the one Cargo would have made in this folder:
+
+- **your own crates**, whose results depend on the folder they are compiled in
+- **build scripts, and crates that use a macro**: both are programs that are told where the build is, and can do anything with it
+- **compiles with an option that Kiri hasn't checked for this**, such as `-C instrument-coverage`
+
+Kiri also searches every output for the target directory, the Cargo home, the toolchain and the folder the compiler ran in. A result that contains one of them is used only where that folder has the same path. Kiri never edits an output or adds a flag to share more. You can do two things for it:
+
+- **Keep the Cargo home at the same path** on machines that share a store. Nearly every library from a registry contains it.
+- **[`trim-paths = "all"`](https://doc.rust-lang.org/cargo/reference/profiles.html#trim-paths) in a profile shares more**, with Cargo 1.101 or later. Cargo then replaces these paths itself, so other Cargo homes and more of your own crates can share too. It also replaces them in compiler messages, where an editor may no longer find the file, so that is your choice.
+
 ## Incremental builds
 
 For your own crates, Cargo usually asks rustc to compile incrementally: rustc keeps its working state in the target directory and reuses it after an edit. Kiri leaves that folder alone while it has content, so an edit in a warm target directory costs what it costs with Cargo.

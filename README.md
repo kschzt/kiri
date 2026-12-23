@@ -49,7 +49,7 @@ A shared store is any REAPI service. Give Kiri its address:
 export KIRI_STORE_URL=grpc://cache.example:50051
 ```
 
-The project, its target folder and Cargo's home must have the same paths on every machine, as they usually do in CI. Sharing between different folders is [on the roadmap](ROADMAP.md).
+Keep Cargo's home at the same path on every machine. The project and its target folder can be anywhere: dependencies are [shared between folders](docs/cache.md#another-checkout-or-build-folder), your own crates only where the folder is the same.
 
 Use `grpcs://` for an encrypted connection. Share a store only among people and machines that trust each other: whoever can write to it decides what the others run.
 

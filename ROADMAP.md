@@ -10,8 +10,7 @@ The main branch has the build session, a local store that needs no configuration
 2. **Remote building inside the same build.** `KIRI_REMOTE=on` runs a miss on any standard REAPI service and stores it under the same key as a local run. Until then, a separate experimental program, `kiri-re`, builds remotely.
 3. **macOS**, with the same experience as Linux. Until then, `kiri` runs plain Cargo there.
 4. **The whole request first.** A build that is already known is restored at once, and Cargo runs its tests.
-5. **Sharing between folders.** The same project in two different folders shares its results. Until then, the paths must be the same.
-6. **An answer to "why was this compiled?"** Which input changed, in Cargo's terms.
+5. **An answer to "why was this compiled?"** Which input changed, in Cargo's terms.
 
 ## What 1.0 has to show
 
