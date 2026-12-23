@@ -58,19 +58,31 @@ pub fn keep() {
 /// If the store in `dir` is larger than `limit`, leave at most `target` bytes. Someone
 /// else may use it meanwhile: what they miss then is a miss, and is stored again.
 pub fn trim(dir: &Path, limit: u64, target: u64) -> Result<()> {
-    // The sizes of all objects by path.
-    let list = files(&dir.join("objects")).into_iter();
-    let objects: BTreeMap<_, _> = list.map(|(p, m)| (p, m.len())).collect();
-    if objects.values().sum::<u64>() <= limit {
+    // Once, before anything is chosen: the next build may be storing results already.
+    let all = ["results", "entries", "objects"].map(|k| files(&dir.join(k)));
+    if all[2].iter().map(|(_, m)| m.len()).sum::<u64>() <= limit {
         return Ok(());
     }
     let lock = fs::File::create(dir.join("lock"))?;
     if lock.try_lock().is_err() {
         return Ok(());
     }
+    for (p, m) in dead(dir, &all, target) {
+        // Not if it was used or written again since.
+        let time = fs::metadata(p).and_then(|m| m.modified()).ok();
+        if time == m.modified().ok() {
+            let _ = fs::remove_file(p);
+        }
+    }
+    Ok(())
+}
+/// Which of the listed files have to go.
+fn dead<'a>(dir: &Path, all: &'a [Files; 3], target: u64) -> Vec<&'a (PathBuf, fs::Metadata)> {
+    let [results, _, objects] = all;
+    let objects: BTreeMap<_, _> = objects.iter().map(|(p, m)| (p, m.len())).collect();
     let mut groups: BTreeMap<String, Vec<Used>> = BTreeMap::new();
-    for (p, m) in files(&dir.join("results")) {
-        let filed = fs::read(&p).ok();
+    for (p, m) in results {
+        let filed = fs::read(p).ok();
         let filed = filed.and_then(|b| serde_json::from_slice::<Filed>(&b).ok());
         if let (Some(filed), Ok(used), Some(name)) = (filed, m.modified(), p.file_name()) {
             let group = groups.entry(filed.group).or_default();
@@ -99,19 +111,15 @@ pub fn trim(dir: &Path, limit: u64, target: u64) -> Result<()> {
             keep.extend([name, list].map(|e| dir.join("entries").join(e)));
         }
     }
-    for (p, m) in ["results", "entries", "objects"]
-        .iter()
-        .flat_map(|k| files(&dir.join(k)))
-    {
+    let all = all.iter().flatten();
+    all.filter(|(p, m)| {
         // Someone may be writing a file that has no name yet.
         let named = !p
             .file_name()
             .is_some_and(|n| n.as_encoded_bytes().starts_with(b"."));
-        if !keep.contains(&p) && (named || age(&m) > DAY) {
-            let _ = fs::remove_file(&p);
-        }
-    }
-    Ok(())
+        !keep.contains(p) && (named || age(m) > DAY)
+    })
+    .collect()
 }
 /// A build, a result that it used last, and the list that leads to the result.
 type Used = (SystemTime, OsString, OsString);
@@ -128,7 +136,8 @@ fn order(groups: impl Iterator<Item = Vec<Used>>) -> Vec<Used> {
     all.sort();
     all.into_iter().map(|(.., used)| used).collect()
 }
-fn files(dir: &Path) -> Vec<(PathBuf, fs::Metadata)> {
+type Files = Vec<(PathBuf, fs::Metadata)>;
+fn files(dir: &Path) -> Files {
     let found = fs::read_dir(dir).into_iter().flatten().flatten();
     found
         .filter_map(|e| Some((e.path(), e.metadata().ok()?)))
