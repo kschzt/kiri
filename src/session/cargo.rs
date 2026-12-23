@@ -120,7 +120,9 @@ pub(super) fn is_compile(args: &[OsString]) -> bool {
     };
     let next = args.get(1).and_then(|a| a.to_str());
     let in_script = env::var_os("OUT_DIR").is_some() && env::var_os("RUSTC").as_ref() == Some(tool);
-    tool.as_encoded_bytes().contains(&b'/')
+    let name = tool.as_encoded_bytes();
+    // `kiri --config=a/file build` starts with an option.
+    (name.contains(&b'/') && !name.starts_with(b"-"))
         || in_script
         || (tool == OsStr::new("rustc") && matches!(next, Some("-vV" | "-" | "--crate-name")))
 }
