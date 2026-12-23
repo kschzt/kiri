@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""How much of what Cargo does can Kiri restore? Asks a list of public projects (Linux).
+"""How much of what Cargo does can Kiri restore? Asks a list of public projects (Linux and macOS).
 
   scripts/check-projects.py WORKER scripts/check-projects.toml WORKDIR
       [--only NAME]... [--quick] [--jobs N] [--times ROUNDS]
@@ -22,6 +22,9 @@ WORKDIR/results has every action and the compiler output.
 """
 import argparse, collections, hashlib, json, os, re, shlex, shutil, subprocess, sys, time, tomllib
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tests/controls"))
+from machine import running
 
 COMMANDS = {"build": "build", "test": "test --no-fail-fast", "check": "check", "clippy": "clippy", "release": "build --release"}
 ARMS = ("kiri", "no-incremental")
@@ -63,24 +66,8 @@ def actions(log, tree):
                     else "binary" if types == ["bin"] else "+".join(types))
             package = Path(after("--out-dir").removesuffix("/out"))
             package = package.parent.name if re.fullmatch(r"[0-9a-f]{16}", package.name) else re.sub(r"-[0-9a-f]{16}$", "", package.name)
-            found.append(dict(kind=kind, name=name, input=source.replace(f"{tree}/", ""), package=package, test="--test" in a, why=refused(a, kind)))
+            found.append(dict(kind=kind, name=name, input=source.replace(f"{tree}/", ""), package=package, test="--test" in a, why=None))
     return found
-
-
-def refused(a, kind):
-    """The worker does not report commands it never tries, so say it here."""
-    codegen = [a[i + 1] for i in range(len(a) - 1) if a[i] == "-C"] + [w[2:] for w in a if re.match(r"-C.", w)]
-    if kind in ("clippy", "check"):
-        return "only metadata is asked for"
-    if "--target" in a:
-        return "--target"
-    for c in codegen:
-        if re.match(r"split-debuginfo=(?!off)|profile-|save-temps|llvm-args|remark|passes", c):
-            return "codegen option " + c.split("=/")[0]
-    odd = [w for w in a if re.match(r"-Z.", w)]
-    odd += [f"-Z {a[i + 1]}" for i in range(len(a) - 1) if a[i] == "-Z"]
-    odd = [w for w in odd if not re.fullmatch(r"-Z ?(threads=.*|embed-metadata=no)", w)]
-    return "unstable option " + " ".join(odd) if odd else None
 
 
 def costs(tree, log):
@@ -231,13 +218,7 @@ class Project:
         return row
 
     def uploading(self):
-        for p in Path("/proc").glob("[0-9]*/exe"):
-            try:
-                if os.readlink(p) == str(self.opt.worker):
-                    return True
-            except OSError:
-                pass
-        return False
+        return running(program=self.opt.worker)
 
     def explain(self, found, metrics, why, stored):
         hits = collections.Counter()

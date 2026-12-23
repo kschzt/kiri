@@ -4,14 +4,13 @@ Kiri should make any Rust project build faster, with no setup: on one laptop, wi
 
 ## Before 1.0
 
-The main branch has the build session, a local store that needs no configuration, a shared store, and reuse of libraries, macros, programs, tests and build-script runs on Linux. The other pages already describe these too, but they are still to come:
+The main branch has the build session, a local store that needs no configuration, a shared store, and reuse of libraries, macros, programs, tests and build-script runs, on Linux and macOS. The other pages already describe these too, but they are still to come:
 
 1. **Documentation tests** from the cache.
 2. **Remote building inside the same build.** `KIRI_REMOTE=on` runs a miss on any standard REAPI service and stores it under the same key as a local run. Until then, a separate experimental program, `kiri-re`, builds remotely.
-3. **macOS**, with the same experience as Linux. Until then, `kiri` runs plain Cargo there.
-4. **The whole request first.** A build that is already known is restored at once, and Cargo runs its tests.
-5. **Sharing between folders.** The same project in two different folders shares its results. Until then, the paths must be the same.
-6. **An answer to "why was this compiled?"** Which input changed, in Cargo's terms.
+3. **The whole request first.** A build that is already known is restored at once, and Cargo runs its tests.
+4. **Sharing between folders.** The same project in two different folders shares its results. Until then, the paths must be the same.
+5. **An answer to "why was this compiled?"** Which input changed, in Cargo's terms.
 
 ## What 1.0 has to show
 
