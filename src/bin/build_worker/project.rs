@@ -77,5 +77,5 @@ pub(super) fn run(args: Vec<OsString>) -> io::Result<i32> {
         .env("KIRI_BINARY_DEP_DISCOVERY", "missing");
     let mut stock = Command::new(cargo);
     stock.args(argv);
-    super::owner::run_or(wrapped, Some(stock)).map_err(io::Error::other)
+    super::owner::run(wrapped, stock).map_err(io::Error::other)
 }
