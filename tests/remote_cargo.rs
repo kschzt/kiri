@@ -5,13 +5,13 @@
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
 const FILES: &[(&str, &str)] = &[
-    ("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"app\", \"macros\", \"native\", \"mid\", \"mixed\"]\n"),
+    ("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"app\", \"macros\", \"native\", \"build_script_x\", \"mixed\"]\n"),
     ("macros/Cargo.toml", "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n"),
     ("macros/src/lib.rs", "use proc_macro::TokenStream;\n#[proc_macro]\npub fn seven(_: TokenStream) -> TokenStream { \"7\".parse().unwrap() }\n"),
-    ("native/Cargo.toml", "[package]\nname = \"native\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlinks = \"native\"\n[dependencies]\nmacros = { path = \"../macros\" }\nmid = { path = \"../mid\" }\n"),
+    ("native/Cargo.toml", "[package]\nname = \"native\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlinks = \"native\"\nbuild = \"generate.rs\"\n[dependencies]\nmacros = { path = \"../macros\" }\nbuild_script_x = { path = \"../build_script_x\" }\n"),
     ("native/value.c", "#include \"value.h\"\nint native_value(void) { return VALUE; }\n"),
     ("native/value.h", "#define VALUE 40\n"),
-    ("native/build.rs", r#"use std::{env, path::Path, process::Command};
+    ("native/generate.rs", r#"use std::{env, path::Path, process::Command};
 fn run(c: &mut Command) { assert!(c.status().unwrap().success()); }
 fn main() {
     let out = env::var("OUT_DIR").unwrap();
@@ -26,12 +26,12 @@ fn main() {
     println!("cargo:rerun-if-changed=value.c");
 }
 "#),
-    ("native/src/lib.rs", "extern \"C\" { fn native_value() -> i32; }\npub fn value() -> i32 { unsafe { native_value() } }\npub fn seven() -> i32 { macros::seven!() + mid::zero() }\n"),
+    ("native/src/lib.rs", "extern \"C\" { fn native_value() -> i32; }\npub fn value() -> i32 { unsafe { native_value() } }\npub fn seven() -> i32 { macros::seven!() + build_script_x::zero() }\n"),
     // Cargo gives a library with an extra C crate type no metadata file and no hash suffix.
     ("mixed/Cargo.toml", "[package]\nname = \"mixed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\ncrate-type = [\"lib\", \"cdylib\", \"staticlib\"]\n"),
     ("mixed/src/lib.rs", "pub fn zero() -> i32 { 0 }\n"),
-    ("mid/Cargo.toml", "[package]\nname = \"mid\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmixed = { path = \"../mixed\" }\n"),
-    ("mid/src/lib.rs", "pub fn zero() -> i32 { mixed::zero() }\n"),
+    ("build_script_x/Cargo.toml", "[package]\nname = \"build_script_x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmixed = { path = \"../mixed\" }\n"),
+    ("build_script_x/src/lib.rs", "pub fn zero() -> i32 { mixed::zero() }\n"),
     ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nnative = { path = \"../native\" }\n[[bin]]\nname = \"build_script_like\"\npath = \"src/main.rs\"\n"),
     ("app/build.rs", r#"use std::{env, fs, path::Path};
 fn main() {
@@ -136,7 +136,7 @@ fn macros_native_libraries_scripts_and_links_build_without_a_local_compiler() {
         "47 plain #define VALUE 40 unlabelled app/src/main.rs\n"
     );
     let ran = |kind: &str| rows.iter().filter(|r| r["kind"] == kind).count();
-    // macros, mixed, mid, native, app, and two build scripts, each compiled once and each script run once.
+    // macros, mixed, build_script_x, native, app, and two build scripts, each compiled once and each script run once.
     assert_eq!((ran("rustc"), ran("script")), (7, 2), "{text}");
     assert!(rows.iter().all(|r| r["cached"] == false && r["exit"] == 0));
 

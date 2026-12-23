@@ -155,10 +155,10 @@ impl Rustc {
                 .iter()
                 .any(|t| !matches!(t.as_str(), "lib" | "rlib"))
     }
+    /// The only executable Cargo compiles without naming it in `CARGO_BIN_NAME`. Crate names and
+    /// directories do not tell: a project may use either for its own binaries.
     pub fn is_build_script(&self) -> bool {
-        self.crate_types == ["bin"]
-            && self.crate_name.starts_with("build_script_")
-            && !self.cargo_bin
+        self.crate_types == ["bin"] && !self.test && !self.cargo_bin
     }
     /// Files a person or a later local step runs or links. Everything else can stay in CAS.
     pub fn is_deliverable(&self, file: &str) -> bool {
