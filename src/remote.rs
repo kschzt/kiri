@@ -516,10 +516,7 @@ impl Remote {
                 h.update(&data);
                 let end = offset + data.len() as u64;
                 if end == b.size {
-                    ensure!(
-                        format!("{:x}", h.clone().finalize()) == b.hash,
-                        "input changed"
-                    );
+                    ensure!(crate::hex(h.clone().finalize()) == b.hash, "input changed");
                 }
                 let msg = p::Write {
                     resource: resource.clone(),
@@ -619,7 +616,7 @@ impl Remote {
             file.write_all(&chunk.data).await?;
         }
         ensure!(
-            size == b.size && format!("{:x}", h.finalize()) == b.hash,
+            size == b.size && crate::hex(h.finalize()) == b.hash,
             "corrupt stream"
         );
         file.flush().await?;
