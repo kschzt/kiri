@@ -68,6 +68,8 @@ All 603 ripgrep tests gave the same result as with plain Cargo, including one ma
 
 ## Measuring it yourself
 
+`scripts/check-projects.py WORKER scripts/check-projects.toml WORKDIR` builds the pinned public projects in that list with plain Cargo and with Kiri. It prints what was restored, why anything was not, and any file, message or test verdict that differs. For your own measurements:
+
 - Name the revision, the command, the toolchain and the number of jobs.
 - Say what each side started with: an empty or a kept build folder, an empty or a filled cache.
 - Compare against plain Cargo from the same starting point, and stop the clock at the same result.
