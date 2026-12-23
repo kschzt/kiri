@@ -130,6 +130,8 @@ class Case:
         if not keep and self.target.exists():
             shutil.rmtree(self.target)
         self.count += 1
+        # The store that `kiri` keeps by itself starts empty each time.
+        shutil.rmtree(self.root / '.cache', ignore_errors=True)
         log, events = self.root / f'{self.count}.rustc', self.root / f'{self.count}.events'
         env = dict(self.stock, CONTROL_LOG=str(log), KIRI_RUN_ID=str(self.count))
         if extra is not None:
