@@ -14,7 +14,7 @@ The most useful report is a small project where Kiri and Cargo disagree: the edi
 
 ## Run the checks
 
-On x86-64 or ARM64 Linux with rustup, which installs the [pinned toolchain](rust-toolchain.toml). The oldest supported Rust is 1.94.
+On x86-64 or ARM64 Linux, or a Mac with Apple Silicon, with rustup, which installs the [pinned toolchain](rust-toolchain.toml). The oldest supported Rust is 1.94.
 
 ```sh
 cargo fetch --locked
