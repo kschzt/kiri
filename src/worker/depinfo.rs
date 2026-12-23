@@ -161,37 +161,48 @@ pub fn parse(bytes: &[u8]) -> Result<DepInfo> {
     );
     Ok(result)
 }
-/// Whether a source, or the metadata of a library, can make rustc read files that it
-/// does not report: assembler includes, which LLVM accepts in any letter case. An error
+/// Whether a source can make rustc read files that it does not report: assembler
+/// includes, which LLVM accepts in any letter case. `x.include` is a field. An error
 /// if it names a verbatim native library: only libraries with the usual endings are
 /// keyed, so another one could change without a miss.
-pub fn unreported(b: &[u8]) -> Result<bool> {
+pub fn unreported(source: &[u8]) -> Result<bool> {
+    mentions(source, |before| match before {
+        // The end of an escape such as \n in a string.
+        [.., b'\\', b'n' | b'r' | b't'] => false,
+        [.., c] => c.is_ascii_alphanumeric() || b"_)]?".contains(c),
+        [] => false,
+    })
+}
+/// The same for any bytes. `field` tells, from what is before a word, that it is none.
+fn mentions(b: &[u8], field: impl Fn(&[u8]) -> bool) -> Result<bool> {
     let has = |word: &[u8], next: &[u8]| {
-        let mut rest = b;
-        while let Some(i) = rest.iter().position(|c| c.eq_ignore_ascii_case(&word[0])) {
-            rest = &rest[i..];
+        let mut at = 0;
+        while let Some(i) = b[at..].iter().position(|c| *c == word[0]) {
+            let (before, rest) = b.split_at(at + i);
             if rest
                 .get(..word.len())
                 .is_some_and(|w| w.eq_ignore_ascii_case(word))
                 && (next.is_empty() || rest.get(word.len()).is_some_and(|c| next.contains(c)))
+                && !field(before)
             {
                 return true;
             }
-            rest = &rest[1..];
+            at += i + 1;
         }
         false
     };
     ensure!(!has(b"+verbatim", b""), "a verbatim native library name");
     Ok(has(b".incbin", b"") || has(b".include", b" \t\"\\"))
 }
-/// The same for a finished library, which can export a macro.
+/// The same for a finished library, which can export a macro. In its metadata the byte
+/// before a string is the string's length, which can look like a letter.
 pub fn exports_unreported(digests: &Digests, p: &Path) -> Result<bool> {
     let m = fs::metadata(p)?;
     // Change the name together with the rule.
     let name = ("unreported/3", p, stamp(&m));
     let answer = |found: bool| Blob::bytes(&[found as u8]);
     let found = digests.remembered(&name, settled(&m), || {
-        Ok(answer(unreported(&fs::read(p)?)?))
+        Ok(answer(mentions(&fs::read(p)?, |_| false)?))
     })?;
     Ok(found == answer(true))
 }
@@ -268,9 +279,25 @@ mod tests {
             ".IncBin \"x\"",
             " .include \"x\"",
             " .INCLUDE\t\"x\"",
+            "asm!(\".include \\\"x\\\"\")",
+            r#"nop\n.include "x""#,
+            r#"nop\t.include "x""#,
+            "nop;.include \"x\"",
+            "label:.include \"x\"",
         ] {
-            assert!(unreported(s.as_bytes()).unwrap());
+            assert!(unreported(s.as_bytes()).unwrap(), "{s}");
         }
+        for s in [
+            "match &self.include {",
+            "f(x).include \n",
+            "x[0].include \n",
+            "f()?.include \n",
+            "x1.include \n",
+        ] {
+            assert!(!unreported(s.as_bytes()).unwrap(), "{s}");
+        }
+        // A string of 65 bytes in metadata.
+        assert!(mentions(b"A.include \"x\"", |_| false).unwrap());
         assert!(unreported(b"+verbatim").is_err());
         assert!(!unreported(b"#include <x> a.includes(b) include_str!()").unwrap());
     }
