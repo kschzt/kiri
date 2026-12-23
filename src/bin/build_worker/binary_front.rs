@@ -214,7 +214,11 @@ impl Observation {
                     .filter(|l| !l.is_empty())
                     .all(|l| serde_json::from_slice::<serde_json::Value>(l)
                         .ok()
-                        .is_some_and(|j| j["$message_type"] == "artifact")),
+                        .is_some_and(|j| {
+                            // Newer Cargo also asks for the list of unused externs.
+                            j["$message_type"] == "artifact"
+                                || j["$message_type"] == "unused_extern"
+                        })),
             "discovery emitted non-artifact diagnostics"
         );
         if let Some(q) = &query {

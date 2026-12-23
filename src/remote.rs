@@ -213,6 +213,31 @@ impl Remote {
         let channel = crate::auth::channel(endpoint, domain, ca, cert, private_key).await?;
         Ok(Self::from_channel(channel, scope, writer))
     }
+    /// A local proxy owns authentication; the socket's permissions are the boundary.
+    pub async fn connect_unix(socket: &Path, scope: &str, writer: bool) -> Result<Self> {
+        ensure!(socket.is_absolute(), "absolute socket path required");
+        let socket = socket.to_owned();
+        let connector = tower::service_fn(move |_: tonic::transport::Uri| {
+            let socket = socket.clone();
+            async move {
+                let s = tokio::net::UnixStream::connect(socket).await?;
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(s))
+            }
+        });
+        let channel = tonic::transport::Endpoint::from_static("http://localhost")
+            .http2_adaptive_window(true)
+            .connect_with_connector(connector)
+            .await?;
+        Ok(Self::from_channel(channel, scope, writer))
+    }
+    // An empty instance name has no path segment.
+    fn resource(&self, rest: String) -> String {
+        if self.scope.is_empty() {
+            rest
+        } else {
+            format!("{}/{rest}", self.scope)
+        }
+    }
     pub(crate) fn from_channel(channel: Channel, scope: &str, writer: bool) -> Self {
         Self {
             channel,
@@ -485,13 +510,12 @@ impl Remote {
         Ok(())
     }
     async fn upload(&self, slot: &SemaphorePermit<'_>, b: &Blob, source: &Path) -> Result<()> {
-        let resource = format!(
-            "{}/uploads/{}/blobs/{}/{}",
-            self.scope,
+        let resource = self.resource(format!(
+            "uploads/{}/blobs/{}/{}",
             session_id()?,
             b.hash,
             b.size
-        );
+        ));
         let mut file = File::open(source).await?;
         ensure!(file.metadata().await?.len() == b.size, "input changed");
         let mut grpc = self.grpc().await?;
@@ -583,7 +607,7 @@ impl Remote {
         Ok(())
     }
     async fn download(&self, slot: &SemaphorePermit<'_>, b: &Blob, dest: &Path) -> Result<()> {
-        let resource = format!("{}/blobs/{}/{}", self.scope, b.hash, b.size);
+        let resource = self.resource(format!("blobs/{}/{}", b.hash, b.size));
         let req = p::Read { resource };
         ensure!(req.encoded_len() <= BODY_LIMIT, "oversize storage message");
         let mut grpc = self.grpc().await?;

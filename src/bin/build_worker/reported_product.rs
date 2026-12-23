@@ -131,11 +131,10 @@ fn shape(a: &[String], inv: &Invocation, n: &str) -> Result<()> {
                     _ => anyhow::bail!("unsupported ordinary codegen"),
                 }
             }
-            "--emit=dep-info,metadata,link"
-            | "--error-format=json"
-            | "--json=diagnostic-rendered-ansi,artifacts,future-incompat" => {
+            "--emit=dep-info,metadata,link" | "--error-format=json" => {
                 ensure!(once.insert(w))
             }
+            s if super::rust_inputs::json_messages(s) => ensure!(once.insert("--json")),
             s if s.starts_with("--edition=") => ensure!(
                 once.insert("edition") && matches!(&s[10..], "2015" | "2018" | "2021" | "2024")
             ),

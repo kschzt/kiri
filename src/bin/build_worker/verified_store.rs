@@ -1,5 +1,5 @@
 use anyhow::{ensure, Context, Result};
-use cargo_kiri::Blob;
+use cargo_kiri::{remote::Remote, Blob};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,6 +29,22 @@ fn blob_file(path: &Path, p: &Blob) -> Result<()> {
             && Blob::read(File::open(path)?)? == *p,
         "corrupt blob"
     );
+    Ok(())
+}
+/// Several compiler processes may set up one store at the same time.
+fn private_dir(p: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    match fs::DirBuilder::new().mode(0o700).create(p) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+/// Entries only point at verified objects; the last writer wins.
+fn put_entry(dir: &Path, n: &str, b: &[u8]) -> Result<()> {
+    let mut f = tempfile::NamedTempFile::new_in(dir)?;
+    f.write_all(b)?;
+    f.as_file().sync_all()?;
+    f.persist(dir.join(n))?;
     Ok(())
 }
 fn put_once(dir: &Path, n: &str, b: &[u8]) -> Result<()> {
@@ -74,14 +90,19 @@ fn action(k: &str) -> Result<Blob> {
 }
 pub(super) enum Backend {
     File(PathBuf, bool),
+    Remote(Box<Remote>),
 }
 impl Backend {
     pub async fn new(url: &str, writer: bool) -> Result<Self> {
+        if let Some(socket) = url.strip_prefix("reapi+unix://") {
+            let instance = env::var("KIRI_STORE_INSTANCE").unwrap_or_default();
+            let r = Remote::connect_unix(Path::new(socket), &instance, writer).await?;
+            return Ok(Self::Remote(Box::new(r)));
+        }
         let p = PathBuf::from(url.strip_prefix("file://").context("unsupported store")?);
         ensure!(p.is_absolute());
-        if writer && !p.exists() {
-            fs::create_dir(&p)?;
-            fs::set_permissions(&p, PermissionsExt::from_mode(0o700))?
+        if writer {
+            private_dir(&p)?
         }
         if !p.exists() {
             ensure!(
@@ -92,9 +113,8 @@ impl Backend {
         ensure!(p.canonicalize()? == p);
         for n in ["objects", "entries"] {
             let d = p.join(n);
-            if writer && !d.exists() {
-                fs::create_dir(&d)?;
-                fs::set_permissions(&d, PermissionsExt::from_mode(0o700))?
+            if writer {
+                private_dir(&d)?
             }
         }
         Ok(Self::File(p, writer))
@@ -109,6 +129,7 @@ impl Backend {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(e.into()),
             },
+            Self::Remote(r) => r.lookup(a).await,
         }
     }
     async fn fetch(&self, ps: &BTreeSet<Blob>, tmp: &Path) -> Result<()> {
@@ -124,6 +145,7 @@ impl Backend {
                     fs::copy(src, f)?;
                 }
             }
+            Self::Remote(r) => r.fetch(&files).await?,
         };
         for (b, f) in files {
             blob_file(&f, &b)?
@@ -318,9 +340,10 @@ impl Backend {
                 }
                 File::open(&o)?.sync_all()?;
                 let idx = p.join("entries");
-                put_once(&idx, &name(&a), &pack(&m)?)?;
+                put_entry(&idx, &name(&a), &pack(&m)?)?;
                 File::open(idx)?.sync_all()?;
             }
+            Self::Remote(r) => r.publish_files(&a, &m, objs, d).await?,
         }
         Ok(receipt(k, &a, &m, &r))
     }

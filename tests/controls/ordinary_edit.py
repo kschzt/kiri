@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -37,11 +38,12 @@ with tempfile.TemporaryDirectory() as work:
         events = root / (arm+'.events')
         cmd = [sdk/'cargo','build','--workspace','--offline','--locked','-j4']
         run(cmd if arm == 'stock' else [worker,'--run',*cmd], dict(env,KIRI_STORE_ROLE='writer' if arm=='writer' else 'reader',KIRI_NATIVE_METRICS=str(events)))
-        deps = target/'debug/deps'
-        outputs = {p.name:(hashlib.sha256(p.read_bytes()).hexdigest(),p.stat().st_mode & 0o7777) for p in deps.glob('*consumer-*') if p.suffix in ('.rlib','.d','.rmeta')}
+        # Newer Cargo gives each unit its own output directory.
+        built = [p for p in (target/'debug').rglob('*-*') if p.suffix in ('.rlib','.d','.rmeta')]
+        outputs = {p.name:(hashlib.sha256(p.read_bytes()).hexdigest(),p.stat().st_mode & 0o7777) for p in built if 'consumer-' in p.name}
         assert len(outputs)==3
         (root/'check.rs').write_text('fn main(){println!("{}",consumer::number())}\n')
-        run([sdk/'rustc','check.rs','--extern','consumer='+str(next(deps.glob('libconsumer-*.rlib'))),'-Ldependency='+str(deps),'-o',root/'check'])
+        run([sdk/'rustc','check.rs','--extern','consumer='+str(next(p for p in built if re.fullmatch('libconsumer-.*[.]rlib', p.name))),*sorted({'-Ldependency='+str(p.parent) for p in built}),'-o',root/'check'])
         assert run([root/'check']).strip() == (b'43' if arm=='leaf-edit' else b'42')
         rows = [json.loads(l) for l in events.read_bytes().splitlines()] if events.exists() else []
         results[arm] = (outputs,[e for e in rows if e.get('crate')=='consumer'])

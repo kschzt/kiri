@@ -7,6 +7,38 @@ The candidate ports mechanisms from the [45.096 s target-only edit configuration
 3. **Check a real edit before selection.** Record the active image and worker digests, verify the reader mount is read-only, verify installed files against the parent manifests, and execute the requested test fresh. Check an input change that must rebuild, an intentional compiler failure, and an unavailable store. Cache setup or lookup failures must not hide a successful compile or mask a genuine compiler error. If a candidate does not preserve the stock result, leave it off. Report priming, time to runnable, and time through the fresh verdict separately.
 4. **Roll back new jobs** by disabling the opt-in route or selecting the previous image. Do not require cache deletion or mutate in-flight jobs. Verify an ordinary edit and its fresh verdict on the previous route, and keep the acceptance receipt separate from benchmark results.
 
+## Combined worker
+
+Build `kiri-build-worker` with `--features runner-worker` and give it to Cargo as `RUSTC_WRAPPER`. It is one file with no helper programs. The same environment works for every Rust project; the worker never looks at a crate, package or path name to decide what to do. Run Cargo as usual.
+
+| Variable | Meaning |
+|---|---|
+| `RUSTC_WRAPPER` | Absolute path of the worker. |
+| `RUSTC` | Absolute path of rustc, or of a rustup proxy for it. |
+| `KIRI_RUNNER_MODE` | `combined` turns the worker on. `off` or empty runs rustc with its arguments untouched. |
+| `KIRI_STORE_URL` | Shared store: `reapi+unix:///absolute/socket` or `file:///absolute/directory`. |
+| `KIRI_STORE_INSTANCE` | REAPI instance name. Default: empty. |
+| `KIRI_STORE_ROLE` | `writer` also publishes. Anything else only reads. |
+| `KIRI_LOCAL_STORE` | Optional directory on the runner, asked before the shared store and filled from its hits. |
+| `KIRI_INCREMENTAL_ROOT` | Existing directory owned by the build user, mode 0700, kept between jobs. |
+| `KIRI_HARNESS_OPT0` | `1` compiles the selected test harnesses at opt-level 0. **Default off**: any other value, or none, keeps the level Cargo passed. |
+
+**What it restores.** Ordinary `lib` and `rlib` units built for the host with dep-info, metadata and link output, including crates that bundle a static library from a build script. The key holds the compiler's contents, all arguments, the working directory, the contents of every source file and direct dependency, the variables rustc reads, and the static libraries in native search directories. Paths are part of the key, so the workspace, target directory and Cargo home must be at the same place in every job.
+
+**What stays local.** Test harnesses, binaries, proc macros, build scripts, `cargo check` and Clippy, `--target` builds, LTO, incremental units, and any library that *loads* a proc macro, directly or through a dependency. A proc macro can read files and variables without telling rustc, so such a library has no complete key. In a workspace built on derive macros this can be most of the upper graph. Libraries whose inputs mention an assembler include or a verbatim native library, or read a variable other than Cargo's package variables and `OUT_DIR`, also stay local.
+
+**Which harnesses are selected.** Units compiled with `--test` in a package that this Cargo command asked for, which Cargo marks with `CARGO_PRIMARY_PACKAGE`. With `-p` that is one package; with `--workspace`, or at the root of a virtual workspace, it is every member. Each harness, including each integration test, gets its own state directory under `KIRI_INCREMENTAL_ROOT`, and a second one if both opt levels are used. Nothing deletes old directories; remove the root when no job is running to reclaim space. The worker adds the state to these harnesses itself, so leave `build.incremental` off: with it on, workspace libraries are incremental and cannot be stored.
+
+**Opt-level switch.** Set `KIRI_HARNESS_OPT0=1` per job, for edit loops only. Gate and release jobs leave it unset. The two levels never share incremental state, harnesses are never stored, and stored libraries keep the profile's level. The worker also records the switch and the mode in the harness depfile, so Cargo rebuilds the harness when either changes on a retained target. A harness that was built without the worker has no such record: start with an empty target when first turning the worker on.
+
+**Scratch.** The worker keeps file digests and per-run markers in `$TMPDIR/kiri-runner-UID`. Deleting it costs only hashing time.
+
+**Failures.** A store that is missing, silent or damaged means a local compile. A store that does not answer is skipped for the rest of that Cargo run. The worker prints one `kiri:` line per Cargo run with the first reason. Compiler errors, exit codes and test verdicts are Cargo's and rustc's own.
+
+**Known limit.** Whether a proc macro was loaded comes from `rustc -Zls=root`, which the writer runs after each compile. Output it does not recognise means the unit is not published. The assembler check looks for the directive in sources and dependency metadata, so a macro that assembles the word from pieces would escape it.
+
+To check a build, run `python3 -I tests/controls/combined_runner.py WORKER SDK_BIN [reapi+unix:///SOCKET INSTANCE]` on Linux. It fails if nothing is restored. Run it for every toolchain you deploy.
+
 The stable-incremental-only worker and the private product-cache candidate are separate configurations. A successful smoke test of the former does not authorize or qualify the latter. In particular, digest verification is not proof that compiler depfiles list arbitrary proc-macro or assembler inputs.
 
 ## Project mode
@@ -18,6 +50,6 @@ kiri-build-worker --project-run writer "$PWD/store" -- cargo test
 kiri-build-worker --project-run reader "$PWD/store" -- cargo test
 ```
 
-The store must already exist inside the project as a canonical absolute path, owned by the build user with mode 0700. Do not set `KIRI_STORE_URL`, `KIRI_ISOLATED_DEPFILE_STORE` or a Cargo compiler wrapper; the worker sets what it needs. If any of these conditions is not met, the worker runs plain Cargo **without a message**. Set `RUSTC` to the absolute compiler path. Keep the environment, project path and arguments the same between runs, because they are part of the lookup.
+The store must already exist inside the project as a canonical absolute path, owned by the build user with mode 0700. Do not set `KIRI_STORE_URL`, `KIRI_ISOLATED_DEPFILE_STORE` or a Cargo compiler wrapper; the worker sets what it needs. If any of these conditions is not met, the worker prints one `kiri:` line with the reason and runs plain Cargo. Set `RUSTC` to the absolute compiler path. Keep the environment, project path and arguments the same between runs, because they are part of the lookup.
 
-Set `KIRI_NATIVE_METRICS` to a file path and look for `descriptor_published` from the writer and `descriptor_hit` from the reader. Neither passing tests nor Cargo's `Compiling` lines show whether anything was restored. Reuse requires x86-64 Linux and has been checked with Rust 1.94.0; with 1.100.1 the libraries compile locally. The [README example](../README.md#try-a-restore-on-x86-64-linux-experimental) is a complete run.
+Set `KIRI_NATIVE_METRICS` to a file path and look for `descriptor_published` from the writer and `descriptor_hit` from the reader. Neither passing tests nor Cargo's `Compiling` lines show whether anything was restored. Reuse requires x86-64 Linux and has been checked with Rust 1.94.0 and 1.100.1. The [README example](../README.md#try-a-restore-on-x86-64-linux-experimental) is a complete run.

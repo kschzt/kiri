@@ -1,0 +1,916 @@
+//! Combined runner mode, used directly as RUSTC_WRAPPER: restore ordinary
+//! libraries, keep incremental state for the test harnesses of the packages the
+//! user asked for, and exec rustc with untouched arguments for everything else. See docs/runner-rollout.md.
+use super::{
+    completion::{self, Completion, Layout},
+    editable::installed_event as note,
+    incremental_local, rust_inputs, tool_cache,
+    verified_store::Backend,
+};
+use anyhow::{bail, ensure, Context, Result};
+use cargo_kiri::Blob;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    ffi::{OsStr, OsString},
+    fs::{self, DirBuilder, File},
+    io::{self, Write},
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+        process::{CommandExt, ExitStatusExt},
+    },
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+#[path = "../../trusted_unit_dep_info.rs"]
+mod dep;
+
+const MODE: &str = "KIRI_RUNNER_MODE";
+const OPT0: &str = "KIRI_HARNESS_OPT0";
+const LOOKUP: Duration = Duration::from_secs(3);
+const TRANSFER: Duration = Duration::from_secs(60);
+
+/// None: variable absent, so the older entry points apply. Any value other than
+/// `combined` is off and must behave exactly like running rustc.
+pub(super) fn mode() -> Option<bool> {
+    let v = env::var_os(MODE)?;
+    if v != "combined" && v != "off" && !v.is_empty() {
+        say("unknown KIRI_RUNNER_MODE; running plain rustc");
+    }
+    Some(v == "combined")
+}
+/// A marker shared by every compiler that one Cargo process starts.
+fn once_per_cargo(what: &str) -> Option<PathBuf> {
+    let parent = unsafe { libc::getppid() };
+    let stat = fs::read_to_string(format!("/proc/{parent}/stat")).ok()?;
+    let started = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?;
+    Some(memo_dir()?.join(format!("{what}-{parent}-{started}")))
+}
+fn say(reason: &str) {
+    // Cargo hides what its version and configuration probes print.
+    if env::args_os().any(|a| a == "--out-dir")
+        && once_per_cargo("said").is_some_and(|p| File::create_new(p).is_ok())
+    {
+        eprintln!("kiri: {reason}");
+    }
+}
+
+pub(super) fn run(tool: OsString, raw: Vec<OsString>) -> io::Result<i32> {
+    let stock = || Command::new(&tool).args(&raw).exec();
+    if env::var_os("RUSTC_WORKSPACE_WRAPPER").is_some_and(|v| !v.is_empty()) {
+        return Err(stock());
+    }
+    super::editable::occurrence(&tool, &raw);
+    if let Some(depfile) = selected(&raw) {
+        return harness(&tool, &raw, &depfile);
+    }
+    let mut outcome = Completion::Ready;
+    let attempt = library(&tool, &raw, &mut outcome);
+    outcome.finish(attempt, stock)
+}
+
+// ---- test harnesses ----
+
+fn operand<'a>(a: &'a [OsString], flag: &str) -> Option<&'a OsStr> {
+    a.windows(2)
+        .find(|v| v[0] == flag)
+        .map(|v| v[1].as_os_str())
+}
+/// Every codegen option as (index, prefix, option).
+fn codegen(a: &[OsString]) -> Vec<(usize, &'static str, &str)> {
+    (0..a.len())
+        .filter_map(|i| {
+            let v = a[i].to_str()?;
+            if i > 0 && (a[i - 1] == "-C" || a[i - 1] == "--codegen") {
+                Some((i, "", v))
+            } else if let Some(o) = v.strip_prefix("--codegen=") {
+                Some((i, "--codegen=", o))
+            } else {
+                v.strip_prefix("-C")
+                    .filter(|o| !o.is_empty())
+                    .map(|o| (i, "-C", o))
+            }
+        })
+        .collect()
+}
+/// A test harness of a package named by this Cargo command: Cargo marks those
+/// packages with CARGO_PRIMARY_PACKAGE and passes `--test`. Returns its depfile.
+fn selected(a: &[OsString]) -> Option<PathBuf> {
+    env::var_os("CARGO_PRIMARY_PACKAGE")?;
+    let options = codegen(a);
+    let supported = a.iter().any(|v| v == "--test")
+        && !a.iter().any(|v| v.as_bytes().starts_with(b"@"))
+        && a.iter().any(|v| v == "--emit=dep-info,link")
+        // rustc refuses LTO together with incremental compilation.
+        && !options
+            .iter()
+            .any(|(_, _, o)| *o == "lto" || (o.starts_with("lto=") && *o != "lto=off"));
+    if !supported {
+        return None;
+    }
+    let suffix = options
+        .iter()
+        .find_map(|(_, _, o)| o.strip_prefix("extra-filename="))?;
+    let mut file = operand(a, "--crate-name")?.to_owned();
+    file.push(suffix);
+    file.push(".d");
+    let out = env::current_dir().ok()?.join(operand(a, "--out-dir")?);
+    Some(out.join(file))
+}
+fn opt0(a: &mut [OsString]) {
+    for v in a.iter_mut() {
+        if v == "-O" {
+            *v = "-Copt-level=0".into();
+        }
+    }
+    let levels: Vec<_> = codegen(a)
+        .into_iter()
+        .filter(|(_, _, o)| o.starts_with("opt-level="))
+        .map(|(i, prefix, _)| (i, format!("{prefix}opt-level=0")))
+        .collect();
+    for (i, v) in levels {
+        a[i] = v.into();
+    }
+}
+/// Make Cargo compare our settings with those of the previous build. Without this
+/// a retained target would treat a harness built under the other setting as fresh.
+fn record_settings(depfile: &Path) -> io::Result<()> {
+    let mut lines = b"\n".to_vec();
+    for k in [MODE, OPT0] {
+        lines.extend(b"# env-dep:");
+        lines.extend(k.as_bytes());
+        if let Some(v) = env::var_os(k) {
+            lines.push(b'=');
+            for b in v.as_bytes() {
+                match b {
+                    b'\\' => lines.extend(b"\\\\"),
+                    b'\n' => lines.extend(b"\\n"),
+                    b'\r' => lines.extend(b"\\r"),
+                    b => lines.push(*b),
+                }
+            }
+        }
+        lines.push(b'\n');
+    }
+    fs::OpenOptions::new()
+        .append(true)
+        .open(depfile)?
+        .write_all(&lines)
+}
+fn harness(tool: &OsStr, raw: &[OsString], depfile: &Path) -> io::Result<i32> {
+    let mut args = raw.to_vec();
+    let fast = env::var_os(OPT0).is_some_and(|v| v == "1");
+    if fast {
+        opt0(&mut args);
+    }
+    let mut plain = Command::new(tool);
+    plain.args(&args);
+    let mut state = None;
+    let prepared = if incremental_local::enabled(tool) {
+        if !incremental_local::requested(&args) {
+            // prepare() replaces this value.
+            args.push("-Cincremental=state".into());
+        }
+        incremental_local::prepare(tool, &args)
+            .map_err(|e| {
+                say(&format!("incremental state unavailable: {e}"));
+                note(json!({"phase":"incremental_local_fallback","reason":"state_unavailable","published":false}))
+            })
+            .ok()
+    } else {
+        if env::var_os("KIRI_INCREMENTAL_ROOT").is_some_and(|v| !v.is_empty()) {
+            say("incremental state needs an absolute RUSTC; compiling without it");
+        }
+        None
+    };
+    let (mut cmd, _lock) = match prepared {
+        Some((cmd, lock, key)) => {
+            state = Some(key.hash);
+            (cmd, Some(lock))
+        }
+        None => (plain, None),
+    };
+    note(json!({"phase":"selected_harness","opt0":fast,"state_key":state,"published":false}));
+    let status = cmd.status()?;
+    if status.success() {
+        if let Err(e) = record_settings(depfile) {
+            eprintln!("kiri: cannot update {}: {e}", depfile.display());
+            return Ok(1);
+        }
+    }
+    completion::propagate(status)
+}
+
+// ---- ordinary libraries ----
+
+struct Unit {
+    name: String,
+    source: PathBuf,
+    cwd: PathBuf,
+    out: PathBuf,
+    slots: Vec<String>,
+    externs: Vec<(String, PathBuf)>,
+    dependency: Vec<PathBuf>,
+    search: Vec<(String, PathBuf)>,
+}
+/// Options that neither read files nor add outputs. The full argument list is in
+/// the key, so this only has to reject options whose effect is not bound there.
+fn known_codegen(o: &str) -> bool {
+    let (k, v) = o.split_once('=').unwrap_or((o, ""));
+    match k {
+        "metadata"
+        | "extra-filename"
+        | "opt-level"
+        | "embed-bitcode"
+        | "debug-assertions"
+        | "overflow-checks"
+        | "strip"
+        | "debuginfo"
+        | "codegen-units"
+        | "panic"
+        | "force-frame-pointers"
+        | "force-unwind-tables"
+        | "relocation-model"
+        | "symbol-mangling-version"
+        | "target-feature"
+        | "linker"
+        | "link-arg"
+        | "link-args" => true,
+        "target-cpu" => v != "native",
+        "split-debuginfo" | "lto" => v == "off",
+        _ => false,
+    }
+}
+fn parse(raw: &[OsString]) -> Option<Unit> {
+    let a: Vec<String> = raw
+        .iter()
+        .map(|v| v.to_str().map(str::to_owned))
+        .collect::<Option<_>>()?;
+    if a.iter().any(|v| v.starts_with('@')) {
+        return None;
+    }
+    let cwd = env::current_dir().ok()?;
+    let (mut name, mut out, mut source, mut suffix) = (None, None, None, None);
+    let (mut lib, mut emit) = (false, false);
+    let mut it = a.iter().map(String::as_str);
+    while let Some(w) = it.next() {
+        match w {
+            "--crate-name" if name.is_none() => name = Some(it.next()?.to_owned()),
+            "--out-dir" if out.is_none() => out = Some(cwd.join(it.next()?)),
+            "--crate-type" if !lib => {
+                lib = matches!(it.next()?, "lib" | "rlib");
+                if !lib {
+                    return None;
+                }
+            }
+            "--emit=dep-info,metadata,link" => emit = true,
+            "-l" => {
+                if it.next()?.contains("verbatim") {
+                    return None;
+                }
+            }
+            "--check-cfg"
+            | "--cfg"
+            | "--extern"
+            | "-L"
+            | "--cap-lints"
+            | "--allow"
+            | "--warn"
+            | "--deny"
+            | "--forbid"
+            | "--force-warn"
+            | "-A"
+            | "-W"
+            | "-D"
+            | "-F"
+            | "--remap-path-prefix" => {
+                it.next()?;
+            }
+            "-C" => {
+                let o = it.next()?;
+                if !known_codegen(o) {
+                    return None;
+                }
+                if let Some(s) = o.strip_prefix("extra-filename=") {
+                    suffix = Some(s.to_owned());
+                }
+            }
+            w if rust_inputs::json_messages(w) => {}
+            w if w.starts_with("-C") && known_codegen(&w[2..]) => {}
+            w if [
+                "--edition=",
+                "--error-format=",
+                "--diagnostic-width=",
+                "--cap-lints=",
+                "--allow=",
+                "--warn=",
+                "--deny=",
+                "--forbid=",
+                "--force-warn=",
+                "--remap-path-prefix=",
+                "-A",
+                "-W",
+                "-D",
+                "-F",
+            ]
+            .iter()
+            .any(|p| w.starts_with(p)) => {}
+            w if source.is_none() && !w.starts_with('-') && w.ends_with(".rs") => {
+                source = Some(cwd.join(w))
+            }
+            _ => return None,
+        }
+    }
+    if !lib || !emit {
+        return None;
+    }
+    // Refuses anything but absolute rlib/rmeta externs, so direct proc macros stay local.
+    let ops = rust_inputs::operands(&a).ok()?;
+    let (name, suffix) = (name?, suffix?);
+    let stem = format!("{name}{suffix}");
+    Some(Unit {
+        source: source?,
+        out: out?,
+        slots: vec![
+            format!("{stem}.d"),
+            format!("lib{stem}.rmeta"),
+            format!("lib{stem}.rlib"),
+        ],
+        externs: ops.externs,
+        dependency: ops.dependency.into_iter().map(|p| cwd.join(p)).collect(),
+        search: ops
+            .scopes
+            .into_iter()
+            .filter(|(k, _)| k != "dependency")
+            .map(|(k, p)| (k, cwd.join(p)))
+            .collect(),
+        name,
+        cwd,
+    })
+}
+
+/// Digests of large files, remembered between wrapper processes by full stat
+/// identity. Losing this directory only costs hashing time.
+fn memo_dir() -> Option<PathBuf> {
+    let uid = unsafe { libc::geteuid() };
+    let d = env::temp_dir().join(format!("kiri-runner-{uid}"));
+    let _ = DirBuilder::new().mode(0o700).create(&d);
+    let m = d.symlink_metadata().ok()?;
+    (m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0).then_some(d)
+}
+fn remembered(
+    key: &impl Serialize,
+    settled: bool,
+    make: impl FnOnce() -> Result<Blob>,
+) -> Result<Blob> {
+    let slot = match memo_dir() {
+        Some(d) if settled => Some((d.join(Blob::of(key)?.hash), d)),
+        _ => None,
+    };
+    if let Some(b) = slot
+        .as_ref()
+        .and_then(|(p, _)| fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice::<Blob>(&b).ok())
+        .filter(|b| b.validate().is_ok())
+    {
+        return Ok(b);
+    }
+    let b = make()?;
+    if let Some((p, d)) = slot {
+        let _ = (|| -> Result<()> {
+            let mut t = tempfile::NamedTempFile::new_in(d)?;
+            t.write_all(&serde_json::to_vec(&b)?)?;
+            t.persist(p)?;
+            Ok(())
+        })();
+    }
+    Ok(b)
+}
+/// A stat identity only proves unchanged contents once the clock has moved on.
+fn settled(m: &fs::Metadata) -> bool {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .is_ok_and(|n| n.as_secs() as i64 > m.ctime() + 1)
+}
+fn digest(p: &Path) -> Result<Blob> {
+    let f = File::open(p)?;
+    let m = f.metadata()?;
+    ensure!(m.is_file(), "input is not a regular file");
+    let stamp = tool_cache::stamp(&m);
+    let read = || -> Result<Blob> {
+        let b = Blob::read(&f)?;
+        ensure!(
+            tool_cache::stamp(&f.metadata()?) == stamp,
+            "input changed while reading"
+        );
+        Ok(b)
+    };
+    if m.len() < 64 << 10 {
+        return read();
+    }
+    remembered(&("file/1", p, stamp), settled(&m), read)
+}
+
+/// The compiler actually run, even when `tool` is a rustup proxy: contents of
+/// rustc, its libraries and the installed target libraries.
+fn compiler(tool: &OsStr) -> Result<(PathBuf, Blob)> {
+    let o = Command::new(tool).args(["--print", "sysroot"]).output()?;
+    ensure!(o.status.success(), "cannot locate sysroot");
+    let sys = PathBuf::from(OsString::from_vec(o.stdout.trim_ascii_end().to_vec()));
+    let mut dirs = vec![sys.join("lib")];
+    for e in fs::read_dir(sys.join("lib/rustlib"))? {
+        let d = e?.path().join("lib");
+        if d.is_dir() {
+            dirs.push(d);
+        }
+    }
+    let mut files = BTreeMap::new();
+    let rustc = sys.join("bin/rustc");
+    files.insert(rustc.clone(), fs::metadata(rustc)?);
+    for d in dirs {
+        for e in fs::read_dir(d)? {
+            let p = e?.path();
+            let m = fs::metadata(&p)?;
+            if m.is_file() {
+                files.insert(p, m);
+            }
+        }
+    }
+    // With rust-src installed, library spans point at real files.
+    let sources = sys.join("lib/rustlib/src/rust/library").is_dir();
+    let old = files.values().all(settled);
+    let stamps: Vec<_> = files
+        .iter()
+        .map(|(p, m)| (p, tool_cache::stamp(m)))
+        .collect();
+    let id = remembered(&("compiler/1", &stamps, sources), old, || {
+        let all: Vec<_> = files
+            .keys()
+            .map(|p| Ok((p, digest(p)?)))
+            .collect::<Result<_>>()?;
+        Blob::of(&("compiler/1", all, sources))
+    })?;
+    Ok((sys, id))
+}
+fn umask() -> Result<u32> {
+    let s = fs::read_to_string("/proc/thread-self/status")?;
+    let v = s.lines().find_map(|s| s.strip_prefix("Umask:"));
+    Ok(u32::from_str_radix(v.context("umask")?.trim(), 8)?)
+}
+/// Everything known before reading any project input. It locates the input list.
+fn selector(u: &Unit, raw: &[OsString], compiler: &Blob, mask: u32) -> Result<Blob> {
+    // Variables rustc itself reads. Source-level env!() reads are listed in the
+    // depfile and bound by value; units that load a proc macro are never stored.
+    let mut vars: Vec<_> = env::vars_os()
+        .filter(|(k, _)| {
+            let k = k.as_bytes();
+            (k.starts_with(b"RUST")
+                && !k.starts_with(b"RUSTUP_")
+                && !matches!(k, b"RUSTC" | b"RUSTC_WRAPPER" | b"RUST_RECURSION_COUNT"))
+                || k.starts_with(b"LD_")
+                || k.starts_with(b"LC_")
+                || matches!(k, b"LANG" | b"SOURCE_DATE_EPOCH")
+        })
+        .collect();
+    vars.sort();
+    Blob::of(&(
+        "kiri/runner-library/selector/1",
+        compiler,
+        raw,
+        &u.cwd,
+        vars,
+        mask,
+    ))
+}
+/// Which inputs one successful compile read. Contents are never taken from here.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Inputs {
+    files: BTreeSet<PathBuf>,
+    env: BTreeSet<String>,
+}
+/// Files in non-dependency `-L` directories, where rustc may find a static library to bundle.
+fn libraries(kind: &str, dir: &Path) -> Result<Option<BTreeMap<PathBuf, Blob>>> {
+    let entries = match fs::read_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        v => v?,
+    };
+    let mut found = BTreeMap::new();
+    let mut total = 0;
+    for e in entries {
+        let p = e?.path();
+        let ext = p.extension().and_then(OsStr::to_str).unwrap_or("");
+        if !(matches!(ext, "a" | "o" | "lib")
+            || (kind != "native" && matches!(ext, "rlib" | "rmeta" | "so")))
+            || !p.is_file()
+        {
+            continue;
+        }
+        total += p.metadata()?.len();
+        ensure!(
+            found.len() < 512 && total <= 512 << 20,
+            "library search directory too large"
+        );
+        let b = digest(&p)?;
+        found.insert(p, b);
+    }
+    Ok(Some(found))
+}
+fn product(u: &Unit, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
+    ensure!(inputs.files.contains(&u.source), "wrong input list");
+    let files = inputs
+        .files
+        .iter()
+        .map(|p| {
+            // `mod x;` is an error when both x.rs and x/mod.rs exist.
+            let other = if p.file_name() == Some(OsStr::new("mod.rs")) {
+                p.parent().map(|d| d.with_extension("rs"))
+            } else {
+                Some(p.with_extension("").join("mod.rs"))
+            };
+            Ok((p, digest(p)?, other.is_some_and(|p| p.exists())))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let vars: Vec<_> = inputs.env.iter().map(|k| (k, env::var_os(k))).collect();
+    // An extern's metadata carries the hashes of everything below it.
+    let externs = u
+        .externs
+        .iter()
+        .map(|(n, p)| Ok((n, p, digest(p)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let search = u
+        .search
+        .iter()
+        .map(|(k, d)| Ok((k, d, libraries(k, d)?)))
+        .collect::<Result<Vec<_>>>()?;
+    Blob::of(&(
+        "kiri/runner-library/product/1",
+        selector,
+        files,
+        vars,
+        externs,
+        search,
+    ))
+}
+
+fn stores() -> Vec<(&'static str, String)> {
+    let mut v = Vec::new();
+    if let Some(d) = env::var("KIRI_LOCAL_STORE").ok().filter(|d| !d.is_empty()) {
+        v.push(("local", format!("file://{d}")));
+    }
+    if let Some(u) = env::var("KIRI_STORE_URL").ok().filter(|u| !u.is_empty()) {
+        v.push(("shared", u));
+    }
+    v.retain(|(tier, _)| !once_per_cargo(&format!("down-{tier}")).is_some_and(|p| p.exists()));
+    v
+}
+/// A store that does not answer, as opposed to one damaged entry.
+#[derive(Debug)]
+struct Unreachable;
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no answer")
+    }
+}
+async fn within<T>(limit: Duration, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(limit, f).await.context(Unreachable)?
+}
+async fn open(url: &str, writer: bool) -> Result<Backend> {
+    within(LOOKUP, Backend::new(url, writer))
+        .await
+        .context(Unreachable)
+}
+/// Report a store failure. The rest of this Cargo run skips a store that did not answer.
+fn store_failed(tier: &str, name: &str, e: &anyhow::Error) {
+    if e.is::<Unreachable>() {
+        if let Some(p) = once_per_cargo(&format!("down-{tier}")) {
+            let _ = File::create(p);
+        }
+    }
+    say(&format!("{tier} store problem, compiling instead: {e:#}"));
+    note(json!({"phase":"library_store_error","crate":name,"tier":tier,"reason":format!("{e:#}")}));
+}
+const LIST: &str = "inputs.json";
+/// Publish the product before the list that leads to it.
+async fn publish(
+    db: &Backend,
+    u: &Unit,
+    selector: &Blob,
+    key: &Blob,
+    inputs: &Inputs,
+    streams: (&[u8], &[u8]),
+    modes: &[u32],
+) -> Result<()> {
+    db.publish(
+        &key.hash,
+        &u.slots,
+        &u.out,
+        streams.0,
+        streams.1,
+        Some(modes),
+    )
+    .await?;
+    let t = tempfile::tempdir()?;
+    let p = t.path().join(LIST);
+    fs::write(&p, serde_json::to_vec(inputs)?)?;
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o600))?;
+    db.publish(
+        &selector.hash,
+        &[LIST.into()],
+        t.path(),
+        &[],
+        &[],
+        Some(&[0o600]),
+    )
+    .await?;
+    Ok(())
+}
+fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<Option<i32>> {
+    let Some(u) = parse(raw) else {
+        return Ok(None);
+    };
+    let writer = env::var_os("KIRI_STORE_ROLE").is_some_and(|v| v == "writer");
+    let stores = stores();
+    if stores.is_empty() {
+        return Ok(None);
+    }
+    let (sys, id) = compiler(tool)?;
+    let mask = umask()?;
+    let sel = selector(&u, raw, &id, mask)?;
+    let modes = vec![0o666 & !mask; u.slots.len()];
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let vacant = || {
+        u.slots.iter().all(|n| {
+            u.out
+                .join(n)
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        })
+    };
+    for (tier, url) in stores.iter().filter(|_| vacant()) {
+        let found = rt.block_on(async {
+            let t = tempfile::tempdir()?;
+            let db = open(url, false).await?;
+            if within(
+                LOOKUP,
+                db.restore(&sel.hash, &[LIST.into()], t.path(), true, Some(&[0o600])),
+            )
+            .await?
+            .is_none()
+            {
+                return Ok(None);
+            }
+            let inputs: Inputs = serde_json::from_slice(&fs::read(t.path().join(LIST))?)?;
+            // A listed file may simply be gone now.
+            let Ok(key) = product(&u, &sel, &inputs) else {
+                return Ok(None);
+            };
+            outcome.attempting_restore(&u.out, &u.slots)?;
+            let hit = within(
+                TRANSFER,
+                db.restore(&key.hash, &u.slots, &u.out, true, Some(&modes)),
+            )
+            .await?;
+            anyhow::Ok(hit.map(|(o, e, ..)| (inputs, key, o, e)))
+        });
+        match found {
+            Ok(Some((inputs, key, o, e))) => {
+                if *tier == "shared" && stores.len() > 1 {
+                    // Best effort: the next job on this runner need not ask the shared store.
+                    let _ = rt.block_on(async {
+                        let db = Backend::new(&stores[0].1, true).await?;
+                        publish(&db, &u, &sel, &key, &inputs, (&o, &e), &modes).await
+                    });
+                }
+                note(json!({"phase":"library_hit","crate":u.name,"tier":tier,"key":key.hash}));
+                io::stdout().write_all(&o)?;
+                io::stderr().write_all(&e)?;
+                return Ok(Some(0));
+            }
+            Ok(None) => note(json!({"phase":"library_miss","crate":u.name,"tier":tier})),
+            Err(e) => store_failed(tier, &u.name, &e),
+        }
+        ensure!(vacant(), "incomplete restore");
+        outcome.restore_missed();
+    }
+    if !writer {
+        return Ok(None);
+    }
+    // Same clock as the files it is compared with.
+    let marker = tempfile::NamedTempFile::new()?;
+    let start = marker.as_file().metadata()?;
+    let start = (start.mtime(), start.mtime_nsec());
+    let mut cmd = Command::new(tool);
+    cmd.args(raw);
+    let done = outcome.run(cmd, Layout::Native(u.out.clone()), &u.slots)?;
+    if done.status.success() {
+        let published = (|| -> Result<Blob> {
+            let inputs = observed(&u, tool, &sys, start)?;
+            let key = product(&u, &sel, &inputs)?;
+            // Asked again: the lookup may have found a store that does not answer.
+            for (tier, url) in &self::stores() {
+                let sent = rt.block_on(async {
+                    let db = open(url, true).await?;
+                    let streams = (&done.stdout[..], &done.stderr[..]);
+                    within(
+                        TRANSFER,
+                        publish(&db, &u, &sel, &key, &inputs, streams, &modes),
+                    )
+                    .await
+                });
+                if let Err(e) = sent {
+                    store_failed(tier, &u.name, &e);
+                    return Err(e);
+                }
+            }
+            Ok(key)
+        })();
+        note(match published {
+            Ok(k) => json!({"phase":"library_published","crate":u.name,"key":k.hash}),
+            Err(e) => {
+                json!({"phase":"library_local","crate":u.name,"reason":format!("{e:#}")})
+            }
+        });
+    }
+    Ok(Some(done.status.code().unwrap_or_else(|| {
+        128 + done.status.signal().unwrap_or(1)
+    })))
+}
+
+/// The inputs of the compile that just finished, or an error if they may be incomplete.
+fn observed(u: &Unit, tool: &OsStr, sys: &Path, start: (i64, i64)) -> Result<Inputs> {
+    let d = dep::parse(&fs::read(u.out.join(&u.slots[0]))?)?;
+    ensure!(
+        d.outputs.iter().cloned().collect::<BTreeSet<_>>()
+            == u.slots.iter().map(|n| u.out.join(n)).collect(),
+        "unexpected compiler outputs"
+    );
+    for (k, v) in &d.env {
+        // The depfile is one of the stored files and spells out these values.
+        ensure!(
+            v.is_none()
+                || k.starts_with("CARGO_PKG_")
+                || k.starts_with("CARGO_MANIFEST_")
+                || matches!(
+                    k.as_str(),
+                    "CARGO_CRATE_NAME" | "CARGO_PRIMARY_PACKAGE" | "OUT_DIR"
+                ),
+            "source reads a private environment variable"
+        );
+    }
+    let inputs = Inputs {
+        files: d.files.into_iter().map(|p| u.cwd.join(p)).collect(),
+        env: d.env.into_keys().collect(),
+    };
+    // Anything written since just before the compiler started may not be what it read.
+    // Cargo hard-links finished libraries, which moves their ctime, so use mtime there.
+    for p in &inputs.files {
+        let m = fs::metadata(p)?;
+        ensure!(
+            (m.ctime(), m.ctime_nsec()) < start && (m.mtime(), m.mtime_nsec()) < start,
+            "source changed during compilation"
+        );
+        unreported(&fs::read(p)?)?;
+    }
+    let mut built: Vec<PathBuf> = u.externs.iter().map(|(_, p)| p.clone()).collect();
+    for (k, dir) in &u.search {
+        if let Some(found) = libraries(k, dir)? {
+            built.push(dir.clone());
+            built.extend(found.into_keys());
+        }
+    }
+    for p in built {
+        let m = fs::metadata(p)?;
+        ensure!(
+            (m.mtime(), m.mtime_nsec()) < start,
+            "dependency changed during compilation"
+        );
+    }
+    // The new metadata lists every crate that was loaded, including proc macros
+    // reached through a dependency. Those can read anything without reporting it.
+    let o = Command::new(tool)
+        .env("RUSTC_BOOTSTRAP", "1")
+        .arg("-Zls=root")
+        .arg(u.out.join(&u.slots[1]))
+        .output()?;
+    ensure!(o.status.success(), "cannot list loaded crates");
+    let text = String::from_utf8(o.stdout)?;
+    let (_, list) = text
+        .split_once("=External Dependencies=\n")
+        .context("unknown crate listing")?;
+    let mut sdk = vec![sys.join("lib")];
+    for e in fs::read_dir(sys.join("lib/rustlib"))? {
+        sdk.push(e?.path().join("lib"));
+    }
+    // Newer Cargo lists only indirect dependencies as search directories.
+    let mut dependency = u.dependency.clone();
+    dependency.extend(
+        u.externs
+            .iter()
+            .filter_map(|(_, p)| Some(p.parent()?.into())),
+    );
+    let mut count = 0;
+    for line in list.lines().filter(|l| !l.trim().is_empty()) {
+        let w: Vec<_> = line.split_whitespace().collect();
+        let kind = w
+            .iter()
+            .position(|w| *w == "kind")
+            .and_then(|i| w.get(i + 1));
+        match kind {
+            Some(&"Unconditional" | &"Conditional") => count += 1,
+            Some(&"MacrosOnly") => bail!("a proc macro is loaded: {}", w[1]),
+            _ => bail!("unknown crate listing"),
+        }
+        let find = |dirs: &[PathBuf]| {
+            dirs.iter()
+                .flat_map(|d| ["rmeta", "rlib"].map(|x| d.join(format!("lib{}.{x}", w[1]))))
+                .find(|p| p.is_file())
+        };
+        // A dependency can export a macro whose expansion reads files unreported.
+        match find(&dependency) {
+            Some(p) => unreported(&fs::read(p)?)?,
+            None => ensure!(find(&sdk).is_some(), "loaded crate not found: {}", w[1]),
+        }
+    }
+    ensure!(count > 0, "unknown crate listing");
+    Ok(inputs)
+}
+/// Assembler includes and verbatim native library names name files that rustc
+/// does not put in the depfile.
+fn unreported(b: &[u8]) -> Result<()> {
+    let has = |word: &[u8], next: &[u8]| {
+        let mut rest = b;
+        while let Some(i) = rest.iter().position(|c| *c == word[0]) {
+            rest = &rest[i..];
+            if rest.starts_with(word)
+                && (next.is_empty() || rest.get(word.len()).is_some_and(|c| next.contains(c)))
+            {
+                return true;
+            }
+            rest = &rest[1..];
+        }
+        false
+    };
+    ensure!(
+        !has(b"incbin", b"") && !has(b".include", b" \t\"\\") && !has(b"+verbatim", b""),
+        "an input may name files the depfile omits"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn words(s: &str) -> Vec<OsString> {
+        s.split_whitespace().map(Into::into).collect()
+    }
+    #[test]
+    fn opt0_rewrites_every_spelling() {
+        let mut a = words("-C opt-level=2 -Copt-level=3 --codegen=opt-level=s -O -C metadata=1");
+        opt0(&mut a);
+        assert_eq!(
+            a,
+            words("-C opt-level=0 -Copt-level=0 --codegen=opt-level=0 -Copt-level=0 -C metadata=1")
+        );
+    }
+    #[test]
+    fn only_ordinary_libraries_are_storable() {
+        let base = "--crate-name a --edition=2021 src/lib.rs --crate-type lib --emit=dep-info,metadata,link -C extra-filename=-1 --out-dir /t";
+        assert_eq!(
+            parse(&words(base)).unwrap().slots,
+            ["a-1.d", "liba-1.rmeta", "liba-1.rlib"]
+        );
+        for extra in [
+            "--test",
+            "@args",
+            "-C incremental=/x",
+            "-Cincremental=/x",
+            "-C target-cpu=native",
+            "-C lto=thin",
+            "-C profile-use=/x",
+            "-Zunstable",
+            "--extern m=/t/libm.so",
+            "-l static:+verbatim=x.a",
+            "--target x86_64-unknown-linux-musl",
+        ] {
+            assert!(
+                parse(&words(&format!("{base} {extra}"))).is_none(),
+                "{extra}"
+            );
+        }
+        assert!(parse(&words(&base.replace("lib --emit", "proc-macro --emit"))).is_none());
+    }
+    #[test]
+    fn unreported_file_reads_are_found() {
+        for s in [".incbin \"x\"", " .include \"x\"", "+verbatim"] {
+            assert!(unreported(s.as_bytes()).is_err());
+        }
+        assert!(unreported(b"#include <x> a.includes(b) include_str!()").is_ok());
+    }
+}

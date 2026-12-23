@@ -24,12 +24,26 @@ mod incremental_local;
 mod native_search;
 mod object_inputs;
 mod owner;
+mod runner;
 mod runtime_identity;
 mod tool_cache;
 mod tool_selection;
 pub fn entry() -> io::Result<i32> {
     let _app = app_phase::begin();
     let _unit = clock::Unit::begin();
+    if let Some(on) = runner::mode() {
+        let mut a = env::args_os().skip(1);
+        if let Some(tool) = a
+            .next()
+            .filter(|t| !t.as_encoded_bytes().starts_with(b"--"))
+        {
+            if on {
+                drop_own_wrapper();
+                return runner::run(tool, a.collect());
+            }
+            return Err(Command::new(tool).args(a).exec());
+        }
+    }
     if experiment_store() {
         if let Some(rc) = editable::delegate_entry().map_err(io::Error::other)? {
             return Ok(rc);
@@ -59,11 +73,7 @@ pub fn entry() -> io::Result<i32> {
         }
         return Err(c.exec());
     }
-    if env::var_os("RUSTC_WRAPPER")
-        .is_some_and(|p| std::path::Path::new(&p) == env::current_exe().unwrap_or_default())
-    {
-        env::remove_var("RUSTC_WRAPPER");
-    }
+    drop_own_wrapper();
     // Runner-local incremental state is independent of every store. Cargo's
     // configured wrapper dispatches here; never turn a local decision into AC.
     if incremental_local::requested(&rest) {
@@ -95,6 +105,14 @@ pub fn entry() -> io::Result<i32> {
         app_phase::finish();
         Command::new(first).args(rest).exec()
     })
+}
+
+fn drop_own_wrapper() {
+    if env::var_os("RUSTC_WRAPPER")
+        .is_some_and(|p| std::path::Path::new(&p) == env::current_exe().unwrap_or_default())
+    {
+        env::remove_var("RUSTC_WRAPPER");
+    }
 }
 
 // Only the separately built experimental binary accepts this opt-in. The

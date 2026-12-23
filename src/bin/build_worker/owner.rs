@@ -106,7 +106,10 @@ pub(super) fn run_or(mut cmd: Command, mut fallback: Option<Command>) -> Result<
         Ok(v) => v,
         Err(e) => {
             return match fallback.as_mut() {
-                Some(c) => Err(c.exec().into()),
+                Some(c) => {
+                    eprintln!("kiri: {e:#}; running plain Cargo");
+                    Err(c.exec().into())
+                }
                 None => Err(e),
             }
         }

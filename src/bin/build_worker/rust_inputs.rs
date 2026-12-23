@@ -51,6 +51,24 @@ pub(crate) struct Invocation {
     pub search: Vec<PathBuf>,
     pub externs: Vec<(String, PathBuf)>,
 }
+/// `--json` values that only choose which messages rustc writes to stderr. Stored
+/// results replay stderr, and the whole argument stays in the key. Anything else,
+/// such as timings, is left to rustc.
+pub(crate) fn json_messages(arg: &str) -> bool {
+    arg.strip_prefix("--json=").is_some_and(|v| {
+        v.split(',').all(|k| {
+            matches!(
+                k,
+                "diagnostic-short"
+                    | "diagnostic-rendered-ansi"
+                    | "artifacts"
+                    | "future-incompat"
+                    | "unused-externs"
+                    | "unused-externs-silent"
+            )
+        })
+    })
+}
 /// Parse only search operands here; the owning dispatcher validates the entire
 /// command/role/flags and separately binds its unmodified argv and environment.
 pub(crate) struct SearchOperands {
@@ -302,6 +320,23 @@ pub(crate) fn qualified(
 #[cfg(test)]
 mod search_roles {
     use super::*;
+    #[test]
+    fn json_values_must_be_understood() {
+        assert!(json_messages(
+            "--json=diagnostic-rendered-ansi,artifacts,future-incompat"
+        ));
+        assert!(json_messages(
+            "--json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent"
+        ));
+        for v in [
+            "--json=",
+            "--json=artifacts,timings",
+            "--json=artifacts,",
+            "--json",
+        ] {
+            assert!(!json_messages(v), "{v}");
+        }
+    }
     #[test]
     fn kinds_and_order() -> Result<()> {
         let mut a = vec![];

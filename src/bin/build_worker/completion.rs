@@ -282,7 +282,7 @@ fn missing(p: &Path) -> bool {
     p.symlink_metadata()
         .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
-fn propagate(s: ExitStatus) -> io::Result<i32> {
+pub(super) fn propagate(s: ExitStatus) -> io::Result<i32> {
     if let Some(code) = s.code() {
         return Ok(code);
     }
