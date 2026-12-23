@@ -295,10 +295,10 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
         assert code == 0 and any(n.endswith(suffix) for n in plain), (messages, sorted(plain))
         code, messages, split_remote, rows = ws.build(remote=True, split=split)
         assert code == 0 and 'plain' in crates(rows, 'library_remote'), (messages, reasons(rows))
-        differ = sorted(n for n in plain | split_remote if plain.get(n) != split_remote.get(n))
+        other = sorted(n for n in plain | split_remote if plain.get(n) != split_remote.get(n))
         if not same_paths:
-            differ = [n for n in differ if not n.endswith(('.rlib', '.rmeta'))]
-        assert not differ, (split, differ, reasons(rows))
+            other = [n for n in other if not n.endswith(('.rlib', '.rmeta'))]
+        assert not other, (split, other, reasons(rows))
         code, messages, local, rows = ws.build(remote=False, split=split)
         assert code == 0 and local == split_remote, (messages, reasons(rows))
         assert 'plain' in crates(rows, 'library_hit'), reasons(rows)
