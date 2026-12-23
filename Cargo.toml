@@ -50,7 +50,7 @@ prost = "=0.13.5"
 tonic = { version = "=0.12.3", default-features = false, features = ["transport", "tls-native-roots", "prost", "codegen"] }
 tokio-stream = "=0.1.17"
 futures-util = "=0.3.31"
-hyper-util = { version = "=0.1.22", features = ["tokio"] }
+hyper-util = { version = "=0.1.22", features = ["client-legacy", "tokio"] }
 tower = { version = "=0.4.13", features = ["util"] }
 zstd = { version = "=0.13.3", default-features = false }
 memchr = "=2.8.4"
@@ -60,7 +60,7 @@ memchr = "=2.8.4"
 tempfile = "=3.27.0"
 tokio = { version = "=1.54.1", features = ["test-util"] }
 hyper = { version = "=1.13.1", features = ["http2", "server"] }
-hyper-util = { version = "=0.1.22", features = ["tokio"] }
+hyper-util = { version = "=0.1.22", features = ["client-legacy", "tokio"] }
 tower = { version = "=0.4.13", features = ["util"] }
 
 # The first build on a machine hashes the toolchain: seconds instead of half a minute.
