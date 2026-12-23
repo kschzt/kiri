@@ -158,3 +158,13 @@ pub struct Written {
     #[prost(int64, tag = "1")]
     pub committed: i64,
 }
+#[derive(Clone, PartialEq, Message)]
+pub struct Capabilities {
+    #[prost(message, optional, tag = "1")]
+    pub cache: Option<CacheCapabilities>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct CacheCapabilities {
+    #[prost(int32, repeated, tag = "6")]
+    pub compressors: Vec<i32>,
+}
