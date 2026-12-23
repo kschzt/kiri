@@ -2,6 +2,7 @@
 use anyhow::{ensure, Context, Result};
 use std::{
     collections::BTreeSet,
+    ffi::OsStr,
     path::{Component, Path, PathBuf},
 };
 
@@ -45,8 +46,9 @@ pub(crate) fn every_operand(args: &[String]) -> Result<SearchOperands> {
             let (name, path) = v.split_once('=').context("unbound extern")?;
             let p = PathBuf::from(path);
             ensure!(
+                // A library and its metadata can be two files, each named once.
                 ident(name)
-                    && names.insert(name)
+                    && names.insert((name, p.extension().map(OsStr::to_owned)))
                     && absolute(&p)
                     && (normal(&p) || p.extension().is_some_and(|e| e == "so")),
                 "unsupported explicit extern"
