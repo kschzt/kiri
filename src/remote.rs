@@ -208,6 +208,10 @@ impl Remote {
             format!("{}/{rest}", self.scope)
         }
     }
+    #[cfg(feature = "remote-execution")]
+    pub(crate) fn channel(&self) -> (Channel, String) {
+        (self.channel.clone(), self.scope.clone())
+    }
     pub(crate) fn from_channel(channel: Channel, scope: &str, writer: bool) -> Self {
         Self {
             channel,

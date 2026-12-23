@@ -20,6 +20,8 @@ use tonic::{
 const EXECUTE: &str = "/build.bazel.remote.execution.v2.Execution/Execute";
 const WAIT: &str = "/build.bazel.remote.execution.v2.Execution/WaitExecution";
 const ATTEMPTS: u32 = 5;
+const QUEUE: Duration = Duration::from_secs(60);
+const EXECUTING: i32 = 3;
 const SCRIPT: &str = ".kiri/run.sh";
 
 pub struct Client {
@@ -38,6 +40,16 @@ pub struct Done {
     pub stderr: Vec<u8>,
     pub tree: x::Tree,
     pub metadata: x::ExecutionMetadata,
+}
+
+impl Done {
+    /// The digest of a file at the top of the output directory.
+    pub fn output(&self, name: &str) -> Result<Blob> {
+        let mut files = self.tree.root.iter().flat_map(|d| &d.files);
+        let file = files.find(|f| f.name == name);
+        let file = file.with_context(|| format!("the action did not make {name}"))?;
+        Digest::parse(file.digest.clone())
+    }
 }
 
 async fn open<I: Message + Send + Sync + 'static>(
@@ -60,14 +72,27 @@ async fn follow(
     stream: &mut Streaming<w::Operation>,
     name: &mut Option<String>,
 ) -> Result<Option<x::ExecuteResponse>> {
+    // A queue that does not move has no worker for us.
+    let mut running = false;
     loop {
-        let op = match stream.message().await {
+        let next = stream.message();
+        let next = if running {
+            next.await
+        } else {
+            let next = tokio::time::timeout(QUEUE, next).await;
+            next.context("no worker took the action")?
+        };
+        let op = match next {
             Ok(Some(op)) => op,
             Ok(None) => return Ok(None),
             Err(s) if matches!(s.code(), Code::Unavailable | Code::Unknown) => return Ok(None),
             Err(s) => return Err(s.into()),
         };
         *name = Some(op.name);
+        let stage = op
+            .metadata
+            .and_then(|m| x::Stage::decode(m.value.as_slice()).ok());
+        running |= stage.is_some_and(|s| s.stage == EXECUTING);
         if op.done {
             ensure!(op.error.is_none(), "remote operation failed");
             let any = op.response.context("operation without a response")?;
@@ -90,6 +115,16 @@ impl Client {
             instance: instance.into(),
             salt: salt.into(),
         })
+    }
+    /// Execute at the service that also is the store.
+    pub fn over(cas: Remote) -> Self {
+        let (channel, instance) = cas.channel();
+        Self {
+            channel,
+            cas,
+            instance,
+            salt: vec![],
+        }
     }
     pub fn stats(&self) -> serde_json::Value {
         self.cas.stats()

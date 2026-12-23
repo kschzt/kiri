@@ -12,7 +12,7 @@ default-run = "cargo-kiri"
 
 [features]
 # Runner-only experiment; never selected by the normal Cargo CLI.
-runner-worker = []
+runner-worker = ["remote-execution"]
 isolated-depfile-experiment = ["runner-worker"]
 completion-fault-controls = ["runner-worker"]
 remote-execution = []

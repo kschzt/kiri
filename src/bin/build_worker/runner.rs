@@ -30,6 +30,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[path = "remote.rs"]
+mod remote;
+
 const MODE: &str = "KIRI_RUNNER_MODE";
 const OPT0: &str = "KIRI_HARNESS_OPT0";
 const LOOKUP: Duration = Duration::from_secs(3);
@@ -494,19 +497,8 @@ fn digest(p: &Path) -> Result<Blob> {
     remembered(&("file/1", p, stamp), settled(&m), read)
 }
 
-/// `tool` may be rustc or anything that starts it, such as a script or a version
-/// proxy, so the identity has three parts: the file executed, what it reports as
-/// its configuration, and the contents of the toolchain it leads to.
-fn compiler(tool: &OsStr) -> Result<(PathBuf, Blob)> {
-    let front = digest(&incremental_local::executable(tool)?)?;
-    let o = Command::new(tool)
-        .args(["--crate-name", "___", "--print=sysroot", "--print=cfg"])
-        .stdin(Stdio::null())
-        .output()?;
-    ensure!(o.status.success(), "cannot query the compiler");
-    let end = o.stdout.iter().position(|b| *b == b'\n');
-    let (sys, cfg) = o.stdout.split_at(end.context("sysroot")?);
-    let sys = PathBuf::from(OsString::from_vec(sys.to_vec()));
+/// The files of a Rust toolchain that a compile can depend on.
+fn toolchain(sys: &Path) -> Result<BTreeMap<PathBuf, fs::Metadata>> {
     let mut dirs = vec![sys.join("lib")];
     for e in fs::read_dir(sys.join("lib/rustlib"))? {
         let d = e?.path().join("lib");
@@ -526,6 +518,22 @@ fn compiler(tool: &OsStr) -> Result<(PathBuf, Blob)> {
             }
         }
     }
+    Ok(files)
+}
+/// `tool` may be rustc or anything that starts it, such as a script or a version
+/// proxy, so the identity has three parts: the file executed, what it reports as
+/// its configuration, and the contents of the toolchain it leads to.
+fn compiler(tool: &OsStr) -> Result<(PathBuf, Blob)> {
+    let front = digest(&incremental_local::executable(tool)?)?;
+    let o = Command::new(tool)
+        .args(["--crate-name", "___", "--print=sysroot", "--print=cfg"])
+        .stdin(Stdio::null())
+        .output()?;
+    ensure!(o.status.success(), "cannot query the compiler");
+    let end = o.stdout.iter().position(|b| *b == b'\n');
+    let (sys, cfg) = o.stdout.split_at(end.context("sysroot")?);
+    let sys = PathBuf::from(OsString::from_vec(sys.to_vec()));
+    let files = toolchain(&sys)?;
     // With rust-src installed, library spans point at real files.
     let sources = sys.join("lib/rustlib/src/rust/library").is_dir();
     let old = files.values().all(settled);
@@ -875,7 +883,14 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
     // Same clock as the files it is compared with.
     let start = tempfile::tempfile()?.metadata()?;
     let start = (start.mtime(), start.mtime_nsec());
-    let (status, stdout, stderr) = compile(tool, raw)?;
+    let elsewhere = remote::library(&rt, &stores, tool, &sys, raw, &u).unwrap_or_else(|e| {
+        note(json!({"phase":"remote_declined","crate":u.name,"reason":format!("{e:#}")}));
+        None
+    });
+    let (status, stdout, stderr) = match elsewhere {
+        Some(done) => done,
+        None => compile(tool, raw)?,
+    };
     if !status.success() {
         return completion::propagate(status).map(Some).map_err(Into::into);
     }
