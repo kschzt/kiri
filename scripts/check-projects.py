@@ -13,7 +13,8 @@ may run. Exit codes, messages, products and test verdicts must be those of plain
 with a test that fails on purpose. Without incremental compilation every file in the target
 directory must also have the same bytes, unless two plain builds already differ in it.
 --quick does only build and one edit. --times adds edits in a kept target, for a quiet
-machine. The exit code is 1 if anything differs from plain Cargo or nothing is restored.
+machine. The exit code is 1 if anything differs from plain Cargo, or if build
+restores a smaller share of its actions than the list expects of that project.
 
 The arm "kiri" leaves Cargo's settings as a developer has them. The arm "no-incremental" sets
 CARGO_INCREMENTAL=0. Each has its own store. The network is used only to fetch.
@@ -343,8 +344,10 @@ def survey(p):
             compare(p, plain, p.run(name + "-fill", arm, command(s, name)))
             again = p.run(name, arm, command(s, name))
             compare(p, plain, again)
-            if not any(x["restored"] for x in again["actions"]):
-                problem(f"{p.name:12} {name:14} {arm:14} nothing restored")
+            share = 100 * sum(x["restored"] for x in again["actions"]) / max(1, len(again["actions"]))
+            wanted = s.get("restores", {}).get(arm, 1) if name == "build" else 1
+            if share < wanted:
+                problem(f"{p.name:12} {name:14} {arm:14} only {share:.0f}% of the actions restored, expected {wanted}%")
         if name in ("build", "release"):
             compare_bytes(p, name, command(s, name), arms[-1])
         if name == "test":
