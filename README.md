@@ -55,7 +55,7 @@ Use `grpcs://` for an encrypted connection. Share a store only among people and 
 
 If you can't start builds with `kiri`, for example because another tool runs Cargo, set Cargo's `RUSTC_WRAPPER` to the worker instead. The [worker guide](docs/runner-rollout.md) has the details.
 
-Already using sccache or a compiler wrapper of your own? Cargo has room for only one, so Kiri steps aside: it says so in one line and leaves the compiling to your wrapper. To use Kiri's cache, remove `RUSTC_WRAPPER` from your environment or `rustc-wrapper` from Cargo's configuration.
+Already using sccache or a compiler wrapper of your own? Cargo has room for only one, and Kiri leaves yours in place. It says so in one line and caches only what your wrapper hands on to it, as `kiri /path/to/rustc ARGUMENTS`. If it hands on nothing, remove `RUSTC_WRAPPER` from your environment or `rustc-wrapper` from Cargo's configuration.
 
 ## Platforms
 

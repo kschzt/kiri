@@ -565,6 +565,29 @@ fn a_project_keeps_its_own_wrapper() {
     assert_eq!(err.matches("kiri: ").count(), 1, "{err}");
 }
 
+/// A wrapper of the project's may start Kiri for each compile. `kiri` still has the session,
+/// so in CI it waits until everything is stored.
+#[test]
+fn a_projects_own_wrapper_can_hand_on_to_kiri() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().canonicalize().unwrap().join("app");
+    package(&app, "app", "");
+    write(&app.join("src/lib.rs"), "");
+    let own = app.with_file_name("own.sh");
+    script(&own, &format!("#!/bin/sh\nexec '{KIRI}' \"$@\"\n"));
+    let log = app.with_file_name("events");
+    let mut build = kiri(&app);
+    build.arg("build").env("RUSTC_WRAPPER", &own);
+    build.env("KIRI_NATIVE_METRICS", &log).env("CI", "true");
+    assert!(build.status().unwrap().success());
+    let stored = events(&log)
+        .into_iter()
+        .any(|e| e["phase"] == "library_published");
+    assert!(stored, "`kiri` did not wait");
+    eventually("the session does not end", || !sessions(&log).is_empty());
+    assert_eq!(sessions(&log)[0].0, 1);
+}
+
 /// Whatever leads to Kiri is Kiri, wherever the wrapper is set.
 #[test]
 fn kiri_knows_itself_as_the_wrapper() {
@@ -851,7 +874,7 @@ fn a_wrapper_can_be_named_on_the_command_line() {
         let out = kiri(&app).args(args).output().unwrap();
         assert!(out.status.success(), "{out:?}");
         String::from_utf8_lossy(&out.stderr)
-            .contains("already has a compiler wrapper (/usr/bin/env)")
+            .contains("a compiler wrapper of its own (/usr/bin/env)")
     };
     assert!(notice(&["build", "--config", setting]));
     assert!(notice(&["build", "--config", "extra.toml"]));
