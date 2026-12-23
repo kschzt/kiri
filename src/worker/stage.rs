@@ -61,7 +61,8 @@ impl Stage {
         // Some tools write into a finished file. Its change time says nothing: it also
         // moves when Cargo links the file or the launcher of a build script renames it.
         let same = self.held.get(name).is_none_or(|(_, m)| {
-            (m.len(), m.mtime(), m.mtime_nsec()) == (now.len(), now.mtime(), now.mtime_nsec())
+            // Cargo sets back the time of metadata from a check; writing only moves it on.
+            m.len() == now.len() && (now.mtime(), now.mtime_nsec()) <= (m.mtime(), m.mtime_nsec())
         });
         ensure!(same, "a later build replaced the outputs");
         Ok((contents, now.mode() & 0o7777))

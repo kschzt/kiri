@@ -44,10 +44,14 @@ pub fn library_dirs(sys: &Path) -> io::Result<Vec<PathBuf>> {
 /// `tool` may be rustc or anything that starts it, such as a script or a version
 /// proxy, so the identity has three parts: the file executed, what it reports as
 /// its configuration, and the contents of the toolchain it leads to.
-pub fn compiler(digests: &Digests, request: &Request, tool: &OsStr) -> Result<(PathBuf, Blob)> {
-    let front = digests.of(&executable(request, tool)?)?;
+pub fn compiler(digests: &Digests, request: &Request, tools: &[&OsStr]) -> Result<(PathBuf, Blob)> {
+    let front = tools
+        .iter()
+        .map(|t| digests.of(&executable(request, t)?))
+        .collect::<Result<Vec<_>>>()?;
     let o = request
-        .start(tool)
+        .start(tools[0])
+        .args(&tools[1..])
         .args(["--crate-name", "___", "--print=sysroot", "--print=cfg"])
         .stdin(Stdio::null())
         .output()?;

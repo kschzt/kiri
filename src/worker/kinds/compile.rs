@@ -2,7 +2,7 @@
 use crate::{
     worker::{
         depinfo::{self, exports_unreported, unreported},
-        digest::key,
+        digest::{key, Digests},
         executor::{Request, Run},
         files::{generated, libraries, listing, macro_inputs, modified, newest, Listing, Time},
         linker,
@@ -53,8 +53,8 @@ pub fn recognise<'a>(services: &'a Services, request: &'a Request) -> Option<Com
         services.events.note(request, event);
     };
     let compile = || {
-        ensure!(!request.wrapped(), "a workspace wrapper");
-        let unit = parse(&request.args, &request.cwd)?;
+        let unit = parse(request.compiler().1, &request.cwd)?;
+        ensure!(unit.checked || !request.wrapped(), "a workspace wrapper");
         Compile::new(services, request, unit)
     };
     compile().inspect_err(failed).ok()
@@ -62,7 +62,10 @@ pub fn recognise<'a>(services: &'a Services, request: &'a Request) -> Option<Com
 impl<'a> Compile<'a> {
     fn new(services: &'a Services, given: &'a Request, unit: Unit) -> Result<Self> {
         let digests = &services.digests;
-        let (sys, mut tools) = compiler(digests, given, &given.program)?;
+        let (sys, mut tools) = compiler(digests, given, &given.compiler().0)?;
+        if given.wrapped() {
+            tools = key(&(tools, clippy(digests, given)?))?;
+        }
         let (mut request, mut linked, mut linker_dirs) = (given.clone(), None, vec![]);
         if unit.links {
             let (programs, dirs) = linker::programs(digests, given, &sys)?;
@@ -176,6 +179,28 @@ fn selector(c: &Compile) -> Result<Blob> {
         vars,
     ))?;
     processor::bind(key, c.given.args.iter().filter_map(|a| a.to_str()))
+}
+/// What Clippy reads without reporting it. Any workspace wrapper may start Clippy.
+fn clippy(digests: &Digests, request: &Request) -> Result<Blob> {
+    let own =
+        |k: &str| k.starts_with("CLIPPY_") || package_variable(k) || k == "CARGO_PRIMARY_PACKAGE";
+    let vars: Vec<_> = request
+        .env
+        .iter()
+        .filter(|(k, _)| k.to_str().is_some_and(own))
+        .collect();
+    // The first configuration file on the way up counts, so a new one matters too.
+    let start = request
+        .var("CLIPPY_CONF_DIR")
+        .or_else(|| request.var("CARGO_MANIFEST_DIR"));
+    let files = request
+        .cwd
+        .join(start.unwrap_or_default())
+        .ancestors()
+        .flat_map(|d| [d.join(".clippy.toml"), d.join("clippy.toml")])
+        .map(|p| p.exists().then(|| digests.of(&p)).transpose())
+        .collect::<Result<Vec<_>>>()?;
+    key(&(files, vars))
 }
 /// Which inputs one successful compile read. Contents are never taken from here.
 #[derive(Serialize, Deserialize)]
@@ -319,7 +344,9 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
     // The new metadata lists every crate that was loaded, including proc macros
     // reached through a dependency.
     // What was linked or bundled has no such list, but its direct dependencies do.
-    let last = u.links || u.bundles;
+    // A checked program or test leaves empty metadata.
+    let none = u.checked && stage.describe(&u.slots[1])?.0.size == 0;
+    let last = u.links || u.bundles || none;
     let roots: Vec<PathBuf> = if last {
         u.externs.iter().map(|(_, p)| p.clone()).collect()
     } else {
@@ -346,9 +373,11 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
         if apart {
             continue;
         }
+        let (tool, rest) = (c.given.compiler().0[0], c.given.compiler().0);
         let o = c
             .given
-            .start(&c.given.program)
+            .start(tool)
+            .args(&rest[1..])
             .env("RUSTC_BOOTSTRAP", "1")
             .arg("-Zls=root")
             .arg(p)

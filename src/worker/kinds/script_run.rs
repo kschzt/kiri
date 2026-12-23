@@ -207,7 +207,7 @@ impl<'a> Script<'a> {
                 .flat_map(|h| [h.join("registry"), h.join("git")])
                 .collect(),
             parts: (
-                compiler(digests, request, rustc)?.1.hash,
+                compiler(digests, request, &[rustc])?.1.hash,
                 digests.of(Path::new(&request.program))?,
                 request.args.clone(),
             ),

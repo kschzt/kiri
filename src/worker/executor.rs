@@ -57,6 +57,18 @@ impl Request {
         let first = self.args.first();
         !first.is_some_and(|a| a.as_encoded_bytes().starts_with(b"-"))
     }
+    /// The compiler, after a workspace wrapper if there is one, and the rest.
+    pub fn compiler(&self) -> (Vec<&OsStr>, &[OsString]) {
+        let n = self.wrapped() as usize;
+        let front = self.args[..n].iter().map(OsString::as_os_str);
+        (
+            [self.program.as_os_str()]
+                .into_iter()
+                .chain(front)
+                .collect(),
+            &self.args[n..],
+        )
+    }
     /// The directories in a variable such as PATH.
     pub fn split(&self, name: &str) -> Vec<PathBuf> {
         env::split_paths(self.var(name).unwrap_or_default()).collect()
