@@ -1,4 +1,4 @@
-"""Reuse of build script runs, on Linux with a C compiler:
+"""Reuse of build script runs, on Linux or macOS with a C compiler:
 
     python3 -I script_runs.py WORKER SDK_BIN [--public CARGO_HOME] [--jobs N] [reapi+unix:///SOCKET INSTANCE]
 
@@ -18,6 +18,9 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from machine import *
+
 parser = argparse.ArgumentParser()
 parser.add_argument('worker', type=Path)
 parser.add_argument('sdk', type=Path)
@@ -27,7 +30,7 @@ parser.add_argument('--jobs', default='4')
 args = parser.parse_intermixed_args()
 sdk = args.sdk.resolve(strict=True)
 url, instance = args.remote or (None, '')
-top = Path(tempfile.mkdtemp(prefix='script-runs.')).resolve()
+top = Path(tempfile.mkdtemp(prefix='script-runs.', dir=TEMPORARY)).resolve()
 worker = top / 'worker'
 shutil.copy2(args.worker.resolve(strict=True), worker)
 # `kiri` starts Cargo itself; any other name is only the compiler wrapper.
@@ -35,6 +38,8 @@ front = worker if args.worker.name == 'kiri' else sdk / 'cargo'
 url = url or f'file://{top}/store'
 host = re.search('host: (.*)', subprocess.run([sdk / 'rustc', '-vV'], capture_output=True, text=True).stdout)[1]
 other = 'aarch64-unknown-linux-gnu' if host.startswith('x86') else 'x86_64-unknown-linux-gnu'
+if MAC:
+    other = 'riscv64gc-unknown-linux-gnu'  # The others may well be installed.
 
 LOG = '''use std::{env, fs, io::Write, path::PathBuf, process::Command};
 fn main() {
@@ -61,7 +66,7 @@ PACKAGES = {
         if !f.ends_with("n.c") { continue; }
         assert!(Command::new("cc").args(["-O1", "-I.", "-c"]).arg(format!("-DFLAVOR={flavor}")).arg(f).arg("-o").arg(&object).status().unwrap().success());
     }
-    assert!(Command::new("ar").arg("crsD").arg(out.join("libn.a")).arg(object).status().unwrap().success());
+    assert!(Command::new("ar").env("ZERO_AR_DATE", "1").arg("CRS").arg(out.join("libn.a")).arg(object).status().unwrap().success());
     fs::create_dir_all(out.join("include")).unwrap();
     fs::copy("number.h", out.join("include/number.h")).unwrap();
     println!("cargo:include={}", out.join("include").display());
@@ -123,6 +128,13 @@ PACKAGES = {
     println!("cargo:rustc-env=BESIDE={}", dir.join("text").display());
 ''', 'pub fn number() -> i32 { std::fs::read(env!("BESIDE")).unwrap().len() as i32 - 1 }\n'),
 }
+if MAC:
+    # clang builds for another Apple system if a variable says so. The script does not declare it.
+    PACKAGES['phone'] = ('', '''
+    println!("cargo:rerun-if-changed=build.rs");
+    fs::write(out.join("p.c"), "int p;").unwrap();
+    assert!(Command::new("cc").arg("-c").arg(out.join("p.c")).arg("-o").arg(out.join("p.o")).status().unwrap().success());
+''', 'pub fn number() -> i32 { 0 }\n')
 NEVER = {'always', 'outside', 'beside'}
 STORED = set(PACKAGES) - NEVER
 
@@ -130,13 +142,6 @@ STORED = set(PACKAGES) - NEVER
 def write(p, text):
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(text)
-
-
-def is_worker(p):
-    try:
-        return os.readlink(p / 'exe').startswith(str(top))
-    except OSError:
-        return False
 
 
 class Job:
@@ -158,7 +163,7 @@ class Job:
             shutil.rmtree(self.target)
         self.count += 1
         # The store that `kiri` keeps by itself starts empty each time.
-        shutil.rmtree(top / '.cache', ignore_errors=True)
+        empty_own_store(top)
         self.log.write_text('')
         events = top / f'{self.ws.name}-{self.count}.events'
         env = dict(self.stock)
@@ -182,7 +187,7 @@ class Job:
     def settle(self):
         """Wait for uploads that go on after Cargo has ended."""
         deadline = time.monotonic() + 120
-        while any(is_worker(p) for p in Path('/proc').glob('[0-9]*')):
+        while running(program=top):
             assert time.monotonic() < deadline, 'upload does not end'
             time.sleep(0.01)
 
@@ -210,7 +215,7 @@ def generated():
     write(ws / 'Cargo.toml', '[workspace]\nresolver="2"\nmembers=["*"]\nexclude=["target"]\n')
     for name, (extra, script, lib) in PACKAGES.items():
         write(ws / name / 'Cargo.toml', f'[package]\nname="{name}"\nversion="0.1.0"\nedition="2021"\n{extra}')
-        write(ws / name / 'build.rs', LOG.replace('LOGFILE', str(top / 'ran')) + script + '}\n')
+        write(ws / name / 'build.rs', LOG.replace('LOGFILE', str(top / 'ran')) + script.replace('CRS', CRS) + '}\n')
         write(ws / name / 'src/lib.rs', lib)
     write(ws / 'native/number.h', '#define NUMBER 40\n')
     write(ws / 'native/c/n.c', '#include "number.h"\nint control_n(void) { return NUMBER + FLAVOR; }\n')
@@ -260,7 +265,19 @@ def generated():
     # The other script's metadata text stays the same; the header it points at changes.
     edited(ws / 'native/number.h', '#define NUMBER 41\n', {'native', 'above'})
     own = f'CFLAGS_{host}'
-    for extra, ran in ((dict(FLAVOR='1'), {'native', 'above'}), (dict(CONTROL_ASKED='x'), {'asks'}), ({own: '-O1'}, every), ({own: '-O1 -g'}, every), (dict(CARGO_PROFILE_DEV_OPT_LEVEL='1', CARGO_PROFILE_TEST_OPT_LEVEL='1'), every)):
+    asked = [(dict(CONTROL_ASKED='x'), {'asks'})]
+    if MAC:
+        asked = []
+        print('variables that a script does not declare: not tested, only noticed on Linux')
+        for version in ('14.0', '16.0'):
+            phone, only = dict(IPHONEOS_DEPLOYMENT_TARGET=version), ('build', '-p', 'phone')
+            j.run(phone, command=only)
+            got = j.results()
+            j.run(dict(phone, KIRI='off'), command=only)
+            wrong = {p for p, what in j.results().items() if got.get(p) != what}
+            assert not wrong, ('wrong restore', version, wrong)
+            assert not j.run(phone, command=only)
+    for extra, ran in (*asked, (dict(FLAVOR='1'), {'native', 'above'}), ({own: '-O1'}, every), ({own: '-O1 -g'}, every), (dict(CARGO_PROFILE_DEV_OPT_LEVEL='1', CARGO_PROFILE_TEST_OPT_LEVEL='1'), every)):
         rc = 101 if 'FLAVOR' in extra or 'CONTROL_ASKED' in extra or own in extra else 0
         assert j.run(extra, rc) == ran | NEVER, j.events
         got = j.results()
@@ -361,8 +378,9 @@ def generated():
                 and not subprocess.run([*w, 'true'], capture_output=True).returncode), None)
     # Code for "native" is found again on this processor, and not on another one.
     other_cpu = top / 'cpuinfo'
-    other_cpu.write_text(Path('/proc/cpuinfo').read_text().replace('fp', 'xx'))
-    for extra in ({'CFLAGS': '-O1 -march=native'}, {'RUSTFLAGS': '-Ctarget-cpu=native'}):
+    if way:
+        other_cpu.write_text(Path('/proc/cpuinfo').read_text().replace('fp', 'xx'))
+    for extra in ({'CFLAGS': '-O1 -mcpu=native' if MAC else '-O1 -march=native'}, {'RUSTFLAGS': '-Ctarget-cpu=native'}):
         assert j.run(extra) == every and j.run(extra) == NEVER, (extra, j.events)
         assert 'generated' in j.hits
         if way:
@@ -370,7 +388,7 @@ def generated():
             assert j.run(extra, under=under) == every, (extra, 'reused on another processor')
             assert 'RUSTFLAGS' not in extra or not j.hits, j.hits
         else:
-            print('another processor: not tested, needs a mount namespace')
+            print('another processor: not tested, needs a mount namespace, which only Linux has')
 
     # Two jobs at once at the same paths, as in two containers, filling one store.
     twins = []
@@ -386,7 +404,7 @@ def generated():
     said = [t.communicate()[0] for t in twins]
     j.settle()
     if not twins:
-        print('two jobs at the same paths: not tested, needs a mount namespace')
+        print('two jobs at the same paths: not tested, needs a mount namespace, which only Linux has')
     else:
         assert all(t.returncode == 0 and 'verdict ... ok' in s for t, s in zip(twins, said)), said
 
