@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """How much of what Cargo does can Kiri restore? Asks a list of public projects (Linux).
 
-  scripts/check-projects.py WORKER scripts/check-projects.toml WORKDIR [--only NAME]... [--jobs N] [--times ROUNDS]
+  scripts/check-projects.py WORKER scripts/check-projects.toml WORKDIR
+      [--only NAME]... [--quick] [--jobs N] [--times ROUNDS]
   scripts/check-projects.py --report WORKDIR
 
 For each project and each of build, test, check, clippy and build --release: plain Cargo in
@@ -11,18 +12,20 @@ that action. After a one-line edit only actions that plain Cargo repeats in a ke
 may run. Exit codes, messages, products and test verdicts must be those of plain Cargo, also
 with a test that fails on purpose. Without incremental compilation every file in the target
 directory must also have the same bytes, unless two plain builds already differ in it.
---times adds edits in a kept target, for a quiet machine.
+--quick does only build and one edit. --times adds edits in a kept target, for a quiet
+machine. The exit code is 1 if anything differs from plain Cargo or nothing is restored.
 
 The arm "kiri" leaves Cargo's settings as a developer has them. The arm "no-incremental" sets
 CARGO_INCREMENTAL=0. Each has its own store. The network is used only to fetch.
 WORKDIR/results has every action and the compiler output.
 """
-import argparse, collections, hashlib, json, os, re, shlex, shutil, subprocess, time, tomllib
+import argparse, collections, hashlib, json, os, re, shlex, shutil, subprocess, sys, time, tomllib
 from pathlib import Path
 
 COMMANDS = {"build": "build", "test": "test --no-fail-fast", "check": "check", "clippy": "clippy", "release": "build --release"}
 ARMS = ("kiri", "no-incremental")
 EDITED = 0
+PROBLEMS = []
 
 
 def command(spec, name):
@@ -258,13 +261,18 @@ class Project:
                 x["why"] = x["why"] or why.get(unit) or ("stored before, but not found" if unit in stored else "no answer and no reason")
 
 
+def problem(text):
+    PROBLEMS.append(text)
+    print(text, flush=True)
+
+
 def compare(p, plain, mine):
     """Anything but time that differs from plain Cargo."""
     for what in ("exit", "tests", "messages", "products"):
         a, b = plain[what], mine[what]
         if a != b:
             only = f"plain {a}, kiri {b}" if what == "exit" else f"only plain {sorted(set(a) - set(b))[:4]}, only kiri {sorted(set(b) - set(a))[:4]}"
-            print(f"{p.name:12} {mine['state']:14} {mine['arm']:14} DIFFERENT {what}: {only}", flush=True)
+            problem(f"{p.name:12} {mine['state']:14} {mine['arm']:14} DIFFERENT {what}: {only}")
     if plain["tests"]:
         print(f"{p.name:12} {mine['state']:14} {mine['arm']:14} compared {len(plain['tests'])} tests", flush=True)
 
@@ -296,13 +304,15 @@ def compare_bytes(p, state, args, arm="no-incremental"):
     row = dict(project=p.name, state=state, arm="bytes", same=len(alike) - len(changed), different=changed, varies=sorted(one.keys() ^ two.keys() | one.keys() - alike))
     with open(p.opt.work / "results" / f"{p.name}.jsonl", "a") as f:
         f.write(json.dumps(row) + "\n")
-    print(f"{p.name:12} {state:14} bytes: {row['same']} files same,", f"{len(changed)} DIFFERENT {changed[:5]}," if changed else "none different,", f"{len(row['varies'])} vary in plain Cargo {row['varies'][:3]}", flush=True)
+    print(f"{p.name:12} {state:14} bytes: {row['same']} files same, {len(row['varies'])} vary in plain Cargo {row['varies'][:3]}", flush=True)
+    if changed:
+        problem(f"{p.name:12} {state:14} bytes: {len(changed)} files DIFFERENT {changed[:5]}")
 
 
 def survey(p):
     s = p.spec
     p.prepare()
-    for name in COMMANDS:
+    for name in ["build"] if p.opt.quick else COMMANDS:
         if name in s.get("skip", []):
             continue
         # A release build is not incremental, so both arms would be alike.
@@ -310,15 +320,18 @@ def survey(p):
         plain = p.run(name, "plain", command(s, name))
         for arm in arms:
             compare(p, plain, p.run(name + "-fill", arm, command(s, name)))
-            compare(p, plain, p.run(name, arm, command(s, name)))
+            again = p.run(name, arm, command(s, name))
+            compare(p, plain, again)
+            if not any(x["restored"] for x in again["actions"]):
+                problem(f"{p.name:12} {name:14} {arm:14} nothing restored")
         if name in ("build", "release"):
             compare_bytes(p, name, command(s, name), arms[-1])
         if name == "test":
             p.edit(s.get("red", s["leaf"]), "\n#[cfg(test)]\n#[test]\nfn red_on_purpose() { panic!() }\n")
             compare(p, p.run("test-red", "plain", command(s, name)), p.run("test-red", ARMS[0], command(s, name)))
             p.revert()
-    build = command(s, "build") if "test" in s.get("skip", []) else command(s, "test") + ["--no-run"]
-    for where in ("leaf", "deep", "native"):
+    build = command(s, "build") if p.opt.quick or "test" in s.get("skip", []) else command(s, "test") + ["--no-run"]
+    for where in ["deep"] if p.opt.quick else ("leaf", "deep", "native"):
         if where in s:
             p.run("prime", "plain", build)
             p.edit(s[where])
@@ -398,6 +411,7 @@ def main():
     ap.add_argument("work", type=Path, nargs="?")
     ap.add_argument("--report", type=Path)
     ap.add_argument("--only", action="append")
+    ap.add_argument("--quick", action="store_true")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--times", type=int, default=0)
     opt = ap.parse_args()
@@ -409,8 +423,10 @@ def main():
             try:
                 survey(Project(spec, opt))
             except Exception as e:
-                print(f"{spec['name']:12} stopped: {e!r}", flush=True)
+                problem(f"{spec['name']:12} stopped: {e!r}")
     report(opt.work)
+    if PROBLEMS:
+        sys.exit("\n" + "\n".join(PROBLEMS))
 
 
 if __name__ == "__main__":
