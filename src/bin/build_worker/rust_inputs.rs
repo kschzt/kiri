@@ -77,6 +77,16 @@ pub(crate) struct SearchOperands {
     pub externs: Vec<(String, PathBuf)>,
 }
 pub(crate) fn operands(args: &[String]) -> Result<SearchOperands> {
+    let all = every_operand(args)?;
+    // These callers do not bind what a proc macro reads.
+    ensure!(
+        all.externs.iter().all(|(_, p)| normal(p)),
+        "unsupported explicit extern"
+    );
+    Ok(all)
+}
+/// Also accepts proc macros.
+pub(crate) fn every_operand(args: &[String]) -> Result<SearchOperands> {
     let mut dirs = vec![];
     let mut scopes = vec![];
     let mut edges = vec![];
@@ -91,7 +101,10 @@ pub(crate) fn operands(args: &[String]) -> Result<SearchOperands> {
             let (name, path) = v.split_once('=').context("unbound extern")?;
             let p = PathBuf::from(path);
             ensure!(
-                ident(name) && names.insert(name) && absolute(&p) && normal(&p),
+                ident(name)
+                    && names.insert(name)
+                    && absolute(&p)
+                    && (normal(&p) || p.extension().is_some_and(|e| e == "so")),
                 "unsupported explicit extern"
             );
             edges.push((name.to_owned(), p));

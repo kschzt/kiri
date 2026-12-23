@@ -385,8 +385,7 @@ fn parse(raw: &[OsString]) -> Option<Unit> {
     if !lib || !emit {
         return None;
     }
-    // Refuses anything but absolute rlib/rmeta externs, so direct proc macros stay local.
-    let ops = rust_inputs::operands(&a).ok()?;
+    let ops = rust_inputs::every_operand(&a).ok()?;
     let (name, suffix) = (name?, suffix?);
     let stem = format!("{name}{suffix}");
     Some(Unit {
@@ -540,10 +539,10 @@ fn umask() -> Result<u32> {
     let v = s.lines().find_map(|s| s.strip_prefix("Umask:"));
     Ok(u32::from_str_radix(v.context("umask")?.trim(), 8)?)
 }
-/// Everything known before reading any project input. It locates the input list.
+/// Everything known before reading the input list, which it locates.
 fn selector(u: &Unit, raw: &[OsString], compiler: &Blob, mask: u32) -> Result<Blob> {
     // Variables rustc itself reads. Source-level env!() reads are listed in the
-    // depfile and bound by value; units that load a proc macro are never stored.
+    // depfile and bound by value; product() adds those a proc macro commonly reads.
     let mut vars: Vec<_> = env::vars_os()
         .filter(|(k, _)| {
             let k = k.as_bytes();
@@ -557,9 +556,11 @@ fn selector(u: &Unit, raw: &[OsString], compiler: &Blob, mask: u32) -> Result<Bl
         .collect();
     vars.sort();
     Blob::of(&(
-        "kiri/runner-library/selector/1",
+        "kiri/runner-library/selector/2",
         compiler,
         raw,
+        // Branches differ in which files they have; each gets its own input list.
+        digest(&u.source)?,
         &u.cwd,
         vars,
         mask,
@@ -571,6 +572,51 @@ fn selector(u: &Unit, raw: &[OsString], compiler: &Blob, mask: u32) -> Result<Bl
 struct Inputs {
     files: BTreeSet<PathBuf>,
     env: BTreeSet<String>,
+    /// Loaded proc macros, also those reached through a dependency.
+    macros: BTreeSet<PathBuf>,
+}
+/// Variables that this package's build script set for its compile.
+fn script_variables() -> BTreeSet<String> {
+    let dir = env::var_os("OUT_DIR").and_then(|d| Some(Path::new(&d).parent()?.to_owned()));
+    let text = dir.and_then(|d| {
+        fs::read_to_string(d.join("output"))
+            .or_else(|_| fs::read_to_string(d.join("run/stdout")))
+            .ok()
+    });
+    text.unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            l.strip_prefix("cargo::")
+                .or_else(|| l.strip_prefix("cargo:"))
+        })
+        .filter_map(|l| Some(l.strip_prefix("rustc-env=")?.split_once('=')?.0.to_owned()))
+        .collect()
+}
+/// The files of the package being compiled. Macros read manifests, templates and
+/// migrations from there, often without reporting them.
+fn package() -> Result<Vec<PathBuf>> {
+    let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").context("manifest directory")?);
+    let (mut found, mut todo) = (Vec::new(), vec![root]);
+    while let Some(dir) = todo.pop() {
+        for e in fs::read_dir(dir)? {
+            let e = e?;
+            let (p, name) = (e.path(), e.file_name());
+            if name.as_bytes().starts_with(b".") {
+                continue;
+            }
+            if !e.file_type()?.is_dir() {
+                found.push(p);
+            } else if name != "target"
+                && !p.join("CACHEDIR.TAG").exists()
+                && !p.join("Cargo.toml").exists()
+            {
+                todo.push(p);
+            }
+        }
+        ensure!(found.len() <= 20_000, "too many files in the package");
+    }
+    found.sort();
+    Ok(found)
 }
 /// Files in non-dependency `-L` directories, where rustc may find a static library to bundle.
 fn libraries(kind: &str, dir: &Path) -> Result<Option<BTreeMap<PathBuf, Blob>>> {
@@ -612,6 +658,11 @@ fn other_module(p: &Path) -> Option<PathBuf> {
         Some(p.with_extension("").join("mod.rs"))
     }
 }
+fn package_variable(k: &str) -> bool {
+    k.starts_with("CARGO_PKG_")
+        || k.starts_with("CARGO_MANIFEST_")
+        || matches!(k, "CARGO_CRATE_NAME" | "OUT_DIR")
+}
 fn product(u: &Unit, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
     ensure!(inputs.files.contains(&u.source), "wrong input list");
     let files = inputs
@@ -622,7 +673,21 @@ fn product(u: &Unit, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
             Ok((p, digest(p)?, other))
         })
         .collect::<Result<Vec<_>>>()?;
-    let vars: Vec<_> = inputs.env.iter().map(|k| (k, env::var_os(k))).collect();
+    let mut names = inputs.env.clone();
+    let mut extra = Vec::new();
+    if !inputs.macros.is_empty() {
+        for p in package()?.into_iter().chain(inputs.macros.clone()) {
+            let b = p.is_file().then(|| digest(&p)).transpose()?;
+            extra.push((p, b));
+        }
+        names.extend(script_variables());
+        names.extend(
+            env::vars_os()
+                .filter_map(|(k, _)| k.into_string().ok())
+                .filter(|k| package_variable(k)),
+        );
+    }
+    let vars: Vec<_> = names.iter().map(|k| (k, env::var_os(k))).collect();
     // An extern's metadata carries the hashes of everything below it.
     let externs = u
         .externs
@@ -635,9 +700,10 @@ fn product(u: &Unit, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
         .map(|(k, d)| Ok((k, d, libraries(k, d)?)))
         .collect::<Result<Vec<_>>>()?;
     Blob::of(&(
-        "kiri/runner-library/product/1",
+        "kiri/runner-library/product/2",
         selector,
         files,
+        extra,
         vars,
         externs,
         search,
@@ -839,28 +905,27 @@ fn observed(u: &Unit, tool: &OsStr, sys: &Path) -> Result<Inputs> {
             == u.slots.iter().map(|n| u.out.join(n)).collect(),
         "unexpected compiler outputs"
     );
+    // The depfile is one of the stored files and spells out these values.
+    let script = script_variables();
     for (k, v) in &d.env {
-        // The depfile is one of the stored files and spells out these values.
         ensure!(
             v.is_none()
-                || k.starts_with("CARGO_PKG_")
-                || k.starts_with("CARGO_MANIFEST_")
-                || matches!(
-                    k.as_str(),
-                    "CARGO_CRATE_NAME" | "CARGO_PRIMARY_PACKAGE" | "OUT_DIR"
-                ),
+                || package_variable(k)
+                || k == "CARGO_PRIMARY_PACKAGE"
+                || script.contains(k),
             "source reads a private environment variable"
         );
     }
-    let inputs = Inputs {
+    let mut inputs = Inputs {
         files: d.files.into_iter().map(|p| u.cwd.join(p)).collect(),
         env: d.env.into_keys().collect(),
+        macros: BTreeSet::new(),
     };
     for p in &inputs.files {
         unreported(&fs::read(p)?)?;
     }
     // The new metadata lists every crate that was loaded, including proc macros
-    // reached through a dependency. Those can read anything without reporting it.
+    // reached through a dependency.
     let o = Command::new(tool)
         .env("RUSTC_BOOTSTRAP", "1")
         .arg("-Zls=root")
@@ -889,18 +954,22 @@ fn observed(u: &Unit, tool: &OsStr, sys: &Path) -> Result<Inputs> {
             .iter()
             .position(|w| *w == "kind")
             .and_then(|i| w.get(i + 1));
-        match kind {
-            Some(&"Unconditional" | &"Conditional") => count += 1,
-            Some(&"MacrosOnly") => bail!("a proc macro is loaded: {}", w[1]),
+        let types: &[&str] = match kind {
+            Some(&"Unconditional" | &"Conditional") => &["rmeta", "rlib"],
+            Some(&"MacrosOnly") => &["so"],
             _ => bail!("unknown crate listing"),
-        }
+        };
+        count += 1;
         let find = |dirs: &[PathBuf]| {
             dirs.iter()
-                .flat_map(|d| ["rmeta", "rlib"].map(|x| d.join(format!("lib{}.{x}", w[1]))))
+                .flat_map(|d| types.iter().map(|x| d.join(format!("lib{}.{x}", w[1]))))
                 .find(|p| p.is_file())
         };
         // A dependency can export a macro whose expansion reads files unreported.
         match find(&dependency) {
+            Some(p) if types == ["so"] => {
+                inputs.macros.insert(p);
+            }
             // Only a clean result is remembered. Change the name together with the rule.
             Some(p) => {
                 let m = fs::metadata(&p)?;
@@ -919,9 +988,13 @@ fn observed(u: &Unit, tool: &OsStr, sys: &Path) -> Result<Inputs> {
 /// Called after the inputs were digested: anything written since just before the
 /// compiler started may not be what it read.
 fn unchanged(u: &Unit, inputs: &Inputs, start: (i64, i64)) -> Result<()> {
-    for p in &inputs.files {
-        let other = other_module(p).filter(|p| p.exists());
-        for p in [Some(p.clone()), other].into_iter().flatten() {
+    let mut sources = inputs.files.clone();
+    if !inputs.macros.is_empty() {
+        sources.extend(package()?);
+    }
+    for p in sources.into_iter().filter(|p| p.exists()) {
+        let other = other_module(&p).filter(|p| p.exists());
+        for p in [Some(p), other].into_iter().flatten() {
             let m = fs::metadata(p)?;
             ensure!(
                 (m.ctime(), m.ctime_nsec()) < start && (m.mtime(), m.mtime_nsec()) < start,
@@ -931,6 +1004,7 @@ fn unchanged(u: &Unit, inputs: &Inputs, start: (i64, i64)) -> Result<()> {
     }
     // Cargo hard-links finished libraries, which moves their ctime, so use mtime there.
     let mut built: Vec<PathBuf> = u.externs.iter().map(|(_, p)| p.clone()).collect();
+    built.extend(inputs.macros.iter().cloned());
     for (k, dir) in &u.search {
         if let Some(found) = libraries(k, dir)? {
             built.push(dir.clone());

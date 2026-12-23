@@ -68,7 +68,7 @@ fn main() {
 ''')
     write(ws / n['clib'] / 'src/lib.rs', 'extern "C" { fn control_c()->i32; }\npub fn seven()->i32 {unsafe{control_c()}}\n')
     package(ws / n['macros'], n['macros'], extra='[lib]\nproc-macro=true')
-    write(ws / n['macros'] / 'src/lib.rs', 'use proc_macro::TokenStream;\n#[proc_macro] pub fn from_file(_: TokenStream)->TokenStream {std::fs::read_to_string(std::env::var("CARGO_MANIFEST_DIR").unwrap()+"/value.txt").unwrap().parse().unwrap()}\n')
+    write(ws / n['macros'] / 'src/lib.rs', 'use proc_macro::TokenStream;\n#[proc_macro] pub fn from_file(_: TokenStream)->TokenStream {let p = std::env::var("CARGO_MANIFEST_DIR").unwrap()+"/value.txt"; let v = std::fs::read_to_string(&p).unwrap(); format!("{{{{const _: &str = include_str!({p:?}); {v}}}}}").parse().unwrap()}\n')
     package(ws / n['expands'], n['expands'], [(n['macros'], f'../{n["macros"]}')])
     write(ws / n['expands'] / 'value.txt', '1')
     write(ws / n['expands'] / 'src/lib.rs', f'pub use {n["macros"]}::from_file;\npub fn one()->i32 {{{n["macros"]}::from_file!()}}\n')
@@ -306,11 +306,81 @@ def key_controls(shared):
     print(f'{c.root.name}: passed')
 
 
+def facts(ws, n):
+    """fact -> mac (proc macro) -> uses (build script) -> top -> app"""
+    write(ws / 'Cargo.toml', '[workspace]\nresolver="2"\nmembers=["*"]\nexclude=["target"]\n' + PROFILE)
+    package(ws / 'fact', 'fact')
+    write(ws / 'fact/src/lib.rs', 'pub fn fact()->i32 {1}\n')
+    package(ws / 'mac', 'mac', [('fact', '../fact')], '[lib]\nproc-macro=true\n[features]\nmore=[]')
+    write(ws / 'mac/src/lib.rs', '''use proc_macro::TokenStream;
+#[proc_macro_derive(Facts)] pub fn facts(_: TokenStream)->TokenStream {
+    let d = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    let mut names: Vec<_> = std::fs::read_dir(format!("{d}/data")).unwrap().map(|e| e.unwrap().file_name()).collect();
+    names.sort();
+    let tracked = format!("{d}/../tracked.txt");
+    let v = format!("{} {} source-1 {names:?} {:?} {:?} {:?}", fact::fact(), cfg!(feature = "more"),
+        std::fs::read_to_string(format!("{d}/Cargo.toml")).unwrap(), std::env::var("CARGO_PKG_DESCRIPTION"), std::fs::read_to_string(&tracked).unwrap());
+    format!("pub const FACTS: &str = {v:?}; const _: &str = include_str!({tracked:?});").parse().unwrap()
+}
+''')
+    write(ws / 'tracked.txt', '1')
+    package(ws / 'uses', 'uses', [('mac', '../mac')], 'build="build.rs"\ndescription="one"')
+    write(ws / 'uses/data/a', '')
+    write(ws / 'uses/build.rs', 'fn main() {println!("cargo::rerun-if-changed=data\\ncargo::rustc-env=FROM_SCRIPT={}", std::fs::read_to_string("../script.txt").unwrap())}\n')
+    write(ws / 'script.txt', '1')
+    write(ws / 'uses/src/lib.rs', 'pub use mac::Facts;\n#[derive(Facts)] pub struct S;\npub fn facts()->String {format!("{FACTS} {}", env!("FROM_SCRIPT"))}\n')
+    package(ws / 'top', 'top', [('uses', '../uses')])
+    write(ws / 'top/data/a', '')
+    write(ws / 'top/src/lib.rs', '#[derive(uses::Facts)] pub struct T;\npub fn facts()->String {format!("{FACTS} {}", uses::facts())}\n')
+    package(ws / 'app', 'app', [('top', '../top')])
+    write(ws / 'app/src/lib.rs', '#[test] fn shows() {assert!(!top::facts().is_empty());}\n')
+
+
+def macro_controls(shared):
+    """A library that loads a proc macro is restored, and not after its inputs change."""
+    c = Case('macro-' + shared.split(':')[0], facts, dict(app='app', leaf='uses'), shared)
+    ws = c.ws
+
+    def change(path, a, b):
+        return lambda: c.edit(ws / path, a, b)
+    for what, act, same in (
+            ('tracked file', change('tracked.txt', '1', '2'), set()),
+            ('manifest', change('uses/Cargo.toml', '[dependencies]', '[package.metadata.x]\ny=1\n[dependencies]'), set()),
+            ('package description', change('uses/Cargo.toml', 'one', 'two'), set()),
+            ('macro source', change('mac/src/lib.rs', 'source-1', 'source-2'), set()),
+            ('macro dependency', change('fact/src/lib.rs', '{1}', '{2}'), set()),
+            ('macro feature', change('uses/Cargo.toml', '"../mac"', '"../mac",features=["more"]'), set()),
+            ('new file in the package', lambda: write(ws / 'uses/data/b', ''), set()),
+            ('variable from the build script', lambda: write(ws / 'script.txt', '2'), set()),
+            ('file of another package', lambda: write(ws / 'app/data/b', ''), {'uses', 'top'})):
+        c.run(dict(KIRI_STORE_ROLE='writer'))
+        c.run({})
+        assert c.phase('library_hit') >= {'uses', 'top'}, [e for e in c.events if e.get('phase') == 'library_miss']
+        act()
+        c.run()
+        stock = c.libraries()
+        c.run({})
+        assert c.libraries() == stock, 'wrong restore: ' + what
+        assert c.phase('library_hit') & {'uses', 'top'} >= same, what
+    # Two branches with different files do not take turns missing.
+    lib, texts = ws / 'uses/src/lib.rs', []
+    for extra in ('', 'mod only_here;\n'):
+        texts.append((ws / 'uses/src/lib.rs').read_text() + extra)
+    for turn in range(2):
+        for text in texts:
+            lib.write_text(text)
+            other = ws / 'uses/src/only_here.rs'
+            write(other, '') if 'only_here' in text else other.unlink(missing_ok=True)
+            c.run(dict(KIRI_STORE_ROLE='writer'))
+            assert not turn or 'uses' in c.phase('library_hit'), 'branches evict each other'
+    print(f'{c.root.name}: passed')
+
+
 def control(label, make, names, shared):
     c = Case(label, make, names, shared)
     n, size = names, 3 if make is many else 1
-    libs = {n['leaf'], n['middle']} | ({n['clib']} if c.many else set())
-    local = {n[k] for k in ('expands', 'above', 'asm', 'macros')} if c.many else set()
+    libs = {n['leaf'], n['middle']} | ({n[k] for k in ('clib', 'expands', 'above')} if c.many else set())
+    local = {n[k] for k in ('asm', 'macros')} if c.many else set()
     lib, part = c.app / 'src/lib.rs', c.leaf / 'src/part.rs'
 
     c.run()
@@ -389,7 +459,7 @@ def control(label, make, names, shared):
         path.write_text(good)
 
     if c.many:
-        # Inputs rustc does not report, and a native archive.
+        # A macro's input, a file that rustc does not report, and a native archive.
         for path, a, b in ((c.ws / n['above'] / 'value.txt', '1', '2'), (c.ws / n['asm'] / 'blob.bin', 'A', 'B'),
                            (c.ws / n['clib'] / 'c.c', '7', '8')):
             c.edit(path, a, b)
@@ -446,6 +516,7 @@ try:
     (top / 'shared').mkdir(mode=0o700)
     for kind, url in stores:
         key_controls(url)
+        macro_controls(url)
         control(f'{kind}-first', many, {r: r + '_a' for r in ROLES}, url)
         control(f'{kind}-renamed', many, dict(zip(ROLES, ('oak', 'elm', 'ash', 'fir', 'yew', 'bay', 'bud', 'fig'))), url)
         control(f'{kind}-unrelated', single, dict(app='report', middle='shape', leaf='unit'), url)
