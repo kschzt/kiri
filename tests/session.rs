@@ -540,15 +540,13 @@ fn state_goes_before_results() {
     let tmp = tempfile::tempdir().unwrap();
     let app = tmp.path().canonicalize().unwrap().join("app");
     package(&app, "app", "");
-    let functions: String = (0..3000)
-        .map(|n| format!("pub fn f{n}(x: u32) -> u32 {{ x + {n} }}\n"))
-        .collect();
     let store = app.join("cache/kiri/store");
     let build = |edit: u32| {
-        write(
-            &app.join("src/lib.rs"),
-            &format!("{functions}pub fn edit() -> u32 {{ {edit} }}"),
-        );
+        // All of it changes: the state of a compile that is done in a moment is not stored.
+        let functions: String = (0..3000)
+            .map(|n| format!("pub fn f{n}(x: u32) -> u32 {{ x + {n} + {edit} }}\n"))
+            .collect();
+        write(&app.join("src/lib.rs"), &functions);
         let _ = fs::remove_dir_all(app.join("target"));
         let log = app.join("events");
         let _ = fs::remove_file(&log);
@@ -572,7 +570,7 @@ fn state_goes_before_results() {
         files.map(|f| f.unwrap().metadata().unwrap().len()).sum()
     };
     assert_eq!(build(1), ["state_stored"]);
-    assert_eq!(build(2)[0], "state_loaded");
+    assert_eq!(build(2), ["state_loaded", "state_stored"]);
     // The state of the first build leads nowhere now, so it goes before anything else.
     let both = size();
     trim(&store, 0, both).unwrap();
