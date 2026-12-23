@@ -304,6 +304,7 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
         assert 'plain' in crates(rows, 'library_hit'), reasons(rows)
 
     # Clippy, with a setting that decides what it reports.
+    ws.write('derives/src/lib.rs', FILES['derives/src/lib.rs'])
     ws.write('clippy.toml', 'too-many-arguments-threshold = 2\n')
     ws.write('plain/src/part.rs', f'// {uuid.uuid4()}\npub const X: i32 = 1;\n'
              'pub fn three(a: i32, b: i32, c: i32) -> bool {\n    return a + b == c;\n}\n')

@@ -26,18 +26,20 @@ fn lists_what_a_script_looks_for() {
     fs::create_dir(dir.join("out")).unwrap();
     fs::create_dir(dir.join("package")).unwrap();
     fs::write(dir.join("package/here"), "").unwrap();
-    let script = "cat here gone; ls .. >/dev/null; /bin/sh -c 'test -e deeper/x' & wait; exit 3";
+    let script = "cat here gone; ls .. >/dev/null; test -d ../out/; /bin/sh -c 'test -e deeper/x' & wait; exit 3";
     let (code, looked) = watch(&dir, script);
     assert_eq!(code, 3);
     assert!(!dir.join("archive").exists());
     let has = |name: &str| looked.contains(dir.join("package").join(name).as_os_str().as_bytes());
-    for name in ["here", "gone", "deeper/x", "../"] {
+    for name in ["here", "gone", "deeper/x", "../", "../out"] {
         assert!(
             has(name),
             "{name} is not in {:?}",
             looked.iter().map(|p| OsStr::from_bytes(p))
         );
     }
+    // It did not list that one.
+    assert!(!has("../out/"));
     assert_eq!(watch(&dir, "kill -9 $$").0, 137);
     assert_eq!(watch(&dir, "echo 1 >\"$OUT_DIR/made\"").0, 0);
     assert!(dir.join("archive").is_file());

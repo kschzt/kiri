@@ -206,7 +206,11 @@ fn path(pid: i32) -> Option<OsString> {
     ptrace(GET_SYSCALL_INFO, pid, size_of::<Stopped>(), place).ok()?;
     let call = CALLS.iter().find(|c| c.0 as u64 == at.number)?;
     let (_, base, path, flags) = *call;
-    let path = text(pid, at.args[path])?;
+    let mut path = text(pid, at.args[path])?;
+    // The loader asks for `/a/` to see whether there is such a directory.
+    while path.len() > 1 && path.ends_with(b"/") {
+        path.pop();
+    }
     if path.is_empty() {
         return None; // It means the open file itself.
     }
