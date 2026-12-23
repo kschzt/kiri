@@ -82,6 +82,26 @@ pub fn host(digests: &Digests, request: &Request, id: &Blob) -> Result<String> {
         Ok(host.context("the compiler does not name its host")?.into())
     })
 }
+/// The files that describe `target`, if it is not one that rustc knows by itself.
+pub fn described(
+    digests: &Digests,
+    request: &Request,
+    sys: &Path,
+    target: &str,
+) -> Result<Vec<Blob>> {
+    let mut files = vec![sys.join("lib/rustlib").join(target).join("target.json")];
+    if target.ends_with(".json") {
+        files.push(request.cwd.join(target));
+    } else {
+        let dirs = request.split("RUST_TARGET_PATH");
+        files.extend(
+            dirs.iter()
+                .map(|d| request.cwd.join(d).join(format!("{target}.json"))),
+        );
+    }
+    let there = files.iter().filter(|p| p.is_file());
+    there.map(|p| digests.of(p)).collect()
+}
 /// The toolchain that `file` is a compiled program of. That one gives the same answer
 /// until a file of the toolchain changes. What a script starts depends on more.
 fn own(file: &Path) -> Option<PathBuf> {
@@ -242,4 +262,38 @@ pub fn tools(digests: &Digests, request: &Request) -> Result<BTreeMap<PathBuf, B
             Ok((p, b))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn request(cwd: &Path, env: Vec<(OsString, OsString)>) -> Request {
+        Request {
+            program: "rustc".into(),
+            args: vec![],
+            cwd: cwd.into(),
+            env: env.into_iter().collect(),
+            script: false,
+            id: String::new(),
+            watch: None,
+            announced: false,
+        }
+    }
+    #[test]
+    fn a_target_is_known_by_its_description() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (digests, at) = (Digests::new(None), dir.path());
+        let vars = vec![("RUST_TARGET_PATH".into(), at.into())];
+        let (plain, named) = (request(at, vec![]), request(at, vars));
+        let ask = |r: &Request, t: &str| described(&digests, r, &at.join("sys"), t);
+        assert!(ask(&named, "own")?.is_empty());
+        fs::write(at.join("own.json"), "one")?;
+        let one = ask(&named, "own")?;
+        assert_eq!((one.len(), &one), (1, &ask(&plain, "own.json")?));
+        // Without the variable, rustc looks in the directory it runs in.
+        assert_eq!(one, ask(&plain, "own")?);
+        fs::write(at.join("own.json"), "another")?;
+        assert_ne!(one, ask(&named, "own")?);
+        Ok(())
+    }
 }

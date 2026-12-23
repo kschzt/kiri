@@ -59,6 +59,8 @@ pub struct Unit {
     /// A static library, which holds a copy of everything below it.
     pub bundles: bool,
     pub test: bool,
+    /// Only checked, as `cargo check` and Clippy do: nothing but metadata is made.
+    pub checked: bool,
     /// What `--target` names.
     pub target: Option<String>,
     /// A proc macro.
@@ -359,6 +361,7 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Result<Unit> {
         slots,
         links: linked == 1,
         bundles: !checked && kinds.contains(&"staticlib"),
+        checked,
         target,
         test: kinds.contains(&"test"),
         macros: !checked && kinds == ["proc-macro"],

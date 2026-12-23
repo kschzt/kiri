@@ -15,7 +15,7 @@ use crate::{
         services::Services,
         stage::Stage,
         state,
-        toolchain::{compiler, host, library_dirs, part_of},
+        toolchain::{compiler, described, host, library_dirs, part_of},
     },
     Blob,
 };
@@ -82,8 +82,15 @@ impl<'a> Compile<'a> {
             tools = key(&(tools, clippy(digests, given)?))?;
         }
         if let Some(t) = &unit.target {
-            // The host's own name changes only where Cargo puts the files.
-            ensure!(*t == host(digests, given, &tools)?, "argument --target {t}");
+            // The key has the name, and the libraries of every installed target.
+            tools = key(&(tools, described(digests, given, &sys, t)?))?;
+            // A linker for another system can work differently, and so can debug files.
+            let apple = t.contains("-apple-") == cfg!(target_os = "macos");
+            let alike = !unit.links && (unit.checked || !unit.split || apple);
+            ensure!(
+                alike || *t == host(digests, given, &tools)?,
+                "argument --target {t}"
+            );
         }
         let (mut request, mut linked, mut linker_dirs) = (given.clone(), None, vec![]);
         request.watch = state_root(&given.args, &given.cwd);

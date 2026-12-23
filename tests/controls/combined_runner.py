@@ -711,7 +711,18 @@ def target_controls(shared):
     same(c, 'second with a target', hits={'fact', 'uses', 'top', 'app'}, args=args)
     c.edit(c.ws / 'fact/src/lib.rs', '{1}', '{2}')
     same(c, 'edit', misses={'fact', 'uses', 'top'}, args=args)
-    print(f'{c.root.name}: passed')
+    others = [p.parent.name for p in (sdk.parent / 'lib/rustlib').glob('*/lib') if p.parent.name != host]
+    for other in others:
+        # Checks and libraries need no linker. What runs on the host is there already.
+        for command, options in (('check', []), ('clippy', []), ('build', ['--release', '--lib'])):
+            c.cmd, args = command, [*options, '--workspace', '--target', other]
+            same(c, f'first {command} for {other}', misses={'uses', 'top'}, args=args)
+            same(c, f'second {command} for {other}', hits={'fact', 'uses', 'top', 'app'}, args=args)
+            assert not c.phase('library_local'), c.events
+        c.edit(c.ws / 'fact/src/lib.rs', '{2}', '{3}')
+        same(c, 'edit for ' + other, misses={'fact', 'uses', 'top'}, args=args)
+        c.edit(c.ws / 'fact/src/lib.rs', '{3}', '{2}')
+    print(f'{c.root.name}: passed, other targets: {others}')
 
 
 def check_controls(shared):
