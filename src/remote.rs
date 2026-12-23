@@ -20,8 +20,11 @@ use tokio::{
     sync::{mpsc, OnceCell, Semaphore, SemaphorePermit},
 };
 use tonic::{
-    client::Grpc, codec::ProstCodec, codegen::http::uri::PathAndQuery, transport::Channel, Code,
-    Request,
+    client::Grpc,
+    codec::ProstCodec,
+    codegen::http::uri::PathAndQuery,
+    transport::{Channel, ClientTlsConfig, Endpoint},
+    Code, Request,
 };
 
 const MAX_BATCH: u64 = 3 << 20;
@@ -188,7 +191,6 @@ fn checked_batch(keys: Vec<Blob>, reply: p::BatchReadResponse) -> Result<Vec<(Bl
 /// Connect to `reapi+unix:///socket`, `grpc://host:port`, or `grpcs://host:port`,
 /// which is encrypted and checked against the certificates this machine trusts.
 pub async fn channel(url: &str) -> Result<Channel> {
-    use tonic::transport::{ClientTlsConfig, Endpoint};
     if let Some(socket) = url.strip_prefix("reapi+unix://") {
         let socket = std::path::PathBuf::from(socket);
         let connector = tower::service_fn(move |_: tonic::transport::Uri| {
@@ -198,10 +200,8 @@ pub async fn channel(url: &str) -> Result<Channel> {
                 Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(s))
             }
         });
-        return Ok(Endpoint::from_static("http://localhost")
-            .http2_adaptive_window(true)
-            .connect_with_connector(connector)
-            .await?);
+        let endpoint = Endpoint::from_static("http://localhost");
+        return Ok(wide(endpoint).connect_with_connector(connector).await?);
     }
     let endpoint = if let Some(host) = url.strip_prefix("grpcs://") {
         Endpoint::from_shared(format!("https://{host}"))?
@@ -212,7 +212,15 @@ pub async fn channel(url: &str) -> Result<Channel> {
         })?;
         Endpoint::from_shared(format!("http://{host}"))?
     };
-    Ok(endpoint.http2_adaptive_window(true).connect().await?)
+    Ok(wide(endpoint).connect().await?)
+}
+/// What a server may send before it hears that it arrived. A window that adapts starts at
+/// 64 KiB for the whole connection, and a build would wait while it grows.
+pub(crate) fn wide(endpoint: Endpoint) -> Endpoint {
+    const STREAM: u32 = 8 << 20;
+    endpoint
+        .initial_stream_window_size(STREAM)
+        .initial_connection_window_size(STREAM * WINDOW as u32)
 }
 
 impl Remote {
