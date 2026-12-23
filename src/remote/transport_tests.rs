@@ -16,6 +16,7 @@ struct Peer {
     peak: AtomicU64,
     active: AtomicU64,
     partial: bool,
+    lookup_error: Option<Status>,
     read: Vec<Result<p::Chunk, Status>>,
     ack: i64,
 }
@@ -54,6 +55,7 @@ async fn dispatch(
     // Keep requests open long enough to expose overlapping independent callers.
     tokio::task::yield_now().await;
     let reply = match path.as_str() {
+        GET => peer.lookup_error.clone().unwrap().into_http(),
         FIND => {
             server::Grpc::new(ProstCodec::default())
                 .max_decoding_message_size(32 << 20)
@@ -132,6 +134,27 @@ fn client(peer: Peer, writer: bool) -> (Remote, Arc<Peer>) {
     let channel = tonic::transport::Endpoint::from_static("http://in-memory.invalid")
         .connect_with_connector_lazy(connector);
     (Remote::from_channel(channel, "test", writer), peer)
+}
+
+#[tokio::test]
+async fn only_ac_not_found_is_a_miss() -> Result<()> {
+    for code in [Code::NotFound, Code::PermissionDenied, Code::Unavailable] {
+        let (remote, _) = client(
+            Peer {
+                lookup_error: Some(Status::new(code, "")),
+                ..Peer::default()
+            },
+            false,
+        );
+        match remote.lookup(&Blob::bytes(b"recipe")).await {
+            Ok(hit) => assert_eq!((code, hit), (Code::NotFound, None)),
+            Err(e) => {
+                assert_ne!(code, Code::NotFound);
+                assert_eq!(e.downcast::<Status>()?.code(), code);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
