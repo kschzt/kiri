@@ -56,17 +56,8 @@ pub fn searched(digests: &Digests, request: &Request, driver: &Path) -> Result<S
 }
 /// The driver reads the version of the system libraries from the first. The linkers do not
 /// list every file that an argument names, such as one with the exported symbols.
-pub fn unlisted(request: &Request) -> Vec<PathBuf> {
+pub fn unlisted(request: &Request, words: &[String]) -> Vec<PathBuf> {
     let settings = request.var("SDKROOT").map(|d| about(Path::new(d)));
-    let mut words: Vec<String> = vec![];
-    for a in link_args(&request.args) {
-        words.extend(a.split(',').map(Into::into));
-        // The driver puts the arguments in such a file in its place.
-        let more = a.strip_prefix('@').map(|p| request.cwd.join(p));
-        let more = more.and_then(|p| fs::read_to_string(p).ok());
-        let more = more.iter().flat_map(|t| t.split([',', ' ', '\t', '\n']));
-        words.extend(more.map(|w| w.trim_matches(['"', '\'']).into()));
-    }
     let named = words.iter().map(|w| request.cwd.join(w));
     settings
         .into_iter()

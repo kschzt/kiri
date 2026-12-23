@@ -42,6 +42,46 @@ fn link_args(raw: &[OsString]) -> Vec<&str> {
         })
         .collect()
 }
+/// The words of all these arguments, and the files with more of them, `@FILE`. The driver
+/// or the linker puts the contents in place of the name, also of one in another such file.
+fn words(request: &Request) -> (Vec<String>, Vec<PathBuf>) {
+    let mut words: Vec<String> = vec![];
+    for a in link_args(&request.args) {
+        words.push(a.into());
+        words.extend(a.split(',').skip(1).map(Into::into));
+    }
+    let (mut files, mut i) = (vec![], 0);
+    while let Some(word) = words.get(i) {
+        i += 1;
+        let file = word.strip_prefix('@').map(|p| request.cwd.join(p));
+        let Some(file) = file.filter(|p| p.is_file() && !files.contains(p)) else {
+            continue;
+        };
+        let text = fs::read(&file).unwrap_or_default();
+        for a in unquoted(&String::from_utf8_lossy(&text)) {
+            words.extend(a.split(',').map(Into::into));
+        }
+        files.push(file);
+    }
+    (words, files)
+}
+/// The arguments in the text of such a file.
+fn unquoted(text: &str) -> Vec<String> {
+    let (mut all, mut quote) = (vec![String::new()], None);
+    let mut rest = text.chars();
+    while let Some(c) = rest.next() {
+        let last = all.last_mut().unwrap();
+        match (c, quote) {
+            ('\\', _) => last.extend(rest.next()),
+            (_, Some(q)) if c == q => quote = None,
+            ('"' | '\'', None) => quote = Some(c),
+            (_, None) if c.is_whitespace() => all.push(String::new()),
+            _ => last.push(c),
+        }
+    }
+    all.retain(|a| !a.is_empty());
+    all
+}
 /// Those that choose which linker the driver starts.
 fn choosing(raw: &[OsString]) -> Vec<&str> {
     let mut v = link_args(raw);
@@ -115,13 +155,10 @@ pub fn programs(digests: &Digests, request: &Request, sys: &Path) -> Result<(Blo
     }
     dirs.extend(request.split("PATH"));
     let mut files = vec![driver];
-    files.extend(system::unlisted(request));
-    // The driver expands these itself, so the linker does not report them.
-    files.extend(
-        link_args(raw)
-            .iter()
-            .filter_map(|a| Some(a.strip_prefix('@')?.into())),
-    );
+    let (words, more) = words(request);
+    files.extend(system::unlisted(request, &words));
+    // The linker does not report these.
+    files.extend(more);
     for d in dirs {
         files.extend(names.iter().map(|n| d.join(n)));
     }
@@ -261,6 +298,12 @@ pub fn names(dir: &Path) -> BTreeSet<OsString> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn arguments_in_a_file() {
+        let text = "-Wl,-x,\"/a b/c\" '-L/d e'\n\t@in\\ side \"it's\"\n";
+        let want = ["-Wl,-x,/a b/c", "-L/d e", "@in side", "it's"];
+        assert_eq!(unquoted(text), want);
+    }
     #[test]
     fn only_linker_choices_select_programs() {
         let raw: Vec<OsString> = [

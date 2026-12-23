@@ -24,7 +24,7 @@ pub fn searched(_: &Digests, request: &Request, driver: &Path) -> Result<String>
     Ok(ask(request, driver)?.0)
 }
 /// Files that a link reads and the linker does not list. It lists version scripts too.
-pub fn unlisted(_: &Request) -> Vec<PathBuf> {
+pub fn unlisted(_: &Request, _: &[String]) -> Vec<PathBuf> {
     vec![]
 }
 /// A file that counts because `_` was linked.
