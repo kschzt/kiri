@@ -64,7 +64,7 @@ What the prototype brings: processor seconds of a dev or release build with plai
 | ruff, dev | 365.5 | 243.6 | 342 of 409 |
 | uv, dev | 373.4 | 225.0 | 394 of 479 |
 
-The hosts were shared with other work, so we do not compare elapsed time. Every restored file was the same as plain Cargo's in these builds, and in the same builds with Rust 1.100.1 (ruff in dev only, uv not run).
+The hosts were shared with other work, so we do not compare elapsed time. No file differed from plain Cargo's in these builds, and in the same builds with Rust 1.100.1 (ruff in dev only, uv not run). Files that already differ between two plain builds in one folder cannot be compared and are left out. In ruff that includes six of its own libraries.
 
 What else could share, from the same builds:
 
@@ -72,7 +72,7 @@ What else could share, from the same builds:
 - **Another Cargo home:** 0 to 1%. Nearly every library names its source folder.
 - **Another project:** 0 to 3% between ripgrep, bat and ruff, and 6 to 7% between uv and ruff. Every unit with the same `-C metadata` was byte-identical, but the lock files pick different versions, so few match.
 
-`-C metadata` and `-C extra-filename` were the same in both checkouts and both homes for every unit of these projects.
+`-C metadata` and `-C extra-filename` were the same in both checkouts and both homes for every unit, except five of ruff's that also change between two builds in one folder.
 
 ## Between users: `trim-paths`
 
@@ -107,6 +107,6 @@ Local compiles are never remapped.
 
 ## Checking it
 
-`python3 -I tests/controls/two_folders.py WORKER SDK_BIN` builds a project in one folder, restores it in another, and compares every file with a plain build there. The generated project has a crate for each case above. `--public` takes two checkouts of a real project.
+`python3 -I tests/controls/two_folders.py WORKER SDK_BIN` builds a project in one folder, restores it in another, and compares every file with a plain build there. The generated project has crates that include, print, hash and expand paths. `--public` takes two checkouts of a real project.
 
 Two things make plain Cargo's own output vary, and the control allows for them. Some scripts leave files with random names or print in another order. And rustc's metadata can depend on which files are already in `deps`: `serde_json` comes out in another order if `serde_derive_internals` was finished first.
