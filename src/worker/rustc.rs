@@ -102,12 +102,17 @@ pub struct Unit {
     pub split: bool,
 }
 impl Unit {
+    /// What the names of files begin with that rustc writes for single units of code.
+    pub fn stem(&self) -> &str {
+        let list = &self.slots[0];
+        list.strip_suffix('d').unwrap_or(list)
+    }
     /// True for a file with debug info that rustc writes beside its outputs, if asked for
     /// split-debuginfo: one .dwo for each unit of code, or one .dwp for what was linked. On
     /// macOS the first are the object files, which the program names.
     pub fn debug_file(&self, name: &str) -> bool {
-        let unit = self.slots[0].strip_suffix('d');
-        let part = unit.and_then(|p| name.strip_prefix(p)?.strip_suffix(APART));
+        let part = name.strip_prefix(self.stem());
+        let part = part.and_then(|p| p.strip_suffix(APART));
         let whole = name.strip_suffix(WHOLE).map(str::to_owned);
         part.is_some_and(|p| !p.contains('/')) || whole.is_some_and(|n| self.slots.contains(&n))
     }
