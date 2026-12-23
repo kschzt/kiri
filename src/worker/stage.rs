@@ -2,6 +2,7 @@
 use crate::Blob;
 use anyhow::{ensure, Context, Result};
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     fs::{self, File},
     io,
@@ -16,6 +17,8 @@ use tempfile::TempDir;
 pub struct Stage {
     dir: TempDir,
     held: BTreeMap<String, (File, fs::Metadata)>,
+    /// Digests of held files.
+    known: RefCell<BTreeMap<String, Blob>>,
 }
 impl Stage {
     /// For collecting a result. Nothing is left in the build's folders.
@@ -31,7 +34,8 @@ impl Stage {
     }
     fn in_dir(dir: TempDir) -> Self {
         let held = BTreeMap::new();
-        Self { dir, held }
+        let known = RefCell::default();
+        Self { dir, held, known }
     }
     pub fn dir(&self) -> &Path {
         self.dir.path()
@@ -43,6 +47,7 @@ impl Stage {
     pub fn hold(&mut self, name: &str, path: &Path) -> io::Result<()> {
         let f = File::open(path)?;
         let m = f.metadata()?;
+        self.known.borrow_mut().remove(name);
         self.held.insert(name.into(), (f, m));
         Ok(())
     }
@@ -56,7 +61,8 @@ impl Stage {
     /// Its contents and mode.
     pub fn describe(&self, name: &str) -> Result<(Blob, u32)> {
         let f = File::open(self.source(name)).with_context(|| name.to_owned())?;
-        let contents = Blob::read(&f)?;
+        let known = self.known.borrow().get(name).cloned();
+        let contents = known.map_or_else(|| Blob::read(&f), Ok)?;
         let now = f.metadata()?;
         // Some tools write into a finished file. Its change time says nothing: it also
         // moves when Cargo links the file or the launcher of a build script renames it.
@@ -65,6 +71,11 @@ impl Stage {
             m.len() == now.len() && (now.mtime(), now.mtime_nsec()) <= (m.mtime(), m.mtime_nsec())
         });
         ensure!(same, "a later build replaced the outputs");
+        if self.held.contains_key(name) {
+            self.known
+                .borrow_mut()
+                .insert(name.into(), contents.clone());
+        }
         Ok((contents, now.mode() & 0o7777))
     }
 }

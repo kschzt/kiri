@@ -6,12 +6,12 @@ use serde::{de::DeserializeOwned, Serialize};
 use std::{
     fs::{self, File},
     io::Write,
-    os::unix::fs::MetadataExt,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-type Stamp = (u64, u64, u64, u32, i64, i64, i64, i64);
+pub type Stamp = (u64, u64, u64, u32, i64, i64, i64, i64);
 pub fn stamp(m: &fs::Metadata) -> Stamp {
     (
         m.dev(),
@@ -71,6 +71,32 @@ impl Digests {
             })();
         }
         Ok(b)
+    }
+    /// What takes long to find out. Others who need it at the same time wait for it.
+    pub fn once<T: Serialize + DeserializeOwned>(
+        &self,
+        key: &impl Serialize,
+        settled: bool,
+        make: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if !settled {
+            return make();
+        }
+        if let Some(known) = self.recall(key) {
+            return Ok(known);
+        }
+        let turn = |d: &PathBuf| {
+            let f = File::create(d.join(format!("{}.turn", Blob::of(key)?.hash)))?;
+            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+            anyhow::Ok(f)
+        };
+        let _turn = self.dir.as_ref().map(turn);
+        if let Some(known) = self.recall(key) {
+            return Ok(known);
+        }
+        let made = make()?;
+        self.remember(key, &made);
+        Ok(made)
     }
     /// Something found out about a file whose digest is in `key`.
     pub fn recall<T: DeserializeOwned>(&self, key: &impl Serialize) -> Option<T> {

@@ -1,6 +1,6 @@
 //! What the compiler and the C tools of this machine are, by their contents.
 use super::{
-    digest::{key, settled, stamp, Digests},
+    digest::{key, settled, stamp, Digests, Stamp},
     executor::Request,
 };
 use crate::Blob;
@@ -9,7 +9,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     ffi::{OsStr, OsString},
-    fs, io,
+    fs,
+    io::{self, Read},
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
         fs::MetadataExt,
@@ -45,9 +46,80 @@ pub fn library_dirs(sys: &Path) -> io::Result<Vec<PathBuf>> {
 /// proxy, so the identity has three parts: the file executed, what it reports as
 /// its configuration, and the contents of the toolchain it leads to.
 pub fn compiler(digests: &Digests, request: &Request, tools: &[&OsStr]) -> Result<(PathBuf, Blob)> {
-    let front = tools
+    let files = tools
         .iter()
-        .map(|t| digests.of(&executable(request, t)?))
+        .map(|t| executable(request, t))
+        .collect::<Result<Vec<_>>>()?;
+    let make = || ask(digests, request, tools, &files);
+    let Some((sys, mut found)) = own(&files).and_then(|s| Some((s.clone(), contents(&s).ok()?)))
+    else {
+        return make();
+    };
+    for f in &files {
+        found.add(f.clone())?;
+    }
+    let vars: Vec<_> = request
+        .env
+        .iter()
+        .filter(|(k, _)| k.as_bytes().starts_with(b"RUSTC_") || *k == "SYSROOT")
+        .collect();
+    let name = ("compiler/4", tools, sys, &found.stamps, found.sources, vars);
+    digests.once(&name, found.settled, make)
+}
+/// The toolchain that all of `files` are compiled programs of. They give the same answer
+/// until one of its files changes. What a proxy or a script starts depends on more.
+fn own(files: &[PathBuf]) -> Option<PathBuf> {
+    let home = |f: &PathBuf| {
+        let mut start = [0; 4];
+        fs::File::open(f).ok()?.read_exact(&mut start).ok()?;
+        let f = fs::canonicalize(f).ok().filter(|_| start == *b"\x7fELF")?;
+        let bin = f.parent().filter(|d| d.join("rustc").is_file())?;
+        Some(bin.parent()?.to_owned())
+    };
+    let first = home(files.first()?)?;
+    let same = files.iter().all(|f| home(f).as_ref() == Some(&first));
+    same.then_some(first)
+}
+/// The compiler and the libraries of a toolchain.
+struct Contents {
+    stamps: BTreeMap<PathBuf, Stamp>,
+    settled: bool,
+    /// With rust-src installed, library spans point at real files.
+    sources: bool,
+}
+impl Contents {
+    fn add(&mut self, p: PathBuf) -> Result<()> {
+        let m = fs::metadata(&p)?;
+        if m.is_file() {
+            self.settled &= settled(&m);
+            self.stamps.insert(p, stamp(&m));
+        }
+        Ok(())
+    }
+}
+fn contents(sys: &Path) -> Result<Contents> {
+    let mut found = Contents {
+        stamps: BTreeMap::new(),
+        settled: true,
+        sources: sys.join("lib/rustlib/src/rust/library").is_dir(),
+    };
+    found.add(sys.join("bin/rustc"))?;
+    for d in library_dirs(sys)?.into_iter().filter(|d| d.is_dir()) {
+        for e in fs::read_dir(d)? {
+            found.add(e?.path())?;
+        }
+    }
+    Ok(found)
+}
+fn ask(
+    digests: &Digests,
+    request: &Request,
+    tools: &[&OsStr],
+    files: &[PathBuf],
+) -> Result<(PathBuf, Blob)> {
+    let front = files
+        .iter()
+        .map(|f| digests.of(f))
         .collect::<Result<Vec<_>>>()?;
     let o = request
         .start(tools[0])
@@ -59,28 +131,15 @@ pub fn compiler(digests: &Digests, request: &Request, tools: &[&OsStr]) -> Resul
     let end = o.stdout.iter().position(|b| *b == b'\n');
     let (sys, cfg) = o.stdout.split_at(end.context("sysroot")?);
     let sys = PathBuf::from(OsString::from_vec(sys.to_vec()));
-    let mut files = BTreeMap::new();
-    let rustc = sys.join("bin/rustc");
-    files.insert(rustc.clone(), fs::metadata(rustc)?);
-    for d in library_dirs(&sys)?.into_iter().filter(|d| d.is_dir()) {
-        for e in fs::read_dir(d)? {
-            let p = e?.path();
-            let m = fs::metadata(&p)?;
-            if m.is_file() {
-                files.insert(p, m);
-            }
-        }
-    }
-    // With rust-src installed, library spans point at real files.
-    let sources = sys.join("lib/rustlib/src/rust/library").is_dir();
-    let old = files.values().all(settled);
-    let stamps: Vec<_> = files.iter().map(|(p, m)| (p, stamp(m))).collect();
-    let id = digests.remembered(&("compiler/1", &stamps, sources), old, || {
-        let all: Vec<_> = files
+    let found = contents(&sys)?;
+    let name = ("compiler/1", &found.stamps, found.sources);
+    let id = digests.once(&name, found.settled, || {
+        let all: Vec<_> = found
+            .stamps
             .keys()
             .map(|p| Ok((p, digests.of(p)?)))
             .collect::<Result<_>>()?;
-        Blob::of(&("compiler/1", all, sources))
+        Blob::of(&("compiler/1", all, found.sources))
     })?;
     let id = key(&("compiler/3", front, cfg, id))?;
     Ok((sys, id))
