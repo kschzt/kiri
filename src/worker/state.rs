@@ -20,6 +20,7 @@ use std::{
     collections::VecDeque,
     fs::{self, File},
     future::Future,
+    os::unix::fs::symlink,
     path::{Path, PathBuf},
     pin::pin,
     time::{Duration, Instant},
@@ -269,17 +270,18 @@ pub fn store(services: &Services, request: &Request, command: &Blob, cost: &Cost
         if !replace && cost.cpu / PART < Duration::from_millis(size * 1000 / RATE) {
             return Ok(None);
         }
-        let mut stage = Stage::new()?;
-        let names = when_idle(|| {
-            // Not in the build's folders: someone may be deleting them.
+        let stage = Stage::new()?;
+        let (_files, names) = when_idle(|| {
+            // Not in the build's folders: someone may be deleting them. A local store takes
+            // them over while they have their names.
             let files = pieces::pack(&services.stores.space(), |w| archive::write(&from, w))?;
             latest(folder, lock)?;
             let names = names(files.len());
             for (n, f) in names.iter().zip(&files) {
-                stage.hold(n, f.path())?;
-                stage.describe(n)?;
+                symlink(f.path(), stage.join(n))?;
+                stage.read(n, |f| Blob::read(f))?;
             }
-            anyhow::Ok(names)
+            anyhow::Ok((files, names))
         })?;
         let pieces = names.iter().map(|n| Ok(stage.describe(n)?.0));
         let place = Place {

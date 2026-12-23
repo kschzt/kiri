@@ -480,14 +480,22 @@ fn keep(d: &Path, entry: &Blob, manifest: &Blob, objects: &BTreeMap<Blob, PathBu
         if holds(d, b) {
             continue;
         }
-        let mut made = tempfile::NamedTempFile::new_in(d.join("objects"))?;
         let packed = is_packed(f)?;
+        let to = place(d, b, packed);
+        // One that Kiri packed in this folder only needs its name.
+        let folder = |p: &Path| p.parent()?.canonicalize().ok();
+        let own = f.canonicalize().ok();
+        let own = own.filter(|p| packed && folder(p) == folder(&to));
+        if own.is_some_and(|p| fs::hard_link(p, &to).is_ok()) {
+            continue;
+        }
+        let mut made = tempfile::NamedTempFile::new_in(d.join("objects"))?;
         if packed {
             io::copy(&mut File::open(f)?, &mut made)?;
         } else {
             zstd::stream::copy_encode(File::open(f)?, &mut made, 1)?;
         }
-        made.persist(place(d, b, packed))?;
+        made.persist(to)?;
     }
     let mut made = tempfile::NamedTempFile::new_in(d.join("entries"))?;
     made.write_all(&sorted(manifest)?)?;
@@ -538,6 +546,7 @@ fn sorted(v: &impl Serialize) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
     use std::{
         net::{TcpListener, TcpStream},
         thread::sleep,
@@ -616,5 +625,31 @@ mod tests {
         let waited = start.elapsed();
         assert!(waited >= LOOKUP, "it could be reached");
         assert!(waited < LOOKUP + LOOKUP / 2, "{waited:?}");
+    }
+    /// Compiler state can be gigabytes, and Kiri packs it where a local store has its files.
+    #[test]
+    fn what_was_packed_in_the_store_is_not_copied() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let url = format!("file://{}", dir.path().join("store").display());
+        let stores = Stores::at(&url);
+        let packed = zstd::encode_all(&b"state"[..], 1)?;
+        let (inside, outside) = (stores.space(), dir.path().to_owned());
+        for (place, copied) in [(inside, false), (outside, true)] {
+            let mut made = tempfile::NamedTempFile::new_in(place)?;
+            made.write_all(&packed)?;
+            let stage = Stage::new()?;
+            std::os::unix::fs::symlink(made.path(), stage.join("0"))?;
+            let key = Blob::bytes(&[copied.into()]);
+            let (names, none) = (["0".into()], Streams::default());
+            let send = async |db: &Store| db.publish(&key, &names, &stage, &none).await;
+            stores.everywhere(send, |_, e| panic!("{e:#}"))?;
+            let kept = object(&dir.path().join("store"), &Blob::bytes(&packed));
+            let same = fs::metadata(&kept)?.ino() == made.as_file().metadata()?.ino();
+            assert_eq!(same, !copied);
+            drop(made);
+            assert_eq!(fs::read(&kept)?, packed);
+            fs::remove_file(kept)?;
+        }
+        Ok(())
     }
 }
