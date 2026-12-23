@@ -171,10 +171,13 @@ fn harness(tool: &OsStr, raw: &[OsString], depfile: &Path) -> io::Result<i32> {
     if fast {
         opt0(&mut args);
     }
-    let mut plain = Command::new(tool);
-    plain.args(&args);
-    let mut state = None;
+    let stock = || {
+        let mut c = Command::new(tool);
+        c.args(&args);
+        c
+    };
     let prepared = if incremental_local::enabled(tool) {
+        let mut args = args.clone();
         if !incremental_local::requested(&args) {
             // prepare() replaces this value.
             args.push("-Cincremental=state".into());
@@ -191,15 +194,46 @@ fn harness(tool: &OsStr, raw: &[OsString], depfile: &Path) -> io::Result<i32> {
         }
         None
     };
-    let (mut cmd, _lock) = match prepared {
-        Some((cmd, lock, key)) => {
-            state = Some(key.hash);
-            (cmd, Some(lock))
-        }
-        None => (plain, None),
+    let event = |state: Option<&str>| {
+        note(json!({"phase":"selected_harness","opt0":fast,"state_key":state,"published":false}))
     };
-    note(json!({"phase":"selected_harness","opt0":fast,"state_key":state,"published":false}));
-    let status = cmd.status()?;
+    let status = match prepared {
+        None => {
+            event(None);
+            stock().status()?
+        }
+        Some((mut cmd, _lock, key)) => {
+            let dir = PathBuf::from(env::var_os("KIRI_INCREMENTAL_ROOT").unwrap()).join(&key.hash);
+            // rustc cannot see that a file read by the assembler changed, and would
+            // reuse the old object. The marker only saves the first of two compiles:
+            // the check below runs either way.
+            let marker = dir.join(".kiri.plain");
+            let plain = marker.exists();
+            event((!plain).then_some(&key.hash));
+            let mut status = if plain { stock() } else { cmd }.status()?;
+            if status.success() {
+                match harness_sources(depfile) {
+                    Ok(()) if plain => {
+                        let _ = fs::remove_file(&marker);
+                    }
+                    Ok(()) => (),
+                    Err(e) if !plain => {
+                        note(json!({"phase":"harness_without_state","reason":format!("{e:#}")}));
+                        let _ = clear(&dir).and_then(|()| File::create(&marker));
+                        // The first compile has already shown the same diagnostics.
+                        let o = stock().output()?;
+                        if !o.status.success() {
+                            io::stdout().write_all(&o.stdout)?;
+                            io::stderr().write_all(&o.stderr)?;
+                        }
+                        status = o.status;
+                    }
+                    Err(_) => (),
+                }
+            }
+            status
+        }
+    };
     if status.success() {
         if let Err(e) = record_settings(depfile) {
             eprintln!("kiri: cannot update {}: {e}", depfile.display());
@@ -207,6 +241,25 @@ fn harness(tool: &OsStr, raw: &[OsString], depfile: &Path) -> io::Result<i32> {
         }
     }
     completion::propagate(status)
+}
+
+/// Remove rustc's session directories; the lock file stays.
+fn clear(state: &Path) -> io::Result<()> {
+    for e in fs::read_dir(state)? {
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            fs::remove_dir_all(e.path())?;
+        }
+    }
+    Ok(())
+}
+/// Fails if the harness's own sources name files that rustc does not report.
+fn harness_sources(depfile: &Path) -> Result<()> {
+    let cwd = env::current_dir()?;
+    for p in dep::parse(&fs::read(depfile)?)?.files {
+        unreported(&fs::read(cwd.join(p))?)?;
+    }
+    Ok(())
 }
 
 // ---- ordinary libraries ----
@@ -529,6 +582,11 @@ fn libraries(kind: &str, dir: &Path) -> Result<Option<BTreeMap<PathBuf, Blob>>> 
     let mut total = 0;
     for e in entries {
         let p = e?.path();
+        // The library named `sub/x` is DIR/libsub/x.a.
+        ensure!(
+            !(p.is_dir() && p.file_name().unwrap().as_bytes().starts_with(b"lib")),
+            "library search directory has a lib* subdirectory"
+        );
         let ext = p.extension().and_then(OsStr::to_str).unwrap_or("");
         if !(matches!(ext, "a" | "o" | "lib")
             || (kind != "native" && matches!(ext, "rlib" | "rmeta" | "so")))
@@ -546,19 +604,22 @@ fn libraries(kind: &str, dir: &Path) -> Result<Option<BTreeMap<PathBuf, Blob>>> 
     }
     Ok(Some(found))
 }
+/// `mod x;` is an error when both x.rs and x/mod.rs exist.
+fn other_module(p: &Path) -> Option<PathBuf> {
+    if p.file_name() == Some(OsStr::new("mod.rs")) {
+        p.parent().map(|d| d.with_extension("rs"))
+    } else {
+        Some(p.with_extension("").join("mod.rs"))
+    }
+}
 fn product(u: &Unit, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
     ensure!(inputs.files.contains(&u.source), "wrong input list");
     let files = inputs
         .files
         .iter()
         .map(|p| {
-            // `mod x;` is an error when both x.rs and x/mod.rs exist.
-            let other = if p.file_name() == Some(OsStr::new("mod.rs")) {
-                p.parent().map(|d| d.with_extension("rs"))
-            } else {
-                Some(p.with_extension("").join("mod.rs"))
-            };
-            Ok((p, digest(p)?, other.is_some_and(|p| p.exists())))
+            let other = other_module(p).is_some_and(|p| p.exists());
+            Ok((p, digest(p)?, other))
         })
         .collect::<Result<Vec<_>>>()?;
     let vars: Vec<_> = inputs.env.iter().map(|k| (k, env::var_os(k))).collect();
@@ -737,8 +798,9 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
     let done = outcome.run(cmd, Layout::Native(u.out.clone()), &u.slots)?;
     if done.status.success() {
         let published = (|| -> Result<Blob> {
-            let inputs = observed(&u, tool, &sys, start)?;
+            let inputs = observed(&u, tool, &sys)?;
             let key = product(&u, &sel, &inputs)?;
+            unchanged(&u, &inputs, start)?;
             // Asked again: the lookup may have found a store that does not answer.
             for (tier, url) in &self::stores() {
                 let sent = rt.block_on(async {
@@ -770,7 +832,7 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
 }
 
 /// The inputs of the compile that just finished, or an error if they may be incomplete.
-fn observed(u: &Unit, tool: &OsStr, sys: &Path, start: (i64, i64)) -> Result<Inputs> {
+fn observed(u: &Unit, tool: &OsStr, sys: &Path) -> Result<Inputs> {
     let d = dep::parse(&fs::read(u.out.join(&u.slots[0]))?)?;
     ensure!(
         d.outputs.iter().cloned().collect::<BTreeSet<_>>()
@@ -794,29 +856,8 @@ fn observed(u: &Unit, tool: &OsStr, sys: &Path, start: (i64, i64)) -> Result<Inp
         files: d.files.into_iter().map(|p| u.cwd.join(p)).collect(),
         env: d.env.into_keys().collect(),
     };
-    // Anything written since just before the compiler started may not be what it read.
-    // Cargo hard-links finished libraries, which moves their ctime, so use mtime there.
     for p in &inputs.files {
-        let m = fs::metadata(p)?;
-        ensure!(
-            (m.ctime(), m.ctime_nsec()) < start && (m.mtime(), m.mtime_nsec()) < start,
-            "source changed during compilation"
-        );
         unreported(&fs::read(p)?)?;
-    }
-    let mut built: Vec<PathBuf> = u.externs.iter().map(|(_, p)| p.clone()).collect();
-    for (k, dir) in &u.search {
-        if let Some(found) = libraries(k, dir)? {
-            built.push(dir.clone());
-            built.extend(found.into_keys());
-        }
-    }
-    for p in built {
-        let m = fs::metadata(p)?;
-        ensure!(
-            (m.mtime(), m.mtime_nsec()) < start,
-            "dependency changed during compilation"
-        );
     }
     // The new metadata lists every crate that was loaded, including proc macros
     // reached through a dependency. Those can read anything without reporting it.
@@ -860,12 +901,50 @@ fn observed(u: &Unit, tool: &OsStr, sys: &Path, start: (i64, i64)) -> Result<Inp
         };
         // A dependency can export a macro whose expansion reads files unreported.
         match find(&dependency) {
-            Some(p) => unreported(&fs::read(p)?)?,
+            // Only a clean result is remembered. Change the name together with the rule.
+            Some(p) => {
+                let m = fs::metadata(&p)?;
+                let name = ("unreported/1", &p, tool_cache::stamp(&m));
+                remembered(&name, settled(&m), || {
+                    unreported(&fs::read(&p)?)?;
+                    Ok(Blob::bytes(b""))
+                })?;
+            }
             None => ensure!(find(&sdk).is_some(), "loaded crate not found: {}", w[1]),
         }
     }
     ensure!(count > 0, "unknown crate listing");
     Ok(inputs)
+}
+/// Called after the inputs were digested: anything written since just before the
+/// compiler started may not be what it read.
+fn unchanged(u: &Unit, inputs: &Inputs, start: (i64, i64)) -> Result<()> {
+    for p in &inputs.files {
+        let other = other_module(p).filter(|p| p.exists());
+        for p in [Some(p.clone()), other].into_iter().flatten() {
+            let m = fs::metadata(p)?;
+            ensure!(
+                (m.ctime(), m.ctime_nsec()) < start && (m.mtime(), m.mtime_nsec()) < start,
+                "source changed during compilation"
+            );
+        }
+    }
+    // Cargo hard-links finished libraries, which moves their ctime, so use mtime there.
+    let mut built: Vec<PathBuf> = u.externs.iter().map(|(_, p)| p.clone()).collect();
+    for (k, dir) in &u.search {
+        if let Some(found) = libraries(k, dir)? {
+            built.push(dir.clone());
+            built.extend(found.into_keys());
+        }
+    }
+    for p in built {
+        let m = fs::metadata(p)?;
+        ensure!(
+            (m.mtime(), m.mtime_nsec()) < start,
+            "dependency changed during compilation"
+        );
+    }
+    Ok(())
 }
 /// Assembler includes and verbatim native library names name files that rustc
 /// does not put in the depfile. LLVM accepts directives in any letter case.

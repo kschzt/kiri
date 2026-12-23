@@ -12,10 +12,12 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 worker, sdk = (Path(a).resolve(strict=True) for a in sys.argv[1:3])
 remote, instance = sys.argv[3:5] if len(sys.argv) > 3 else (None, '')
@@ -227,6 +229,80 @@ def key_controls(shared):
         blob.write_text(before)
         lib.write_text(text + f'core::arch::global_asm!(".pushsection .rodata", "{word} \\"{blob}\\"", ".popsection");\n')
         stale(word, lambda: blob.write_text(after))
+    lib.write_text(text)
+
+    # rustc finds the library `sub/x` as DIR/libsub/x.a.
+    def archive(n):
+        d = c.root / 'native/libsub'
+        write(d / 'c.c', f'int control_c(void) {{return {n};}}\n')
+        for cmd in (['cc', '-c', 'c.c', '-o', 'c.o'], ['ar', 'crsD', 'controlc.a', 'c.o']):
+            subprocess.run(cmd, cwd=d, check=True)
+    archive(7)
+    lib.write_text(text + '#[link(name="sub/controlc", kind="static")] extern "C" { pub fn control_c()->i32; }\n')
+    c.stock['RUSTFLAGS'] = f'-L native={c.root}/native'
+    stale('static library in a subdirectory', lambda: archive(8))
+    del c.stock['RUSTFLAGS']
+    lib.write_text(text)
+
+    # An edit between the end of the compile and the digest of its sources.
+    hook = f"if '-Zls=root' in a and '{c.n['leaf']}' in a[-1] and os.path.exists({str(c.root / 'new')!r}): os.rename({str(c.root / 'new')!r}, {str(part)!r})"
+    real.write_text(script.replace('a = sys.argv[1:]', 'a = sys.argv[1:]\n' + hook))
+    (c.root / 'new').write_text(source.replace('42', '43'))
+    c.run(dict(KIRI_STORE_ROLE='writer'))
+    assert '43' in part.read_text(), 'the edit did not happen'
+    stock = (c.run(rc=101).returncode, c.libraries())
+    assert (c.run({}, rc=None).returncode, c.libraries()) == stock, 'wrong restore: source edited after its compile'
+    part.write_text(source)
+    real.write_text(script)
+
+    # A writer that dies while it uploads leaves nothing that a reader accepts.
+    if shared.startswith('file:'):
+        lib.write_text(text + 'pub static BIG: [u8; 1 << 25] = [7; 1 << 25];\n')
+        entries, cut = top / 'shared/entries', 0
+        for turn in range(8):
+            part.write_text(source + '//' + 'x' * turn)  # A new key each time.
+            c.run()
+            stock, before = c.libraries(), len(list(entries.iterdir()))
+            shutil.rmtree(c.target)
+            env = dict(c.stock, **c.on, CONTROL_LOG=os.devnull, KIRI_STORE_ROLE='writer')
+            q = subprocess.Popen([sdk / 'cargo', 'test', '--offline'], cwd=c.ws, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            while q.poll() is None and not any(p.stat().st_size > 1 << 25 for p in c.target.rglob(f'lib{c.n["leaf"]}*.rlib')):
+                time.sleep(0.002)
+            time.sleep(0.02 * turn)
+            if q.poll() is None:
+                os.killpg(q.pid, signal.SIGKILL)
+            q.wait()
+            cut += len(list(entries.iterdir())) == before
+            c.run({})
+            assert c.libraries() == stock, 'wrong restore: interrupted writer'
+        assert cut, 'no writer was interrupted'
+        lib.write_text(text)
+        part.write_text(source)
+
+    # A harness that includes a file through the assembler, on kept state.
+    lib, blob = c.app / 'src/lib.rs', c.root / 'blob'
+    text = lib.read_text()
+    blob.write_text('A')
+    lib.write_text('core::arch::global_asm!(".pushsection .rodata", ".globl control_blob", "control_blob: .IncBin \\"%s\\"", ".popsection");\nextern "C" { static control_blob: u8; }\n#[test] fn blob() {assert_eq!(unsafe{control_blob}, b\'A\');}\nfn unused_here() {}\n' % blob + text)
+    want = c.run()
+    q = c.run({})
+    assert len([a for a in c.argv if '--test' in a]) == 2 and q.stderr.count('unused_here') == want.stderr.count('unused_here') > 0
+    c.run({})
+    assert len([a for a in c.argv if '--test' in a]) == 1, 'compiled twice although marked'
+    marker, = c.state.rglob('.kiri.plain')
+    marker.unlink()
+    c.run({})
+    blob.write_text('B')
+    assert 'blob ... FAILED' in c.run({}, 101).stdout, 'stale harness'
+    marker.unlink(missing_ok=True)
+    blob.write_text('A')
+    assert 'blob ... ok' in c.run({}).stdout, 'stale harness without the marker'
+    # Without the assembler, state is used again.
+    lib.write_text(text)
+    c.run({})
+    assert not marker.exists()
+    c.run({})
+    c.harnesses('2', 1)
     print(f'{c.root.name}: passed')
 
 
