@@ -189,7 +189,8 @@ def with_runs(c, stock):
     assert not c.links and c.launchers
     assert c.run(rc=101) == got == c.run(on=False, rc=101)
     assert c.run(rc=101) == got and not c.links and c.runs('script_hit') == stored
-    assert not any(p.read_bytes() == LAUNCHER for p in (c.root / 'store/objects').iterdir())
+    stored = {p.name.split('-')[0] for p in (c.root / 'store/objects').iterdir()}
+    assert stored and hashlib.sha256(LAUNCHER).hexdigest() not in stored
     # A script that does not compile: one report, no launcher in its place.
     script.write_text(text + 'fn broken()->i32 {"text"}\n')
     c.run(on=False, rc=101)
