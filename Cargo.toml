@@ -51,6 +51,16 @@ name = "kiri-rustc-re"
 path = "src/bin/kiri-rustc-re.rs"
 required-features = ["remote-execution"]
 
+[[test]]
+name = "remote_cargo"
+path = "tests/remote_cargo.rs"
+required-features = ["remote-execution"]
+
+[[bin]]
+name = "kiri-re"
+path = "src/bin/kiri-re.rs"
+required-features = ["remote-execution"]
+
 [dependencies]
 anyhow = "=1.0.104"
 serde = { version = "=1.0.228", features = ["derive"] }

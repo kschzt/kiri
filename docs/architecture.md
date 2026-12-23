@@ -82,7 +82,7 @@ Parent Kiri session: load policy; ask what outputs the caller needs.
 
 There are two distinct ways to avoid execution: Cargo can recognize a verified product as fresh and never request a tool, or the tool can be requested and satisfied by an Action Cache hit. Neither is a worker execution. Only materialize bytes where the consumer needs them. For tests, measure through the fresh verdict, not just delivery of the executable.
 
-This diagram describes the design. On an unmanaged Unix checkout, the installed CLI delegates unqualified actions to stock Cargo. A cache connection does not authorize writer or worker execution. A strict read-only client stops on a final-result miss. See [measured results](results.md) and [remote execution support](remote-execution.md) for what has been demonstrated.
+This diagram describes the design. On an unmanaged Unix checkout, the installed `kiri build`, `check` and `test` commands run your Cargo and leave every compiler request to it; they restore and publish nothing. A cache connection does not authorize writer or worker execution. A strict read-only client stops on a final-result miss. See [measured results](results.md) and [remote execution support](remote-execution.md) for what has been demonstrated.
 
 ## Follow one invocation
 

@@ -1,6 +1,6 @@
 # Upstream Rust compatibility watch
 
-**Upstream Rust compatibility** runs daily at 05:23 UTC and on manual dispatch. Once the workflow is on the default branch of the public repository, use Actions → Upstream Rust compatibility → Run workflow (or `gh workflow run upstream-rust.yml --ref main`). Each channel gets a standard GitHub-hosted `ubuntu-24.04` x64 runner. There is no push or PR trigger; do not make these moving-channel results required checks.
+**Upstream Rust compatibility** runs daily at 05:23 UTC and on manual dispatch. To start it by hand, use Actions → Upstream Rust compatibility → Run workflow (or `gh workflow run upstream-rust.yml --ref main`). Each channel gets a standard GitHub-hosted `ubuntu-24.04` x64 runner. There is no push or PR trigger; do not make these moving-channel results required checks.
 
 Read the job summary for each of stable, beta and nightly. Each job asks two separate questions:
 

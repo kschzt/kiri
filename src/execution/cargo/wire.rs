@@ -1,0 +1,121 @@
+//! REAPI messages the fixed fixture never needs: environments, modes, output trees, metadata.
+use crate::proto::Digest;
+use prost::Message;
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Command {
+    #[prost(string, repeated, tag = "1")]
+    pub arguments: Vec<String>,
+    #[prost(string, repeated, tag = "7")]
+    pub output_paths: Vec<String>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct Action {
+    #[prost(message, optional, tag = "1")]
+    pub command_digest: Option<Digest>,
+    #[prost(message, optional, tag = "2")]
+    pub input_root_digest: Option<Digest>,
+    #[prost(bytes = "vec", tag = "9")]
+    pub salt: Vec<u8>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct FileNode {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(message, optional, tag = "2")]
+    pub digest: Option<Digest>,
+    #[prost(bool, tag = "4")]
+    pub is_executable: bool,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct DirectoryNode {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(message, optional, tag = "2")]
+    pub digest: Option<Digest>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct SymlinkNode {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, tag = "2")]
+    pub target: String,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct Directory {
+    #[prost(message, repeated, tag = "1")]
+    pub files: Vec<FileNode>,
+    #[prost(message, repeated, tag = "2")]
+    pub directories: Vec<DirectoryNode>,
+    #[prost(message, repeated, tag = "3")]
+    pub symlinks: Vec<SymlinkNode>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct Tree {
+    #[prost(message, optional, tag = "1")]
+    pub root: Option<Directory>,
+    #[prost(message, repeated, tag = "2")]
+    pub children: Vec<Directory>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct OutputDirectory {
+    #[prost(string, tag = "1")]
+    pub path: String,
+    #[prost(message, optional, tag = "3")]
+    pub tree_digest: Option<Digest>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct Timestamp {
+    #[prost(int64, tag = "1")]
+    pub seconds: i64,
+    #[prost(int32, tag = "2")]
+    pub nanos: i32,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct ExecutionMetadata {
+    #[prost(string, tag = "1")]
+    pub worker: String,
+    #[prost(message, optional, tag = "2")]
+    pub queued: Option<Timestamp>,
+    #[prost(message, optional, tag = "3")]
+    pub worker_start: Option<Timestamp>,
+    #[prost(message, optional, tag = "4")]
+    pub worker_completed: Option<Timestamp>,
+    #[prost(message, optional, tag = "7")]
+    pub execution_start: Option<Timestamp>,
+    #[prost(message, optional, tag = "8")]
+    pub execution_completed: Option<Timestamp>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct ActionResult {
+    #[prost(message, repeated, tag = "3")]
+    pub directories: Vec<OutputDirectory>,
+    #[prost(int32, tag = "4")]
+    pub exit_code: i32,
+    #[prost(bytes = "vec", tag = "5")]
+    pub stdout_raw: Vec<u8>,
+    #[prost(message, optional, tag = "6")]
+    pub stdout_digest: Option<Digest>,
+    #[prost(bytes = "vec", tag = "7")]
+    pub stderr_raw: Vec<u8>,
+    #[prost(message, optional, tag = "8")]
+    pub stderr_digest: Option<Digest>,
+    #[prost(message, optional, tag = "9")]
+    pub metadata: Option<ExecutionMetadata>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct ExecuteResponse {
+    #[prost(message, optional, tag = "1")]
+    pub result: Option<ActionResult>,
+    #[prost(bool, tag = "2")]
+    pub cached_result: bool,
+    #[prost(message, optional, tag = "3")]
+    pub status: Option<Status>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct Status {
+    #[prost(int32, tag = "1")]
+    pub code: i32,
+    #[prost(string, tag = "2")]
+    pub message: String,
+}

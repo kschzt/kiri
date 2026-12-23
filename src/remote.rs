@@ -186,6 +186,10 @@ fn checked_batch(keys: Vec<Blob>, reply: p::BatchReadResponse) -> Result<Vec<(Bl
     let mut pending: BTreeSet<_> = keys.into_iter().collect();
     let mut checked = Vec::new();
     for item in reply.items {
+        ensure!(
+            item.status.as_ref().is_none_or(|s| s.code != 5),
+            "CAS object not found"
+        );
         let b = p::Digest::parse(item.digest)?;
         ensure!(
             pending.remove(&b)
