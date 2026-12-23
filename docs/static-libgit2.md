@@ -23,14 +23,12 @@ Use a Debian or Ubuntu builder of the target architecture whose `cc` reports `x8
 Run this against the prefix at its final location in the image:
 
 ```sh
-RUSTUP_TOOLCHAIN=1.94.0 ./scripts/libgit2-image/accept.sh "$PREFIX"
+./scripts/libgit2-image/accept.sh "$PREFIX"
 ```
 
-It needs `cc`, `pkg-config`, `readelf` and Cargo, with `libgit2-sys` 0.18.8 and its dependencies already in the offline Cargo cache. Require exit 0. The script links and runs a C program that creates a repository, then builds and runs a fresh Cargo test. It checks the version, that the build script compiled no files, and that nothing depends on `libgit2.so`.
+It needs `cc`, `pkg-config`, `readelf`, Python 3 and Cargo, with `libgit2-sys` 0.18.8 and its dependencies already in the offline Cargo cache. Require exit 0 and a final `accepted:` line. A failed check exits nonzero and says what was wrong or missing. The script links and runs a C program that creates a repository, then builds and runs a fresh Cargo test. It checks the version, that the build script compiled no files, and that nothing depends on `libgit2.so`.
 
-**Use Cargo 1.94 for this check.** The script looks for build-script output where Cargo 1.94 puts it. Cargo 1.100.1, the version this repository pins, uses a different target layout, so the script exits 1 after its Cargo test has passed. That limit is in the check: in a separate x86-64 trial, Cargo 1.100.1 linked the prefix and passed the same version test without compiling libgit2.
-
-The x86-64 acceptance used Ubuntu 24.04, GCC 13.3.0, CMake 3.31.6 and Rust 1.94.0, and passed again after moving the prefix.
+The x86-64 acceptance used Ubuntu 24.04, GCC 13.3.0, CMake 3.31.6, and both Rust 1.94.0 and 1.100.1.
 
 ## Turn it on
 
@@ -52,4 +50,4 @@ Unset `LIBGIT2_NO_VENDOR` and `LIBGIT2_STATIC`, and remove the prefix from `PKG_
 
 ## Licences
 
-The recipe is MIT, like the rest of Kiri. The library it builds is not. libgit2 is GPLv2 with an exception that permits linking the compiled library into other programs; its bundled dependencies have their own terms. The prefix keeps the licence files and the exact source archive in `share/doc/libgit2-1.9.7/`. Ship that directory with the prefix. If you distribute the prefix or programs linked against it, check which notices you need to include.
+The recipe is MIT, like the rest of Kiri. The library it builds is not. libgit2 is GPLv2 with an exception that permits linking the compiled library into other programs; its bundled dependencies have their own terms. One of them, xdiff, is LGPL-2.1-or-later. `COPYING` does not list it; its notice is in the source files. The prefix keeps the licence files and the exact source archive in `share/doc/libgit2-1.9.7/`. Ship that directory with the prefix. If you distribute the prefix or programs linked against it, check which notices you need to include.
