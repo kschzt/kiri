@@ -30,6 +30,8 @@ url, instance = args.remote or (None, '')
 top = Path(tempfile.mkdtemp(prefix='script-runs.')).resolve()
 worker = top / 'worker'
 shutil.copy2(args.worker.resolve(strict=True), worker)
+# `kiri` starts Cargo itself; any other name is only the compiler wrapper.
+front = worker if args.worker.name == 'kiri' else sdk / 'cargo'
 url = url or f'file://{top}/store'
 host = re.search('host: (.*)', subprocess.run([sdk / 'rustc', '-vV'], capture_output=True, text=True).stdout)[1]
 other = 'aarch64-unknown-linux-gnu' if host.startswith('x86') else 'x86_64-unknown-linux-gnu'
@@ -151,7 +153,7 @@ class Job:
         if extra is not None:
             env.update(self.on, KIRI_NATIVE_METRICS=str(events), **extra)
         began = time.monotonic()
-        q = subprocess.run([sdk / 'cargo', *command, '--offline', '--locked', '-j', args.jobs],
+        q = subprocess.run([sdk / 'cargo' if extra is None else front, *command, '--offline', '--locked', '-j', args.jobs],
                            cwd=self.ws, env=env, capture_output=True, text=True)
         self.seconds = time.monotonic() - began
         assert rc is None or q.returncode == rc, (self.count, extra, q.returncode, q.stdout[-1500:], q.stderr[-3000:])
@@ -224,7 +226,7 @@ def generated():
 
     assert j.run() == every
     stock = j.results()
-    assert j.run(dict(KIRI_RUNNER_MODE='off')) == every and j.results() == stock and not j.events
+    assert j.run(dict(KIRI='off')) == every and j.results() == stock and not j.events
     assert j.run({}) == every, j.events
     assert j.results() == stock
     assert {e['package'] for e in j.events if e['phase'] == 'script_published'} == STORED, j.events
@@ -250,7 +252,7 @@ def generated():
         assert j.run(extra, rc) == ran | NEVER, j.events
         got = j.results()
         assert j.run(extra, rc) == NEVER and j.results() == got
-        j.run(dict(extra, KIRI_RUNNER_MODE='off'), rc)
+        j.run(dict(extra, KIRI='off'), rc)
         assert j.results() == got, extra
     assert 'native' in j.run({}, command=('test', '--workspace', '--features', 'native/more'))
     # The library fails without that target's std; the scripts have run by then.
@@ -314,18 +316,13 @@ def generated():
 
     # The same target with the worker off, absent, and deleted: scripts still run.
     script = ws / 'generated/build.rs'
-    for extra in (dict(KIRI_RUNNER_MODE='off'), None, 'deleted', dict(KIRI_STORE_URL=f'reapi+unix://{top}/absent')):
+    for extra in (dict(KIRI='off'), None, 'deleted', dict(KIRI_STORE_URL=f'reapi+unix://{top}/absent')):
         j.run({})
         if extra == 'deleted':
             worker.rename(top / 'gone')
         env = None if extra == 'deleted' else extra
         os.utime(ws / 'generated/input/one')
         assert 'generated' in j.run(env, keep=True), extra
-        if extra == 'deleted':
-            j.stock['KIRI_RUNNER_MODE'] = 'combined'
-            os.utime(ws / 'generated/input/one')
-            assert 'generated' in j.run(None, keep=True)
-            del j.stock['KIRI_RUNNER_MODE']
         # Compiled again over the launcher.
         os.utime(script)
         assert 'generated' in j.run(env, keep=True), extra

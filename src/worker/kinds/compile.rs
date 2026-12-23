@@ -3,7 +3,7 @@ use crate::{
     worker::{
         depinfo::{self, exports_unreported, unreported},
         digest::key,
-        executor::{Request, Run},
+        executor::{output, Request, Run},
         files::{generated, libraries, listing, macro_inputs, modified, newest, Listing, Time},
         linker,
         pipeline::Action,
@@ -323,13 +323,13 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
         if u.bundles {
             inputs.linked.insert(p.clone());
         }
-        let o = c
-            .given
-            .start(&c.given.program)
-            .env("RUSTC_BOOTSTRAP", "1")
-            .arg("-Zls=root")
-            .arg(p)
-            .output()?;
+        let o = output(
+            c.given
+                .start(&c.given.program)
+                .env("RUSTC_BOOTSTRAP", "1")
+                .arg("-Zls=root")
+                .arg(p),
+        )?;
         ensure!(o.status.success(), "cannot list loaded crates");
         let text = String::from_utf8(o.stdout)?;
         let (_, deps) = text

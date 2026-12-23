@@ -1,0 +1,424 @@
+//! One session per `kiri` command, from start to finish, with the installed program.
+#![cfg(target_os = "linux")]
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    os::{
+        fd::{FromRawFd, OwnedFd},
+        unix::{
+            fs::PermissionsExt,
+            process::{CommandExt, ExitStatusExt},
+        },
+    },
+    path::Path,
+    process::{Command, Stdio},
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+const KIRI: &str = env!("CARGO_BIN_EXE_kiri");
+
+fn write(p: &Path, text: &str) {
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, text).unwrap();
+}
+fn script(p: &Path, text: &str) {
+    write(p, text);
+    fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+}
+fn package(dir: &Path, name: &str, more: &str) {
+    let text =
+        format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[workspace]\n{more}");
+    write(&dir.join("Cargo.toml"), &text);
+}
+/// `kiri` with nothing of this test's own Cargo around it.
+fn kiri(dir: &Path) -> Command {
+    let mut c = Command::new(KIRI);
+    c.current_dir(dir);
+    for (k, _) in std::env::vars_os() {
+        let k = k.to_string_lossy().into_owned();
+        let toolchain = ["CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"].contains(&&*k);
+        if !toolchain && ["CARGO", "RUST", "KIRI"].iter().any(|p| k.starts_with(p)) || k == "CI" {
+            c.env_remove(k);
+        }
+    }
+    c.env("CARGO_TARGET_DIR", dir.join("target"));
+    c
+}
+fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(60), "{what}");
+        sleep(Duration::from_millis(20));
+    }
+}
+fn alive(pid: &str) -> bool {
+    // A zombie has ended; only its parent has not looked yet.
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|s| !s.rsplit_once(')').unwrap().1.starts_with(" Z"))
+}
+fn events(p: &Path) -> Vec<serde_json::Value> {
+    let text = fs::read_to_string(p).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+#[test]
+fn one_session_serves_the_whole_build_and_then_ends() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let app = dir.join("app");
+    // `leaf` as if from crates.io. Cargo compiles the user's own crates incrementally,
+    // and such a compile is not reused.
+    package(&app, "app", "[dependencies]\nleaf='0.1'\n");
+    let vendored = format!(
+        "[source.crates-io]\nreplace-with='here'\n[source.here]\ndirectory='{}'\n",
+        dir.join("vendor").display()
+    );
+    write(&app.join(".cargo/config.toml"), &vendored);
+    write(&app.join("src/main.rs"), "fn main() { leaf::f() }");
+    let leaf = dir.join("vendor/leaf");
+    package(&leaf, "leaf", "");
+    write(&leaf.join("src/lib.rs"), "pub fn f() {}");
+    write(&leaf.join(".cargo-checksum.json"), r#"{"files":{}}"#);
+    // Who started Cargo, and which session each compile sees.
+    let bin = dir.join("bin");
+    let sysroot = Command::new("rustc").args(["--print", "sysroot"]).output();
+    let sysroot = String::from_utf8(sysroot.unwrap().stdout).unwrap();
+    let real = |tool| format!("{}/bin/{tool}", sysroot.trim());
+    script(
+        &bin.join("cargo"),
+        &format!(
+            "#!/bin/sh\nreadlink /proc/$PPID/exe >> {0}/parent\nexec {1} \"$@\"\n",
+            dir.display(),
+            real("cargo")
+        ),
+    );
+    script(
+        &bin.join("rustc"),
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in *--out-dir*) test -S \"$KIRI_SESSION\" && echo \"$KIRI_SESSION\" >> {0}/compiles;; esac\nexec {1} \"$@\"\n",
+            dir.display(),
+            real("rustc")
+        ),
+    );
+    let store = dir.join("store");
+    fs::create_dir(&store).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    for (ci, compiles) in [(Some("true"), 2), (None, 1)] {
+        let log = dir.join(format!("events{compiles}"));
+        let _ = fs::remove_dir_all(app.join("target"));
+        let _ = fs::remove_file(dir.join("compiles"));
+        let temporary = dir.join("tmp");
+        let _ = fs::create_dir(&temporary);
+        let mut build = kiri(&app);
+        if let Some(ci) = ci {
+            build.env("CI", ci);
+        }
+        let status = build
+            .arg("build")
+            .env("PATH", &path)
+            .env("RUSTC", bin.join("rustc"))
+            .env("KIRI_STORE_URL", format!("file://{}", store.display()))
+            .env("KIRI_NATIVE_METRICS", &log)
+            .env("TMPDIR", &temporary)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        if ci.is_none() {
+            // The session needs no name to come to its end.
+            fs::remove_dir_all(&temporary).unwrap();
+        }
+        // With CI set, everything is in the store when the command returns.
+        if ci.is_some() {
+            let saved = events(&log);
+            // Some versions of Cargo compile `app` without incremental state here.
+            let leaf =
+                |e: &&serde_json::Value| e["phase"] == "library_published" && e["crate"] == "leaf";
+            assert_eq!(saved.iter().filter(leaf).count(), 1);
+        }
+        let session = || events(&log).into_iter().find(|e| e["phase"] == "session");
+        eventually("the session does not end", || session().is_some());
+        let session = session().unwrap();
+        assert_eq!(session["served"], 2, "leaf and app");
+        assert_eq!(session["restored"], 2 - compiles);
+        let pid = session["pid"].to_string();
+        eventually("the session process stays", || !alive(&pid));
+        let seen = fs::read_to_string(dir.join("compiles")).unwrap_or_default();
+        let seen: Vec<_> = seen.lines().collect();
+        assert_eq!(seen.len(), compiles, "{seen:?}");
+        for endpoint in seen.iter().chain(seen.first()) {
+            assert_eq!(*endpoint, seen[0]);
+            eventually("the session leaves files", || {
+                !Path::new(endpoint).parent().unwrap().exists()
+            });
+        }
+        let parent = fs::read_to_string(dir.join("parent")).unwrap();
+        for p in parent.lines() {
+            assert_eq!(Path::new(p), Path::new(KIRI).canonicalize().unwrap());
+        }
+    }
+    // Switched off, this is plain Cargo.
+    let log = dir.join("events-off");
+    fs::remove_dir_all(app.join("target")).unwrap();
+    let status = kiri(&app)
+        .arg("build")
+        .env("KIRI", "off")
+        .env("KIRI_STORE_URL", format!("file://{}", store.display()))
+        .env("KIRI_NATIVE_METRICS", &log)
+        .status()
+        .unwrap();
+    assert!(status.success() && !log.exists());
+}
+
+const SLEEPER: &str = r#"fn main() {
+    let mut c = std::process::Command::new("sleep").arg("600").spawn().unwrap();
+    std::fs::write("ids.new", format!("{} {}", std::process::id(), c.id())).unwrap();
+    std::fs::rename("ids.new", "ids").unwrap();
+    c.wait().unwrap();
+}"#;
+
+#[test]
+fn a_signal_to_kiri_alone_ends_everything() {
+    let tmp = tempfile::tempdir().unwrap();
+    package(
+        tmp.path(),
+        "sleeper",
+        "[[test]]\nname='t'\npath='t.rs'\nharness=false\n",
+    );
+    write(&tmp.path().join("t.rs"), SLEEPER);
+    let mut child = kiri(tmp.path())
+        .args(["test", "--test", "t"])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let ids = tmp.path().join("ids");
+    eventually("the test does not start", || ids.exists());
+    let ids = fs::read_to_string(ids).unwrap();
+    let ids: Vec<_> = ids.split(' ').collect();
+    assert!(ids.iter().all(|p| alive(p)));
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
+    eventually("processes stay", || !ids.iter().any(|p| alive(p)));
+}
+
+const TALK: &str = r#"
+extern "C" { fn signal(s: i32, f: extern "C" fn(i32)) -> usize; }
+use std::sync::atomic::*;
+static HITS: AtomicU32 = AtomicU32::new(0);
+extern "C" fn hit(_: i32) { HITS.fetch_add(1, Ordering::SeqCst); }
+fn main() {
+    use std::io::IsTerminal;
+    unsafe { signal(2, hit) };
+    println!("terminal {} {}", std::io::stdin().is_terminal(), std::io::stderr().is_terminal());
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    println!("got {}", line.trim());
+    while HITS.load(Ordering::SeqCst) == 0 { std::thread::sleep(std::time::Duration::from_millis(5)); }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    println!("interrupts {}", HITS.load(Ordering::SeqCst));
+    std::process::exit(42);
+}"#;
+
+#[test]
+fn a_program_keeps_the_terminal() {
+    let tmp = tempfile::tempdir().unwrap();
+    package(tmp.path(), "talk", "");
+    write(&tmp.path().join("src/main.rs"), TALK);
+    let (mut master, mut slave) = (0, 0);
+    let null = std::ptr::null_mut();
+    assert_eq!(0, unsafe {
+        libc::openpty(&mut master, &mut slave, null, null.cast(), null.cast())
+    });
+    let (master, slave) = unsafe { (fs::File::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    let mut cmd = kiri(tmp.path());
+    cmd.arg("run")
+        .env("TERM", "xterm")
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave);
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            libc::ioctl(0, libc::TIOCSCTTY, 0);
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    drop(cmd);
+    let mut keys = master.try_clone().unwrap();
+    let (mut screen, mut all) = (BufReader::new(master), String::new());
+    let mut until = |what: &str| {
+        while !all.contains(what) {
+            let mut bytes = Vec::new();
+            match screen.read_until(b'\n', &mut bytes) {
+                Ok(n) if n > 0 => all += &String::from_utf8_lossy(&bytes),
+                _ => panic!("no {what:?} in {all}"),
+            }
+        }
+        all.clone()
+    };
+    // Cargo's colours show that it sees a terminal too.
+    assert!(until("terminal true true").contains("\u{1b}["));
+    keys.write_all(b"hello\n").unwrap();
+    until("got hello");
+    keys.write_all(b"\x03").unwrap();
+    until("interrupts 1");
+    assert_eq!(child.wait().unwrap().code(), Some(42));
+}
+
+#[test]
+fn a_project_keeps_its_own_wrapper() {
+    let tmp = tempfile::tempdir().unwrap();
+    package(tmp.path(), "own", "");
+    write(&tmp.path().join("src/lib.rs"), "");
+    let own = tmp.path().join("own.sh");
+    script(&own, "#!/bin/sh\necho x >> own.log\nexec \"$@\"\n");
+    let config = format!("[build]\nrustc-wrapper='{}'\n", own.display());
+    write(&tmp.path().join(".cargo/config.toml"), &config);
+    let out = kiri(tmp.path()).arg("build").output().unwrap();
+    assert!(out.status.success());
+    assert!(tmp.path().join("own.log").exists());
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(err.matches("kiri: ").count(), 1, "{err}");
+}
+
+/// Whoever reads Kiri's output to its end must not wait for uploads.
+#[test]
+fn the_session_lets_go_of_the_callers_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    package(tmp.path(), "pipe", "");
+    write(&tmp.path().join("src/lib.rs"), "");
+    let slow = tmp.path().join("slow.py");
+    // A store that accepts connections and never answers.
+    write(
+        &slow,
+        "import socket,time\ns=socket.socket(socket.AF_UNIX)\ns.bind('s')\ns.listen(99)\nprint(flush=True)\ntime.sleep(600)\n",
+    );
+    let mut store = Command::new("python3")
+        .arg(&slow)
+        .current_dir(tmp.path())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    store.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+    let url = format!("reapi+unix://{}/s", tmp.path().display());
+    let start = Instant::now();
+    let out = kiri(tmp.path())
+        .arg("build")
+        .env("KIRI_STORE_URL", url)
+        .env("CARGO_INCREMENTAL", "0")
+        .output()
+        .unwrap();
+    let took = start.elapsed();
+    store.kill().unwrap();
+    store.wait().unwrap();
+    assert!(out.status.success());
+    assert!(took < Duration::from_secs(20), "{took:?}");
+}
+
+/// Both ways to start Kiri, on a target folder that stays.
+#[test]
+fn only_what_changed_is_compiled_and_tests_always_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let app = dir.join("app");
+    package(&app, "app", "[dependencies]\nleaf={path='../leaf'}\n");
+    let test =
+        "#[test] fn input() { assert_eq!(std::fs::read_to_string(\"input\").unwrap(), leaf::f()) }";
+    write(&app.join("src/lib.rs"), test);
+    package(&dir.join("leaf"), "leaf", "");
+    let leaf = |text| write(&dir.join("leaf/src/lib.rs"), text);
+    leaf("pub fn f() -> &'static str { \"one\" }");
+    let mut runs = 0;
+    let mut test = |input: &str, code, served| {
+        fs::write(app.join("input"), input).unwrap();
+        runs += 1;
+        let log = dir.join(format!("events{runs}"));
+        let mut c = if runs % 2 == 0 {
+            let mut c = Command::new(env!("CARGO_BIN_EXE_cargo-kiri"));
+            c.arg("kiri");
+            c
+        } else {
+            Command::new(KIRI)
+        };
+        let clean = kiri(&app);
+        c.current_dir(&app);
+        for (k, v) in clean.get_envs() {
+            match v {
+                Some(v) => c.env(k, v),
+                None => c.env_remove(k),
+            };
+        }
+        let out = c
+            .args(["test", "--lib"])
+            .env("KIRI_STORE_URL", format!("file://{}/store", dir.display()))
+            .env("KIRI_NATIVE_METRICS", &log)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let verdict = if code == 0 { "ok" } else { "FAILED" };
+        assert!(
+            text.contains(&format!("test input ... {verdict}")),
+            "{out:?}"
+        );
+        assert_eq!(out.status.code(), Some(code));
+        let session = || events(&log).into_iter().find(|e| e["phase"] == "session");
+        eventually("the session does not end", || session().is_some());
+        assert_eq!(session().unwrap()["served"], served, "run {runs}");
+    };
+    test("one", 0, 2);
+    test("one", 0, 0);
+    test("two", 101, 0);
+    // Cargo compares times.
+    sleep(Duration::from_millis(1100));
+    leaf("pub fn f() -> &'static str { \"two\" }");
+    test("two", 0, 2);
+    test("one", 101, 0);
+}
+
+/// Without rustup, Cargo names the compiler `rustc`, which is a Cargo command too.
+/// Many build scripts ask for its version the way Cargo does, through the wrapper.
+#[test]
+fn a_build_script_can_ask_for_the_compilers_version() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().canonicalize().unwrap().join("app");
+    package(&app, "app", "");
+    let script = r#"
+        use std::{env::var_os, process::Command};
+        fn main() {
+            let asked = Command::new(var_os("RUSTC_WRAPPER").unwrap())
+                .arg(var_os("RUSTC").unwrap()).arg("--version").output().unwrap();
+            assert!(asked.status.success() && asked.stdout.starts_with(b"rustc 1."), "{asked:?}");
+        }"#;
+    write(&app.join("build.rs"), script);
+    write(&app.join("src/lib.rs"), "");
+    let out = kiri(&app)
+        .arg("build")
+        .env("RUSTC", "rustc")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn a_wrapper_can_be_named_on_the_command_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().canonicalize().unwrap().join("app");
+    package(&app, "app", "");
+    write(&app.join("src/lib.rs"), "");
+    let setting = "build.rustc-wrapper='/usr/bin/env'";
+    write(&app.join("extra.toml"), setting);
+    let notice = |args: &[&str]| {
+        let out = kiri(&app).args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stderr)
+            .contains("already has a compiler wrapper (/usr/bin/env)")
+    };
+    assert!(notice(&["build", "--config", setting]));
+    assert!(notice(&["build", "--config", "extra.toml"]));
+    assert!(notice(&["build", "--config=extra.toml"]));
+    // Only a test's name.
+    assert!(!notice(&["test", "rustc-wrapper"]));
+}

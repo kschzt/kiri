@@ -5,7 +5,7 @@ use crate::worker::{
     executor::{propagate, Request},
     rustc::codegen,
     services::Services,
-    state, MODE,
+    state, SWITCH,
 };
 use anyhow::{ensure, Result};
 use serde_json::json;
@@ -62,7 +62,7 @@ fn opt0(a: &mut [OsString]) {
 /// a retained target would treat a harness built under the other setting as fresh.
 fn record_settings(request: &Request, depfile: &Path) -> io::Result<()> {
     let mut lines = b"\n".to_vec();
-    for k in [MODE, OPT0] {
+    for k in [SWITCH, OPT0] {
         lines.extend(b"# env-dep:");
         lines.extend(k.as_bytes());
         if let Some(v) = request.var(k) {

@@ -5,7 +5,7 @@ use super::{
     files::{self, Time},
     services::Services,
     stage::Stage,
-    store::{block_on, within, Store, Streams, Tier, LOOKUP, TRANSFER},
+    store::{within, Store, Streams, Tier, LOOKUP, TRANSFER},
 };
 use crate::Blob;
 use anyhow::{ensure, Result};
@@ -149,12 +149,13 @@ impl<A: Action> Upload<'_, A> {
         let tiers = stores.tiers();
         ensure!(!tiers.is_empty(), "no store answers");
         for tier in tiers {
-            block_on(async {
-                let db = tier.open().await?;
-                let sent = publish(action, &db, &self.selector, &key, stage, &streams);
-                within(TRANSFER, sent).await
-            })
-            .inspect_err(|e| failed(self.services, action, tier, e))?;
+            stores
+                .block_on(async {
+                    let db = tier.open().await?;
+                    let sent = publish(action, &db, &self.selector, &key, stage, &streams);
+                    within(TRANSFER, sent).await
+                })
+                .inspect_err(|e| failed(self.services, action, tier, e))?;
         }
         Ok(key)
     }
@@ -167,7 +168,7 @@ fn lookup<A: Action>(
 ) -> Option<Streams> {
     let tiers = services.stores.tiers();
     for (i, tier) in tiers.iter().enumerate() {
-        let found = block_on(async {
+        let found = services.stores.block_on(async {
             let db = tier.open().await?;
             let stage = Stage::beside(action.out())?;
             let dir = stage.dir();

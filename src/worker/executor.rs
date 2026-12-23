@@ -1,5 +1,6 @@
 //! Running a command and handing its outcome to Cargo.
 use super::{kinds::launcher, rustc::operand};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     env,
@@ -8,22 +9,36 @@ use std::{
     io::{self, BufRead, BufReader, Write},
     os::{fd::AsRawFd, unix::process::ExitStatusExt},
     path::PathBuf,
-    process::{self, Command, ExitStatus, Stdio},
+    process::{self, Command, ExitStatus, Output, Stdio},
+    sync::RwLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 /// A command to run as it is. Everything the worker knows about it is in here, not in
 /// the worker's own process, which may serve other commands too.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Request {
     pub program: OsString,
     pub args: Vec<OsString>,
     pub cwd: PathBuf,
+    #[serde(with = "pairs")]
     pub env: BTreeMap<OsString, OsString>,
     /// The program is a build script.
     pub script: bool,
     /// Marks the events of one command.
     pub id: String,
+}
+/// JSON has no objects with such keys.
+mod pairs {
+    use super::{BTreeMap, OsString};
+    use serde::{Deserialize, Deserializer, Serializer};
+    type Env = BTreeMap<OsString, OsString>;
+    pub fn serialize<S: Serializer>(env: &Env, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(env)
+    }
+    pub fn deserialize<'d, D: Deserializer<'d>>(d: D) -> Result<Env, D::Error> {
+        Ok(Vec::deserialize(d)?.into_iter().collect())
+    }
 }
 impl Request {
     /// What Cargo, or the launcher of a build script, started this process for.
@@ -110,6 +125,21 @@ pub fn local(request: &Request) -> io::Result<Run> {
     })
 }
 /// End as the compiler did: with its exit code, or by the same signal.
+static STARTING: RwLock<()> = RwLock::new(());
+/// Run a tool for its output. Everything a session starts goes through here.
+pub fn output(c: &mut Command) -> io::Result<Output> {
+    let c = c.stdin(Stdio::null()).stdout(Stdio::piped());
+    let child = {
+        let _starting = STARTING.read().unwrap();
+        c.stderr(Stdio::piped()).spawn()?
+    };
+    child.wait_with_output()
+}
+/// Call this before Cargo may start a program that this process has written. A tool
+/// that another thread was starting could still hold the file open for writing.
+pub fn programs_are_closed() {
+    drop(STARTING.write().unwrap());
+}
 pub fn propagate(s: ExitStatus) -> io::Result<i32> {
     if let Some(code) = s.code() {
         return Ok(code);

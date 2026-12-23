@@ -5,7 +5,7 @@
 //! C runtime objects, libc, native libraries, version scripts and every rlib.
 use super::{
     digest::{key, Digests},
-    executor::Request,
+    executor::{output, Request},
     rustc::{codegen, Unit},
     toolchain::executable,
 };
@@ -76,12 +76,13 @@ pub fn programs(digests: &Digests, request: &Request, sys: &Path) -> Result<(Blo
             names.extend([format!("ld.{n}"), n.to_owned()]);
         }
     }
-    let o = request
-        .start(&driver)
-        .arg("-print-search-dirs")
-        .args(link_args(raw))
-        .env("LC_ALL", "C")
-        .output()?;
+    let o = output(
+        request
+            .start(&driver)
+            .arg("-print-search-dirs")
+            .args(link_args(raw))
+            .env("LC_ALL", "C"),
+    )?;
     let text = String::from_utf8_lossy(&o.stdout);
     let listed = |kind: &str| -> Vec<PathBuf> {
         let line = text.lines().find_map(|l| l.strip_prefix(kind));
@@ -157,11 +158,12 @@ pub fn report(
         "the linker is started without a driver"
     );
     digests.remembered(&("linker-reports/1", programs, choosing(raw)), true, || {
-        let o = request
-            .start(driver(request)?)
-            .args(choosing(raw))
-            .arg("-Wl,--help")
-            .output()?;
+        let o = output(
+            request
+                .start(driver(request)?)
+                .args(choosing(raw))
+                .arg("-Wl,--help"),
+        )?;
         ensure!(
             String::from_utf8_lossy(&o.stdout).contains("--dependency-file"),
             "the linker cannot list its inputs"
