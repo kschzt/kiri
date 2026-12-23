@@ -8,7 +8,7 @@ use super::{
     store::{block_on, within, Store, Streams, Tier, LOOKUP, TRANSFER},
 };
 use crate::Blob;
-use anyhow::{ensure, Result};
+use anyhow::{anyhow, ensure, Result};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use std::{fs, io, path::Path, process::ExitStatus, time::Instant};
@@ -192,16 +192,22 @@ impl<A: Action> Ran<'_, A> {
         let streams = (self.run.stdout, self.run.stderr);
         // Asked again: the lookup may have found a store that does not answer.
         let tiers = stores.tiers();
-        ensure!(!tiers.is_empty(), "no store answers");
+        let mut stored = Err(anyhow!("no store answers"));
         for tier in tiers {
-            block_on(async {
+            let sent = block_on(async {
                 let db = tier.open().await?;
                 let sent = publish(action, &db, &self.selector, &key, stage, &streams);
                 within(TRANSFER, sent).await
-            })
-            .inspect_err(|e| failed(self.services, action, tier, e))?;
+            });
+            // One that has it is enough, and one that fails does not stop the others.
+            if let Err(e) = &sent {
+                failed(self.services, action, tier, e);
+            }
+            if stored.is_err() {
+                stored = sent;
+            }
         }
-        Ok(key)
+        stored.map(|()| key)
     }
 }
 fn lookup<'a, A: Action>(
@@ -274,9 +280,7 @@ async fn publish<A: Action>(
     stage: &Stage,
     streams: &Streams,
 ) -> Result<()> {
-    let there = tempfile::tempdir()?;
-    let first = db.restore(key, action.names(), there.path()).await;
-    if !matches!(first, Ok(Some(_))) {
+    if !db.whole(key).await.unwrap_or(false) {
         db.publish(key, action.names(), stage, streams).await?;
     }
     let list = [A::LIST.into()];
