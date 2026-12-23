@@ -6,7 +6,9 @@ use crate::Blob;
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fs,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 
@@ -162,20 +164,38 @@ pub fn parse(bytes: &[u8]) -> Result<DepInfo> {
     Ok(result)
 }
 /// Whether a source can make rustc read files that it does not report: assembler
-/// includes, which LLVM accepts in any letter case. `x.include` is a field. An error
-/// if it names a verbatim native library: only libraries with the usual endings are
-/// keyed, so another one could change without a miss.
-pub fn unreported(source: &[u8]) -> Result<bool> {
-    mentions(source, |before| match before {
+/// includes, which LLVM accepts in any letter case. `x.include` is a field. Returns the
+/// paths that are written out, relative to where rustc runs. An error if it names a
+/// verbatim native library: only libraries with the usual endings are keyed, so another
+/// one could change without a miss.
+pub fn unreported(source: &[u8]) -> Result<Option<Vec<PathBuf>>> {
+    let found = mentions(source, |before| match before {
         // The end of an escape such as \n in a string.
         [.., b'\\', b'n' | b'r' | b't'] => false,
         [.., c] => c.is_ascii_alphanumeric() || b"_)]?".contains(c),
         [] => false,
-    })
+    })?;
+    let paths = found.iter().filter_map(|i| literal(&source[*i..]));
+    Ok((!found.is_empty()).then(|| paths.collect()))
 }
-/// The same for any bytes. `field` tells, from what is before a word, that it is none.
-fn mentions(b: &[u8], field: impl Fn(&[u8]) -> bool) -> Result<bool> {
-    let has = |word: &[u8], next: &[u8]| {
+/// A path in quotes, which inside a string are escaped. None if it is put together from
+/// parts, as in `concat!(".incbin \"", env!("OUT_DIR"), "/x\"")`.
+fn literal(b: &[u8]) -> Option<PathBuf> {
+    let b = b.trim_ascii_start();
+    let escaped = b.strip_prefix(b"\\\"");
+    let b = escaped.or_else(|| b.strip_prefix(b"\""))?;
+    let mut path = &b[..b.iter().position(|c| *c == b'"')?];
+    if escaped.is_some() {
+        path = path.strip_suffix(b"\\")?;
+    }
+    let whole = !path.is_empty() && !path.contains(&b'{');
+    whole.then(|| OsStr::from_bytes(path).into())
+}
+/// The places after each such word in any bytes. `field` tells, from what is before a
+/// word, that it is none.
+fn mentions(b: &[u8], field: impl Fn(&[u8]) -> bool) -> Result<Vec<usize>> {
+    let all = |word: &[u8], next: &[u8]| {
+        let mut found = vec![];
         let mut at = 0;
         while let Some(i) = b[at..].iter().position(|c| *c == word[0]) {
             let (before, rest) = b.split_at(at + i);
@@ -185,14 +205,17 @@ fn mentions(b: &[u8], field: impl Fn(&[u8]) -> bool) -> Result<bool> {
                 && (next.is_empty() || rest.get(word.len()).is_some_and(|c| next.contains(c)))
                 && !field(before)
             {
-                return true;
+                found.push(at + i + word.len());
             }
             at += i + 1;
         }
-        false
+        found
     };
-    ensure!(!has(b"+verbatim", b""), "a verbatim native library name");
-    Ok(has(b".incbin", b"") || has(b".include", b" \t\"\\"))
+    let verbatim = !all(b"+verbatim", b"").is_empty();
+    ensure!(!verbatim, "a verbatim native library name");
+    let mut found = all(b".incbin", b"");
+    found.extend(all(b".include", b" \t\"\\"));
+    Ok(found)
 }
 /// The same for a finished library, which can export a macro. In its metadata the byte
 /// before a string is the string's length, which can look like a letter.
@@ -202,7 +225,8 @@ pub fn exports_unreported(digests: &Digests, p: &Path) -> Result<bool> {
     let name = ("unreported/3", p, stamp(&m));
     let answer = |found: bool| Blob::bytes(&[found as u8]);
     let found = digests.remembered(&name, settled(&m), || {
-        Ok(answer(mentions(&fs::read(p)?, |_| false)?))
+        let none = mentions(&fs::read(p)?, |_| false)?.is_empty();
+        Ok(answer(!none))
     })?;
     Ok(found == answer(true))
 }
@@ -285,7 +309,7 @@ mod tests {
             "nop;.include \"x\"",
             "label:.include \"x\"",
         ] {
-            assert!(unreported(s.as_bytes()).unwrap(), "{s}");
+            assert!(unreported(s.as_bytes()).unwrap().is_some(), "{s}");
         }
         for s in [
             "match &self.include {",
@@ -294,11 +318,22 @@ mod tests {
             "f()?.include \n",
             "x1.include \n",
         ] {
-            assert!(!unreported(s.as_bytes()).unwrap(), "{s}");
+            assert!(unreported(s.as_bytes()).unwrap().is_none(), "{s}");
         }
         // A string of 65 bytes in metadata.
-        assert!(mentions(b"A.include \"x\"", |_| false).unwrap());
+        assert_eq!(mentions(b"A.include \"x\"", |_| false).unwrap(), [9]);
+        for (s, path) in [
+            (r#"".incbin \"a/b.bin\"""#, Some("a/b.bin")),
+            (r##"r#".incbin "a b", 4"#"##, Some("a b")),
+            (r#"concat!(".incbin \"", env!("OUT_DIR"), "/x\"")"#, None),
+            (r#"concat!(".incbin \"a/", "x\"")"#, None),
+            ("// .incbin", None),
+        ] {
+            let found = unreported(s.as_bytes()).unwrap().unwrap();
+            assert_eq!(found, Vec::from_iter(path.map(PathBuf::from)), "{s}");
+        }
         assert!(unreported(b"+verbatim").is_err());
-        assert!(!unreported(b"#include <x> a.includes(b) include_str!()").unwrap());
+        let other = unreported(b"#include <x> a.includes(b) include_str!()");
+        assert!(other.unwrap().is_none());
     }
 }
