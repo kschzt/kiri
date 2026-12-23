@@ -14,7 +14,7 @@ Kiri needs two kinds of storage. The **action cache (AC)** answers “which resu
 
 **Deployment.** Ordinary local rustc is the fallback on a miss or unsupported action. No sandbox or remote execution pool is required by this design. If your builders execute untrusted code, separate that code from the credentials and store namespace trusted by readers. Without that separation, anyone able to write as the builder is effectively a trusted writer.
 
-The [unreleased wrapper quickstart](../README.md#try-the-compiler-wrapper-unreleased-candidate) tests a private disk store using `RUSTC_WRAPPER` and `KIRI_STORE_URL`. The example does not qualify a remote endpoint or confer write access to one. For the currently available private build-directory workflow see [local builds](checkout.md); for the configured Linux shared-cache workflow see [setup and qualification](native-buildbarn.md). The latter's read-only policy stops on a miss rather than silently rebuilding. The following sections describe that configured protocol.
+The [experimental quickstart](../README.md#try-a-restore-on-x86-64-linux-experimental) restores a library from a private disk store. It has no network backend and does not implement every input check described above. For the currently available private build-directory workflow see [local builds](checkout.md); for the configured Linux shared-cache workflow see [setup and qualification](native-buildbarn.md). The latter's read-only policy stops on a miss rather than silently rebuilding. The following sections describe that configured protocol.
 
 ## What changes a configured build’s cache key?
 

@@ -10,45 +10,62 @@ The default design uses Cargo’s `RUSTC_WRAPPER` mechanism: Cargo invokes Kiri 
 
 Use a private disk store for one developer, or a shared REAPI store such as NativeLink for a team. Trust only the people or jobs allowed to write results: checking a digest detects changed bytes, not a dishonest writer. The intended default does not require remote workers or a sandbox. See [compiler inputs and writer trust](docs/cache.md#the-ordinary-compiler-cache-design) for the limits.
 
-**Available today:** the local walkthrough below keeps a Cargo build directory. The configured shared-cache workflow and experimental unit mode have their own setup and miss behavior. They are not a general-purpose compiler cache that can be enabled in an arbitrary checkout by setting a store URL.
+**Available today:** the experiment below restores a library from a private store on x86-64 Linux. The local walkthrough keeps a Cargo build directory. The configured shared-cache workflow and experimental unit mode have their own setup and miss behavior. They are not a general-purpose compiler cache that can be enabled in an arbitrary checkout by setting a store URL.
 
-## Try the compiler wrapper (unreleased candidate)
+## Try a restore on x86-64 Linux (experimental)
 
-Start at the root of a **candidate source checkout containing the trusted-store wrapper**, not a released CLI installation. This Unix example uses Rust installed with rustup, Cargo, a native linker, and Python 3.11 or newer. Run it in a fresh shell:
+Edit an app, delete its `target/`, and see its unchanged library come back from a private store while the test runs again. You need x86-64 Linux, Git, GCC, binutils and Rust installed with rustup. You do not need a server. On macOS or ARM64 Linux, use the [local walkthrough](#try-it-locally-on-linux-or-macos) instead; it keeps a build directory rather than restoring into an empty one.
+
+In a fresh Bash shell, build the worker from this repository:
 
 ```sh
-demo=$(mktemp -d)
-demo=$(cd "$demo" && pwd -P)
-cargo build --locked --release --bin kiri-rustc-wrapper --target-dir "$demo/tools"
-export RUSTC_WRAPPER="$demo/tools/release/kiri-rustc-wrapper"
-export RUSTUP_TOOLCHAIN=1.94.0  # workload toolchain used in this example
+git clone https://github.com/kschzt/kiri.git
+cd kiri
+cargo build --locked --release --features isolated-depfile-experiment --bin kiri-build-worker
+worker="$PWD/target/release/kiri-build-worker"
+```
+
+Create an app that uses a small library, then build and test it as the **writer**:
+
+```sh
+rustup toolchain install 1.94.0 --profile minimal --no-self-update
+export RUSTUP_TOOLCHAIN=1.94.0
 export RUSTC="$(rustup which rustc)"
-export PATH="$(dirname "$RUSTC"):$PATH"
-mkdir -m 700 "$demo/cache"
-export KIRI_STORE_URL="$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).as_uri())' "$demo/cache")"
-export KIRI_EVENT_LOG="$demo/events.jsonl"
-# Choose a non-incremental library compilation supported by the candidate.
-export CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_TARGET_DIR="$demo/target"
+export CARGO_INCREMENTAL=0
+demo=$(mktemp -d)
+export KIRI_NATIVE_METRICS="$demo/events.jsonl"
 cd "$demo"
 cargo new --bin --vcs none app
 cargo new --lib --vcs none leaf
 printf 'leaf = { path = "../leaf" }\n' >> app/Cargo.toml
 printf 'pub fn answer() -> u32 { 40 }\n' > leaf/src/lib.rs
-printf 'fn main() {}\n#[test] fn current() { assert_eq!(leaf::answer() + 1, 41); }\n' > app/src/main.rs
+printf 'fn main() {}\n#[test] fn first() { assert_eq!(leaf::answer() + 1, 41); }\n' > app/src/main.rs
 cd app
-cargo test
-cargo test
+mkdir -m 700 store
+"$worker" --project-run writer "$PWD/store" -- cargo test
 ```
 
-Both runs should pass `current`. The first can publish `leaf`; on the second, Cargo can mark it fresh without calling the wrapper. To distinguish that from a cache restore, edit **only the app** and move the example’s target aside, keeping the same target path and private store:
+In the same shell, edit **only the app**, delete the whole target directory, and run as a **reader**:
 
 ```sh
 printf 'fn main() {}\n#[test] fn edited() { assert_eq!(leaf::answer() + 2, 42); }\n' > src/main.rs
-mv "$CARGO_TARGET_DIR" "$demo/previous-target"
-cargo test
+rm -r target
+"$worker" --project-run reader "$PWD/store" -- cargo test
+grep descriptor_hit "$KIRI_NATIVE_METRICS" | grep -oE '"(crate|phase)":"[^"]*"'
 ```
 
-Look for `edited ... ok` and a `hit` event for crate `leaf` in `$KIRI_EVENT_LOG`. The new assertion ran; the unchanged library was restored. Unsupported compiler invocations still run locally. This example tests a `file://` store only, not a shared REAPI service. To return to plain Cargo, start a new shell without these settings.
+The new test runs and passes, and the last command shows that `leaf` was restored:
+
+```text
+test edited ... ok
+...
+"crate":"leaf"
+"phase":"descriptor_hit"
+```
+
+Cargo still prints `Compiling leaf`, because it asked for that compile; Kiri supplied the stored output instead of starting the compiler. If the last command prints nothing, `leaf` was compiled normally. Use Rust 1.94.0 as shown: with 1.100.1 the tests still run, but nothing is restored. To check that a changed library is not reused, edit `leaf/src/lib.rs` and run the reader again: no new hit appears.
+
+This is a trial of one private store on one machine, not a setup for shared builds. The store can [miss some compiler inputs](#optional-linux-runner-worker), so delete it when you finish. To return to plain Cargo, start a new shell.
 
 ## Optional Linux runner worker
 
@@ -58,7 +75,7 @@ Runner operators can build the separate `kiri-build-worker` binary. Developers s
 cargo build --locked --release --features runner-worker --bin kiri-build-worker
 ```
 
-This default worker delegates to the original command. The **isolated depfile experiment** requires a separate build with `--features isolated-depfile-experiment`, plus both `KIRI_STORE_URL=file:///absolute/private/store` and `KIRI_ISOLATED_DEPFILE_STORE=/absolute/private/store` pointing to the same existing canonical directory (runner-owned, mode 0700). Run `kiri-build-worker --run cargo test` on the runner. Use a fresh private store and disposable targets, `KIRI_STORE_ROLE=writer` to publish and `reader` to read. A reader hit installs compiler outputs, never a test verdict. An empty target with the same logical paths distinguishes a restore from Cargo retaining an artifact. This worker has no network store backend.
+This default worker delegates to the original command. The **isolated depfile experiment** requires a separate build with `--features isolated-depfile-experiment`. There are two ways to run it. `kiri-build-worker --project-run writer|reader STORE -- cargo test` takes a store inside the project and sets the store variables itself; see [project mode](docs/runner-rollout.md#project-mode). `kiri-build-worker --run cargo test` instead needs both `KIRI_STORE_URL=file:///absolute/private/store` and `KIRI_ISOLATED_DEPFILE_STORE=/absolute/private/store` pointing to the same existing canonical directory (runner-owned, mode 0700), with `KIRI_STORE_ROLE=writer` to publish and `reader` to read. Use a fresh private store and disposable targets. A reader hit installs compiler outputs, never a test verdict. An empty target with the same logical paths distinguishes a restore from Cargo retaining an artifact. This worker has no network store backend.
 
 **Do not use the experiment for shared or production results.** Depfiles can omit assembler `.incbin` inputs and files, environment values or missing paths observed by proc macros. Matching digests prove which bytes were installed, not that every compiler input was captured. Never promote these experimental records into a production cache. The split compiler-discovery path requires a compatible private toolchain helper for native-library requests; without it the invocation stays local.
 
@@ -78,7 +95,7 @@ In a four-core Linux app-edit fixture, the best parent-primed reader made the ed
 
 On an unmanaged Linux or macOS checkout, `kiri test` and `cargo kiri test` both run your workspace-selected Cargo. Connecting a cache does not enable workers. See the [architecture diagram](docs/architecture.md#intended-architecture-avoid-the-action-first) and [measured RE results](docs/results.md#remote-execution-which-actions-ran-on-workers).
 
-## Try it locally on Linux
+## Try it locally on Linux or macOS
 
 With Rust and a native linker installed, build the Cargo subcommand from this repository:
 
