@@ -1,5 +1,5 @@
 //! Reading rustc's command line.
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use std::{
     collections::BTreeSet,
     ffi::{OsStr, OsString},
@@ -212,29 +212,28 @@ fn normal(p: &Path) -> bool {
         Some("rlib" | "rmeta")
     )
 }
-pub fn parse(raw: &[OsString], cwd: &Path) -> Option<Unit> {
+/// What a compile makes, or why its result cannot be stored.
+pub fn parse(raw: &[OsString], cwd: &Path) -> Result<Unit> {
     let a: Vec<String> = raw
         .iter()
         .map(|v| v.to_str().map(str::to_owned))
-        .collect::<Option<_>>()?;
-    if a.iter().any(|v| v.starts_with('@')) {
-        return None;
-    }
+        .collect::<Option<_>>()
+        .context("an argument is not UTF-8")?;
     let (mut name, mut out, mut source, mut suffix) = (None, None, None, None);
     let (mut kinds, mut emit) = (vec![], None);
     let mut it = a.iter().map(String::as_str);
     while let Some(w) = it.next() {
+        let mut value = || it.next().with_context(|| format!("no value for {w}"));
         match w {
-            "--crate-name" if name.is_none() => name = Some(it.next()?.to_owned()),
-            "--out-dir" if out.is_none() => out = Some(cwd.join(it.next()?)),
-            "--crate-type" => kinds.push(it.next()?),
+            "--crate-name" if name.is_none() => name = Some(value()?.to_owned()),
+            "--out-dir" if out.is_none() => out = Some(cwd.join(value()?)),
+            "--crate-type" => kinds.push(value()?),
             "--test" if kinds.is_empty() => kinds.push("test"),
             "--emit=dep-info,metadata,link" => emit = Some(true),
             "--emit=dep-info,link" => emit = Some(false),
             "-l" => {
-                if !keyed(it.next()?) {
-                    return None;
-                }
+                let library = value()?;
+                ensure!(keyed(library), "argument -l {library}");
             }
             "--check-cfg"
             | "--cfg"
@@ -251,19 +250,20 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Option<Unit> {
             | "-D"
             | "-F"
             | "--remap-path-prefix" => {
-                it.next()?;
+                value()?;
             }
             "-C" => {
-                let o = it.next()?;
-                if !known_codegen(o) {
-                    return None;
-                }
+                let o = value()?;
+                ensure!(known_codegen(o), "argument -C {o}");
                 if let Some(s) = o.strip_prefix("extra-filename=") {
                     suffix = Some(s.to_owned());
                 }
             }
             "-g" | "-O" => {}
-            "-Z" if known_unstable(it.next()?) => {}
+            "-Z" => {
+                let o = value()?;
+                ensure!(known_unstable(o), "argument -Z {o}");
+            }
             w if w.starts_with("-Z") && known_unstable(&w[2..]) => {}
             w if w.starts_with("-l") && keyed(&w[2..]) => {}
             w if json_messages(w) => {}
@@ -293,7 +293,7 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Option<Unit> {
             w if source.is_none() && !w.starts_with('-') && w.ends_with(".rs") => {
                 source = Some(cwd.join(w))
             }
-            _ => return None,
+            _ => bail!("argument {w}"),
         }
     }
     let mut a = a.clone();
@@ -301,12 +301,13 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Option<Unit> {
     if let Some(i) = a.windows(2).position(|v| v == ["--extern", "proc_macro"]) {
         a.drain(i..i + 2);
     }
-    let ops = operands(&a).ok()?;
+    let ops = operands(&a)?;
     // Newer Cargo gives every build script its own directory and no suffix.
-    let (name, suffix) = (name?, suffix.unwrap_or_default());
+    let name = name.context("no crate name")?;
+    let suffix = suffix.unwrap_or_default();
     let stem = format!("{name}{suffix}");
     let mut slots = vec![format!("{stem}.d")];
-    if emit? {
+    if emit.context("no dep-info or no linked output")? {
         slots.push(format!("lib{stem}.rmeta"));
     }
     let mut linked = 0;
@@ -316,18 +317,17 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Option<Unit> {
             "staticlib" => (format!("lib{stem}.a"), 0),
             "proc-macro" | "dylib" | "cdylib" => (format!("lib{stem}.so"), 1),
             "bin" | "test" => (stem.clone(), 1),
-            _ => return None,
+            k => bail!("crate type {k}"),
         };
         slots.push(file);
         linked += by_linker;
     }
     // The linker's list tells what one link read.
-    if kinds.is_empty() || linked > 1 {
-        return None;
-    }
-    Some(Unit {
-        source: source?,
-        out: out?,
+    ensure!(!kinds.is_empty(), "no crate type");
+    ensure!(linked <= 1, "links more than one file");
+    Ok(Unit {
+        source: source.context("no source file")?,
+        out: out.context("no output directory")?,
         slots,
         links: linked == 1,
         bundles: kinds.contains(&"staticlib"),
@@ -350,7 +350,7 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Option<Unit> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn of(s: &str) -> Option<Unit> {
+    fn of(s: &str) -> Result<Unit> {
         let args: Vec<_> = s.split_whitespace().map(Into::into).collect();
         parse(&args, Path::new("/w"))
     }
@@ -370,13 +370,13 @@ mod tests {
             "-l static:+verbatim=x.bin",
             "--target x86_64-unknown-linux-musl",
         ] {
-            assert!(of(&format!("{base} {extra}")).is_none(), "{extra}");
+            assert!(of(&format!("{base} {extra}")).is_err(), "{extra}");
         }
-        assert!(of(&format!("{base} -l static:+verbatim=x.a")).is_some());
+        assert!(of(&format!("{base} -l static:+verbatim=x.a")).is_ok());
         let apart = "-Z embed-metadata=no --extern b=/t/libb.rlib --extern b=/t/libb.rmeta";
         let u = of(&format!("{base} {apart}")).unwrap();
         assert_eq!(u.externs.len(), 2);
-        assert!(of(&format!("{base} --extern b=/t/b.rlib --extern b=/u/b.rlib")).is_none());
+        assert!(of(&format!("{base} --extern b=/t/b.rlib --extern b=/u/b.rlib")).is_err());
         let link = base.replace(",metadata", "");
         let kind = |k| of(&link.replace("type lib", k));
         assert_eq!(kind("type bin").unwrap().slots, ["a-1.d", "a-1"]);
@@ -386,7 +386,7 @@ mod tests {
         let u = kind(several).unwrap();
         assert_eq!(u.slots, ["a-1.d", "liba-1.rlib", "liba-1.so", "liba-1.a"]);
         assert!(u.links && u.bundles);
-        assert!(kind("type dylib --crate-type cdylib").is_none());
+        assert!(kind("type dylib --crate-type cdylib").is_err());
     }
     #[test]
     fn state_counts_but_not_its_place() {
