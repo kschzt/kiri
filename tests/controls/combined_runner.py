@@ -490,8 +490,8 @@ def macro_controls(shared):
 def control(label, make, names, shared):
     c = Case(label, make, names, shared)
     n, size = names, 3 if make is many else 1
-    libs = {n['leaf'], n['middle']} | ({n[k] for k in ('clib', 'expands', 'above')} if c.many else set())
-    local = {n[k] for k in ('asm', 'macros')} if c.many else set()
+    libs = {n['leaf'], n['middle']} | ({n[k] for k in ('clib', 'macros', 'expands', 'above')} if c.many else set())
+    local = {n['asm']} if c.many else set()
     lib, part = c.app / 'src/lib.rs', c.leaf / 'src/part.rs'
 
     c.run()
