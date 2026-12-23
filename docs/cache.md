@@ -1,39 +1,52 @@
-# Cache protocol and trust
+# The cache
 
-Kiri needs two kinds of storage. The **action cache (AC)** answers “which result was published for this recipe?” The **content-addressable store (CAS)** answers “give me the bytes with this digest and size.” An AC entry is a reference, not a guarantee that all its objects are still available.
+Kiri stores what a command produced, so that the same command with the same inputs doesn't have to run again. [How Kiri builds a result](architecture.md) shows where that fits in a build. This page explains what is stored, and when a stored result may be used.
 
-## The ordinary compiler cache design
+## Finding a result
 
-**Inputs.** Start with Cargo’s actual compiler command, including the toolchain, working directory, target, flags and dependency artifacts. Ask rustc for dep-info using the current invocation. Hash the bytes at each reported path and bind the reported environment values, distinguishing unset from empty. An unchanged depfile can name an `include_str!` input whose contents have changed. An old depfile also won't name a competing module file that did not exist last time. Dep-info corroborates reads; it does not prove that arbitrary build scripts, proc macros, or compiler and linker searches had no other inputs. Reuse a unit only when those inputs and the compiler’s view of them are accounted for; otherwise let Cargo run it locally.
+What a compile reads is known only after it has run once. So there are two lookups:
 
-**Storage and installation.** The same trust model applies to a local disk store and a shared REAPI service such as NativeLink. A local directory's write permissions, or the shared store's writer credentials and access policy, determine who can publish. Restrict both the action index and its referenced objects. For the expected action, verify the result manifest, output names and modes, and each object's digest and size before exposing the files to Cargo. A digest mismatch or missing referenced object is an integrity error, not an ordinary cache miss. Never install a partial result. Run requested tests even when the executable hits.
+1. The **selector** is made from what is known beforehand: the command, its tools and the working directory. It leads to a list of the files and variables that the last such run read.
+2. The **key** is made from the selector and the *present* contents of everything on that list. It leads to the result.
 
-**Publication.** A unit result records one compiler invocation, not the verdict of the enclosing Cargo command. An authorized writer may publish the unit immediately after rustc exits successfully and every declared output is present and verified. A failed rustc invocation or a missing output publishes no result for that unit. Whole-step publication requires the entire requested step to succeed. A later test failure prevents that whole-step result but does not retract units already published; requested tests always run fresh.
+Change one of those files and the key changes, so the command runs again. An edit that makes it read a different set of files does too. Both keys cover contents, not file times.
 
-**Deployment.** Ordinary local rustc is the fallback on a miss or unsupported action. No sandbox or remote execution pool is required by this design. If your builders execute untrusted code, separate that code from the credentials and store namespace trusted by readers. Without that separation, anyone able to write as the builder is effectively a trusted writer.
+## Using a result
 
-The [experimental quickstart](../README.md#try-a-restore-on-linux-experimental) restores a library from a private disk store. The [combined worker](runner-rollout.md#combined-worker) works with a shared store.
+Every file is checked against its digest and size while it is read. All of them must be there before any reaches Cargo. If something is missing, damaged or too slow, that is a miss, and the command runs as usual.
 
-## A remote lookup
+Kiri stores programs, never verdicts. A restored test program is run again every time.
 
-1. Encode the recipe hash and size in a versioned `kiri-index-v1` command. The resulting action digest is the key for `GetActionResult` in the configured instance.
-2. Resolve the returned document reference in CAS. Validate the document against the requested recipe, execution identity, inventory and allowed output paths.
-3. Retrieve the selected output blobs, checking sizes and hashes before use. Materialize them in a fresh tree. Export only to a new destination or run the test harnesses there.
+## Storing a result
 
-If the CLI reports `storage client deadline exceeded`, Kiri stopped waiting for a storage operation. This is not a cache miss. During a restore, Kiri stops before exporting outputs or launching tests. A gRPC deadline status instead appears as `storage DeadlineExceeded`.
+The outputs are set aside before Cargo continues, so later steps can't change what gets stored. Then, in the background, Kiri checks that no input changed during the run, uploads the files, and only then writes the entries that lead to them. An interrupted upload is simply a miss next time.
 
-The index command is a convention between Kiri clients. **It is not a command to send to a worker.** Another REAPI client using the same store won't automatically get a cache hit for an equivalent Cargo command.
+A command that fails stores nothing. A test that fails later doesn't undo the compiles before it: those succeeded.
 
-## Publication order
+It doesn't matter where a command ran. A result from a remote worker has the same key as one from your own machine.
 
-A writer identifies missing objects with `FindMissingBlobs`. The transport supports batch operations for small objects and ByteStream for large transfers. Publish the payloads and result document before making the result discoverable with `UpdateActionResult`. A failed upload must not be presented as a successful publication.
+## Incremental builds
 
-There is no atomic transaction spanning the AC and CAS. Objects may be evicted after publication. A missing referenced object is different from an ordinary AC miss; corrupt bytes are different again.
+For your own crates, Cargo usually asks rustc to compile incrementally: rustc keeps its working state in the target directory and reuses it after an edit. Kiri leaves that folder alone while it has content, so an edit in a warm target directory costs what it costs with Cargo.
 
-## Who can publish code?
+On a new machine the folder is empty, and a first edit deep in the project would compile everything above it from nothing. So Kiri also stores the state, as one more output of the compile. When a crate has to be compiled and its folder is empty, Kiri loads the state that the last build of that crate with the same command and compiler stored, and rustc continues from there.
 
-A hash verifies the bytes match a reference. It **does not authenticate the author of that reference**. A malicious writer could publish a malicious executable and its correct hash together.
+- **rustc checks an old state** against the present sources and compiles again whatever changed. It misses one thing, also under plain Cargo: a file that inline assembly includes with `.incbin` or `.include`. Kiri doesn't store incremental results of crates that do this.
+- **State is large and changes with every edit.** It is stored after a compile that took long, not after each one, and loaded only when that is quicker than compiling without it.
+- **Incremental results have their own keys.** rustc divides the code differently when it compiles incrementally, so optimized programs can run a little slower. A build that didn't ask for that doesn't get such a result.
 
-- Give publication rights only to trusted producers. Enforce read-only access on the server as well as in the client. Keep untrusted projects in separate authorization domains.
-- Keep client credentials outside the build and test sandbox. The client can contact storage; the compiler and test programs do not need that route.
-- Treat a cache reader as a consumer of executable code. Isolate restored tests just as you would freshly compiled ones.
+## Local and shared stores
+
+The local store is asked first, then the shared one. What comes from the shared store is kept locally as well.
+
+Local files are compressed with zstd, which takes about a quarter of the space for test programs. The store stays under 10 GB: older versions of the same result go first, then what hasn't been used for longest. If a file is gone, that is an ordinary miss. If its contents are damaged, Kiri compiles and stores a good copy in its place.
+
+A shared store is any service that speaks the [Remote Execution API](https://github.com/bazelbuild/remote-apis): its action cache holds the entries, its content-addressable store the files. The entries are Kiri's own, so other clients of the same service don't share results with Kiri. They aren't commands for a worker either.
+
+**Everyone who can write to a store can decide what others run.** A digest proves that a file is the one the entry names, not that the entry is honest. Share a store among people and machines that trust each other, as you would a package registry, and control access where the store runs. Kiri itself has no roles or permissions.
+
+Stored files contain what the build put into them, including values read with `env!` or printed by build scripts. Give secrets to programs when they run, not when they are built.
+
+## What the key can't see
+
+A build script or macro can read something without telling Cargo or the compiler: a file elsewhere, the clock, the network. Cargo has the same blind spot in a warm target directory, but an empty one runs everything again, and a restored result doesn't. Declare such inputs with `rerun-if-changed` or `rerun-if-env-changed`. The [worker guide](runner-rollout.md) lists the known cases.

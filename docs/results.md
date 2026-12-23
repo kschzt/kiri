@@ -55,7 +55,7 @@ After an edit, Bazel was faster: it reused 2,285 results, and Kiri almost none. 
 
 ## Are the right things rebuilt?
 
-`cargo kiri local` keeps a build folder and leaves the decision to Cargo. These runs check that nothing stale is reused, not that Kiri is faster: with a kept folder, plain Cargo was faster in two of the three rows that compare them. Linux ARM64, Rust 1.100.1, one run each, 14 December.
+These runs used `kiri local`, an older mode that kept a build folder and left the decision to Cargo. It has since been removed. They check that nothing stale is reused, not that Kiri is faster: with a kept folder, plain Cargo was faster in two of the three rows that compare them. Linux ARM64, Rust 1.100.1, one run each, 14 December.
 
 | Project and edit | Kiri | Cargo, same folder kept | Cargo, empty folder | Compiler runs |
 |---|---:|---:|---:|---:|
@@ -68,12 +68,6 @@ All 603 ripgrep tests gave the same result as with plain Cargo, including one ma
 
 ## Measuring it yourself
 
-`scripts/check-projects.py WORKER scripts/check-projects.toml WORKDIR` builds the pinned public projects in that list with plain Cargo and with Kiri. It prints what was restored, why anything was not, and any file, message or test verdict that differs. For your own measurements:
-
-- Name the revision, the command, the toolchain and the number of jobs.
-- Say what each side started with: an empty or a kept build folder, an empty or a filled cache.
-- Compare against plain Cargo from the same starting point, and stop the clock at the same result.
-- Include an edit that must make a test fail. A stale result would pass it.
-- Use a real edit in a real checkout. File times from an unpacked archive can make an edit look older than the last build.
+See [how to measure Kiri](measuring.md).
 
 Results for modes that no longer exist are in the [history of this page](https://github.com/kschzt/kiri/commits/main/docs/results.md).
