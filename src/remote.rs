@@ -8,6 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::Read,
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering::Relaxed},
     time::Duration,
@@ -30,6 +31,9 @@ const SMALL: u64 = 512 << 10;
 // Tonic limits the protobuf body, not the five-byte gRPC message prefix.
 const BODY_LIMIT: usize = (16 << 20) - 5;
 const WINDOW: usize = 8;
+/// A build waits for what it fetches, and nobody for what is published. So each object of a
+/// publication waits until nothing is fetched, but at most this long.
+const GIVE_WAY: Duration = Duration::from_secs(10);
 const TIMEOUT: Duration = Duration::from_secs(600);
 // Static context is safe for the CLI to print; preserve inner RPC statuses separately.
 const CLIENT_DEADLINE: &str = "storage client deadline exceeded";
@@ -57,6 +61,9 @@ impl Drop for Flight<'_> {
 pub struct Remote {
     channel: Channel,
     slots: Semaphore,
+    /// Locked by everyone who fetches from a store. Each compile can have a process and a
+    /// connection of its own, and all of them use the same line.
+    pub fetching: Option<PathBuf>,
     in_flight: AtomicU64,
     peak: AtomicU64,
     by_method: [AtomicU64; METHODS.len()],
@@ -237,6 +244,7 @@ impl Remote {
             scope: scope.to_owned(),
             writer,
             slots: Semaphore::new(WINDOW),
+            fetching: None,
             by_method: Default::default(),
             peak: 0.into(),
             in_flight: 0.into(),
@@ -262,6 +270,21 @@ impl Remote {
             "read_attempts":self.read_objects.load(Relaxed), "write_attempts":self.write_calls.load(Relaxed),
             "ac_updates":self.updates.load(Relaxed), "cas_upload_bytes":self.uploaded.load(Relaxed),
             "cas_download_bytes":self.downloaded.load(Relaxed), "wire_bytes":null})
+    }
+    /// Holds the lock until the file is dropped.
+    fn fetches(&self) -> Option<fs::File> {
+        let file = fs::File::create(self.fetching.as_ref()?).ok()?;
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) };
+        Some(file)
+    }
+    async fn nobody_fetches(&self) {
+        let open = |p| fs::File::create(p).ok();
+        let Some(file) = self.fetching.as_ref().and_then(open) else {
+            return;
+        };
+        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
     async fn slot(&self) -> Result<SemaphorePermit<'_>> {
         Ok(self.slots.acquire().await?)
@@ -389,7 +412,7 @@ impl Remote {
                 entry.insert(path);
             }
         }
-        self.put(&files).await?;
+        self.send(&files, true).await?;
         let result = p::ActionResult {
             files: vec![p::OutputFile {
                 path: "manifest".into(),
@@ -433,7 +456,11 @@ impl Remote {
         }
         Ok(missing)
     }
+    /// For something that is needed now, such as the inputs of a remote action.
     pub async fn put(&self, files: &BTreeMap<Blob, PathBuf>) -> Result<()> {
+        self.send(files, false).await
+    }
+    async fn send(&self, files: &BTreeMap<Blob, PathBuf>, give_way: bool) -> Result<()> {
         ensure!(self.writer, "reader cannot upload");
         for key in files.keys() {
             key.validate()?;
@@ -457,6 +484,9 @@ impl Remote {
             .await?;
         stream::iter(batches(groups.into_iter().flatten()))
             .map(|chunk| async move {
+                if give_way {
+                    let _ = tokio::time::timeout(GIVE_WAY, self.nobody_fetches()).await;
+                }
                 // Admit before loading a batch, not after buffering its payload.
                 let slot = self.slot().await?;
                 self.put_objects.fetch_add(chunk.len() as u64, Relaxed);
@@ -566,6 +596,7 @@ impl Remote {
     }
     /// Coalesce duplicate digests before dispatch. All files remain in unpublished scratch.
     pub async fn fetch(&self, files: &BTreeMap<Blob, PathBuf>) -> Result<()> {
+        let _fetching = self.fetches();
         for key in files.keys() {
             key.validate()?;
         }

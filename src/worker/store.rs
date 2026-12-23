@@ -2,7 +2,7 @@
 use super::{
     executor::when_idle,
     limit::{self, Filed},
-    services::{ci, Marks},
+    services::{ci, folder, Marks},
     stage::Stage,
 };
 use crate::{remote::Remote, Blob};
@@ -218,7 +218,8 @@ pub enum Store {
 impl Store {
     async fn new(url: &str, instance: &str) -> Result<Self> {
         let Some(dir) = url.strip_prefix("file://").map(PathBuf::from) else {
-            let r = Remote::connect(url, instance, true).await?;
+            let mut r = Remote::connect(url, instance, true).await?;
+            r.fetching = folder().map(|d| d.join("fetching"));
             return Ok(Self::Remote(Box::new(r)));
         };
         for n in ["objects", "entries", "results"] {
