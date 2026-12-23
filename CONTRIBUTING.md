@@ -1,36 +1,41 @@
 # Contributing to Kiri
 
-A useful first report is a small example where Kiri and Cargo disagree: change one input so a test should fail, and show whether the restored executable still passes. Contributions to Kiri are licensed under the same [MIT License](LICENSE) as the project.
+The most useful report is a small project where Kiri and Cargo disagree: the edit you made, what Cargo did and what Kiri did. Contributions are licensed under the project's [MIT License](LICENSE). Working on the code, with or without an agent, starts with [AGENTS.md](AGENTS.md).
 
-## Find the rule you're changing
+## Find the code
 
-| What must stay true | Where the decision is made | Test to start with |
+[How Kiri builds a result](docs/architecture.md) explains the parts and how to add one, and the [principles](docs/principles.md) what we review by.
+
+| What must stay true | Where it is decided | Test to start with |
 | --- | --- | --- |
-| A changed input must miss, and an entry that cannot be read or checked means a normal compile. | [The worker](src/bin/build_worker/runner.rs) | [`combined_runner.py`](tests/controls/combined_runner.py) |
-| Don't advertise a result before its blobs are available. | [`Remote::publish_files`](src/remote.rs) | [`publication_has_one_missing_query_and_no_ac_after_partial_cas`](src/remote/transport_tests.rs) |
-| A local target is a directory, not permission to skip Cargo. | [`checkout::run`](src/checkout.rs) | [`checkout_dirty_retained_and_fallback`](tests/checkout.rs) |
+| A changed input is a miss. | `reads` of each kind in [`src/worker/kinds`](src/worker/kinds), and [`digest.rs`](src/worker/digest.rs) | [`combined_runner.py`](tests/controls/combined_runner.py), [`script_runs.py`](tests/controls/script_runs.py), [`host_links.py`](tests/controls/host_links.py) |
+| An entry that is missing or damaged means a normal build. | [`pipeline.rs`](src/worker/pipeline.rs), [`store.rs`](src/worker/store.rs) | [`combined_runner.py`](tests/controls/combined_runner.py) |
+| A result is findable only after its files are stored. | [`Remote::publish_files`](src/remote.rs) | [`transport_tests.rs`](src/remote/transport_tests.rs) |
 
-## Run the checks that fit your change
+## Run the checks
 
-Use Linux ARM64 and the [pinned development toolchain](rust-toolchain.toml). The minimum supported Rust version stays at 1.94. From the repository root with rustup:
+On x86-64 or ARM64 Linux with rustup, which installs the [pinned toolchain](rust-toolchain.toml). The oldest supported Rust is 1.94.
 
 ```sh
-rustup show active-toolchain
 cargo fetch --locked
 cargo test --locked --offline --all-targets
 cargo test --locked --offline --all-targets --features runner-worker
+cargo clippy --locked --offline --all-targets --features runner-worker -- -D warnings
 ```
 
-Only setup needs network access if the toolchain or crates aren't already available. These suites **skip ignored tests**. For `local`, also run the [checkout test](docs/checkout.md#qualification).
+If you changed the worker, also run the controls above on a release build. Each takes the worker and the toolchain's `bin` directory, compares real builds with plain Cargo, and fails if nothing is restored:
 
-## Send a reproducible report
+```sh
+cargo build --locked --release --features runner-worker --bin kiri-build-worker
+python3 -I tests/controls/combined_runner.py target/release/kiri-build-worker "$(rustc --print sysroot)/bin"
+```
 
-In a [public issue](https://github.com/kschzt/kiri/issues), include the revision, OS/architecture, toolchain, sanitized command, changed input, expected result and actual result. Say what persisted between processes: a Cargo target, a local artifact store or a shared cache. For a reuse change, include a case that must **not** hit and compare the verdict with uncached Cargo. For a speed claim, count the work removed and compare with retained-target Cargo as well as an empty target.
+## Report a problem
 
-Use synthetic inputs. Don't post raw logs, environment dumps, private source, paths or credentials, or details of an exploitable vulnerability in a public issue.
+In a [public issue](https://github.com/kschzt/kiri/issues), give the Kiri revision, operating system and architecture, `rustc -vV`, the command, the input you changed, and what was kept between the two builds. For something slow, give the times with plain Cargo too, once with an empty target and once with a warm one.
+
+Leave out private source, paths, credentials and full environment dumps. Please don't put details of an exploitable vulnerability in a public issue.
 
 ## Updating Rust
 
-Track releases of stable Rust, including patches. Compare `pkg.rustc.version` in the [official stable manifest](https://static.rust-lang.org/dist/channel-rust-stable.toml) to the exact channel in `rust-toolchain.toml`. Open one change per newer release, never switch the pin to a floating channel. Keep the minimum in `Cargo.toml` and the benchmark baseline independent.
-
-Require both compatibility jobs on both architectures, strict linting on the new pin, and the compiler-switch check. That check keeps Cargo fixed while changing rustc, then switches back. Each compiler must build once and reuse only its own target. This checks local checkout partitioning.
+`rust-toolchain.toml` pins an exact stable release. Move it with one PR per release, never to a floating channel. The minimum version in `Cargo.toml` changes separately. CI must pass with both versions on both architectures. A daily job [tries newer Rust channels](docs/upstream-rust.md).
