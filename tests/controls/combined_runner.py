@@ -277,6 +277,16 @@ def key_controls(shared):
         stale(word, lambda: blob.write_text(after))
         c.run({})
         assert 'unit' in c.phase('library_hit')
+    # Paths from where rustc runs, outside the package. One file names another.
+    blob, listed = c.ws / 'assets/blob', c.ws / 'assets/list.s'
+    write(blob, 'A')
+    write(listed, '.incbin "assets/blob"\n')
+    lib.write_text(text + 'core::arch::global_asm!(".pushsection .rodata", ".include \\"assets/list.s\\"", ".popsection");\n')
+    stale('a file that an included file names', lambda: blob.write_text('B'))
+    stale('an included file outside the package', lambda: listed.write_text('.incbin "assets/blob"\n.byte 1\n'))
+    c.run({})
+    assert 'unit' in c.phase('library_hit')
+    blob = c.leaf / 'blob'
     # A file its build script made. The script itself does not change.
     made = c.root / 'made'
     made.write_text('A')

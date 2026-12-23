@@ -303,9 +303,17 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
         macros: BTreeSet::new(),
         linked: BTreeSet::new(),
     };
-    for p in &inputs.files {
-        if unreported(&fs::read(p)?)? {
-            inputs.macros.insert(p.clone());
+    let mut unread: Vec<_> = inputs.files.iter().cloned().collect();
+    while let Some(p) = unread.pop() {
+        let Some(named) = unreported(&fs::read(&p)?)? else {
+            continue;
+        };
+        inputs.macros.insert(p);
+        for p in named.into_iter().map(|p| u.cwd.join(p)) {
+            ensure!(p.is_file(), "no file {} to include", p.display());
+            if inputs.files.insert(p.clone()) {
+                unread.push(p);
+            }
         }
     }
     // The new metadata lists every crate that was loaded, including proc macros
