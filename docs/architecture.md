@@ -75,7 +75,7 @@ Two steps of an action concern speed only. `prepare` runs just before the comman
 | Kind | Stored files | What it read |
 |---|---|---|
 | `kinds/compile.rs`: library, macro, program | dep-info and what rustc made | dep-info and loaded crates; with macros or assembler includes, the package; when linking, the linker's own list, and where a library of the same name would be found first |
-| `kinds/script_run.rs`: running a build script | `OUT_DIR` as one file | its `rerun-if-*` lines, or the package |
+| `kinds/script_run.rs`: running a build script | `OUT_DIR` as one file | its `rerun-if-*` lines, or the package; the variables it asked for (`asked.rs`) |
 
 Cargo starts build scripts itself. After one was compiled or restored, `kinds/launcher.rs` puts a copy of Kiri in its place, so that the start reaches Kiri.
 

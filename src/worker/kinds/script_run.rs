@@ -1,6 +1,7 @@
 //! Running a build script: what it printed and its OUT_DIR.
 use crate::{
     worker::{
+        asked::{names, Listener},
         digest::key,
         executor::{Request, Run},
         files::{modified, newest, Time},
@@ -42,10 +43,15 @@ pub fn recognise<'a>(services: &'a Services, request: &'a Request) -> Option<Scr
 pub struct Declared {
     files: BTreeSet<PathBuf>,
     env: BTreeSet<String>,
+    /// Not declared, but the script asked for it.
+    asked: BTreeSet<String>,
 }
 pub struct Script<'a> {
     services: &'a Services,
-    request: &'a Request,
+    given: &'a Request,
+    /// The same, with the listener in its environment.
+    request: Request,
+    listener: Option<Listener>,
     label: String,
     out: PathBuf,
     immutable: Vec<PathBuf>,
@@ -54,6 +60,8 @@ pub struct Script<'a> {
     names: [String; 1],
 }
 const ARCHIVE: &str = "script-run";
+/// The variables it asked for. Only on the way to `Declared`.
+const ASKED: &str = "asked";
 
 impl Action for Script<'_> {
     type Reads = Declared;
@@ -61,7 +69,7 @@ impl Action for Script<'_> {
     type Before = Vec<Found>;
 
     fn request(&self) -> &Request {
-        self.request
+        &self.request
     }
     fn out(&self) -> &Path {
         &self.out
@@ -77,7 +85,7 @@ impl Action for Script<'_> {
     }
     fn selector(&self) -> Result<Blob> {
         let vars: Vec<_> = self
-            .request
+            .given
             .env
             .iter()
             .filter(|(k, _)| k.to_str().is_none_or(relevant))
@@ -97,23 +105,23 @@ impl Action for Script<'_> {
             }
         }
         let key = key(&(
-            "kiri/script-run/selector/1",
+            "kiri/script-run/selector/2",
             &self.parts,
-            &self.request.cwd,
+            &self.given.cwd,
             &vars,
             upstream,
-            tools(&self.services.digests, self.request)?,
+            tools(&self.services.digests, self.given)?,
         ))?;
         processor::bind(key, vars.iter().filter_map(|(_, v)| v.to_str()))
     }
     fn key(&self, selector: &Blob, d: &Declared) -> Result<Blob> {
         let mut found = Vec::new();
-        if d.files.is_empty() && d.env.is_empty() && !self.fixed(&self.request.cwd) {
+        if d.files.is_empty() && d.env.is_empty() && !self.fixed(&self.given.cwd) {
             // Cargo then watches the package's own files.
             found = self.package(true)?;
         }
         for p in &d.files {
-            let p = self.request.cwd.join(p);
+            let p = self.given.cwd.join(p);
             if self.fixed(&p) || p.starts_with(&self.out) {
                 continue;
             }
@@ -124,27 +132,36 @@ impl Action for Script<'_> {
         }
         let vars: Vec<_> = d
             .env
-            .iter()
+            .union(&d.asked)
             .filter(|k| !matches!(k.as_str(), "NUM_JOBS" | "CARGO_MAKEFLAGS" | "RUSTC_WRAPPER"))
-            .map(|k| (k, self.request.var(k)))
+            .map(|k| (k, self.given.var(k)))
             .collect();
-        let key = key(&("kiri/script-run/1", selector, d, found, &vars))?;
+        let key = key(&("kiri/script-run/2", selector, d, found, &vars))?;
         processor::bind(key, vars.iter().filter_map(|(_, v)| v.as_ref()?.to_str()))
     }
     fn before(&self) -> Result<Vec<Found>> {
         // Files of an earlier run would be stored under the present inputs.
         let empty = fs::read_dir(&self.out)?.next().is_none();
         ensure!(empty, "OUT_DIR was not empty");
-        self.package(!self.fixed(&self.request.cwd))
+        self.package(!self.fixed(&self.given.cwd))
     }
     fn collect(&self, _: Time, stage: &mut Stage) -> Result<()> {
+        if let Some(l) = &self.listener {
+            stage.hold(ASKED, &l.list())?;
+        }
         pack(&self.out, &stage.join(ARCHIVE))
     }
-    fn reads(&self, run: &Run, _: &Stage) -> Result<Declared> {
+    fn reads(&self, run: &Run, stage: &Stage) -> Result<Declared> {
         if let Some(p) = self.elsewhere(&run.stdout) {
             bail!("it names its own file outside OUT_DIR: {}", p.display());
         }
-        Ok(declared(&run.stdout))
+        let mut read = declared(&run.stdout);
+        if self.listener.is_some() {
+            read.asked = names(&stage.source(ASKED))?;
+            read.asked
+                .retain(|k| !unrelated(k) && !read.env.contains(k));
+        }
+        Ok(read)
     }
     /// Stored results only bring back OUT_DIR. A file written into the package would be
     /// missing, and an input written meanwhile may not be what was read. Writing the
@@ -156,7 +173,7 @@ impl Action for Script<'_> {
             .find(|b| !now.iter().any(|f| f.path == b.path));
         ensure!(gone.is_none(), "a file of the package went away");
         for p in &list.files {
-            let p = self.request.cwd.join(p);
+            let p = self.given.cwd.join(p);
             if !p.starts_with(&self.out) && p.exists() {
                 let walk = Walk {
                     read: false,
@@ -196,14 +213,25 @@ impl<'a> Script<'a> {
             .var("CARGO_HOME")
             .map(PathBuf::from)
             .or_else(|| Some(PathBuf::from(request.var("HOME")?).join(".cargo")));
+        let out = PathBuf::from(request.var("OUT_DIR").context("no OUT_DIR")?);
+        let mut started = request.clone();
+        // Without it the run is stored all the same, as that of a static program is.
+        let beside = out.parent().unwrap_or(&out);
+        let listener = Listener::new(Path::new(&request.program), beside).unwrap_or_default();
+        if let Some(l) = &listener {
+            started.env.extend(l.variables(request.var("LD_PRELOAD")));
+        }
         Ok(Self {
             services,
+            given: request,
+            request: started,
+            listener,
             label: request
                 .var("CARGO_PKG_NAME")
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into(),
-            out: request.var("OUT_DIR").context("no OUT_DIR")?.into(),
+            out,
             // Cargo never looks for changes in these.
             immutable: home
                 .iter()
@@ -215,7 +243,6 @@ impl<'a> Script<'a> {
                 request.args.clone(),
             ),
             names: [ARCHIVE.into()],
-            request,
         })
     }
     fn fixed(&self, p: &Path) -> bool {
@@ -229,7 +256,7 @@ impl<'a> Script<'a> {
                 read,
             },
         );
-        self.tree(&self.request.cwd, walk, &mut Vec::new(), &mut found)?;
+        self.tree(&self.given.cwd, walk, &mut Vec::new(), &mut found)?;
         Ok(found)
     }
     /// Names and contents below `p`, following links like Cargo does.
@@ -305,7 +332,7 @@ impl<'a> Script<'a> {
         let target = real(marked.or_else(|| self.profile()?.parent())?)?;
         let mut fine = vec![real(&self.out)?];
         for (_, v) in self
-            .request
+            .given
             .env
             .iter()
             .filter(|(k, _)| k.as_bytes().starts_with(b"DEP_"))
@@ -324,7 +351,7 @@ impl<'a> Script<'a> {
             .flat_map(|l| l.split(|c: char| c == '=' || separates(c)))
             .map(|w| w.strip_prefix("-L").unwrap_or(w))
             .filter(|w| w.contains('/'))
-            .filter_map(|w| real(&self.request.cwd.join(w)))
+            .filter_map(|w| real(&self.given.cwd.join(w)))
             .find(|p| {
                 *p != target && p.starts_with(&target) && !fine.iter().any(|f| p.starts_with(f))
             })
@@ -359,6 +386,7 @@ fn declared(stdout: &[u8]) -> Declared {
     let mut d = Declared {
         files: BTreeSet::new(),
         env: BTreeSet::new(),
+        asked: BTreeSet::new(),
     };
     for line in stdout.split(|b| *b == b'\n') {
         let Some(l) = std::str::from_utf8(line).ok().and_then(directive) else {
@@ -382,6 +410,22 @@ fn paths(v: &OsStr) -> BTreeSet<PathBuf> {
         .filter_map(|w| Some(PathBuf::from(&w[w.find('/')?..])))
         .filter(|p| p.components().count() > 2 && p.exists())
         .collect()
+}
+/// A script may ask for these, but its result does not depend on them: how many jobs may
+/// run, where temporary files go, and what Kiri and others put around the compiler.
+/// RUSTC is in the key by its contents. What a script declares is taken at its word.
+fn unrelated(k: &str) -> bool {
+    let names = [
+        "NUM_JOBS",
+        "CARGO_MAKEFLAGS",
+        "MAKEFLAGS",
+        "TMPDIR",
+        "RUSTC",
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+    ];
+    names.contains(&k) || k.starts_with("KIRI_")
 }
 /// Variables Cargo sets for scripts, and those compilers and pkg-config read.
 fn relevant(k: &str) -> bool {

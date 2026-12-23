@@ -102,6 +102,14 @@ PACKAGES = {
     'silent': ('', '''
     fs::write(out.join("number.rs"), format!("pub fn number() -> i32 {{ {} }}", fs::read_to_string("data.txt").unwrap())).unwrap();
 ''', NUMBER),
+    # It declares nothing of the variable, and sees nothing of what notes that it asks.
+    'asks': ('', '''
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-env=ASKED={}", env::var("CONTROL_ASKED").unwrap_or_default());
+    assert!(!env::vars().any(|(k, _)| k == "LD_PRELOAD" || k == "KIRI_ASKED"));
+    let child = Command::new("env").output().unwrap().stdout;
+    assert!(!String::from_utf8_lossy(&child).lines().any(|l| l.starts_with("LD_PRELOAD=") || l.starts_with("KIRI_ASKED=")));
+''', 'pub fn number() -> i32 { env!("ASKED").len() as i32 }\n'),
     # These cannot be replayed: Cargo runs the first one every time, and the others
     # write a file that a replay would not bring back.
     'always': ('', '    println!("cargo:rerun-if-changed=not-there");\n', 'pub fn number() -> i32 { 0 }\n'),
@@ -252,8 +260,8 @@ def generated():
     # The other script's metadata text stays the same; the header it points at changes.
     edited(ws / 'native/number.h', '#define NUMBER 41\n', {'native', 'above'})
     own = f'CFLAGS_{host}'
-    for extra, ran in ((dict(FLAVOR='1'), {'native', 'above'}), ({own: '-O1'}, every), ({own: '-O1 -g'}, every), (dict(CARGO_PROFILE_DEV_OPT_LEVEL='1', CARGO_PROFILE_TEST_OPT_LEVEL='1'), every)):
-        rc = 101 if 'FLAVOR' in extra or own in extra else 0
+    for extra, ran in ((dict(FLAVOR='1'), {'native', 'above'}), (dict(CONTROL_ASKED='x'), {'asks'}), ({own: '-O1'}, every), ({own: '-O1 -g'}, every), (dict(CARGO_PROFILE_DEV_OPT_LEVEL='1', CARGO_PROFILE_TEST_OPT_LEVEL='1'), every)):
+        rc = 101 if 'FLAVOR' in extra or 'CONTROL_ASKED' in extra or own in extra else 0
         assert j.run(extra, rc) == ran | NEVER, j.events
         got = j.results()
         assert j.run(extra, rc) == NEVER and j.results() == got
