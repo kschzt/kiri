@@ -222,15 +222,15 @@ fn mentions(b: &[u8], field: impl Fn(&[u8]) -> bool) -> Result<Vec<usize>> {
 }
 /// The same for a finished library, which can export a macro. In its metadata the byte
 /// before a string is the string's length, which can look like a letter.
+pub fn exports(library: &[u8]) -> Result<bool> {
+    Ok(!mentions(library, |_| false)?.is_empty())
+}
 pub fn exports_unreported(digests: &Digests, p: &Path) -> Result<bool> {
     let m = fs::metadata(p)?;
     // Change the name together with the rule.
     let name = ("unreported/3", p, stamp(&m));
     let answer = |found: bool| Blob::bytes(&[found as u8]);
-    let found = digests.remembered(&name, settled(&m), || {
-        let none = mentions(&fs::read(p)?, |_| false)?.is_empty();
-        Ok(answer(!none))
-    })?;
+    let found = digests.remembered(&name, settled(&m), || Ok(answer(exports(&fs::read(p)?)?)))?;
     Ok(found == answer(true))
 }
 

@@ -2,7 +2,7 @@
 //! the full stat identity of the file.
 use crate::Blob;
 use anyhow::{ensure, Result};
-use serde::Serialize;
+use serde::{de::DeserializeOwned, Serialize};
 use std::{
     fs::{self, File},
     io::Write,
@@ -71,6 +71,20 @@ impl Digests {
             })();
         }
         Ok(b)
+    }
+    /// Something found out about a file whose digest is in `key`.
+    pub fn recall<T: DeserializeOwned>(&self, key: &impl Serialize) -> Option<T> {
+        let slot = self.dir.as_ref()?.join(Blob::of(key).ok()?.hash);
+        serde_json::from_slice(&fs::read(slot).ok()?).ok()
+    }
+    pub fn remember(&self, key: &impl Serialize, value: &impl Serialize) {
+        let _ = (|| -> Result<()> {
+            let Some(d) = &self.dir else { return Ok(()) };
+            let mut t = tempfile::NamedTempFile::new_in(d)?;
+            t.write_all(&serde_json::to_vec(value)?)?;
+            t.persist(d.join(Blob::of(key)?.hash))?;
+            Ok(())
+        })();
     }
     /// The digest of a file.
     pub fn of(&self, p: &Path) -> Result<Blob> {

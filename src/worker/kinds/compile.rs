@@ -1,7 +1,7 @@
 //! Compiling a library, a proc macro, a program or a test with rustc.
 use crate::{
     worker::{
-        depinfo::{self, exports_unreported, unreported},
+        depinfo::{self, exports, exports_unreported, unreported},
         digest::{key, Digests},
         executor::{Request, Run},
         files::{generated, libraries, listing, macro_inputs, modified, newest, Listing, Time},
@@ -341,58 +341,93 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
             }
         }
     }
-    // The new metadata lists every crate that was loaded, including proc macros
-    // reached through a dependency.
-    // What was linked or bundled has no such list, but its direct dependencies do.
-    // A checked program or test leaves empty metadata.
-    let none = u.checked && stage.describe(&u.slots[1])?.0.size == 0;
-    let last = u.links || u.bundles || none;
-    let roots: Vec<PathBuf> = if last {
-        u.externs.iter().map(|(_, p)| p.clone()).collect()
-    } else {
-        // rustc goes by the name of the file.
-        let metadata = &u.slots[1];
-        symlink(stage.source(metadata), stage.join(metadata))?;
-        vec![stage.join(metadata)]
-    };
-    let mut list = String::new();
-    for p in &roots {
-        // The metadata may be in a file of its own, and only there.
-        let alone = p.with_extension("rmeta");
-        let apart = *p != alone && roots.contains(&alone);
-        if p.extension() == Some(OsStr::new("so")) {
-            inputs.macros.insert(p.clone());
-            continue;
-        }
-        if last && exports_unreported(digests, p)? {
-            inputs.macros.insert(p.clone());
-        }
-        if u.bundles {
+    let shared = |p: &Path| p.extension() == Some(OsStr::new("so"));
+    let mut below = BTreeSet::new();
+    for (_, p) in &u.externs {
+        below.extend(comes_with(c, p)?);
+        if u.bundles && !shared(p) {
             inputs.linked.insert(p.clone());
+            let rlibs = loaded(c, p)?.into_iter().filter(|p| !shared(p));
+            inputs
+                .linked
+                .extend(rlibs.map(|p| p.with_extension("rlib")));
         }
-        if apart {
-            continue;
-        }
-        let (tool, rest) = (c.given.compiler().0[0], c.given.compiler().0);
-        let o = c
-            .given
-            .start(tool)
-            .args(&rest[1..])
-            .env("RUSTC_BOOTSTRAP", "1")
-            .arg("-Zls=root")
-            .arg(p)
-            .output()?;
-        ensure!(o.status.success(), "cannot list loaded crates");
-        let text = String::from_utf8(o.stdout)?;
-        let (_, deps) = text
-            .split_once("=External Dependencies=\n")
-            .context("unknown crate listing")?;
-        list += deps;
     }
+    // A checked program or test leaves empty metadata.
+    let library = !u.links && !u.bundles && stage.describe(&u.slots[1])?.0.size > 0;
+    if library
+        && u.search
+            .iter()
+            .any(|(k, _)| k != "native" && k != "framework")
+    {
+        // Such a directory can hold crates that no argument names. rustc goes by the
+        // name of the file.
+        let metadata = stage.join(&u.slots[1]);
+        symlink(stage.source(&u.slots[1]), &metadata)?;
+        for p in loaded(c, &metadata)? {
+            if shared(&p) || exports_unreported(digests, &p)? {
+                below.insert(p);
+            }
+        }
+    }
+    if library {
+        for n in &u.slots[1..] {
+            let p = u.out.join(n);
+            // A crate above that cannot use this library finds out why by itself.
+            let Ok(exports) = exports(&fs::read(stage.source(n))?) else {
+                continue;
+            };
+            let with: BTreeSet<_> = below.iter().chain(exports.then_some(&p)).collect();
+            digests.remember(&(WITH, &p, stage.describe(n)?.0), &with);
+        }
+    }
+    inputs.macros.extend(below);
+    Ok(inputs)
+}
+/// Change it together with the rule for what comes with a library.
+const WITH: &str = "comes with/1";
+/// What can read files unreported in any crate that uses the finished library `p`: the
+/// proc macros it loads and the libraries that export a macro with assembler includes.
+fn comes_with(c: &Compile, p: &Path) -> Result<BTreeSet<PathBuf>> {
+    let digests = &c.services.digests;
+    let shared = |p: &Path| p.extension() == Some(OsStr::new("so"));
+    if shared(p) {
+        return Ok([p.to_owned()].into());
+    }
+    let name = (WITH, p, digests.of(p)?);
+    if let Some(known) = digests.recall(&name) {
+        return Ok(known);
+    }
+    // Kiri did not see it compiled.
+    let mut with = BTreeSet::new();
+    for p in loaded(c, p)?.into_iter().chain([p.to_owned()]) {
+        if shared(&p) || exports_unreported(digests, &p)? {
+            with.insert(p);
+        }
+    }
+    digests.remember(&name, &with);
+    Ok(with)
+}
+/// Every crate that the finished library `p` loads, except those of the toolchain.
+fn loaded(c: &Compile, p: &Path) -> Result<Vec<PathBuf>> {
+    // The metadata may be in a file of its own, and only there.
+    let alone = p.with_extension("rmeta");
+    if p != alone && c.unit.externs.iter().any(|(_, p)| *p == alone) {
+        return Ok(vec![]);
+    }
+    let (tools, _) = c.given.compiler();
+    let mut ls = c.given.start(tools[0]);
+    ls.args(&tools[1..]).env("RUSTC_BOOTSTRAP", "1");
+    let o = ls.arg("-Zls=root").arg(p).output()?;
+    ensure!(o.status.success(), "cannot list loaded crates");
+    let text = String::from_utf8(o.stdout)?;
+    let (_, list) = text
+        .split_once("=External Dependencies=\n")
+        .context("unknown crate listing")?;
     // Newer Cargo has a directory for each crate, so look into each of them only once.
     let sdk = names(library_dirs(&c.sys)?.iter().map(PathBuf::as_path));
-    let dependency = names(u.library_dirs());
-    let mut count = 0;
+    let dependency = names(c.unit.library_dirs());
+    let mut found = vec![];
     for line in list.lines().filter(|l| !l.trim().is_empty()) {
         let w: Vec<_> = line.split_whitespace().collect();
         let kind = w
@@ -407,29 +442,16 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
             Some(&"MacrosOnly") => &["so"],
             _ => bail!("unknown crate listing"),
         };
-        count += 1;
         let find = |all: &BTreeMap<OsString, PathBuf>| {
             let file = |x| all.get(OsStr::new(&format!("lib{}.{x}", w[1])));
             types.iter().find_map(file).cloned()
         };
-        // A dependency can export a macro whose expansion reads files unreported.
         match find(&dependency) {
-            Some(p) if types == ["so"] => {
-                inputs.macros.insert(p);
-            }
-            Some(p) => {
-                if exports_unreported(digests, &p)? {
-                    inputs.macros.insert(p.clone());
-                }
-                if u.bundles {
-                    inputs.linked.insert(p.with_extension("rlib"));
-                }
-            }
+            Some(p) => found.push(p),
             None => ensure!(find(&sdk).is_some(), "loaded crate not found: {}", w[1]),
         }
     }
-    ensure!(count > 0 || last, "unknown crate listing");
-    Ok(inputs)
+    Ok(found)
 }
 /// The files in `dirs` by name. The first directory that has a name counts.
 fn names<'a>(dirs: impl Iterator<Item = &'a Path>) -> BTreeMap<OsString, PathBuf> {
