@@ -134,7 +134,7 @@ impl Action for Script<'_> {
         ensure!(empty, "OUT_DIR was not empty");
         self.package(!self.fixed(&self.request.cwd))
     }
-    fn collect(&self, stage: &mut Stage) -> Result<()> {
+    fn collect(&self, _: Time, stage: &mut Stage) -> Result<()> {
         pack(&self.out, &stage.join(ARCHIVE))
     }
     fn reads(&self, run: &Run, _: &Stage) -> Result<Declared> {

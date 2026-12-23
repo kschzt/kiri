@@ -1067,9 +1067,9 @@ def control(label, make, names, shared):
     assert c.phase('library_hit') >= libs
 
     # A command that cannot be stored says why.
-    c.run({}, args=['--release', '--config', 'profile.release.debug=1', '--config', 'profile.release.split-debuginfo="unpacked"'])
+    c.run({}, args=['--config', 'build.rustflags=["-C", "remark=inline"]'])
     reasons = {e['reason'] for e in c.events if e.get('phase') == 'library_local'}
-    assert reasons == {'argument -C split-debuginfo=unpacked'}, reasons
+    assert reasons == {'argument -C remark=inline'}, reasons
 
     c.run({}, args=['--workspace'])
     print(f'{label}: passed; {len(libs)} libraries restored, {c.count} cargo runs')
