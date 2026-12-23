@@ -40,6 +40,8 @@ pub fn settled(m: &fs::Metadata) -> bool {
         .duration_since(UNIX_EPOCH)
         .is_ok_and(|n| n.as_secs() as i64 > m.ctime() + 1)
 }
+/// A shorter file is read faster than looked up.
+const SMALL: u64 = 64 << 10;
 /// The memory of digests that were already made.
 pub struct Digests {
     dir: Option<PathBuf>,
@@ -138,7 +140,9 @@ impl Digests {
         let m = fs::metadata(p)?;
         let same = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
         ensure!(same(&m) == same(finished), "replaced");
-        self.remember(&("file/1", p, stamp(&m)), contents);
+        if m.len() >= SMALL {
+            self.remember(&("file/1", p, stamp(&m)), contents);
+        }
         Ok(())
     }
     /// The digest of a file.
@@ -157,7 +161,7 @@ impl Digests {
             );
             Ok(b)
         };
-        if m.len() < 64 << 10 {
+        if m.len() < SMALL {
             return read();
         }
         self.remembered(&("file/1", p, stamp), settled(&m), read)
