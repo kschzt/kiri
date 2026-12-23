@@ -859,8 +859,7 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
         }
     }
     // Same clock as the files it is compared with.
-    let marker = tempfile::NamedTempFile::new()?;
-    let start = marker.as_file().metadata()?;
+    let start = tempfile::tempfile()?.metadata()?;
     let start = (start.mtime(), start.mtime_nsec());
     let (status, stdout, stderr) = compile(tool, raw)?;
     if !status.success() {

@@ -367,6 +367,44 @@ os.execv({str(sdk / 'rustc')!r}, ['rustc', *a])
     print(f'{c.root.name}: passed')
 
 
+def killed(shared):
+    """A compiler ended by a signal looks the same through the worker as without it."""
+    c = Case('killed-' + shared.split(':')[0], single, dict(app='report', middle='shape', leaf='unit'), shared)
+    # A compiler that is killed in the chosen unit, and a caller that notes how the worker ended.
+    real, seen, caller = c.root / 'rustc', c.root / 'seen', c.root / 'caller'
+    real.write_text(f'''#!/usr/bin/python3 -I
+import os, sys
+a = sys.argv[1:]
+if '--crate-name' in a and a[a.index('--crate-name') + 1] == os.environ.get('KILL_UNIT'):
+    os.kill(os.getpid(), int(os.environ['KILL_WITH']))
+os.execv({str(sdk / 'rustc')!r}, ['rustc', *a])
+''')
+    caller.write_text(f'''#!/usr/bin/python3 -I
+import os, subprocess, sys
+rc = subprocess.call([{str(worker)!r}, *sys.argv[1:]])
+if rc < 0:
+    open({str(seen)!r}, 'a').write(f'{{rc}}\\n')
+    os.kill(os.getpid(), -rc)
+sys.exit(rc)
+''')
+    caller.chmod(0o755)
+    for sig, name in ((9, 'SIGKILL'), (15, 'SIGTERM')):
+        # `shape` is a library; `report` is the harness.
+        for unit in ('shape', 'report'):
+            kill = dict(KILL_UNIT=unit, KILL_WITH=str(sig))
+            seen.write_text('')
+            q = c.run(dict(kill, RUSTC_WRAPPER=str(caller)), 101)
+            assert seen.read_text() == f'{-sig}\n', (unit, name, seen.read_text())
+            assert f'(signal: {sig}, {name}' in q.stderr, q.stderr
+            assert unit not in c.phase('library_published'), c.events
+            c.run({})
+            assert 'shape' not in c.phase('library_hit') or unit == 'report', 'restored from a killed compile'
+            shutil.rmtree(c.state)
+            c.state.mkdir()
+            c.edit(c.ws / 'vendor/one/src/lib.rs', 'pub fn', f'// {unit} {sig}\npub fn')
+    print(f'{c.root.name}: passed')
+
+
 def facts(ws, n):
     """fact -> mac (proc macro) -> uses (build script) -> top -> app"""
     write(ws / 'Cargo.toml', '[workspace]\nresolver="2"\nmembers=["*"]\nexclude=["target","declared","elsewhere"]\n' + PROFILE)
@@ -588,6 +626,7 @@ try:
     (top / 'shared').mkdir(mode=0o700)
     for kind, url in stores:
         pipeline(url)
+        killed(url)
         key_controls(url)
         macro_controls(url)
         control(f'{kind}-first', many, {r: r + '_a' for r in ROLES}, url)
