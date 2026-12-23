@@ -182,11 +182,12 @@ fn checked_batch(keys: Vec<Blob>, reply: p::BatchReadResponse) -> Result<Vec<(Bl
     Ok(checked)
 }
 
-impl Remote {
-    /// A local proxy owns authentication; the socket's permissions are the boundary.
-    pub async fn connect_unix(socket: &Path, scope: &str, writer: bool) -> Result<Self> {
-        ensure!(socket.is_absolute(), "absolute socket path required");
-        let socket = socket.to_owned();
+/// Connect to `reapi+unix:///socket`, `grpc://host:port`, or `grpcs://host:port`,
+/// which is encrypted and checked against the certificates this machine trusts.
+pub async fn channel(url: &str) -> Result<Channel> {
+    use tonic::transport::{ClientTlsConfig, Endpoint};
+    if let Some(socket) = url.strip_prefix("reapi+unix://") {
+        let socket = std::path::PathBuf::from(socket);
         let connector = tower::service_fn(move |_: tonic::transport::Uri| {
             let socket = socket.clone();
             async move {
@@ -194,11 +195,26 @@ impl Remote {
                 Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(s))
             }
         });
-        let channel = tonic::transport::Endpoint::from_static("http://localhost")
+        return Ok(Endpoint::from_static("http://localhost")
             .http2_adaptive_window(true)
             .connect_with_connector(connector)
-            .await?;
-        Ok(Self::from_channel(channel, scope, writer))
+            .await?);
+    }
+    let endpoint = if let Some(host) = url.strip_prefix("grpcs://") {
+        Endpoint::from_shared(format!("https://{host}"))?
+            .tls_config(ClientTlsConfig::new().with_native_roots())?
+    } else {
+        let host = url.strip_prefix("grpc://").with_context(|| {
+            format!("unknown address {url}; use grpc://, grpcs:// or reapi+unix://")
+        })?;
+        Endpoint::from_shared(format!("http://{host}"))?
+    };
+    Ok(endpoint.http2_adaptive_window(true).connect().await?)
+}
+
+impl Remote {
+    pub async fn connect(url: &str, scope: &str, writer: bool) -> Result<Self> {
+        Ok(Self::from_channel(channel(url).await?, scope, writer))
     }
     // An empty instance name has no path segment.
     fn resource(&self, rest: String) -> String {
@@ -208,7 +224,7 @@ impl Remote {
             format!("{}/{rest}", self.scope)
         }
     }
-    pub(crate) fn from_channel(channel: Channel, scope: &str, writer: bool) -> Self {
+    pub fn from_channel(channel: Channel, scope: &str, writer: bool) -> Self {
         Self {
             channel,
             scope: scope.to_owned(),

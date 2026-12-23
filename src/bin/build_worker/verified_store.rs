@@ -70,12 +70,11 @@ pub(super) enum Backend {
 }
 impl Backend {
     pub async fn new(url: &str, writer: bool) -> Result<Self> {
-        if let Some(socket) = url.strip_prefix("reapi+unix://") {
+        let Some(p) = url.strip_prefix("file://").map(PathBuf::from) else {
             let instance = env::var("KIRI_STORE_INSTANCE").unwrap_or_default();
-            let r = Remote::connect_unix(Path::new(socket), &instance, writer).await?;
+            let r = Remote::connect(url, &instance, writer).await?;
             return Ok(Self::Remote(Box::new(r)));
-        }
-        let p = PathBuf::from(url.strip_prefix("file://").context("unsupported store")?);
+        };
         if writer {
             for n in ["objects", "entries"] {
                 fs::create_dir_all(p.join(n))?;
