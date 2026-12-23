@@ -1,12 +1,13 @@
 //! Commands that ask for "native" code. Their result fits this machine's processor,
 //! so the processor belongs in the key and the command must run on this machine.
+use super::digest::key;
+use crate::Blob;
 use anyhow::Result;
-use cargo_kiri::Blob;
 use std::{collections::BTreeSet, fs};
 
 /// True if one of these arguments or variable values has an option such as
 /// `-march=native` or `-Ctarget-cpu=native`, also inside another argument.
-pub(super) fn native<'a>(texts: impl IntoIterator<Item = &'a str>) -> bool {
+fn native<'a>(texts: impl IntoIterator<Item = &'a str>) -> bool {
     let end = |c: char| c.is_whitespace() || "\x1f,;\"'".contains(c);
     texts.into_iter().flat_map(|t| t.split(end)).any(|w| {
         w.strip_suffix("=native").is_some_and(|o| {
@@ -16,13 +17,13 @@ pub(super) fn native<'a>(texts: impl IntoIterator<Item = &'a str>) -> bool {
         })
     })
 }
-/// `key`, joined with this machine's processor if the texts ask for it.
-pub(super) fn bind<'a>(key: Blob, texts: impl IntoIterator<Item = &'a str>) -> Result<Blob> {
+/// The key `made`, joined with this machine's processor if the texts ask for it.
+pub fn bind<'a>(made: Blob, texts: impl IntoIterator<Item = &'a str>) -> Result<Blob> {
     if !native(texts) {
-        return Ok(key);
+        return Ok(made);
     }
     let all = fs::read_to_string("/proc/cpuinfo")?;
-    Blob::of(&("kiri/native/1", key, model(&all)))
+    key(&("kiri/native/1", made, model(&all)))
 }
 /// What compilers look at: the model, its caches and its features.
 fn model(all: &str) -> BTreeSet<&str> {

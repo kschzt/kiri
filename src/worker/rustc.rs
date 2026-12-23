@@ -1,0 +1,424 @@
+//! Reading rustc's command line.
+use anyhow::{ensure, Context, Result};
+use std::{
+    collections::BTreeSet,
+    ffi::{OsStr, OsString},
+    path::{Component, Path, PathBuf},
+};
+
+pub fn operand<'a>(a: &'a [OsString], flag: &str) -> Option<&'a OsStr> {
+    a.windows(2)
+        .find(|v| v[0] == flag)
+        .map(|v| v[1].as_os_str())
+}
+/// Every codegen option as (index, prefix, option).
+pub fn codegen(a: &[OsString]) -> Vec<(usize, &'static str, &str)> {
+    (0..a.len())
+        .filter_map(|i| {
+            let v = a[i].to_str()?;
+            if i > 0 && (a[i - 1] == "-C" || a[i - 1] == "--codegen") {
+                Some((i, "", v))
+            } else if let Some(o) = v.strip_prefix("--codegen=") {
+                Some((i, "--codegen=", o))
+            } else {
+                v.strip_prefix("-C")
+                    .filter(|o| !o.is_empty())
+                    .map(|o| (i, "-C", o))
+            }
+        })
+        .collect()
+}
+/// Whether a compile is incremental changes its result; where the state is does not.
+pub fn without_state_folder(raw: &[OsString]) -> Vec<OsString> {
+    let mut v = raw.to_vec();
+    for (i, prefix, o) in codegen(raw) {
+        if o.starts_with("incremental=") {
+            v[i] = format!("{prefix}incremental=").into();
+        }
+    }
+    v
+}
+pub struct Unit {
+    pub name: String,
+    pub source: PathBuf,
+    pub cwd: PathBuf,
+    pub out: PathBuf,
+    pub slots: Vec<String>,
+    pub externs: Vec<(String, PathBuf)>,
+    pub dependency: Vec<PathBuf>,
+    pub search: Vec<(String, PathBuf)>,
+    /// A proc macro, a program or a test: the linker's inputs belong in the key too.
+    pub links: bool,
+    pub test: bool,
+}
+impl Unit {
+    /// Where dependencies are. Newer Cargo lists only indirect ones for searching.
+    pub fn library_dirs(&self) -> impl Iterator<Item = &Path> {
+        let direct = self.externs.iter().filter_map(|(_, p)| p.parent());
+        self.dependency.iter().map(PathBuf::as_path).chain(direct)
+    }
+}
+/// Options that neither read files nor add outputs. The full argument list is in
+/// Options that neither read files nor add outputs. The full argument list is in
+/// the key, so this only has to reject options whose effect is not bound there.
+fn known_codegen(o: &str) -> bool {
+    let (k, v) = o.split_once('=').unwrap_or((o, ""));
+    match k {
+        "metadata"
+        | "extra-filename"
+        | "opt-level"
+        | "embed-bitcode"
+        | "debug-assertions"
+        | "overflow-checks"
+        | "strip"
+        | "debuginfo"
+        | "codegen-units"
+        | "panic"
+        | "force-frame-pointers"
+        | "force-unwind-tables"
+        | "relocation-model"
+        | "code-model"
+        | "symbol-mangling-version"
+        | "target-feature"
+        | "dwarf-version"
+        | "instrument-coverage"
+        | "inline-threshold"
+        | "no-prepopulate-passes"
+        | "no-redzone"
+        | "no-vectorize-loops"
+        | "no-vectorize-slp"
+        | "prefer-dynamic"
+        | "relro-level"
+        | "rpath"
+        | "lto"
+        | "linker-plugin-lto"
+        | "linker-flavor"
+        | "link-self-contained"
+        | "link-dead-code"
+        | "default-linker-libraries"
+        | "linker"
+        | "link-arg"
+        | "link-args"
+        // The key leaves out where the state is.
+        | "incremental"
+        // The key has the processor for "native".
+        | "target-cpu" => true,
+        // Other values add output files.
+        "split-debuginfo" => v == "off",
+        _ => false,
+    }
+}
+/// With `embed-metadata=no` the metadata is only in the file beside the library. Cargo
+/// then names both files for each dependency, so both are in the key.
+fn known_unstable(o: &str) -> bool {
+    o.starts_with("threads=") || o.starts_with("embed-metadata=")
+}
+/// `--json` values that only choose which messages rustc writes to stderr. Stored
+/// results replay stderr, and the whole argument stays in the key. Anything else,
+/// such as timings, is left to rustc.
+fn json_messages(arg: &str) -> bool {
+    arg.strip_prefix("--json=").is_some_and(|v| {
+        v.split(',').all(|k| {
+            matches!(
+                k,
+                "diagnostic-short"
+                    | "diagnostic-rendered-ansi"
+                    | "artifacts"
+                    | "future-incompat"
+                    | "unused-externs"
+                    | "unused-externs-silent"
+            )
+        })
+    })
+}
+struct SearchOperands {
+    dependency: Vec<PathBuf>,
+    scopes: Vec<(String, PathBuf)>,
+    externs: Vec<(String, PathBuf)>,
+}
+fn operands(args: &[String]) -> Result<SearchOperands> {
+    let mut dirs = vec![];
+    let mut scopes = vec![];
+    let mut edges = vec![];
+    let mut names = BTreeSet::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--extern" || a.starts_with("--extern=") {
+            let v = a
+                .strip_prefix("--extern=")
+                .or_else(|| it.next().map(String::as_str))
+                .context("missing extern")?;
+            let (name, path) = v.split_once('=').context("unbound extern")?;
+            let p = PathBuf::from(path);
+            ensure!(
+                // A library and its metadata can be two files, each named once.
+                ident(name)
+                    && names.insert((name, p.extension().map(OsStr::to_owned)))
+                    && absolute(&p)
+                    && (normal(&p) || p.extension().is_some_and(|e| e == "so")),
+                "unsupported explicit extern"
+            );
+            edges.push((name.to_owned(), p));
+        } else if let Some(joined) = a.strip_prefix("-L") {
+            let v = if joined.is_empty() {
+                it.next().context("missing search path")?.as_str()
+            } else {
+                joined
+            };
+            let (kind, raw) = ["dependency", "crate", "native", "framework", "all"]
+                .iter()
+                .find_map(|k| {
+                    v.strip_prefix(k)
+                        .and_then(|v| v.strip_prefix('='))
+                        .map(|raw| (*k, raw))
+                })
+                .unwrap_or(("all", v));
+            ensure!(!raw.is_empty(), "empty compiler search path");
+            let p = PathBuf::from(raw);
+            scopes.push((kind.to_owned(), p.clone()));
+            if kind == "dependency" || kind == "all" {
+                dirs.push(p)
+            }
+        }
+    }
+    Ok(SearchOperands {
+        dependency: dirs,
+        scopes,
+        externs: edges,
+    })
+}
+fn ident(n: &str) -> bool {
+    let mut b = n.bytes();
+    b.next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+fn absolute(p: &Path) -> bool {
+    p.is_absolute() && !p.components().any(|c| matches!(c, Component::ParentDir))
+}
+fn normal(p: &Path) -> bool {
+    matches!(
+        p.extension().and_then(|v| v.to_str()),
+        Some("rlib" | "rmeta")
+    )
+}
+pub fn parse(raw: &[OsString], cwd: &Path) -> Option<Unit> {
+    let a: Vec<String> = raw
+        .iter()
+        .map(|v| v.to_str().map(str::to_owned))
+        .collect::<Option<_>>()?;
+    if a.iter().any(|v| v.starts_with('@')) {
+        return None;
+    }
+    let (mut name, mut out, mut source, mut suffix) = (None, None, None, None);
+    let (mut kind, mut emit) = (None, None);
+    let mut it = a.iter().map(String::as_str);
+    while let Some(w) = it.next() {
+        match w {
+            "--crate-name" if name.is_none() => name = Some(it.next()?.to_owned()),
+            "--out-dir" if out.is_none() => out = Some(cwd.join(it.next()?)),
+            "--crate-type" if kind.is_none() => kind = Some(it.next()?),
+            "--test" if kind.is_none() => kind = Some("test"),
+            "--emit=dep-info,metadata,link" | "--emit=dep-info,link" => emit = Some(w),
+            "-l" => {
+                if it.next()?.contains("verbatim") {
+                    return None;
+                }
+            }
+            "--check-cfg"
+            | "--cfg"
+            | "--extern"
+            | "-L"
+            | "--cap-lints"
+            | "--allow"
+            | "--warn"
+            | "--deny"
+            | "--forbid"
+            | "--force-warn"
+            | "-A"
+            | "-W"
+            | "-D"
+            | "-F"
+            | "--remap-path-prefix" => {
+                it.next()?;
+            }
+            "-C" => {
+                let o = it.next()?;
+                if !known_codegen(o) {
+                    return None;
+                }
+                if let Some(s) = o.strip_prefix("extra-filename=") {
+                    suffix = Some(s.to_owned());
+                }
+            }
+            "-g" | "-O" => {}
+            "-Z" if known_unstable(it.next()?) => {}
+            w if w.starts_with("-Z") && known_unstable(&w[2..]) => {}
+            w if w.starts_with("-l") && !w.contains("verbatim") => {}
+            w if json_messages(w) => {}
+            w if w.starts_with("-C") && known_codegen(&w[2..]) => {}
+            w if [
+                "--edition=",
+                "--error-format=",
+                "--diagnostic-width=",
+                "--cap-lints=",
+                "--allow=",
+                "--warn=",
+                "--deny=",
+                "--forbid=",
+                "--force-warn=",
+                "--remap-path-prefix=",
+                "--cfg=",
+                "--check-cfg=",
+                "--extern=",
+                "-L",
+                "-A",
+                "-W",
+                "-D",
+                "-F",
+            ]
+            .iter()
+            .any(|p| w.starts_with(p)) => {}
+            w if source.is_none() && !w.starts_with('-') && w.ends_with(".rs") => {
+                source = Some(cwd.join(w))
+            }
+            _ => return None,
+        }
+    }
+    let links = match (kind?, emit?) {
+        ("lib" | "rlib", "--emit=dep-info,metadata,link") => false,
+        ("proc-macro" | "bin" | "test", "--emit=dep-info,link") => true,
+        _ => return None,
+    };
+    let mut a = a.clone();
+    // The toolchain's own crate, named without a path.
+    if let Some(i) = a.windows(2).position(|v| v == ["--extern", "proc_macro"]) {
+        a.drain(i..i + 2);
+    }
+    let ops = operands(&a).ok()?;
+    // Newer Cargo gives every build script its own directory and no suffix.
+    let (name, suffix) = (name?, suffix.unwrap_or_default());
+    let stem = format!("{name}{suffix}");
+    Some(Unit {
+        source: source?,
+        out: out?,
+        slots: match kind? {
+            "proc-macro" => vec![format!("{stem}.d"), format!("lib{stem}.so")],
+            "bin" | "test" => vec![format!("{stem}.d"), stem],
+            _ => vec![
+                format!("{stem}.d"),
+                format!("lib{stem}.rmeta"),
+                format!("lib{stem}.rlib"),
+            ],
+        },
+        links,
+        test: kind? == "test",
+        externs: ops.externs,
+        dependency: ops.dependency.into_iter().map(|p| cwd.join(p)).collect(),
+        search: ops
+            .scopes
+            .into_iter()
+            .filter(|(k, _)| k != "dependency")
+            .map(|(k, p)| (k, cwd.join(p)))
+            .collect(),
+        name,
+        cwd: cwd.into(),
+    })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn of(s: &str) -> Option<Unit> {
+        let args: Vec<_> = s.split_whitespace().map(Into::into).collect();
+        parse(&args, Path::new("/w"))
+    }
+    #[test]
+    fn only_ordinary_libraries_are_storable() {
+        let base = "--crate-name a --edition=2021 src/lib.rs --crate-type lib --emit=dep-info,metadata,link -C extra-filename=-1 --out-dir /t";
+        assert_eq!(
+            of(base).unwrap().slots,
+            ["a-1.d", "liba-1.rmeta", "liba-1.rlib"]
+        );
+        for extra in [
+            "--test",
+            "@args",
+            "-C split-debuginfo=packed",
+            "-C profile-use=/x",
+            "-Zunstable",
+            "-l static:+verbatim=x.a",
+            "--target x86_64-unknown-linux-musl",
+        ] {
+            assert!(of(&format!("{base} {extra}")).is_none(), "{extra}");
+        }
+        assert!(of(&base.replace("lib --emit", "proc-macro --emit")).is_none());
+        let apart = "-Z embed-metadata=no --extern b=/t/libb.rlib --extern b=/t/libb.rmeta";
+        let u = of(&format!("{base} {apart}")).unwrap();
+        assert_eq!(u.externs.len(), 2);
+        assert!(of(&format!("{base} --extern b=/t/b.rlib --extern b=/u/b.rlib")).is_none());
+        let link = base.replace(",metadata", "");
+        let kind = |k| of(&link.replace("type lib", k));
+        assert!(kind("type lib").is_none());
+        assert_eq!(kind("type bin").unwrap().slots, ["a-1.d", "a-1"]);
+        let m = kind("type proc-macro --extern proc_macro");
+        assert_eq!(m.unwrap().slots, ["a-1.d", "liba-1.so"]);
+    }
+    #[test]
+    fn state_counts_but_not_its_place() {
+        let words = |s: &str| -> Vec<OsString> { s.split(' ').map(Into::into).collect() };
+        for spelling in ["-C ", "-C", "--codegen="] {
+            let of = |dir| format!("--test {spelling}incremental={dir} -C metadata=1");
+            let kept = without_state_folder(&words(&of("/x")));
+            assert_eq!(kept, words(&of("")));
+        }
+    }
+    #[test]
+    fn json_values_must_be_understood() {
+        assert!(json_messages(
+            "--json=diagnostic-rendered-ansi,artifacts,future-incompat"
+        ));
+        assert!(json_messages(
+            "--json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent"
+        ));
+        for v in [
+            "--json=",
+            "--json=artifacts,timings",
+            "--json=artifacts,",
+            "--json",
+        ] {
+            assert!(!json_messages(v), "{v}");
+        }
+    }
+    #[test]
+    fn kinds_and_order() -> Result<()> {
+        let mut a = vec![];
+        for k in ["dependency", "crate", "native", "framework", "all", ""] {
+            let x = if k.is_empty() {
+                "relative".into()
+            } else {
+                format!("{k}=relative")
+            };
+            a.extend(["-L".into(), x.clone(), format!("-L{x}")]);
+        }
+        let r = operands(&a)?;
+        assert_eq!(
+            r.scopes.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            [
+                "dependency",
+                "dependency",
+                "crate",
+                "crate",
+                "native",
+                "native",
+                "framework",
+                "framework",
+                "all",
+                "all",
+                "all",
+                "all"
+            ]
+        );
+        assert_eq!(r.dependency.len(), 6);
+        ensure!(operands(&["-L".into()]).is_err());
+        Ok(())
+    }
+}

@@ -1,0 +1,252 @@
+//! The one way a result is reused: key, lookup and restore, or run and publish.
+//! See docs/architecture.md.
+use super::{
+    executor::{Request, Run},
+    files::{self, Time},
+    services::Services,
+    stage::Stage,
+    store::{block_on, within, Store, Streams, Tier, LOOKUP, TRANSFER},
+};
+use crate::Blob;
+use anyhow::{ensure, Result};
+use serde::{de::DeserializeOwned, Serialize};
+use serde_json::{json, Value};
+use std::{fs, io, path::Path, process::ExitStatus, time::Instant};
+
+/// A command whose result can be stored, and what is particular to its kind.
+pub trait Action {
+    /// Names of what a run read. Stored under the selector; contents never are.
+    type Reads: Serialize + DeserializeOwned;
+    /// The file name under which they are stored.
+    const LIST: &'static str;
+    /// What has to be known before the run, to notice changes during it.
+    type Before;
+
+    fn request(&self) -> &Request;
+    /// Where the outputs go.
+    fn out(&self) -> &Path;
+    /// The stored files.
+    fn names(&self) -> &[String];
+    fn event(&self, what: &str) -> Value;
+
+    /// Everything known before a run. It leads to what the last run read.
+    fn selector(&self) -> Result<Blob>;
+    /// The full key: the present contents of what the last run read.
+    fn key(&self, selector: &Blob, reads: &Self::Reads) -> Result<Blob>;
+
+    /// An error means that this run cannot be stored.
+    fn before(&self) -> Result<Self::Before>;
+    /// Hand over the stored files. Cargo waits for this, so nothing large is copied.
+    fn collect(&self, stage: &mut Stage) -> Result<()>;
+    /// An error means that the list may be incomplete.
+    fn reads(&self, run: &Run, stage: &Stage) -> Result<Self::Reads>;
+    /// Asked after the key was made: an error means that something it covers may have
+    /// changed since `start`, just before the run.
+    fn unchanged(&self, before: Self::Before, start: Time, reads: &Self::Reads) -> Result<()>;
+
+    /// Put the restored files in place. `stage` is on the same file system.
+    fn install(&self, stage: &Path) -> Result<()>;
+}
+
+/// What became of an action.
+pub struct Done<'a, A: Action> {
+    pub status: ExitStatus,
+    /// What a restored command would have printed. A command that ran has printed it.
+    pub restored: Option<Streams>,
+    /// What is left to do. Cargo need not wait for it.
+    pub upload: Option<Upload<'a, A>>,
+}
+/// Restore the result of `action`, or run it with `execute`.
+pub fn run<'a, A: Action>(
+    services: &'a Services,
+    action: &'a A,
+    execute: impl FnOnce(&Request) -> io::Result<Run>,
+) -> io::Result<Done<'a, A>> {
+    let began = Instant::now();
+    let selector = action.selector();
+    if let Ok(selector) = &selector {
+        if let Some(streams) = lookup(services, action, selector, began) {
+            return Ok(Done {
+                status: ExitStatus::default(),
+                restored: Some(streams),
+                upload: None,
+            });
+        }
+    }
+    let ready = selector.and_then(|s| Ok((s, action.before()?, files::now()?)));
+    let looked = ms(began);
+    let began = Instant::now();
+    let run = execute(action.request())?;
+    let status = run.status;
+    let mut times = json!({"run_ms":ms(began),"own_ms":looked});
+    let upload = status.success().then(|| {
+        let (selector, before, start) = ready?;
+        let mut stage = Stage::new()?;
+        action.collect(&mut stage)?;
+        anyhow::Ok(Upload {
+            services,
+            action,
+            selector,
+            before,
+            start,
+            run,
+            stage,
+            times: times.clone(),
+        })
+    });
+    let upload = upload.and_then(|u| {
+        u.map_err(|e| {
+            times["reason"] = json!(format!("{e:#}"));
+            tell(services, action, "local", times);
+        })
+        .ok()
+    });
+    Ok(Done {
+        status,
+        restored: None,
+        upload,
+    })
+}
+/// A result that is not stored yet. Its files are out of the build's way.
+pub struct Upload<'a, A: Action> {
+    services: &'a Services,
+    action: &'a A,
+    selector: Blob,
+    before: A::Before,
+    start: Time,
+    run: Run,
+    stage: Stage,
+    times: Value,
+}
+impl<A: Action> Upload<'_, A> {
+    /// Store it, unless its inputs changed. If this never happens, the next job misses.
+    pub fn publish(self) {
+        let (services, action) = (self.services, self.action);
+        let (began, mut times) = (Instant::now(), self.times.clone());
+        let what = match self.store() {
+            Ok(key) => {
+                times["key"] = json!(key.hash);
+                times["upload_ms"] = json!(ms(began));
+                "published"
+            }
+            Err(e) => {
+                times["reason"] = json!(format!("{e:#}"));
+                "local"
+            }
+        };
+        tell(services, action, what, times);
+    }
+    fn store(self) -> Result<Blob> {
+        let (action, stores, stage) = (self.action, &self.services.stores, &self.stage);
+        let reads = action.reads(&self.run, stage)?;
+        // Read the inputs before looking for changes, so that none is missed.
+        let key = action.key(&self.selector, &reads)?;
+        action.unchanged(self.before, self.start, &reads)?;
+        ensure!(action.selector()? == self.selector, "an input changed");
+        let _turn = stores.turn(&key);
+        fs::write(stage.join(A::LIST), serde_json::to_vec(&reads)?)?;
+        let streams = (self.run.stdout, self.run.stderr);
+        // Asked again: the lookup may have found a store that does not answer.
+        let tiers = stores.tiers();
+        ensure!(!tiers.is_empty(), "no store answers");
+        for tier in tiers {
+            block_on(async {
+                let db = tier.open().await?;
+                let sent = publish(action, &db, &self.selector, &key, stage, &streams);
+                within(TRANSFER, sent).await
+            })
+            .inspect_err(|e| failed(self.services, action, tier, e))?;
+        }
+        Ok(key)
+    }
+}
+fn lookup<A: Action>(
+    services: &Services,
+    action: &A,
+    selector: &Blob,
+    began: Instant,
+) -> Option<Streams> {
+    let tiers = services.stores.tiers();
+    for (i, tier) in tiers.iter().enumerate() {
+        let found = block_on(async {
+            let db = tier.open().await?;
+            let stage = Stage::beside(action.out())?;
+            let dir = stage.dir();
+            let list = [A::LIST.into()];
+            if within(LOOKUP, db.restore(selector, &list, dir))
+                .await?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            let reads = serde_json::from_slice(&fs::read(dir.join(A::LIST))?)?;
+            // A listed file may simply be gone now.
+            let Ok(key) = action.key(selector, &reads) else {
+                return Ok(None);
+            };
+            let hit = db.restore(&key, action.names(), dir);
+            let Some(streams) = within(TRANSFER, hit).await? else {
+                return Ok(None);
+            };
+            if i > 0 {
+                // Best effort: the next job here need not ask the shared store.
+                if let Ok(near) = tiers[0].open().await {
+                    let _ = publish(action, &near, selector, &key, &stage, &streams).await;
+                }
+            }
+            action.install(dir)?;
+            Ok(Some((key, streams)))
+        });
+        match found {
+            Ok(Some((key, streams))) => {
+                let more = json!({"tier":tier.name,"key":key.hash,"ms":ms(began)});
+                tell(services, action, "hit", more);
+                return Some(streams);
+            }
+            Ok(None) => tell(services, action, "miss", json!({"tier":tier.name})),
+            Err(e) => failed(services, action, tier, &e),
+        }
+    }
+    None
+}
+/// The result first, then the list that leads to it. Incremental compiles of the same
+/// source can differ in some bytes: a result that is there and whole stays, so that
+/// what was built on it keeps its keys.
+async fn publish<A: Action>(
+    action: &A,
+    db: &Store,
+    selector: &Blob,
+    key: &Blob,
+    stage: &Stage,
+    streams: &Streams,
+) -> Result<()> {
+    let there = tempfile::tempdir()?;
+    let first = db.restore(key, action.names(), there.path()).await;
+    if !matches!(first, Ok(Some(_))) {
+        db.publish(key, action.names(), stage, streams).await?;
+    }
+    let list = [A::LIST.into()];
+    db.publish(selector, &list, stage, &Streams::default())
+        .await
+}
+fn ms(since: Instant) -> u64 {
+    since.elapsed().as_millis() as u64
+}
+fn tell<A: Action>(services: &Services, action: &A, what: &str, more: Value) {
+    let mut event = action.event(what);
+    for (k, v) in more.as_object().into_iter().flatten() {
+        event[k] = v.clone();
+    }
+    services.events.note(action.request(), event);
+}
+fn failed<A: Action>(services: &Services, action: &A, tier: &Tier, e: &anyhow::Error) {
+    services.stores.failed(tier, e);
+    let (tier, reason) = (tier.name, format!("{e:#}"));
+    let text = format!("{tier} store problem, compiling instead: {reason}");
+    services.events.say(action.request(), &text);
+    let mut event = action.event("");
+    event["phase"] = json!("library_store_error");
+    event["tier"] = json!(tier);
+    event["reason"] = json!(reason);
+    services.events.note(action.request(), event);
+}
