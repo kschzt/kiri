@@ -96,6 +96,11 @@ impl Stores {
         let down = |t: &&Tier| self.marks.is_set(&format!("down-{}", t.name));
         self.tiers.iter().filter(|t| !down(t)).collect()
     }
+    /// Other machines may be waiting for a result that goes to a shared store.
+    pub fn longest_wait(&self) -> Option<Duration> {
+        let shared = self.tiers.iter().any(|t| t.name == "shared");
+        shared.then_some(Duration::from_secs(10))
+    }
     /// Wait until fewer than eight uploads run. Test programs can take longer to upload
     /// than to compile, and would otherwise pile up and slow the build down.
     pub fn turn(&self, key: &Blob) -> Option<File> {

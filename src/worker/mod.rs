@@ -1,4 +1,5 @@
 //! The compiler wrapper. See docs/architecture.md.
+mod backlog;
 mod depinfo;
 mod digest;
 mod events;
@@ -162,6 +163,7 @@ mod tests {
             digests: digest::Digests::new(Some(dir.clone())),
             stores: store::Stores::at(&dir.join("store")),
             events: events::Events::for_session(),
+            backlog: backlog::Backlog::default(),
         };
         let build = |out: &Path| {
             fs::create_dir_all(out).unwrap();

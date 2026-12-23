@@ -141,7 +141,9 @@ fn listen(services: &Services, listener: &UnixListener, mut command: UnixStream,
                 });
             }
         });
+        scope.spawn(|| services.backlog.watch());
         let asked = recv::<()>(&mut command).is_ok();
+        services.backlog.build_ended();
         let mut s = state.lock().unwrap();
         if asked {
             let _ = send(&mut command, &(services.events.take_said(), s.active));

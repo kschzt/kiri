@@ -136,6 +136,7 @@ impl<A: Action> Copied<'_, A> {
     /// Best effort: the next job here need not ask the shared store.
     fn publish(self) {
         let stores = &self.services.stores;
+        self.services.backlog.wait(&self.stage, None);
         let _turn = stores.turn(&self.key);
         if let Some(tier) = stores.tiers().first() {
             let _ = stores.block_on(async {
@@ -191,9 +192,6 @@ impl<A: Action> Ran<'_, A> {
         }
         let (selector, before, start) = (&self.selector, self.before, self.start);
         let (reads, key) = when_idle(|| {
-            if !action.read_by_compiles() {
-                stage.teach(&services.digests, out)?;
-            }
             let reads = action.reads(&self.run, stage)?;
             // Read the inputs before looking for changes, so that none is missed.
             let key = action.key(selector, &reads)?;
@@ -201,7 +199,12 @@ impl<A: Action> Ran<'_, A> {
             ensure!(action.selector()? == *selector, "an input changed");
             anyhow::Ok((reads, key))
         })?;
+        // The rest can wait. An edit from now on does no harm.
+        services.backlog.wait(stage, stores.longest_wait());
         let _turn = stores.turn(&key);
+        if !action.read_by_compiles() {
+            when_idle(|| stage.teach(&services.digests, out))?;
+        }
         fs::write(stage.join(A::LIST), serde_json::to_vec(&reads)?)?;
         let streams = (self.run.stdout, self.run.stderr);
         // Asked again: the lookup may have found a store that does not answer.
