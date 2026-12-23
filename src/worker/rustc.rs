@@ -47,8 +47,11 @@ pub struct Unit {
     pub externs: Vec<(String, PathBuf)>,
     pub dependency: Vec<PathBuf>,
     pub search: Vec<(String, PathBuf)>,
-    /// A proc macro, a program or a test: the linker's inputs belong in the key too.
+    /// A proc macro, a program, a test or a shared library: the linker's inputs belong
+    /// in the key too.
     pub links: bool,
+    /// A static library, which holds a copy of everything below it.
+    pub bundles: bool,
     pub test: bool,
 }
 impl Unit {
@@ -58,7 +61,6 @@ impl Unit {
         self.dependency.iter().map(PathBuf::as_path).chain(direct)
     }
 }
-/// Options that neither read files nor add outputs. The full argument list is in
 /// Options that neither read files nor add outputs. The full argument list is in
 /// the key, so this only has to reject options whose effect is not bound there.
 fn known_codegen(o: &str) -> bool {
@@ -211,15 +213,16 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Option<Unit> {
         return None;
     }
     let (mut name, mut out, mut source, mut suffix) = (None, None, None, None);
-    let (mut kind, mut emit) = (None, None);
+    let (mut kinds, mut emit) = (vec![], None);
     let mut it = a.iter().map(String::as_str);
     while let Some(w) = it.next() {
         match w {
             "--crate-name" if name.is_none() => name = Some(it.next()?.to_owned()),
             "--out-dir" if out.is_none() => out = Some(cwd.join(it.next()?)),
-            "--crate-type" if kind.is_none() => kind = Some(it.next()?),
-            "--test" if kind.is_none() => kind = Some("test"),
-            "--emit=dep-info,metadata,link" | "--emit=dep-info,link" => emit = Some(w),
+            "--crate-type" => kinds.push(it.next()?),
+            "--test" if kinds.is_empty() => kinds.push("test"),
+            "--emit=dep-info,metadata,link" => emit = Some(true),
+            "--emit=dep-info,link" => emit = Some(false),
             "-l" => {
                 if it.next()?.contains("verbatim") {
                     return None;
@@ -285,11 +288,6 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Option<Unit> {
             _ => return None,
         }
     }
-    let links = match (kind?, emit?) {
-        ("lib" | "rlib", "--emit=dep-info,metadata,link") => false,
-        ("proc-macro" | "bin" | "test", "--emit=dep-info,link") => true,
-        _ => return None,
-    };
     let mut a = a.clone();
     // The toolchain's own crate, named without a path.
     if let Some(i) = a.windows(2).position(|v| v == ["--extern", "proc_macro"]) {
@@ -299,20 +297,33 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Option<Unit> {
     // Newer Cargo gives every build script its own directory and no suffix.
     let (name, suffix) = (name?, suffix.unwrap_or_default());
     let stem = format!("{name}{suffix}");
+    let mut slots = vec![format!("{stem}.d")];
+    if emit? {
+        slots.push(format!("lib{stem}.rmeta"));
+    }
+    let mut linked = 0;
+    for k in &kinds {
+        let (file, by_linker) = match *k {
+            "lib" | "rlib" => (format!("lib{stem}.rlib"), 0),
+            "staticlib" => (format!("lib{stem}.a"), 0),
+            "proc-macro" | "dylib" | "cdylib" => (format!("lib{stem}.so"), 1),
+            "bin" | "test" => (stem.clone(), 1),
+            _ => return None,
+        };
+        slots.push(file);
+        linked += by_linker;
+    }
+    // The linker's list tells what one link read.
+    if kinds.is_empty() || linked > 1 {
+        return None;
+    }
     Some(Unit {
         source: source?,
         out: out?,
-        slots: match kind? {
-            "proc-macro" => vec![format!("{stem}.d"), format!("lib{stem}.so")],
-            "bin" | "test" => vec![format!("{stem}.d"), stem],
-            _ => vec![
-                format!("{stem}.d"),
-                format!("lib{stem}.rmeta"),
-                format!("lib{stem}.rlib"),
-            ],
-        },
-        links,
-        test: kind? == "test",
+        slots,
+        links: linked == 1,
+        bundles: kinds.contains(&"staticlib"),
+        test: kinds.contains(&"test"),
         externs: ops.externs,
         dependency: ops.dependency.into_iter().map(|p| cwd.join(p)).collect(),
         search: ops
@@ -350,17 +361,20 @@ mod tests {
         ] {
             assert!(of(&format!("{base} {extra}")).is_none(), "{extra}");
         }
-        assert!(of(&base.replace("lib --emit", "proc-macro --emit")).is_none());
         let apart = "-Z embed-metadata=no --extern b=/t/libb.rlib --extern b=/t/libb.rmeta";
         let u = of(&format!("{base} {apart}")).unwrap();
         assert_eq!(u.externs.len(), 2);
         assert!(of(&format!("{base} --extern b=/t/b.rlib --extern b=/u/b.rlib")).is_none());
         let link = base.replace(",metadata", "");
         let kind = |k| of(&link.replace("type lib", k));
-        assert!(kind("type lib").is_none());
         assert_eq!(kind("type bin").unwrap().slots, ["a-1.d", "a-1"]);
         let m = kind("type proc-macro --extern proc_macro");
         assert_eq!(m.unwrap().slots, ["a-1.d", "liba-1.so"]);
+        let several = "type lib --crate-type cdylib --crate-type staticlib";
+        let u = kind(several).unwrap();
+        assert_eq!(u.slots, ["a-1.d", "liba-1.rlib", "liba-1.so", "liba-1.a"]);
+        assert!(u.links && u.bundles);
+        assert!(kind("type dylib --crate-type cdylib").is_none());
     }
     #[test]
     fn state_counts_but_not_its_place() {

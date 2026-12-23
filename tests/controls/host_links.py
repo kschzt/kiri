@@ -110,7 +110,7 @@ class Case:
                           RUSTC=str(shim), LC_ALL='C', TMPDIR=str(self.root))
         self.on = dict(RUSTC_WRAPPER=str(worker), CONTROL_WORKER=str(worker), KIRI_STORE_URL=f'file://{self.root}/store')
 
-    def run(self, on=True, rc=0, keep=False, args=None, **extra):
+    def run(self, on=True, rc=0, keep=False, command='test', args=None, **extra):
         """cargo test, normally from an empty target; return (exit code, linked files).
 
         A build script's launcher counts as the program it starts.
@@ -122,10 +122,10 @@ class Case:
         env = dict(self.stock, CONTROL_LOG=str(log), KIRI_RUN_ID=str(self.count), **extra)
         if on:
             env.update(self.on, KIRI_NATIVE_METRICS=str(events), **extra)
-        q = self.q = subprocess.run([sdk / 'cargo', 'test', '--offline', *(args or ['--lib', '-p', self.n['app']])], cwd=self.ws, env=env, capture_output=True, text=True)
+        q = self.q = subprocess.run([sdk / 'cargo', command, '--offline', *(args or ['--lib', '-p', self.n['app']])], cwd=self.ws, env=env, capture_output=True, text=True)
         assert rc is None or q.returncode == rc, (self.count, q.returncode, q.stdout[-1500:], q.stderr[-3000:])
         self.settle()
-        argv = [json.loads(s) for s in log.read_text().splitlines()] if log.exists() else []
+        argv = self.argv = [json.loads(s) for s in log.read_text().splitlines()] if log.exists() else []
         kind = lambda a: a[a.index('--crate-type') + 1] if '--crate-type' in a else 'test'
         self.links = [a[a.index('--crate-name') + 1] for a in argv if kind(a) in ('proc-macro', 'bin')]
         self.tests = sorted(a[a.index('--crate-name') + 1] for a in argv if '--test' in a)
@@ -454,6 +454,50 @@ def separate_metadata():
     print(f'metadata: passed; {c.count} cargo runs')
 
 
+def libraries():
+    """Shared and static libraries, alone and together with a Rust one in one command."""
+    names = dict(words='grain', native='seed', app='all', shared='only_shared', static='only_static')
+    kinds = {'all': '"lib", "cdylib", "staticlib"', 'only_shared': '"cdylib"', 'only_static': '"staticlib"'}
+
+    def make(ws, n):
+        write(ws / 'Cargo.toml', '[workspace]\nresolver="2"\nmembers=["*"]\nexclude=["target"]\n')
+        package(ws / 'grain', 'grain')
+        write(ws / 'grain/src/lib.rs', 'pub fn word()->i32 {40}\n')
+        package(ws / 'seed', 'seed', 'build="build.rs"')
+        write(ws / 'seed/build.rs', ARCHIVE)
+        write(ws / 'seed/c.c', 'int control_c(void) { return 2; }\n')
+        write(ws / 'seed/src/lib.rs', 'extern "C" { fn control_c()->i32; }\npub fn two()->i32 {unsafe{control_c()}}\n')
+        for name, types in kinds.items():
+            package(ws / name, name, f'[lib]\ncrate-type=[{types}]\n[dependencies]\ngrain={{path="../grain"}}\nseed={{path="../seed"}}')
+            write(ws / name / 'src/lib.rs', f'#[no_mangle] pub extern "C" fn {name}_answer()->i32 {{grain::word() + seed::two()}}\n')
+
+    c = Case('libraries', make, names)
+    # Cargo puts a second name of some of these in target/debug.
+    made = lambda: {str(p.relative_to(c.target)): hashlib.sha256(p.read_bytes()).hexdigest()
+                    for p in (c.target / 'debug').rglob('lib*') if p.suffix in ('.a', '.so', '.rlib')}
+
+    def build(on=True):
+        c.run(on, command='build', args=['--workspace'])
+        return made(), sum(a[a.index('--crate-name') + 1] in kinds for a in c.argv)
+    stock, count = build(False)
+    assert count == 3 and {Path(p).suffix for p in stock} == {'.a', '.so', '.rlib'}, stock
+    assert build() == (stock, 3)
+    assert build() == (stock, 0), c.local()
+    # The Rust library below them, then C code that only a linker or an archive reads.
+    for path, a, b in ((c.ws / 'grain/src/lib.rs', '40', '41'), (c.ws / 'seed/c.c', 'return 2', 'return 3')):
+        path.write_text(path.read_text().replace(a, b))
+        want = build(False)
+        assert want[0] != stock and build() == want, ('wrong restore', path, c.local())
+        assert build() == (want[0], 0), c.local()
+        stock = want[0]
+    # The library itself is used, not only compared.
+    script = 'import ctypes, sys; print(ctypes.CDLL(sys.argv[1]).only_shared_answer())'
+    shared = c.target / 'debug/libonly_shared.so'
+    got = subprocess.run([sys.executable, '-I', '-c', script, shared], capture_output=True, text=True, check=True)
+    assert got.stdout == '44\n', got
+    print(f'libraries: passed; {c.count} cargo runs')
+
+
 ROLES = ('words', 'native', 'macro', 'generated', 'app')
 try:
     control('first', many, {r: r + '_a' for r in ROLES})
@@ -462,6 +506,7 @@ try:
     executables('harnesses', dict(leaf='leaf_a', middle='middle_a', app='app_a', alone='alone_a'))
     executables('harnesses-renamed', dict(leaf='oak', middle='elm', app='ash', alone='fir'))
     separate_metadata()
+    libraries()
 except BaseException:
     print('kept', top, file=sys.stderr)
     raise
