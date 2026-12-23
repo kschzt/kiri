@@ -3,6 +3,7 @@
 use super::{
     executor::{when_idle, Request, Run},
     files::{self, Time},
+    remote::Job,
     services::Services,
     stage::Stage,
     store::{within, Store, Streams, Tier, LOOKUP, TRANSFER},
@@ -44,6 +45,8 @@ pub trait Action: Sync {
     /// The full key: the present contents of what the last run read.
     fn key(&self, selector: &Blob, reads: &Self::Reads) -> Result<Blob>;
 
+    /// What a run on another machine needs; an error if it cannot run there.
+    fn elsewhere(&self) -> Result<Job<'_>>;
     /// An error means that this run cannot be stored.
     fn before(&self) -> Result<Self::Before>;
     /// Hand over the stored files of the run that began at `start`. Cargo waits for this,
@@ -63,8 +66,10 @@ pub trait Action: Sync {
 /// What became of an action.
 pub struct Done<'a, A: Action> {
     pub status: ExitStatus,
-    /// What a restored command would have printed. A command that ran has printed it.
-    pub restored: Option<Streams>,
+    /// What the command said, if nobody has printed it yet.
+    pub unsaid: Option<Streams>,
+    /// It did not run at all.
+    pub restored: bool,
     /// What is left to do. Cargo need not wait for it.
     pub upload: Option<Upload<'a, A>>,
 }
@@ -80,7 +85,8 @@ pub fn run<'a, A: Action>(
         if let Some((streams, copy)) = lookup(services, action, selector, began) {
             return Ok(Done {
                 status: ExitStatus::default(),
-                restored: Some(streams),
+                unsaid: Some(streams),
+                restored: true,
                 upload: copy.map(Upload::Copied),
             });
         }
@@ -90,6 +96,7 @@ pub fn run<'a, A: Action>(
     let began = Instant::now();
     let run = execute(action.request())?;
     let status = run.status;
+    let unsaid = (!run.printed).then(|| (run.stdout.clone(), run.stderr.clone()));
     let mut times = json!({"run_ms":ms(began),"own_ms":looked});
     let upload = status.success().then(|| {
         let (selector, before, start) = ready?;
@@ -115,7 +122,8 @@ pub fn run<'a, A: Action>(
     });
     Ok(Done {
         status,
-        restored: None,
+        unsaid,
+        restored: false,
         upload,
     })
 }

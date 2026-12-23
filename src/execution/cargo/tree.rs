@@ -112,6 +112,10 @@ impl Inputs {
         self.at(parent)?.files.insert(name, (blob, executable));
         Ok(())
     }
+    /// A file without contents.
+    pub fn empty(&mut self, path: &Path) -> Result<()> {
+        self.put(path, Blob::bytes(b""), false)
+    }
     pub fn stored(&mut self, path: &Path, root: Blob) -> Result<()> {
         let name = path.file_name().and_then(|n| n.to_str());
         let name = name.context("bad directory name")?.to_owned();

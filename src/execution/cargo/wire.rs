@@ -112,6 +112,12 @@ pub struct ExecuteResponse {
     #[prost(message, optional, tag = "3")]
     pub status: Option<Status>,
 }
+/// The part of ExecuteOperationMetadata that says how far an action is.
+#[derive(Clone, PartialEq, Message)]
+pub struct Stage {
+    #[prost(int32, tag = "1")]
+    pub stage: i32,
+}
 #[derive(Clone, PartialEq, Message)]
 pub struct Status {
     #[prost(int32, tag = "1")]

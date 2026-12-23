@@ -7,7 +7,7 @@ use std::{collections::BTreeSet, fs};
 
 /// True if one of these arguments or variable values has an option such as
 /// `-march=native` or `-Ctarget-cpu=native`, also inside another argument.
-fn native<'a>(texts: impl IntoIterator<Item = &'a str>) -> bool {
+pub fn native<'a>(texts: impl IntoIterator<Item = &'a str>) -> bool {
     let end = |c: char| c.is_whitespace() || "\x1f,;\"'".contains(c);
     texts.into_iter().flat_map(|t| t.split(end)).any(|w| {
         w.strip_suffix("=native").is_some_and(|o| {

@@ -26,6 +26,8 @@ pub struct Request {
     pub env: BTreeMap<OsString, OsString>,
     /// The program is a build script.
     pub script: bool,
+    /// The process that started this one: Cargo.
+    pub parent: u32,
     /// Marks the events of one command.
     pub id: String,
 }
@@ -57,6 +59,7 @@ impl Request {
             args: args.collect(),
             script: script.is_some(),
             cwd: env::current_dir()?,
+            parent: std::os::unix::process::parent_id(),
             env: env::vars_os().collect(),
             id: format!("{}-{}", process::id(), now.as_nanos()),
         })
@@ -95,11 +98,13 @@ impl Request {
         c
     }
 }
-/// How a command ended. Cargo has already seen both streams.
+/// How a command ended.
 pub struct Run {
     pub status: ExitStatus,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    /// Cargo has already seen both streams.
+    pub printed: bool,
 }
 /// Run a command here and pass its messages on as they come: Cargo starts dependents
 /// as soon as it hears that the metadata is ready.
@@ -129,6 +134,7 @@ pub fn local(request: &Request) -> io::Result<Run> {
         status: child.wait()?,
         stdout,
         stderr,
+        printed: true,
     })
 }
 /// End as the compiler did: with its exit code, or by the same signal.

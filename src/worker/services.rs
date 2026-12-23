@@ -1,9 +1,11 @@
 //! What outlives one command. A process that serves many commands keeps one of these;
 //! a process started for a single command makes its own.
 use super::{digest::Digests, events::Events, limit, store::Stores};
+use crate::Blob;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env,
+    ffi::OsString,
     fs::{self, File},
     io,
     path::PathBuf,
@@ -14,6 +16,9 @@ pub struct Services {
     pub digests: Digests,
     pub stores: Stores,
     pub events: Events,
+    /// Paths that the tools of an earlier remote run looked for and that are here, by the
+    /// tools. See `Sent::look`.
+    pub needed: Mutex<BTreeMap<Blob, BTreeSet<OsString>>>,
 }
 impl Services {
     /// As the environment of this process, which Cargo started, asks for them.
@@ -24,6 +29,7 @@ impl Services {
             digests: Digests::new(remembered()),
             stores: Stores::from_env(dir, marks.clone()),
             events: Events::from_env(marks),
+            needed: Mutex::default(),
         }
     }
     /// For a session: what is slow to set up is kept, and nothing is printed.
@@ -32,6 +38,7 @@ impl Services {
             digests: Digests::new(remembered()),
             stores: Stores::from_env(folder(), Marks::default()),
             events: Events::for_session(),
+            needed: Mutex::default(),
         };
         services.stores.with_own();
         services.stores.keep_open()?;

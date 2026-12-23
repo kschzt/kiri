@@ -27,6 +27,7 @@ use std::{
     thread,
 };
 use tempfile::TempDir;
+use tokio::io::{unix::AsyncFd, Interest};
 
 /// The command's end of the session.
 pub(super) struct Session {
@@ -148,7 +149,7 @@ fn listen(services: &Services, listener: &UnixListener, mut command: UnixStream,
         while s.active > 0 {
             s = changed.wait(s).unwrap();
         }
-        let event = serde_json::json!({"phase":"session","pid":std::process::id(),"served":s.served,"restored":s.restored});
+        let event = serde_json::json!({"phase":"session","pid":std::process::id(),"served":s.served,"restored":s.restored,"stores":services.stores.stats()});
         services.events.note_session(event);
         drop(s);
         let _ = send(&mut command, &services.events.take_said());
@@ -202,13 +203,30 @@ impl<F: FnMut()> Host for Asker<F> {
             status: ExitStatus::from_raw(status),
             stdout,
             stderr,
+            printed: true,
         })
     }
-    fn done(&mut self, status: ExitStatus, restored: Option<Streams>) -> io::Result<()> {
-        if restored.is_some() {
+    /// It sends nothing while it waits, so all there is to read is the end.
+    async fn gone(&self) {
+        let conn = self.conn.borrow().as_ref().map(UnixStream::try_clone);
+        // Safety: the registration owns the stream, so the descriptor stays open.
+        let watch = |c| unsafe { AsyncFd::register_with_interest(c, Interest::READABLE) };
+        let conn = conn.and_then(|c| watch(c.ok()?).ok());
+        match conn {
+            Some(conn) => drop(conn.readable().await),
+            None => std::future::pending().await,
+        }
+    }
+    fn done(
+        &mut self,
+        status: ExitStatus,
+        unsaid: Option<Streams>,
+        restored: bool,
+    ) -> io::Result<()> {
+        if restored {
             (self.restored)();
         }
-        self.send(&Reply::Done(status.into_raw(), restored))?;
+        self.send(&Reply::Done(status.into_raw(), unsaid))?;
         self.conn.take();
         Ok(())
     }
