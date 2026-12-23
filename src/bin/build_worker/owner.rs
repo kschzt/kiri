@@ -1,7 +1,7 @@
 //! One owner per Cargo process, not a daemon. The listener is not inherited.
 use anyhow::{ensure, Context, Result};
 use std::{
-    env, fs,
+    fs,
     io::{Read, Write},
     os::{
         fd::AsRawFd,
@@ -12,7 +12,7 @@ use std::{
             process::{CommandExt, ExitStatusExt},
         },
     },
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Command,
     sync::atomic::{AtomicBool, AtomicI32, Ordering},
 };
@@ -102,11 +102,14 @@ pub(super) fn run_or(mut cmd: Command, mut fallback: Option<Command>) -> Result<
         let listener = UnixListener::bind_addr(&socket)?;
         Ok((dir, path, socket, listener))
     })();
-    let (dir, path, socket, listener) = match setup {
+    let (_dir, path, socket, listener) = match setup {
         Ok(v) => v,
         Err(e) => {
             return match fallback.as_mut() {
-                Some(c) => Err(c.exec().into()),
+                Some(c) => {
+                    eprintln!("kiri: {e:#}; running plain Cargo");
+                    Err(c.exec().into())
+                }
                 None => Err(e),
             }
         }

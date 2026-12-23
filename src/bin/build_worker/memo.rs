@@ -9,7 +9,6 @@ use std::{
     ffi::OsString,
     fs,
     io::{Read, Write},
-    net::Shutdown,
     os::unix::{fs::MetadataExt, net::UnixStream},
     path::{Path, PathBuf},
     process::Command,
@@ -21,7 +20,7 @@ struct ContextKey {
     cwd: PathBuf,
     vars: BTreeMap<OsString, OsString>,
 }
-thread_local! {static CTX:RefCell<Option<(PathBuf,BTreeMap<OsString,OsString>)>>=RefCell::new(None);static EXTRA:RefCell<BTreeSet<PathBuf>>=RefCell::new(BTreeSet::new());}
+thread_local! {static CTX:RefCell<Option<(PathBuf,BTreeMap<OsString,OsString>)>>=const { RefCell::new(None) };static EXTRA:RefCell<BTreeSet<PathBuf>>=const { RefCell::new(BTreeSet::new()) };}
 pub(super) fn cmd(p: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut c = Command::new(p);
     CTX.with(|x| {
@@ -88,9 +87,10 @@ impl Entry {
             .all(|(p, s)| state(p).is_ok_and(|v| v == *s))
     }
 }
+type Slot = Arc<Mutex<Option<Entry>>>;
 #[derive(Default)]
 pub(crate) struct Cache {
-    entries: Mutex<BTreeMap<Vec<u8>, Arc<Mutex<Option<Entry>>>>>,
+    entries: Mutex<BTreeMap<Vec<u8>, Slot>>,
 }
 const LIMIT: u64 = 2 << 20;
 fn send<T: serde::Serialize>(s: &mut UnixStream, v: &T) -> Result<()> {

@@ -1,6 +1,6 @@
 //! Per-occurrence local custody. Event stream watches named edges (including
 //! negative module and crate search candidates); no whole target digest.
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use cargo_kiri::Blob;
 use std::{
     collections::{BTreeMap, BTreeSet},

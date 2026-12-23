@@ -1,5 +1,6 @@
 //! Host-side Rust frontend input proof. No source scanner, extra rustc or
 //! diagnostic log. No host is constructed from a depfile, Cargo args or env.
+use super::dep;
 use anyhow::{ensure, Context, Result};
 use cargo_kiri::Blob;
 use serde::{Deserialize, Serialize};
@@ -7,8 +8,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
 };
-#[path = "../../trusted_unit_dep_info.rs"]
-mod dep;
 
 /// Construct only from a producer manifest already verified by the store AND
 /// the host for the live generation. Paths are final Cargo slots. dependencies
@@ -51,6 +50,24 @@ pub(crate) struct Invocation {
     pub search: Vec<PathBuf>,
     pub externs: Vec<(String, PathBuf)>,
 }
+/// `--json` values that only choose which messages rustc writes to stderr. Stored
+/// results replay stderr, and the whole argument stays in the key. Anything else,
+/// such as timings, is left to rustc.
+pub(crate) fn json_messages(arg: &str) -> bool {
+    arg.strip_prefix("--json=").is_some_and(|v| {
+        v.split(',').all(|k| {
+            matches!(
+                k,
+                "diagnostic-short"
+                    | "diagnostic-rendered-ansi"
+                    | "artifacts"
+                    | "future-incompat"
+                    | "unused-externs"
+                    | "unused-externs-silent"
+            )
+        })
+    })
+}
 /// Parse only search operands here; the owning dispatcher validates the entire
 /// command/role/flags and separately binds its unmodified argv and environment.
 pub(crate) struct SearchOperands {
@@ -59,6 +76,16 @@ pub(crate) struct SearchOperands {
     pub externs: Vec<(String, PathBuf)>,
 }
 pub(crate) fn operands(args: &[String]) -> Result<SearchOperands> {
+    let all = every_operand(args)?;
+    // These callers do not bind what a proc macro reads.
+    ensure!(
+        all.externs.iter().all(|(_, p)| normal(p)),
+        "unsupported explicit extern"
+    );
+    Ok(all)
+}
+/// Also accepts proc macros.
+pub(crate) fn every_operand(args: &[String]) -> Result<SearchOperands> {
     let mut dirs = vec![];
     let mut scopes = vec![];
     let mut edges = vec![];
@@ -73,15 +100,18 @@ pub(crate) fn operands(args: &[String]) -> Result<SearchOperands> {
             let (name, path) = v.split_once('=').context("unbound extern")?;
             let p = PathBuf::from(path);
             ensure!(
-                ident(name) && names.insert(name) && absolute(&p) && normal(&p),
+                ident(name)
+                    && names.insert(name)
+                    && absolute(&p)
+                    && (normal(&p) || p.extension().is_some_and(|e| e == "so")),
                 "unsupported explicit extern"
             );
             edges.push((name.to_owned(), p));
-        } else if a.starts_with("-L") {
-            let v = if a == "-L" {
+        } else if let Some(joined) = a.strip_prefix("-L") {
+            let v = if joined.is_empty() {
                 it.next().context("missing search path")?.as_str()
             } else {
-                &a[2..]
+                joined
             };
             let (kind, raw) = ["dependency", "crate", "native", "framework", "all"]
                 .iter()
@@ -133,12 +163,6 @@ impl Evidence {
     pub(crate) fn pin(&self) -> Result<Blob> {
         Blob::of(&("kiri/rust-frontend-inputs/1", self))
     }
-}
-/// The cold path uses dep-info only after the actual emitter exited successfully.
-/// The reader uses an authenticated parent hint, validated against the SAME
-/// occurrence recipe and current source namespace by the caller before use.
-pub(crate) fn qualify(v: &impl Current, inv: &Invocation, bytes: &[u8]) -> Result<Evidence> {
-    qualified(v, inv, bytes, false)
 }
 pub(crate) fn qualify_exact(v: &impl Current, inv: &Invocation, bytes: &[u8]) -> Result<Evidence> {
     qualified(v, inv, bytes, true)
@@ -303,10 +327,27 @@ pub(crate) fn qualified(
 mod search_roles {
     use super::*;
     #[test]
+    fn json_values_must_be_understood() {
+        assert!(json_messages(
+            "--json=diagnostic-rendered-ansi,artifacts,future-incompat"
+        ));
+        assert!(json_messages(
+            "--json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent"
+        ));
+        for v in [
+            "--json=",
+            "--json=artifacts,timings",
+            "--json=artifacts,",
+            "--json",
+        ] {
+            assert!(!json_messages(v), "{v}");
+        }
+    }
+    #[test]
     fn kinds_and_order() -> Result<()> {
         let mut a = vec![];
         for k in ["dependency", "crate", "native", "framework", "all", ""] {
-            let x = if k == "" {
+            let x = if k.is_empty() {
                 "relative".into()
             } else {
                 format!("{k}=relative")

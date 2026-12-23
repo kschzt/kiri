@@ -17,21 +17,21 @@ pub(super) enum Layout {
     Native(PathBuf),
     Staged(Rc<TempDir>, PathBuf),
 }
-struct Plan {
+pub(super) struct Plan {
     layout: Layout,
     names: Vec<String>,
 }
-struct Flight {
+pub(super) struct Flight {
     child: Child,
     out: File,
     err: File,
     plan: Plan,
 }
-struct Slot {
+pub(super) struct Slot {
     name: String,
     file: File,
 }
-struct ResultFiles {
+pub(super) struct ResultFiles {
     result: Rc<Output>,
     slots: Vec<Slot>,
     plan: Plan,
@@ -54,6 +54,9 @@ impl Completion {
         ensure!(slots.iter().all(|p| missing(p)), "restore slot occupied");
         *self = Self::Installing(slots);
         Ok(())
+    }
+    pub fn restoring(&self) -> bool {
+        matches!(self, Self::Installing(_))
     }
     pub fn restore_missed(&mut self) {
         *self = Self::Ready;
@@ -282,7 +285,7 @@ fn missing(p: &Path) -> bool {
     p.symlink_metadata()
         .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
-fn propagate(s: ExitStatus) -> io::Result<i32> {
+pub(super) fn propagate(s: ExitStatus) -> io::Result<i32> {
     if let Some(code) = s.code() {
         return Ok(code);
     }

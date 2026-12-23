@@ -4,18 +4,14 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs,
-    io::Write,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
 #[derive(Debug)]
 pub(super) struct Route {
-    pub cargo: PathBuf,
-    pub worker: PathBuf,
     pub compiler: PathBuf,
     pub cwd: PathBuf,
-    pub manifest_dir: PathBuf,
     pub out_dir: PathBuf,
     pub role: &'static str,
 }
@@ -31,7 +27,7 @@ fn resolve(tool: &OsStr, cwd: &Path) -> Option<PathBuf> {
 impl Route {
     pub fn discover(tool: &OsStr, args: &[OsString]) -> Option<Self> {
         let cwd = env::current_dir().ok()?;
-        let manifest_dir = cwd.join(env::var_os("CARGO_MANIFEST_DIR")?);
+        env::var_os("CARGO_MANIFEST_DIR")?;
         let cargo = fs::read_link(format!("/proc/{}/exe", unsafe { libc::getppid() })).ok()?;
         let expected = resolve(&env::var_os("CARGO")?, &cwd)?;
         let (a, b) = (fs::metadata(&cargo).ok()?, fs::metadata(expected).ok()?);
@@ -58,11 +54,8 @@ impl Route {
             }
         }
         Some(Self {
-            cargo,
-            worker: env::current_exe().ok()?,
             compiler: resolve(tool, &cwd)?,
             cwd,
-            manifest_dir,
             out_dir: out?,
             role: if harness {
                 "test_harness"
@@ -72,48 +65,5 @@ impl Route {
                 "other"
             },
         })
-    }
-}
-/// Opt-in local handoff counter. No raw env/argv or optimistic exit code.
-pub fn compiler_handoff(route: Option<&Route>, args: &[OsString]) {
-    let (role, reason) = match route {
-        None => ("unclassified", "no_cargo_product_route"),
-        Some(r)
-            if r.role == "test_harness"
-                && args
-                    .iter()
-                    .any(|a| a == "--extern" || a.as_encoded_bytes().starts_with(b"--extern=")) =>
-        {
-            (r.role, "unverified_extern_closure")
-        }
-        Some(r) if r.role == "test_harness" => (r.role, "no_runtime_proof"),
-        Some(r) => (r.role, "no_qualified_role_handler"),
-    };
-    event("local_exec_attempt", role, reason);
-}
-/// Use only at the actual linker delegate boundary. Do not infer this event
-/// from --emit=link; it is a handoff, not a successful linker exit.
-pub fn linker_handoff() {
-    event("linker_exec_attempt", "linker", "no_qualified_link_handler");
-}
-fn event(phase: &str, role: &str, reason: &str) {
-    let Some(path) = env::var_os("KIRI_NATIVE_METRICS") else {
-        return;
-    };
-    let event =
-        serde_json::json!({"phase":phase,"role":role,"pid":std::process::id(),"reason":reason});
-    // Metrics are best effort; never create a file through a symlink or block on a FIFO.
-    if let Ok(mut f) = fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
-        if f.metadata().is_ok_and(|m| m.is_file()) {
-            let mut line = event.to_string();
-            line.push('\n');
-            let _ = f.write(line.as_bytes());
-        }
     }
 }

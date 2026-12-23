@@ -1,19 +1,15 @@
 use super::{depfile_link, product, product::Proof, verified_store::Backend};
 use anyhow::{ensure, Context, Result};
 use cargo_kiri::Blob;
-use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     env,
     ffi::{OsStr, OsString},
     fs::{self, File},
-    io::{Read, Seek, Write},
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::{
-            fs::{MetadataExt, PermissionsExt},
-            process::ExitStatusExt,
-        },
+    io::Write,
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        process::ExitStatusExt,
     },
     path::{Path, PathBuf},
     process::Command,
@@ -28,7 +24,7 @@ fn ident(s: &str) -> bool {
 #[path = "harness_transfer.rs"]
 pub(super) mod transfer;
 
-thread_local! {static OCC:std::cell::RefCell<serde_json::Value>=std::cell::RefCell::new(serde_json::Value::Null);}
+thread_local! {static OCC:std::cell::RefCell<serde_json::Value>=const { std::cell::RefCell::new(serde_json::Value::Null) };}
 pub(super) fn occurrence(tool: &OsStr, raw: &[OsString]) {
     if env::var_os("KIRI_NATIVE_METRICS").is_none() {
         return;
@@ -301,7 +297,7 @@ pub(super) fn installed(
     ]);
     let adapter = tempfile::Builder::new()
         .prefix("link-adapter-")
-        .tempdir_in(&job)?;
+        .tempdir_in(job)?;
     let ad = adapter.path();
     fs::set_permissions(ad, fs::Permissions::from_mode(0o700))?;
     for n in ["cc", "ld.lld"] {
@@ -342,7 +338,7 @@ pub(super) fn installed(
         .collect::<Vec<_>>();
     vars.sort();
     let idx = Blob::of(&("installed-discovery-hint/1", raw, &r.cwd, vars))?;
-    let hd = tempfile::tempdir_in(&job)?;
+    let hd = tempfile::tempdir_in(job)?;
     let hn = vec!["h.json".to_owned()];
     let blob_hint: Option<super::live_frontend::Hint> = if rt
         .block_on(db.restore(&idx.hash, &hn, hd.path(), true, Some(&[0o600])))?
@@ -387,13 +383,7 @@ pub(super) fn installed(
     };
     let cached_native = blob_hint
         .as_ref()
-        .map(|h| {
-            super::native_search::group_search::NativeBytes::for_hint(
-                &h.external,
-                &m.sysroot,
-                &m.drivers,
-            )
-        })
+        .map(|h| super::group_search::NativeBytes::for_hint(&h.external, &m.sysroot, &m.drivers))
         .unwrap_or_default();
     super::app_phase::mark("product_lookup_validation");
     let qualify = |bh: &super::live_frontend::Hint| -> Result<_> {
@@ -416,11 +406,7 @@ pub(super) fn installed(
         }
         live.held.check()?;
         let evidence = live.evidence(&invocation, &bh.dep)?;
-        let g = super::native_search::group_search::Groups::resolve_with(
-            &r.cwd,
-            &bh.lld,
-            &cached_native,
-        )?;
+        let g = super::group_search::Groups::resolve_with(&r.cwd, &bh.lld, &cached_native)?;
         ensure!(g.joins(&bh.external)?, "GROUP/depfile mismatch");
         let (objects, count, prior) = super::object_inputs::reconcile(
             cached_dirs(&bh.cc_args)?,
@@ -571,7 +557,7 @@ pub(super) fn installed(
                     &fs::read(ad.join("before.component"))
                         .context("no complete pre-link object witness")?,
                 )?;
-                let g = super::native_search::group_search::Groups::resolve(&r.cwd, &hint.lld)?;
+                let g = super::group_search::Groups::resolve(&r.cwd, &hint.lld)?;
                 let (op, _, _) = super::object_inputs::reconcile(
                     &super::object_inputs::driver_dirs(&cc, &hint.cc_args)?,
                     &hint.cc_args,
@@ -693,7 +679,7 @@ pub(super) fn delegate_entry() -> Result<Option<i32>> {
         let (raw, stage): (Vec<String>, PathBuf) =
             serde_json::from_slice(&fs::read(dir.join("logical.json"))?)?;
         let cc_args = serde_json::from_slice::<Vec<String>>(&fs::read(dir.join("cc.argv"))?)?;
-        let g = super::native_search::group_search::Groups::resolve(&env::current_dir()?, &args)?;
+        let g = super::group_search::Groups::resolve(&env::current_dir()?, &args)?;
         let mut files = g
             .selections()
             .map(|(_, r)| r.to_owned())

@@ -6,6 +6,7 @@ fn cmd(c: &mut Command) -> Result<()> {
     Ok(())
 }
 #[test]
+#[cfg_attr(not(target_arch = "x86_64"), ignore = "links x86-64 assembly")]
 fn actual_lld_nested_group() -> Result<()> {
     let t = tempfile::tempdir()?;
     let root = t.path().canonicalize()?;
@@ -51,7 +52,14 @@ fn actual_lld_nested_group() -> Result<()> {
         "-louter".into(),
         format!("--dependency-file={}", dep.display()),
     ];
-    let linker = std::env::var_os("KIRI_TEST_LLD").context("linker")?;
+    let host = format!(
+        "lib/rustlib/{}-unknown-linux-gnu/bin/rust-lld",
+        std::env::consts::ARCH
+    );
+    let sysroot = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()?;
+    let linker = Path::new(String::from_utf8(sysroot.stdout)?.trim()).join(host);
     let mut memo = NativeBytes::default();
     for (p, _) in Groups::resolve(cwd, &a)?.selections() {
         let p = p.canonicalize()?;
@@ -63,28 +71,29 @@ fn actual_lld_nested_group() -> Result<()> {
         let g = Groups::resolve_with(cwd, &a, &memo)?;
         ensure!(g.component()? == Groups::resolve(cwd, &a)?.component()?);
         cmd(Command::new(&linker).current_dir(cwd).args(&a))?;
-        let paths = super::super::super::depfile_link::linker_deps(&fs::read(&dep)?, &exe)?;
+        let paths = crate::worker::depfile_link::linker_deps(&fs::read(&dep)?, &exe)?;
         let paths = paths.into_iter().map(|p| cwd.join(p)).collect::<Vec<_>>();
         ensure!(g.joins(&paths)?, "unexpected depfile: {paths:?}");
         ensure!(Command::new(&exe).status()?.code() == Some(code));
         Ok(g)
     };
     let first = check(7)?;
+    let same = |g: &Groups| -> Result<bool> { Ok(Groups::resolve(cwd, &a)? == *g) };
     assert!(first.absences().any(|p| p == scripts.join("delegate.so")));
     fs::write(early.join("unrelated.a"), b"x")?;
-    assert!(first.current(cwd, &a)? && first.component()? == check(7)?.component()?);
+    assert!(same(&first)? && first.component()? == check(7)?.component()?);
     let old = fs::read(late.join("libchosen.a"))?;
     archive(late, 8)?;
-    assert!(!first.current(cwd, &a)?);
+    assert!(!same(&first)?);
     check(8)?;
     fs::write(late.join("libchosen.a"), old)?;
-    assert!(first.current(cwd, &a)?);
+    assert!(same(&first)?);
     archive(early, 9)?;
-    assert!(!first.current(cwd, &a)?);
+    assert!(!same(&first)?);
     check(9)?;
     fs::remove_file(early.join("libchosen.a"))?;
     fs::write(scripts.join("delegate.so"), "GROUP ( -l:libchosen.a )")?;
-    assert!(!first.current(cwd, &a)?);
+    assert!(!same(&first)?);
     check(7)?;
     fs::write(scripts.join("delegate.so"), "GROUP ( libouter.so )")?;
     assert!(Groups::resolve(cwd, &a).is_err());
@@ -143,6 +152,6 @@ fn options_are_ordered_and_files_are_not_silently_discarded() -> Result<()> {
     let pa = flags(&["-plugin", plugin.to_str().unwrap()]);
     let before = Groups::resolve(&cwd, &pa)?;
     fs::write(&plugin, b"test-B")?;
-    ensure!(!before.current(&cwd, &pa)?);
+    ensure!(before != Groups::resolve(&cwd, &pa)?);
     Ok(())
 }

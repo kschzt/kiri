@@ -1,10 +1,10 @@
 //! Reconcile the complete external file list, not a table of CRT basenames.
-use super::native_search::group_search::Groups;
+use super::group_search::Groups;
 use anyhow::{ensure, Context, Result};
 use cargo_kiri::Blob;
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
+    collections::BTreeSet,
+    fs::File,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,

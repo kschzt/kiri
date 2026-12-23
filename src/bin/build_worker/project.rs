@@ -28,39 +28,48 @@ pub(super) fn run(args: Vec<OsString>) -> io::Result<i32> {
     }
     let base = env::current_dir()?;
     let path = Path::new(store);
-    let mut stock = Command::new(cargo);
-    stock.args(argv);
-    let enabled = cfg!(feature = "isolated-depfile-experiment")
-        && base.join("Cargo.toml").is_file()
-        && path.starts_with(&base)
-        && path != base
-        && private_directory(path)
-        && [
-            "RUSTC_WRAPPER",
-            "RUSTC_WORKSPACE_WRAPPER",
-            "CARGO_BUILD_RUSTC_WRAPPER",
-            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
-            "KIRI_STORE_URL",
-            "KIRI_ISOLATED_DEPFILE_STORE",
-        ]
-        .iter()
-        .all(|n| env::var_os(n).is_none());
-    if !enabled {
-        return Err(stock.exec());
+    let stock = |reason: &str| {
+        eprintln!("kiri: {reason}; running plain Cargo");
+        Err(Command::new(cargo).args(argv).exec())
+    };
+    if !cfg!(feature = "isolated-depfile-experiment") {
+        return stock("this build has no project store support");
+    }
+    if !base.join("Cargo.toml").is_file() {
+        return stock("no Cargo.toml in the current directory");
+    }
+    if !path.starts_with(&base) || path == base {
+        return stock("the store must be inside the project directory");
+    }
+    if !private_directory(path) {
+        return stock("the store must be an existing directory you own with mode 0700");
+    }
+    if let Some(n) = [
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        "KIRI_STORE_URL",
+        "KIRI_ISOLATED_DEPFILE_STORE",
+    ]
+    .iter()
+    .find(|n| env::var_os(n).is_some())
+    {
+        return stock(&format!("{n} is already set"));
     }
     for sub in ["objects", "entries"] {
         let p = path.join(sub);
         match fs::symlink_metadata(&p) {
             Ok(_) if private_directory(&p) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            _ => return Err(stock.exec()),
+            _ => return stock("a store subdirectory is not private"),
         }
     }
     let Some(s) = path.to_str() else {
-        return Err(stock.exec());
+        return stock("the store path is not UTF-8");
     };
     let Ok(wrapper) = env::current_exe() else {
-        return Err(stock.exec());
+        return stock("cannot find this program's path");
     };
     let mut wrapped = Command::new(cargo);
     wrapped
@@ -74,5 +83,7 @@ pub(super) fn run(args: Vec<OsString>) -> io::Result<i32> {
             OsStr::new("stock-product-v1"),
         )
         .env("KIRI_BINARY_DEP_DISCOVERY", "missing");
+    let mut stock = Command::new(cargo);
+    stock.args(argv);
     super::owner::run_or(wrapped, Some(stock)).map_err(io::Error::other)
 }

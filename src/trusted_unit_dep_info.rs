@@ -7,8 +7,8 @@ use std::{
     path::PathBuf,
 };
 
-pub(super) const MAX_BYTES: usize = 4 << 20;
-const MAX_FILES: usize = 16_384;
+pub(super) const MAX_BYTES: usize = 64 << 20;
+const MAX_FILES: usize = 1 << 20;
 const MAX_PATH: usize = 4096;
 
 #[derive(Debug)]
