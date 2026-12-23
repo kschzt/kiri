@@ -380,6 +380,52 @@ async fn stalled_read_reports_client_deadline_without_installing_a_partial_objec
 }
 
 #[tokio::test]
+async fn a_publication_gives_way_to_a_fetch_but_not_for_ever() -> Result<()> {
+    for ends in [true, false] {
+        // Two processes, each with its own connection.
+        let (mut remote, peer) = client(Peer::default(), true);
+        let stalls = Peer {
+            stall_read: true,
+            ..Peer::default()
+        };
+        let (mut other, from) = client(stalls, false);
+        let tmp = tempfile::tempdir()?;
+        remote.fetching = Some(tmp.path().join("fetching"));
+        other.fetching = remote.fetching.clone();
+        let (large, record) = (Blob::bytes(&vec![7; SMALL as usize + 1]), Blob::bytes(b"m"));
+        let source = tmp.path().join("record");
+        fs::write(&source, b"m")?;
+        let called = |peer: &Peer, path: &str| peer.calls.lock().unwrap().iter().any(|p| p == path);
+        let until = async |peer: &Peer, path: &str| {
+            while !called(peer, path) {
+                tokio::task::yield_now().await;
+            }
+        };
+        let wanted = [(large, tmp.path().join("out"))].into();
+        let fetch = tokio::spawn(async move { other.fetch(&wanted).await });
+        until(&from, STREAM_GET).await;
+        let recipe = Blob::bytes(b"r");
+        let files = [(record.clone(), source)].into();
+        let sent = remote.publish_files(&recipe, &record, files, tmp.path());
+        let look = async {
+            until(&peer, FIND).await;
+            for _ in 0..1000 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!called(&peer, BATCH_PUT));
+            if ends {
+                fetch.abort();
+            } else {
+                tokio::time::pause();
+                tokio::time::advance(GIVE_WAY).await;
+            }
+        };
+        tokio::join!(sent, look).0?;
+        assert!(called(&peer, UPDATE));
+    }
+    Ok(())
+}
+#[tokio::test]
 async fn racing_bytestream_writer_needs_exact_ack() -> Result<()> {
     let bytes = vec![42; 4 << 20];
     let key = Blob::bytes(&bytes);
