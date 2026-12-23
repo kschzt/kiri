@@ -163,6 +163,9 @@ class Project:
                 found = next(d for d in (self.at(arm), *self.at(arm).parents) if (d / "Cargo.lock").exists())
                 self.lock = os.path.relpath(found / "Cargo.lock", self.at(arm))
 
+        version = subprocess.run(["rustc", "--version"], cwd=self.at("plain"), env=self.env("plain"), check=True, capture_output=True, text=True).stdout
+        self.rustc = re.sub(r"rustc (\S+) \(\w+ (\S+)\)\s*", lambda m: m[1] + (f" {m[2]}" if "nightly" in m[1] else ""), version)
+
     lock = "Cargo.lock"
 
     def env(self, arm):
@@ -209,7 +212,7 @@ class Project:
             time.sleep(0.1)
         text = log.read_text(errors="replace")
         found = actions(text, self.tree(arm))
-        row = dict(project=self.name, state=state, arm=arm, exit=code, wall=round(wall, 2),
+        row = dict(project=self.name, state=state, arm=arm, rustc=self.rustc, exit=code, wall=round(wall, 2),
                    upload_tail=round(time.monotonic() - began - wall, 2), said=re.findall(r"^kiri: .*", text, re.M),
                    tests=sorted(f"{n} {v}" for n, v in re.findall(r"^test (.+?) \.\.\. (ok|FAILED|ignored)", text, re.M)),
                    messages=sorted(set(re.findall(r"^(?:warning|error).*", text.replace(str(self.tree(arm)), ""), re.M))),
@@ -278,29 +281,47 @@ def compare(p, plain, mine):
 
 
 def digests(target):
-    found = {}
+    paths, programs = [], {}
     for folder, inner, files in os.walk(target):
         inner[:] = [d for d in inner if d not in ("incremental", ".fingerprint", "cargo-timings")]
-        for f in files:
-            path = Path(folder, f)
-            if f == ".rustc_info.json" or f.endswith(".program") or path.is_symlink():
-                continue
+        for path in (Path(folder, f) for f in files if f != ".rustc_info.json"):
             # Kiri puts a launcher in a build script's place and the script beside it.
-            real = path.with_name(f + ".program")
-            with open(real if real.exists() else path, "rb") as opened:
-                found[str(path.relative_to(target))] = hashlib.file_digest(opened, "sha256").hexdigest()
+            # Cargo makes hard links to the launcher.
+            if path.name.endswith(".program"):
+                programs[path.with_suffix("").stat().st_ino] = path
+            elif not path.is_symlink():
+                paths.append(path)
+    found = {}
+    for path in paths:
+        content = programs.get(path.stat().st_ino, path).read_bytes()
+        if path.name in ("stdout", "stderr", "output"):
+            # Scripts that compile C in parallel print the same lines in any order.
+            content = b"\n".join(sorted(content.splitlines()))
+        found[str(path.relative_to(target))] = hashlib.sha256(content).hexdigest()
     return found
 
 
 def compare_bytes(p, state, args, arm="no-incremental"):
     """Plain Cargo twice and Kiri once, at the same path."""
-    builds = []
+    target, builds = p.at(arm) / "target", []
     for side in ("plain-here", "plain-here", arm):
         p.run("bytes-" + state, side, args)
-        builds.append(digests(p.at(side) / "target"))
+        builds.append(digests(target))
     one, two, mine = builds
     alike = {f for f in one if one[f] == two.get(f)}
     changed = sorted(f for f in alike if one[f] != mine.get(f))
+    if changed:  # Keep both versions, and see whether plain Cargo stays with its own.
+        kept = p.logs / f"different-{state}"
+        for side in ("kiri", "plain"):
+            if side == "plain":
+                p.run("bytes-" + state, "plain-here", args)
+                three = digests(target)
+            for f in changed[:20]:
+                if (target / f).exists():
+                    (kept / side / f).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy(target / f, kept / side / f)
+        alike -= {f for f in changed if three.get(f) != one[f]}
+        changed = [f for f in changed if f in alike]
     row = dict(project=p.name, state=state, arm="bytes", same=len(alike) - len(changed), different=changed, varies=sorted(one.keys() ^ two.keys() | one.keys() - alike))
     with open(p.opt.work / "results" / f"{p.name}.jsonl", "a") as f:
         f.write(json.dumps(row) + "\n")
@@ -369,10 +390,11 @@ def report(work):
         gaps = collections.defaultdict(lambda: [0.0, 0, set(), ""])
         print("\n##", "Cargo's own settings" if arm == ARMS[0] else "With CARGO_INCREMENTAL=0")
         print("\nShare of plain Cargo's compile time that the second build restores (actions restored / started)\n")
-        print("| project |", " | ".join(states), "|\n|---|" + "---:|" * len(states))
+        print("| project | rustc |", " | ".join(states), "|\n|---|---|" + "---:|" * len(states))
         for rows in projects:
             name = next(iter(rows.values()))["project"]
-            print(f"| {name} |", " | ".join(share(rows, state, arm, name, gaps) for state in states), "|")
+            compiler = next(iter(rows.values())).get("rustc", "")
+            print(f"| {name} | {compiler} |", " | ".join(share(rows, state, arm, name, gaps) for state in states), "|")
         unknown = {r["project"]: r["unpriced"] for rows in projects for r in rows.values() if r.get("unpriced", 0) > 0.5}
         if unknown:
             print("\nSeconds of plain Cargo that belong to no action above:", unknown)
