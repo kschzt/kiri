@@ -141,7 +141,7 @@ impl Action for Script<'_> {
         let key = key(&("kiri/script-run/2", selector, d, found, &vars))?;
         processor::bind(key, vars.iter().filter_map(|(_, v)| v.as_ref()?.to_str()))
     }
-    fn elsewhere(&self) -> Result<Job<'_>> {
+    fn job(&self) -> Result<Job<'_>> {
         let vars = self.given.env.iter();
         let mut vars = vars.filter(|(k, _)| k.to_str().is_some_and(relevant));
         ensure!(

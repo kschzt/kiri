@@ -82,7 +82,7 @@ pub fn run<A: Action>(
             return Ok(None);
         };
         let client = Client::over(store.clone());
-        let job = action.elsewhere()?;
+        let job = action.job()?;
         tokio::select! {
             done = async {
                 match &job {

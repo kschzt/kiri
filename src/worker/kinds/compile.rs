@@ -179,7 +179,7 @@ impl Action for Compile<'_> {
     fn key(&self, selector: &Blob, reads: &Inputs) -> Result<Blob> {
         product(self, selector, reads)
     }
-    fn elsewhere(&self) -> Result<Job<'_>> {
+    fn job(&self) -> Result<Job<'_>> {
         let args = self.request.args.iter().filter_map(|a| a.to_str());
         ensure!(!native(args), "asks for this machine's processor");
         Ok(Job::Compile(remote::Compile {

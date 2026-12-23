@@ -51,7 +51,7 @@ pub trait Action: Sync {
     fn key(&self, selector: &Blob, reads: &Self::Reads) -> Result<Blob>;
 
     /// What a run on another machine needs; an error if it cannot run there.
-    fn elsewhere(&self) -> Result<Job<'_>>;
+    fn job(&self) -> Result<Job<'_>>;
     /// An error means that this run cannot be stored.
     fn before(&self) -> Result<Self::Before>;
     /// Hand over the stored files of the run that began at `start`. Cargo waits for this,
