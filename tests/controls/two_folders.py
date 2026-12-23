@@ -147,9 +147,10 @@ def contents(target):
             if data.startswith(b'#!/bin/sh\n# Placed by kiri-build-worker'):
                 [program] = p.parent.glob('*.program')
                 data = program.read_bytes()
-            # Scripts that compile C in parallel print in another order each time.
+            # Scripts that compile C in parallel print in another order each time, and
+            # the cc crate prints the name of the wrapper.
             if n in ('output', 'stdout', 'stderr'):
-                data = b'\n'.join(sorted(data.splitlines()))
+                data = b'\n'.join(sorted(l for l in data.splitlines() if not l.startswith(b'RUSTC_WRAPPER = ')))
             found[str(p.relative_to(target))] = hashlib.sha256(data).hexdigest()
     return found
 

@@ -84,7 +84,12 @@ With `"object"`, metadata keeps the real paths for compiler messages, so librari
 
 ## Remote compiles
 
-A remote compile must use the client's real paths, or its libraries are not what plain Cargo writes. Mounting the inputs at those paths does this: 0 of 77 outputs of ripgrep differed on 1.94.0, and 0 of 84 on 1.100.1. A worker that cannot mount uses `--remap-path-prefix` to map its own folder back. That changes the crate hash in every library (64 files), but `rg` and the build scripts stayed identical. Such results may use the normal key if programs, messages and debug information equal plain Cargo's. Local compiles are never remapped.
+A remote compile keeps the same rule by running at the client's real paths, in a mount namespace on the worker. Then nothing is remapped.
+
+- **Real paths equal plain Cargo.** ripgrep: 0 of 77 files differ on 1.94.0 and 0 of 84 on 1.100.1. bat: 0 of 301. The remote worker itself, on NativeLink in dev: 0 of 776 library files, once it also sends the dependency sources that rustc reads to expand their macros.
+- **A worker that cannot mount** maps its own folder back with `--remap-path-prefix`. That is not byte for byte plain Cargo: the crate hash changes in every library, in macro libraries and in some build-script programs. On NativeLink in dev, compiler messages and a panic with its backtrace were the same, and the finished program differed only in a build time that also varies between two plain builds. **Release is not checked yet.** Such results may use the normal key only if it passes too.
+
+Local compiles are never remapped.
 
 ## Checking it
 
