@@ -401,6 +401,7 @@ fn a_build_script_can_ask_for_the_compilers_version() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
+}
 
 /// With nothing set, results are kept in the user's cache folder, up to a size.
 #[test]
