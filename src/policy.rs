@@ -147,6 +147,11 @@ impl Policy {
             comparison: None,
         };
         #[cfg(not(feature = "offline-proof"))]
+        ensure!(
+            Path::new(ROOT).join("policy.json").try_exists()?,
+            "runner policy /etc/gl-hermetic/kiri/policy.json not found"
+        );
+        #[cfg(not(feature = "offline-proof"))]
         let p: Self = serde_json::from_slice(&trusted("policy.json")?)?;
         ensure!(
             valid_scope(&p.scope)
