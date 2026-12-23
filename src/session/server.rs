@@ -1,9 +1,9 @@
 //! One session for each build. Every compile that Cargo starts asks it, so what is slow to
 //! set up is set up once: the store connection, digests, the compiler's identity.
 //!
-//! It belongs to a process: to the `kiri` command or, if something else started Cargo, to
-//! that Cargo. The first compile starts it, as a process of its own, because uploads may go
-//! on after the build has ended.
+//! It belongs to a process: to the `kiri` command, which starts it, or, if something else
+//! started Cargo, to that Cargo, and then the first compile starts it. It is a process of its
+//! own, because uploads may go on after the build has ended.
 use super::wire::{recv, send, Ask, Reply, ENDPOINT};
 use crate::{
     process::{briefly, Process},
@@ -74,12 +74,26 @@ fn above() -> impl Iterator<Item = Process> {
 /// as this forks.
 pub(super) fn reach() -> Option<UnixStream> {
     let (owner, path) = place()?;
-    connect(&path).or_else(|_| start(owner, &path)).ok()
+    connect(&path)
+        .or_else(|_| {
+            // Whether the owner is a `kiri` command, which can tell the user something at its
+            // end, and which Cargo it runs.
+            let command = env::var_os(ENDPOINT).is_some_and(|p| *p == *path);
+            let cargo = above().find(|p| command && p.parent == owner.pid);
+            start(owner, &path, cargo)
+        })
+        .ok()
+}
+/// The session for this `kiri` command, which runs `cargo`.
+pub(super) fn start_for(cargo: u32, path: &Path) -> Option<UnixStream> {
+    start(Process::read(id())?, path, Process::read(cargo)).ok()
 }
 fn connect(path: &Path) -> io::Result<UnixStream> {
     named(path, |p| UnixStream::connect(p))
 }
-fn start(owner: Process, path: &Path) -> io::Result<UnixStream> {
+fn start(owner: Process, path: &Path, cargo: Option<Process>) -> io::Result<UnixStream> {
+    // Whoever cleans up temporary files may have removed it.
+    path.parent().map_or(Ok(()), fs::create_dir_all)?;
     let turn = File::create(path.with_file_name("starting"))?;
     turn.lock()?;
     // Someone else may have been quicker.
@@ -90,9 +104,6 @@ fn start(owner: Process, path: &Path) -> io::Result<UnixStream> {
     let listener = named(path, |p| UnixListener::bind(p))?;
     let session = connect(path)?;
     drop(turn);
-    // Whether the owner is a `kiri` command, which can tell the user something at its end.
-    let command = env::var_os(ENDPOINT).is_some_and(|p| p == path);
-    let cargo = above().find(|p| command && p.parent == owner.pid);
     match unsafe { libc::fork() } {
         -1 => {
             let _ = fs::remove_file(path);
@@ -119,10 +130,8 @@ fn named<T>(path: &Path, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T
 
 /// Cargo has ended, so tell its session. A machine that runs CI may be gone in a moment, so
 /// wait there until the store has everything; elsewhere the session goes on alone.
-pub(super) fn finish(path: &Path) {
-    let _ = (|| -> Result<()> {
-        // There is none if nothing was compiled.
-        let mut session = connect(path)?;
+pub(super) fn finish(path: &Path, started: Option<UnixStream>) {
+    let end = |mut session: UnixStream| -> Result<()> {
         send(&mut session, &Ask::End)?;
         let (said, left): (String, usize) = recv(&mut session)?;
         tell(&said);
@@ -132,7 +141,11 @@ pub(super) fn finish(path: &Path) {
             tell(&recv::<String>(&mut session)?);
         }
         Ok(())
-    })();
+    };
+    // The same one, except if its name was gone and a compile started another.
+    for session in [connect(path).ok(), started].into_iter().flatten() {
+        let _ = end(session);
+    }
 }
 pub(super) fn tell(text: &str) {
     if !text.is_empty() {
@@ -174,6 +187,7 @@ struct State {
     served: u32,
     restored: u32,
     active: usize,
+    ended: bool,
     /// The `kiri` command, once its Cargo has ended.
     command: Option<UnixStream>,
 }
@@ -217,6 +231,10 @@ fn listen(
         while s.active > 0 {
             s = changed.wait(s).unwrap();
         }
+        if s.served == 0 {
+            // Everything was fresh.
+            unsafe { libc::_exit(0) }
+        }
         let event = serde_json::json!({"phase":"session","pid":id(),"served":s.served,"restored":s.restored});
         services.events.note_session(event);
         drop(s);
@@ -234,7 +252,10 @@ fn answer(services: &Services, mut conn: UnixStream, state: &Mutex<State>, comma
     let request = match recv(&mut conn) {
         Ok(Ask::Do(request)) => request,
         Ok(Ask::End) => {
-            state.lock().unwrap().command = Some(conn);
+            let mut s = state.lock().unwrap();
+            if !s.ended {
+                (s.ended, s.command) = (true, Some(conn));
+            }
             return;
         }
         Err(_) => return,

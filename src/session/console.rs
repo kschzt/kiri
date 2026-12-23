@@ -24,5 +24,6 @@ impl Attached {
     pub(super) fn new(_cargo: &mut Command, _args: &[OsString]) -> Self {
         Self
     }
+    pub(super) fn start(&mut self, _cargo: u32) {}
     pub(super) fn finish(self) {}
 }

@@ -44,9 +44,9 @@ Kiri can also be used as `RUSTC_WRAPPER` alone, when something else starts Cargo
 
 ### The session
 
-The first compile starts the session, and it ends with the process it belongs to: the `kiri` command or, without one, the Cargo that asked. So a build in which everything is fresh has none, a killed Cargo leaves none behind, and two Cargos never share one. It first finishes what it has begun: results are stored after Cargo has ended.
+A session ends with the process it belongs to: the `kiri` command, which starts it beside Cargo, or, without one, the Cargo whose first compile started it. So a killed build leaves none behind, and two Cargos never share one. It first finishes what it has begun: results are stored after Cargo has ended.
 
-Where the session listens is named after its owner, in a folder of the user's in the temporary directory. That is how every later compile finds it. Those that look at the same moment take turns, so only one starts it. If no session can start, the compile runs as Cargo's own.
+Where the session listens is named after its owner, in a folder of the user's in the temporary directory. That is how every later compile finds it. Those that look at the same moment take turns, so only one starts it. If its name is gone, because someone cleaned up temporary files, the next compile starts another, and `kiri` asks both at the end. If no session can start, the compile runs as Cargo's own.
 
 ### Why a compiler wrapper alone asks too late
 
