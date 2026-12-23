@@ -5,7 +5,6 @@ mod completion;
 #[path = "../../trusted_unit_dep_info.rs"]
 mod dep;
 mod editable;
-mod incremental_local;
 mod processor;
 mod runner;
 mod rust_inputs;

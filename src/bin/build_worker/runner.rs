@@ -1,11 +1,11 @@
-//! Combined runner mode, used directly as RUSTC_WRAPPER: restore ordinary
-//! libraries, keep incremental state for the test harnesses of the packages the
-//! user asked for, and exec rustc with untouched arguments for everything else. See docs/runner-rollout.md.
+//! Combined runner mode, used directly as RUSTC_WRAPPER: restore libraries, macros,
+//! programs and tests, and run rustc exactly as Cargo asked for everything else.
+//! See docs/runner-rollout.md.
 use super::dep;
 use super::{
     completion::{self, Completion},
     editable::installed_event as note,
-    incremental_local, processor, rust_inputs, script_runs, tool_cache,
+    processor, rust_inputs, script_runs, tool_cache,
     verified_store::Backend,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -33,8 +33,6 @@ use std::{
 mod host_link;
 
 const MODE: &str = "KIRI_RUNNER_MODE";
-const PLAIN: &str = ".kiri.plain";
-const OPT0: &str = "KIRI_HARNESS_OPT0";
 pub(super) const LOOKUP: Duration = Duration::from_secs(3);
 pub(super) const TRANSFER: Duration = Duration::from_secs(300);
 
@@ -99,15 +97,10 @@ pub(super) fn run(tool: OsString, raw: Vec<OsString>) -> io::Result<i32> {
         return Err(stock());
     }
     super::editable::occurrence(&tool, &raw);
-    if let Some(depfile) = selected(&raw) {
-        return harness(&tool, &raw, &depfile);
-    }
     let mut outcome = Completion::Ready;
     let attempt = library(&tool, &raw, &mut outcome);
     outcome.finish(attempt, stock)
 }
-
-// ---- test harnesses ----
 
 pub(super) fn operand<'a>(a: &'a [OsString], flag: &str) -> Option<&'a OsStr> {
     a.windows(2)
@@ -131,242 +124,19 @@ fn codegen(a: &[OsString]) -> Vec<(usize, &'static str, &str)> {
         })
         .collect()
 }
-/// A test harness of a package named by this Cargo command: Cargo marks those
-/// packages with CARGO_PRIMARY_PACKAGE and passes `--test`. Returns its depfile.
-fn selected(a: &[OsString]) -> Option<PathBuf> {
-    env::var_os("CARGO_PRIMARY_PACKAGE")?;
-    let options = codegen(a);
-    let supported = a.iter().any(|v| v == "--test")
-        && !a.iter().any(|v| v.as_bytes().starts_with(b"@"))
-        && a.iter().any(|v| v == "--emit=dep-info,link")
-        // rustc refuses LTO together with incremental compilation.
-        && !options
-            .iter()
-            .any(|(_, _, o)| *o == "lto" || (o.starts_with("lto=") && *o != "lto=off"));
-    if !supported {
-        return None;
+/// The file that running `tool` executes.
+pub(super) fn executable(tool: &OsStr) -> Result<PathBuf> {
+    if tool.as_bytes().contains(&b'/') {
+        return Ok(env::current_dir()?.join(tool));
     }
-    let suffix = options
-        .iter()
-        .find_map(|(_, _, o)| o.strip_prefix("extra-filename="))?;
-    let mut file = operand(a, "--crate-name")?.to_owned();
-    file.push(suffix);
-    file.push(".d");
-    let out = env::current_dir().ok()?.join(operand(a, "--out-dir")?);
-    Some(out.join(file))
+    env::split_paths(&env::var_os("PATH").context("PATH")?)
+        .map(|d| d.join(tool))
+        .find(|p| {
+            p.metadata()
+                .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+        })
+        .context("compiler not found")
 }
-fn opt0(a: &mut [OsString]) {
-    for v in a.iter_mut() {
-        if v == "-O" {
-            *v = "-Copt-level=0".into();
-        }
-    }
-    let levels: Vec<_> = codegen(a)
-        .into_iter()
-        .filter(|(_, _, o)| o.starts_with("opt-level="))
-        .map(|(i, prefix, _)| (i, format!("{prefix}opt-level=0")))
-        .collect();
-    for (i, v) in levels {
-        a[i] = v.into();
-    }
-}
-/// Make Cargo compare our settings with those of the previous build. Without this
-/// a retained target would treat a harness built under the other setting as fresh.
-fn record_settings(depfile: &Path) -> io::Result<()> {
-    let mut lines = b"\n".to_vec();
-    for k in [MODE, OPT0] {
-        lines.extend(b"# env-dep:");
-        lines.extend(k.as_bytes());
-        if let Some(v) = env::var_os(k) {
-            lines.push(b'=');
-            for b in v.as_bytes() {
-                match b {
-                    b'\\' => lines.extend(b"\\\\"),
-                    b'\n' => lines.extend(b"\\n"),
-                    b'\r' => lines.extend(b"\\r"),
-                    b => lines.push(*b),
-                }
-            }
-        }
-        lines.push(b'\n');
-    }
-    fs::OpenOptions::new()
-        .append(true)
-        .open(depfile)?
-        .write_all(&lines)
-}
-fn harness(tool: &OsStr, raw: &[OsString], depfile: &Path) -> io::Result<i32> {
-    let mut args = raw.to_vec();
-    let fast = env::var_os(OPT0).is_some_and(|v| v == "1");
-    if fast {
-        opt0(&mut args);
-    }
-    let state = State::prepare(tool, &args);
-    let incremental =
-        state.as_ref().is_some_and(|s| !s.plain) || incremental_local::requested(&args);
-    let mut outcome = Completion::Ready;
-    let mut state = Some(state);
-    let mut compile = |extra: Option<&OsStr>| {
-        compile_harness(tool, &args, depfile, state.take().flatten(), extra)
-    };
-    let attempt = cached(
-        tool,
-        &shared_args(&args, incremental),
-        &mut outcome,
-        &mut compile,
-    );
-    let mut plain = None;
-    let done = outcome.finish(attempt, || {
-        plain = Some(compile(None));
-        io::Error::other("compiled without a store")
-    });
-    let code = match plain {
-        Some(compiled) => completion::propagate(compiled?.0)?,
-        None => done?,
-    };
-    if code == 0 {
-        if let Err(e) = record_settings(depfile) {
-            eprintln!("kiri: cannot update {}: {e}", depfile.display());
-            return Ok(1);
-        }
-    }
-    Ok(code)
-}
-/// The arguments as they go into the key. Only whether rustc keeps incremental state
-/// matters there, because it then splits the code differently, not where the state is.
-fn shared_args(args: &[OsString], incremental: bool) -> Vec<OsString> {
-    let mut v = args.to_vec();
-    while let Some((i, prefix, _)) = codegen(&v)
-        .into_iter()
-        .find(|(_, _, o)| o.starts_with("incremental="))
-    {
-        v.drain(if prefix.is_empty() { i - 1 } else { i }..=i);
-    }
-    if incremental {
-        v.push("-Cincremental=".into());
-    }
-    v
-}
-/// The kept state of one harness, locked for this process.
-struct State {
-    cmd: Command,
-    _lock: File,
-    key: Blob,
-    dir: PathBuf,
-    /// Its sources need a compile without state; see compile_harness.
-    plain: bool,
-}
-impl State {
-    fn prepare(tool: &OsStr, args: &[OsString]) -> Option<Self> {
-        let root = env::var_os("KIRI_INCREMENTAL_ROOT").filter(|v| !v.is_empty())?;
-        let mut args = args.to_vec();
-        if !incremental_local::requested(&args) {
-            // prepare() replaces this value.
-            args.push("-Cincremental=state".into());
-        }
-        let _ = fs::create_dir_all(&root);
-        match incremental_local::prepare(tool, &args) {
-            Ok((cmd, _lock, key)) => {
-                let dir = PathBuf::from(root).join(&key.hash);
-                let plain = dir.join(PLAIN).exists();
-                Some(Self {
-                    cmd,
-                    _lock,
-                    key,
-                    dir,
-                    plain,
-                })
-            }
-            Err(e) => {
-                say(&format!("incremental state unavailable: {e}"));
-                note(
-                    json!({"phase":"incremental_local_fallback","reason":"state_unavailable","published":false}),
-                );
-                None
-            }
-        }
-    }
-}
-/// Compile a harness with its kept state, if there is a place for it.
-fn compile_harness(
-    tool: &OsStr,
-    args: &[OsString],
-    depfile: &Path,
-    state: Option<State>,
-    extra: Option<&OsStr>,
-) -> Compiled {
-    let stock = || {
-        let mut c = Command::new(tool);
-        c.args(args).args(extra);
-        c
-    };
-    let event = |state: Option<&str>| {
-        note(json!({"phase":"selected_harness","state_key":state,"published":false}))
-    };
-    match state {
-        None => {
-            event(None);
-            run_streaming(&mut stock())
-        }
-        Some(State {
-            mut cmd,
-            _lock,
-            key,
-            dir,
-            plain,
-        }) => {
-            // rustc cannot see that a file read by the assembler changed, and would
-            // reuse the old object. The marker only saves the first of two compiles:
-            // the check below runs either way.
-            let marker = dir.join(PLAIN);
-            event((!plain).then_some(&key.hash));
-            cmd.args(extra);
-            let mut done = run_streaming(&mut if plain { stock() } else { cmd })?;
-            if done.0.success() {
-                match harness_sources(depfile) {
-                    Ok(()) if plain => {
-                        let _ = fs::remove_file(&marker);
-                    }
-                    Ok(()) => (),
-                    Err(e) if !plain => {
-                        note(json!({"phase":"harness_without_state","reason":format!("{e:#}")}));
-                        let _ = clear(&dir).and_then(|()| File::create(&marker));
-                        // The first compile has already shown the same diagnostics.
-                        let o = stock().output()?;
-                        if !o.status.success() {
-                            io::stdout().write_all(&o.stdout)?;
-                            io::stderr().write_all(&o.stderr)?;
-                        }
-                        done = (o.status, done.1, done.2);
-                    }
-                    Err(_) => (),
-                }
-            }
-            Ok(done)
-        }
-    }
-}
-
-/// Remove rustc's session directories; the lock file stays.
-fn clear(state: &Path) -> io::Result<()> {
-    for e in fs::read_dir(state)? {
-        let e = e?;
-        if e.file_type()?.is_dir() {
-            fs::remove_dir_all(e.path())?;
-        }
-    }
-    Ok(())
-}
-/// Fails if the harness's own sources name files that rustc does not report.
-fn harness_sources(depfile: &Path) -> Result<()> {
-    let cwd = env::current_dir()?;
-    for p in dep::parse(&fs::read(depfile)?)?.files {
-        unreported(&fs::read(cwd.join(p))?)?;
-    }
-    Ok(())
-}
-
-// ---- ordinary libraries ----
 
 struct Unit {
     name: String,
@@ -435,14 +205,13 @@ fn known_codegen(o: &str) -> bool {
         | "link-dead-code"
         | "default-linker-libraries"
         | "linker"
+        | "incremental"
         | "link-arg"
         | "link-args"
         // selector() adds the processor for "native".
         | "target-cpu" => true,
         // Other values add output files.
         "split-debuginfo" => v == "off",
-        // Without a path: see shared_args().
-        "incremental" => v.is_empty(),
         _ => false,
     }
 }
@@ -640,7 +409,7 @@ pub(super) fn digest(p: &Path) -> Result<Blob> {
 /// proxy, so the identity has three parts: the file executed, what it reports as
 /// its configuration, and the contents of the toolchain it leads to.
 pub(super) fn compiler(tool: &OsStr) -> Result<(PathBuf, Blob)> {
-    let front = digest(&incremental_local::executable(tool)?)?;
+    let front = digest(&executable(tool)?)?;
     let o = Command::new(tool)
         .args(["--crate-name", "___", "--print=sysroot", "--print=cfg"])
         .stdin(Stdio::null())
@@ -686,6 +455,16 @@ pub(super) fn compiler(tool: &OsStr) -> Result<(PathBuf, Blob)> {
     Ok((sys, id))
 }
 /// Everything known before reading the input list, which it locates.
+/// Whether a compile is incremental changes its result; where the state is does not.
+fn without_state_folder(raw: &[OsString]) -> Vec<OsString> {
+    let mut v = raw.to_vec();
+    for (i, prefix, o) in codegen(raw) {
+        if o.starts_with("incremental=") {
+            v[i] = format!("{prefix}incremental=").into();
+        }
+    }
+    v
+}
 fn selector(u: &Unit, raw: &[OsString], compiler: &Blob) -> Result<Blob> {
     // Variables rustc itself reads. Source-level env!() reads are listed in the
     // depfile and bound by value; product() adds those a proc macro commonly reads.
@@ -694,8 +473,8 @@ fn selector(u: &Unit, raw: &[OsString], compiler: &Blob) -> Result<Blob> {
         .collect();
     vars.sort();
     // The width of the terminal only changes how messages are wrapped.
-    let args: Vec<_> = raw
-        .iter()
+    let args: Vec<_> = without_state_folder(raw)
+        .into_iter()
         .filter(|a| !a.as_bytes().starts_with(b"--diagnostic-width="))
         .collect();
     let key = Blob::of(&(
@@ -950,11 +729,16 @@ async fn publish(
     streams: (&[u8], &[u8]),
     guard: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    db.publish_guarded(
-        &key.hash, &u.slots, &u.upload, streams.0, streams.1, None, guard,
-    )
-    .await?;
     let t = tempfile::tempdir()?;
+    // Incremental compiles of the same source can differ in some bytes. The first
+    // result stays, so that what is above it keeps its keys; a damaged one is replaced.
+    let first = db.restore(&key.hash, &u.slots, t.path(), true, None).await;
+    if !matches!(first, Ok(Some(_))) {
+        db.publish_guarded(
+            &key.hash, &u.slots, &u.upload, streams.0, streams.1, None, guard,
+        )
+        .await?;
+    }
     let p = t.path().join(LIST);
     fs::write(&p, serde_json::to_vec(inputs)?)?;
     db.publish(&selector.hash, &[LIST.into()], t.path(), &[], &[], None)
@@ -962,19 +746,8 @@ async fn publish(
     Ok(())
 }
 type Compiled = io::Result<(ExitStatus, Vec<u8>, Vec<u8>)>;
+/// Restore the unit that `raw` describes, or compile it and publish what that made.
 fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<Option<i32>> {
-    cached(tool, raw, outcome, |extra| {
-        run_streaming(Command::new(tool).args(raw).args(extra))
-    })
-}
-/// Restore the unit that `raw` describes, or run `compile`, which adds the given
-/// argument if there is one, and publish what it made.
-fn cached(
-    tool: &OsStr,
-    raw: &[OsString],
-    outcome: &mut Completion,
-    compile: impl FnOnce(Option<&OsStr>) -> Compiled,
-) -> Result<Option<i32>> {
     let Some(mut u) = parse(raw) else {
         return Ok(None);
     };
@@ -1062,14 +835,14 @@ fn cached(
     // Same clock as the files it is compared with.
     let start = tempfile::tempfile()?.metadata()?;
     let start = (start.mtime(), start.mtime_nsec());
-    let (status, stdout, stderr) = compile(report.as_ref().map(|(arg, _)| arg.as_os_str()))?;
+    let extra = report.as_ref().map(|(arg, _)| arg);
+    let (status, stdout, stderr) = run_streaming(Command::new(tool).args(raw).args(extra))?;
     if !status.success() {
         return completion::propagate(status).map(Some).map_err(Into::into);
     }
     let read = report.map(|(_, list)| fs::read_to_string(&list));
     if u.links {
-        // These change after the compile: a build script's launcher takes the place
-        // of the program, and a harness's depfile gets the settings.
+        // A build script's launcher may take the program's place during the upload.
         let Ok(dir) = host_link::keep(&u) else {
             return Ok(Some(0));
         };
@@ -1352,15 +1125,6 @@ mod tests {
         s.split_whitespace().map(Into::into).collect()
     }
     #[test]
-    fn opt0_rewrites_every_spelling() {
-        let mut a = words("-C opt-level=2 -Copt-level=3 --codegen=opt-level=s -O -C metadata=1");
-        opt0(&mut a);
-        assert_eq!(
-            a,
-            words("-C opt-level=0 -Copt-level=0 --codegen=opt-level=0 -Copt-level=0 -C metadata=1")
-        );
-    }
-    #[test]
     fn only_ordinary_libraries_are_storable() {
         let base = "--crate-name a --edition=2021 src/lib.rs --crate-type lib --emit=dep-info,metadata,link -C extra-filename=-1 --out-dir /t";
         assert_eq!(
@@ -1370,8 +1134,6 @@ mod tests {
         for extra in [
             "--test",
             "@args",
-            "-C incremental=/x",
-            "-Cincremental=/x",
             "-C split-debuginfo=packed",
             "-C profile-use=/x",
             "-Zunstable",
@@ -1400,19 +1162,16 @@ mod tests {
     }
     #[test]
     fn state_counts_but_not_its_place() {
-        let plain = words("--test -C metadata=1");
-        let mut kept = plain.clone();
-        kept.push("-Cincremental=".into());
-        for spelling in [
-            "",
-            "-C incremental=/x",
-            "-Cincremental=/y",
-            "--codegen=incremental=/z",
-        ] {
-            let a = words(&format!("--test {spelling} -C metadata=1"));
-            assert_eq!(shared_args(&a, false), plain);
-            assert_eq!(shared_args(&a, true), kept);
+        let key = |s: &str| without_state_folder(&words(s));
+        for spelling in ["-C ", "-C", "--codegen="] {
+            let of = |dir: &str| key(&format!("--test {spelling}incremental={dir} -C metadata=1"));
+            assert_eq!(of("/x"), of("/y"));
+            assert_eq!(
+                of("/x"),
+                words(&format!("--test {spelling}incremental= -C metadata=1"))
+            );
         }
+        assert_eq!(key("--test -C metadata=1"), words("--test -C metadata=1"));
     }
     #[test]
     fn unreported_file_reads_are_found() {

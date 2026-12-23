@@ -171,7 +171,7 @@ class Project:
         e |= {k: v.replace("$WORK", str(self.opt.work)) for k, v in self.spec.get("env", {}).items()}
         if not arm.startswith("plain"):
             e |= {"RUSTC_WRAPPER": str(self.opt.worker), "RUSTC": shutil.which("rustc"), "KIRI_RUNNER_MODE": "combined",
-                  "KIRI_STORE_URL": f"file://{self.dir}/{arm}/store", "KIRI_INCREMENTAL_ROOT": f"{self.dir}/{arm}/state",
+                  "KIRI_STORE_URL": f"file://{self.dir}/{arm}/store",
                   "KIRI_NATIVE_METRICS": f"{self.dir}/metrics"}
         if arm in ("no-incremental", "plain-here"):
             e["CARGO_INCREMENTAL"] = "0"

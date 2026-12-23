@@ -24,7 +24,6 @@ cd kiri
 cargo build --locked --release --features runner-worker --bin kiri-build-worker
 export RUSTC_WRAPPER="$PWD/target/release/kiri-build-worker"
 export KIRI_STORE_URL="file://$HOME/.cache/kiri-store"
-export CARGO_INCREMENTAL=0
 ```
 
 Create an app that uses a small library, and test it:

@@ -105,6 +105,21 @@ def single(ws, n):
     write(ws / 'src/lib.rs', f'pub fn total()->i32 {{{n["middle"]}::number()}}\n#[test] fn verdict() {{assert_eq!(total(), 50);}}\n' + TURN)
 
 
+def members(rlib):
+    """Contents of an archive. rustc puts a new random word in the object names of each incremental compile."""
+    data, at, long, found = rlib.read_bytes(), 8, b'', []
+    while at < len(data):
+        name, size = data[at:at + 16].strip(), int(data[at + 48:at + 58])
+        body, at = data[at + 60:at + 60 + size], at + 60 + size + size % 2
+        if name == b'//':
+            long = body
+        elif name != b'/':
+            name = long[int(name[1:]):].split(b'/\n')[0] if name[1:].isdigit() else name.rstrip(b'/')
+            name, body = (re.sub(rb'\.\w+\.rcgu\.o', b'', b) for b in (name, body))
+            found.append((name, hashlib.sha256(body).hexdigest()))
+    return sorted(found)
+
+
 class Case:
     def __init__(self, label, make, names, shared):
         self.root = top / label
@@ -115,16 +130,14 @@ class Case:
         self.app = self.ws / names['app'] if make is many else self.ws
         self.leaf = self.ws / names['leaf'] if make is many else self.ws / 'vendor/two'
         self.many = make is many
-        self.state = self.root / 'state'
-        self.state.mkdir(mode=0o700)
+        self.machine = None
         shim = self.root / 'rustc'
         shim.write_text(SHIM.replace('RUSTC', repr(str(sdk / 'rustc'))))
         shim.chmod(0o755)
         write(self.root / 'home/config.toml', '[build]\nincremental=false\n')
         self.stock = dict(PATH=f'{sdk}:/usr/bin:/bin', HOME=str(self.root), CARGO_HOME=str(self.root / 'home'),
                           RUSTC=str(shim), LC_ALL='C', TMPDIR=str(self.root))
-        self.on = dict(RUSTC_WRAPPER=str(worker), KIRI_STORE_URL=shared, KIRI_STORE_INSTANCE=instance,
-                       KIRI_INCREMENTAL_ROOT=str(self.state))
+        self.on = dict(RUSTC_WRAPPER=str(worker), KIRI_STORE_URL=shared, KIRI_STORE_INSTANCE=instance)
         subprocess.run([sdk / 'cargo', 'generate-lockfile', '--offline'], cwd=self.ws, env=self.stock, check=True, capture_output=True)
 
     def run(self, extra=None, rc=0, keep=False, args=None, again=False):
@@ -144,6 +157,14 @@ class Case:
         self.argv = [json.loads(s) for s in log.read_text().splitlines()] if log.exists() else []
         self.events = [json.loads(s) for s in events.read_text().splitlines()] if events.exists() else []
         return q
+
+    def use(self, machine):
+        """Put the target directory that this machine kept in place, or none."""
+        if self.target.exists():
+            self.target.rename(self.root / f'target-{self.machine}')
+        self.machine = machine
+        if (self.root / f'target-{machine}').exists():
+            (self.root / f'target-{machine}').rename(self.target)
 
     def settle(self):
         """Wait for uploads that go on after Cargo has ended."""
@@ -168,27 +189,19 @@ class Case:
     def phase(self, name):
         return {e['crate'] for e in self.events if e.get('phase') == name and e.get('crate')}
 
-    def harnesses(self, level, size):
-        """Every harness ran at `level` with worker state; return state directories."""
-        dirs = set()
-        rows = [a for a in self.argv if '--test' in a]
-        assert len(rows) == size, (size, rows)
-        for a in rows:
-            opts = [x.split('=', 1)[1] for x in a if re.fullmatch(r'(-C)?opt-level=.*', x)]
-            inc = [x.split('incremental=', 1)[1] for x in a if 'incremental=' in x]
-            assert opts == [level], (level, opts)
-            assert len(inc) == 1 and Path(inc[0]).parent == self.state, inc
-            dirs.add(Path(inc[0]))
-        assert len(dirs) == size
-        for a in self.argv:
-            assert '--test' in a or not any('incremental=' in x or x == 'opt-level=0' for x in a if a), a
-        return dirs
+    def harnesses(self):
+        return len(self.compiled(True))
 
     def libraries(self):
         found = {str(p.relative_to(self.target)): (hashlib.sha256(p.read_bytes()).hexdigest(), p.stat().st_mode)
                  for p in (self.target / 'debug').rglob('lib*') if p.suffix in ('.rlib', '.rmeta')}
         assert found
         return found
+
+    def contents(self):
+        """The libraries, without the random part of names from incremental compiles."""
+        return {str(p.relative_to(self.target)): members(p) if p.suffix == '.rlib' else hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in (self.target / 'debug').rglob('lib*') if p.suffix in ('.rlib', '.rmeta')}
 
     def edit(self, path, a, b):
         s = path.read_text()
@@ -205,8 +218,8 @@ def notices(q):
     return sum(s.startswith('kiri:') for s in q.stderr.splitlines())
 
 
-def objects(dirs):
-    return {p.stat().st_ino for d in dirs for p in d.rglob('*.o')}
+def objects(d):
+    return {p.stat().st_ino for p in d.rglob('*.o')}
 
 
 def key_controls(shared):
@@ -331,30 +344,14 @@ def key_controls(shared):
         lib.write_text(text)
         part.write_text(source)
 
-    # A harness that includes a file through the assembler, on kept state.
+    # A harness that includes a file through the assembler is never restored.
     lib, blob = c.app / 'src/lib.rs', c.root / 'blob'
-    text = lib.read_text()
     blob.write_text('A')
-    lib.write_text('core::arch::global_asm!(".pushsection .rodata", ".globl control_blob", "control_blob: .IncBin \\"%s\\"", ".popsection");\nextern "C" { static control_blob: u8; }\n#[test] fn blob() {assert_eq!(unsafe{control_blob}, b\'A\');}\nfn unused_here() {}\n' % blob + text)
-    want = c.run()
-    q = c.run({})
-    assert len([a for a in c.argv if '--test' in a]) == 2 and q.stderr.count('unused_here') == want.stderr.count('unused_here') > 0
+    lib.write_text('core::arch::global_asm!(".pushsection .rodata", ".globl control_blob", "control_blob: .IncBin \\"%s\\"", ".popsection");\nextern "C" { static control_blob: u8; }\n#[test] fn blob() {assert_eq!(unsafe{control_blob}, b\'A\');}\n' % blob + lib.read_text())
     c.run({})
-    assert len([a for a in c.argv if '--test' in a]) == 1, 'compiled twice although marked'
-    marker, = c.state.rglob('.kiri.plain')
-    marker.unlink()
-    c.run({})
+    assert 'blob ... ok' in c.run({}, again=True).stdout and c.harnesses() == 1
     blob.write_text('B')
-    assert 'blob ... FAILED' in c.run({}, 101).stdout, 'stale harness'
-    marker.unlink(missing_ok=True)
-    blob.write_text('A')
-    assert 'blob ... ok' in c.run({}).stdout, 'stale harness without the marker'
-    # Without the assembler, state is used again.
-    lib.write_text(text)
-    c.run({})
-    assert not marker.exists()
-    c.run({})
-    c.harnesses('2', 1)
+    assert 'blob ... FAILED' in c.run({}, 101, again=True).stdout, 'stale harness'
     print(f'{c.root.name}: passed')
 
 
@@ -422,8 +419,6 @@ sys.exit(rc)
             assert unit not in c.phase('library_published'), c.events
             c.run({})
             assert 'shape' not in c.phase('library_hit') or unit == 'report', 'restored from a killed compile'
-            shutil.rmtree(c.state)
-            c.state.mkdir()
             c.edit(c.ws / 'vendor/one/src/lib.rs', 'pub fn', f'// {unit} {sig}\npub fn')
     # The command reaches the program byte for byte, also when it is not UTF-8.
     q = subprocess.run([worker, '/usr/bin/printf', '%s', b'raw\xff'], capture_output=True, env=dict(os.environ, **c.on))
@@ -614,6 +609,272 @@ sys.exit(subprocess.run([{str(worker)!r}, *sys.argv[1:]], close_fds=False).retur
     print(f'{c.root.name}: passed')
 
 
+def chain(ws, n):
+    """low -> mid -> high -> app, with enough code in each to measure."""
+    write(ws / 'Cargo.toml', '[workspace]\nresolver="2"\nmembers=["*"]\nexclude=["target"]\n')
+    below = None
+    for name in ('low', 'mid', 'high', 'app'):
+        package(ws / name, name, [(below, f'../{below}')] if below else [])
+        call = f'{below}::total(x) + {below}::generic(&[x])' if below else 'edited::VALUE + include_str!("text.txt").len() as u64'
+        body = ''.join(f"""pub mod m{i} {{
+    use std::collections::BTreeMap;
+    #[derive(Clone, Debug, PartialEq, PartialOrd)] pub struct S {{pub a: u64, pub b: String, pub c: Vec<Option<u32>>}}
+    pub fn run(x: u64)->u64 {{let mut m = BTreeMap::new(); for k in 0..x % 7 + 2 {{m.insert(format!("{{k}}-{i}"), S {{a: k, b: k.to_string(), c: vec![None, Some({i})]}});}}
+        let mut v: Vec<_> = m.values().cloned().collect(); v.sort_by(|p, q| q.partial_cmp(p).unwrap()); v.iter().map(|s| s.a + format!("{{s:?}}").len() as u64).sum()}}
+}}
+""" for i in range(8))
+        write(ws / name / 'src/lib.rs', ('mod edited;\n' if not below else '') + body
+              + f'pub fn small(x: u64)->u64 {{x ^ 1}}\npub fn generic<T: Copy + Into<u64>>(v: &[T])->u64 {{v.iter().map(|x| small((*x).into())).sum()}}\nfn unused_{name}() {{}}\n'
+              + f'pub fn total(x: u64)->u64 {{{call} + ' + ' + '.join(f'm{i}::run(x)' for i in range(8)) + '}\n')
+        below = name
+    write(ws / 'low/src/edited.rs', 'pub const VALUE: u64 = 1;\npub fn odd(x: u64)->u64 {x * 3}\n')
+    write(ws / 'low/src/text.txt', 'text')
+    with open(ws / 'app/src/lib.rs', 'a') as f:
+        f.write('#[test] fn verdict() {println!("total {}", total(3));}\n')
+
+
+def incremental(shared):
+    """Cargo asks for incremental compiles, as it does by default. A kept target works as with plain Cargo."""
+    c = Case('incremental-' + shared.split(':')[0], chain, dict(app='app', leaf='low'), shared)
+    write(c.root / 'home/config.toml', '')
+    libs, edited, middle = {'low', 'mid', 'high', 'app'}, c.ws / 'low/src/edited.rs', c.ws / 'mid/src/lib.rs'
+    show, state = ['-p', 'app', '--', '--nocapture'], c.target / 'debug/incremental'
+    good, above = edited.read_text(), middle.read_text()
+
+    def commands():
+        """What rustc was asked, without the request for the linker's list of inputs."""
+        return sorted([x for x in a if 'dependency-file' not in x] for a in c.argv)
+
+    def both(what, rc=0, restored=False, fresh=False):
+        """The same build on the target that plain Cargo keeps and on the one the worker keeps."""
+        c.use('empty-cargo' if fresh else 'cargo')
+        want = c.run(rc=rc, keep=True, args=show)
+        argv, stock = commands(), c.contents()
+        c.use('empty-kiri' if fresh else 'kiri')
+        before = objects(state)
+        got = c.run({}, rc, keep=True, args=show)
+        assert re.findall('^total .*', got.stdout, re.M) == re.findall('^total .*', want.stdout, re.M), what
+        assert not notices(got), got.stderr
+        if restored:
+            assert not c.compiled(False) and objects(state) == before, (what, c.compiled(False))
+        else:
+            assert commands() == argv, (what, 'not the commands of plain Cargo')
+            assert rc or c.contents() == stock, (what, 'not what plain Cargo builds')
+        return len(before & objects(state))
+
+    both('first build')
+    assert c.phase('library_published') >= libs, c.events
+    both('nothing changed')
+    assert not c.argv
+    for value in '23':
+        edited.write_text(good.replace('1', value))
+        reused = both('edit')
+        assert set(c.compiled(False)) == libs and reused > 10, reused
+    # A new checkout of the same source: Cargo asks for everything, and all of it is restored.
+    for p in c.ws.rglob('*'):
+        if p.is_file() and c.target not in p.parents:
+            os.utime(p)
+    both('new file times', restored=True)
+    assert not c.argv and c.phase('library_hit') >= libs, c.argv
+    edited.write_text(good.replace('1', '7'))
+    assert both('edit after new file times') > 10 and set(c.compiled(False)) == libs
+    middle.write_text(above.replace('x ^ 1', 'x ^ 2'))
+    assert both('edit in the middle') > 10 and 'low' not in c.compiled(False)
+    # Restored: nothing is compiled, and the state stays that of an older source.
+    middle.write_text(above)
+    edited.write_text(good)
+    both('reverted edits', restored=True)
+    assert not c.argv and c.phase('library_hit') >= libs
+    for value in '45':
+        edited.write_text(good.replace('1', value))
+        c.use('kiri')
+        before = objects(state)
+        c.run({}, keep=True, args=show)
+        got = re.findall('^total .*', c.run({}, keep=True, args=show).stdout, re.M)
+        assert len(before & objects(state)) > 10
+        c.use(None)
+        assert got == re.findall('^total .*', c.run(args=show).stdout, re.M), 'edit on older state'
+    edited.write_text(good + 'pub fn broken()->i32 {"text"}\n')
+    both('compiler error', 101)
+
+    # Another machine with an empty target, for tests too, and an edit there.
+    edited.write_text(good)
+    both('empty target', restored=True, fresh=True)
+    assert not c.harnesses() and c.phase('library_hit') >= libs
+    edited.write_text(good.replace('1', '6'))
+    c.use(None)
+    c.run(args=show)
+    stock, argv = c.contents(), commands()
+    c.run({}, args=show)
+    assert c.contents() == stock and commands() == argv, 'edit with an empty target'
+
+    # Builds that are not incremental have their own results.
+    for value in '01':
+        c.stock['CARGO_INCREMENTAL'] = value
+        c.run(args=show)
+        stock = c.contents()
+        c.run({}, args=show)
+        assert c.contents() == stock
+        assert c.phase('library_published' if value == '0' else 'library_hit') >= libs, (value, c.events)
+    del c.stock['CARGO_INCREMENTAL']
+
+    # Killed compiles.
+    cut, log = 0, c.root / 'killed.rustc'
+    for turn in range(8):
+        edited.write_text(good.replace('1', str(turn + 10)))
+        c.use('kiri')
+        log.write_text('')
+        q = subprocess.Popen([sdk / 'cargo', 'test', '--offline', '-p', 'app'], cwd=c.ws, env=dict(c.stock, **c.on, CONTROL_LOG=str(log)),
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        while q.poll() is None and f'"--crate-name", "{("low", "mid", "high", "app")[turn % 4]}"' not in log.read_text():
+            time.sleep(0.002)
+        time.sleep((0, 0.1)[turn // 4])
+        if q.poll() is None:
+            os.killpg(q.pid, signal.SIGKILL)
+            cut += 1
+        q.wait()
+        got = re.findall('^total .*', c.run({}, keep=True, args=show).stdout, re.M)
+        c.use(None)
+        assert got == re.findall('^total .*', c.run(args=show).stdout, re.M), 'killed compile'
+    assert cut > 3, cut
+
+    # rustc does not see that a file changed which only the assembler reads, so such a library is not stored.
+    blob = c.root / 'blob'
+    edited.write_text('core::arch::global_asm!(".pushsection .rodata", ".globl control_blob", "control_blob: .incbin \\"%s\\"", ".popsection");\nextern "C" { static control_blob: u8; }\npub const VALUE: u64 = 1;\npub fn odd(x: u64)->u64 {x + unsafe{control_blob} as u64}\n' % blob)
+    for content in 'AB':
+        blob.write_text(content)
+        c.run({}, args=show)
+        assert not c.phase('library_published') & {'low'} and 'low' in c.compiled(False)
+    print(f'{c.root.name}: passed; {reused} objects reused after an edit, {c.count} cargo runs')
+
+
+def located(ws, n):
+    """low -> mid -> app. The test prints where functions of `low` panic."""
+    write(ws / 'Cargo.toml', '[workspace]\nresolver="2"\nmembers=["low","mid","app"]\nexclude=["target"]\n')
+    package(ws / 'low', 'low')
+    write(ws / 'low/src/lib.rs', 'pub mod located;\npub mod other;\n')
+    write(ws / 'low/src/other.rs', 'pub fn other(x: u32)->u32 {x + 1}\n')
+    write(ws / 'low/src/located.rs', """pub fn generic<T: std::fmt::Debug>(v: Option<T>)->T {
+    let v = v;
+    v.unwrap()
+}
+#[inline(always)]
+pub fn inlined(v: Option<u32>)->u32 {
+    let v = v;
+    v.unwrap()
+}
+pub fn own(v: Option<u32>)->u32 {
+    v.unwrap()
+}
+""")
+    package(ws / 'mid', 'mid', [('low', '../low')])
+    write(ws / 'mid/src/lib.rs', 'pub use low::located;\npub fn through(v: Option<u8>)->u8 {low::located::generic(v)}\npub fn inline(v: Option<u32>)->u32 {low::located::inlined(v)}\n')
+    package(ws / 'app', 'app', [('mid', '../mid')])
+    write(ws / 'app/src/lib.rs', """#[test] fn places() {
+    std::panic::set_hook(Box::new(|p| println!("at {}", p.location().unwrap())));
+    let _ = std::panic::catch_unwind(|| mid::located::generic::<u16>(None));
+    let _ = std::panic::catch_unwind(|| mid::located::inlined(None));
+    let _ = std::panic::catch_unwind(|| mid::located::own(None));
+    let _ = std::panic::catch_unwind(|| mid::through(None));
+    let _ = std::panic::catch_unwind(|| mid::inline(None));
+}
+""")
+
+
+def shared_edits(shared):
+    """Results from one machine's earlier state, restored by machines with none or with other state."""
+    c = Case('shared-' + shared.split(':')[0], located, dict(app='app', leaf='low'), shared)
+    write(c.root / 'home/config.toml', '')
+    low, mid = c.ws / 'low/src/located.rs', c.ws / 'mid/src/lib.rs'
+    show, good, above, differ = ['-p', 'app', '--', '--nocapture'], low.read_text(), mid.read_text(), 0
+
+    def places(q):
+        """Panic locations, and the lines of `low` in the debug information of the test."""
+        test = c.ws / re.search(r'Running unittests .*\((.*)\)', q.stderr)[1]
+        rows = subprocess.run(['objdump', '--dwarf=decodedline', test], capture_output=True, text=True, check=True).stdout
+        found = re.findall('^at .*', q.stdout, re.M), sorted(set(re.findall(r'^located\.rs +(\d+) ', rows, re.M)))
+        assert len(found[0]) == 5 and found[1], found
+        return found
+
+    edits = dict(comment_after=good + '// comment\n', comment_between=good.replace('#[inline', '// one\n// two\n#[inline'),
+                 comment_before='// one\n// two\n' + good, item=good + 'pub fn more()->u32 {5}\n')
+    for level in '02':
+        c.stock['CARGO_PROFILE_DEV_OPT_LEVEL'] = level
+        for what, after in edits.items():
+            for before, now in ((good, after), (after, good)):
+                here = c.root / f'{level}-{what}-{now == good}'
+
+                here.mkdir()
+
+                def machine(name, store):
+                    """Build with the target that this machine kept, if there is one."""
+                    (here / store).mkdir(mode=0o700, exist_ok=True)
+                    c.use(f'{here.name}-{name}')
+                    return c.run(dict(KIRI_STORE_URL=f'file://{here / store}'), args=show, keep=True)
+
+                def entry(crate):
+                    """Where a store keeps the library, and which one it has."""
+                    found = {}
+                    for p in (here / 'a-store/entries').iterdir():
+                        m = json.loads(p.read_text())
+                        files = json.loads((here / f'a-store/objects/{m["hash"]}-{m["size"]}').read_text())['files']
+                        if files[0]['name'] == 'inputs.json' or any(f'lib{crate}-' in f['name'] for f in files):
+                            found[p] = p.read_bytes(), files[0]['name'] == 'inputs.json'
+                    return found
+
+                # The same edit in plain Cargo, and on machine A with an empty target.
+                c.use(None)
+                low.write_text(before)
+                c.run(args=show)
+                low.write_text(now)
+                want = places(c.run(keep=True, args=show))
+                fresh = places(c.run(args=show))
+                clean = c.contents()
+                assert want[0] == fresh[0], (what, want, fresh)
+                low.write_text(before)
+                machine('a', 'a-store')
+                low.write_text(now)
+                assert places(machine('a', 'a-store')) == want, what
+                assert c.phase('library_published') >= {'low'}
+                kept = c.libraries()
+                differ += c.contents() != clean
+
+                # A machine with an empty target restores everything, then compiles a dependent.
+                assert places(machine('none', 'a-store')) == want and c.phase('library_hit') >= {'low', 'mid', 'app'}
+                assert c.libraries() == kept
+                mid.write_text(above + 'pub fn added()->u32 {1}\n')
+                assert places(machine('none', 'a-store')) == want, what
+                assert 'low' not in c.compiled(False) and 'mid' in c.compiled(False)
+
+                # State for `mid` that was made on another result for `low`.
+                mid.write_text(above)
+                machine('b', 'b-store')
+                mid.write_text(above + 'pub fn added()->u32 {2}\n')
+                os.utime(low)  # Cargo asks for it again, and the other store answers.
+                q = machine('b', 'a-store')
+                assert places(q) == want and 'low' in c.phase('library_hit') and 'mid' in c.compiled(False)
+                q = machine('b', 'a-store')
+                assert not c.argv
+                mid.write_text(above)
+
+                # The first result for a key stays, unless it is damaged.
+                products = {p: b for p, (b, listing) in entry('low').items() if not listing}
+                for p, (_, listing) in entry('low').items():
+                    if listing:
+                        p.unlink()
+                machine('c', 'a-store')
+                assert 'low' in c.compiled(False) and products and all(p.read_bytes() == b for p, b in products.items())
+                assert places(machine('d', 'a-store')) == want
+                assert {k: v for k, v in c.libraries().items() if 'low' in k} == {k: v for k, v in kept.items() if 'low' in k}
+                c.use(None)
+                shutil.rmtree(here)
+                for p in c.root.glob('target-*'):
+                    shutil.rmtree(p)
+    low.write_text(good)
+    assert differ, 'state never changed a result'
+    print(f'{c.root.name}: passed; {differ} of {4 * len(edits)} edits gave other bytes than clean Cargo')
+
+
 def control(label, make, names, shared):
     c = Case(label, make, names, shared)
     n, size = names, 3 if make is many else 1
@@ -623,14 +884,14 @@ def control(label, make, names, shared):
 
     c.run()
     stock, stock_argv = c.libraries(), sorted(c.argv)
-    c.run(dict(KIRI_RUNNER_MODE='off', KIRI_HARNESS_OPT0='1'))
-    assert sorted(c.argv) == stock_argv and c.libraries() == stock and not c.events and not any(c.state.iterdir())
+    c.run(dict(KIRI_RUNNER_MODE='off'))
+    assert sorted(c.argv) == stock_argv and c.libraries() == stock and not c.events
 
     c.run({})
     assert c.phase('library_published') >= libs, [(e['crate'], e['reason']) for e in c.events if e.get('phase') == 'library_local']
     assert not c.phase('library_published') & local, c.events
     assert c.libraries() == stock
-    c.harnesses('2', size)
+    assert c.harnesses() == size
 
     # A new job: empty target, populated store, one edit.
     c.edit(lib, 'pub fn total', '// one\npub fn total')
@@ -638,39 +899,11 @@ def control(label, make, names, shared):
     assert 'verdict ... ok' in q.stdout and not notices(q)
     assert c.phase('library_hit') >= libs and not set(c.compiled(False)) & libs, c.compiled(False)
     assert {k: v for k, v in c.libraries().items() if n['app'] not in k} == {k: v for k, v in stock.items() if n['app'] not in k}
-    first = c.harnesses('2', size)
-    before = objects(first)
-    c.edit(lib, '// one', '// two')
-    c.run({})
-    assert c.harnesses('2', size) == first
-    reused = len(before & objects(first))
-    assert reused, 'no incremental objects reused'
-
-    # The switch, on the target of the previous job.
-    for value, level in (('1', '0'), (None, '2'), ('1', '0'), ('', '2'), ('yes', '2'), ('0', '2')):
-        extra = {} if value is None else dict(KIRI_HARNESS_OPT0=value)
-        c.run(extra, keep=True)
-        assert not c.compiled(False), c.compiled(False)
-        dirs = c.harnesses(level, size)
-        assert dirs.isdisjoint(first) if level == '0' else dirs == first
+    assert c.harnesses() == size
+    # Nothing to do on that target, with the worker, with its switch off, and without it.
+    for extra in ({}, dict(KIRI_RUNNER_MODE='off'), None):
         q = c.run(extra, keep=True, again=True)
         assert not c.argv and 'verdict ... ok' in q.stdout
-    c.run(dict(KIRI_HARNESS_OPT0='1'))
-    c.harnesses('0', size)
-    assert c.phase('library_hit') >= libs
-
-    # A seat job with the switch, then gate jobs without it: same store and state
-    # root, with a new target, the seat's target, and the worker off or absent.
-    seat = dict(KIRI_HARNESS_OPT0='1')
-    for gate, keep in (({}, False), ({}, True), (dict(KIRI_RUNNER_MODE='off'), True), (None, True)):
-        c.run(seat)
-        fast = c.harnesses('0', size)
-        c.run(gate, keep=keep)
-        rows = [a for a in c.argv if '--test' in a]
-        assert len(rows) == size and all('opt-level=2' in a and not any('opt-level=0' in x for x in a) for a in rows)
-        assert not any(str(d) in x for d in fast for a in rows for x in a)
-        if gate == {}:
-            assert c.harnesses('2', size) == first
 
     # Changed dependency, also in a second module file.
     c.edit(part, '42', '43')
@@ -726,25 +959,13 @@ def control(label, make, names, shared):
     c.run(front)
     assert c.phase('library_hit') >= libs
 
-    q = c.run(dict(KIRI_INCREMENTAL_ROOT=str(c.root / 'silent/missing'), KIRI_HARNESS_OPT0='1'))
-    assert notices(q) == 1 and all('incremental=' not in x for a in c.argv for x in a)
     q = c.run(dict(KIRI_RUNNER_MODE='typo'))
     got = sorted(c.argv)
     c.run()
     assert notices(q) == 1 and got == sorted(c.argv)
 
-    # The whole workspace: every harness gets its own state.
     c.run({}, args=['--workspace'])
-    if c.many:
-        # Its own source uses .incbin: compiled with state, then again without.
-        own = [a for a in c.argv if '--test' in a and a[a.index('--crate-name') + 1] == n['asm']]
-        assert [any('incremental=' in x for x in a) for a in own] == [True, False], own
-        c.argv = [a for a in c.argv if a not in own]
-    total = len([a for a in c.argv if '--test' in a])
-    c.harnesses('2', total)
-    used = sum(p.stat().st_blocks * 512 for p in c.state.rglob('*') if p.is_file())
-    print(f'{label}: passed; {len(libs)} libraries restored, {reused} objects reused, {c.count} cargo runs, '
-          f'{total} workspace harnesses, {len(list(c.state.iterdir()))} state directories, {used >> 10} KiB')
+    print(f'{label}: passed; {len(libs)} libraries restored, {c.count} cargo runs')
 
 
 ROLES = ('leaf', 'middle', 'clib', 'macros', 'expands', 'above', 'asm', 'app')
@@ -759,6 +980,8 @@ try:
         key_controls(url)
         macro_controls(url)
         watched(url)
+        incremental(url)
+        shared_edits(url)
         control(f'{kind}-first', many, {r: r + '_a' for r in ROLES}, url)
         control(f'{kind}-renamed', many, dict(zip(ROLES, ('oak', 'elm', 'ash', 'fir', 'yew', 'bay', 'bud', 'fig'))), url)
         control(f'{kind}-unrelated', single, dict(app='report', middle='shape', leaf='unit'), url)
