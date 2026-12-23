@@ -1,11 +1,12 @@
 //! Running a command and handing its outcome to Cargo.
 use super::{kinds::launcher, rustc::operand};
+use crate::process::Process;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     env,
     ffi::{OsStr, OsString},
-    fs::{self, File},
+    fs::File,
     io::{self, BufRead, BufReader, Write},
     os::{fd::AsRawFd, unix::process::ExitStatusExt},
     panic::resume_unwind,
@@ -93,6 +94,15 @@ impl Request {
     pub fn cargo_home(&self) -> Option<PathBuf> {
         let named = self.var("CARGO_HOME").map(PathBuf::from);
         named.or_else(|| Some(PathBuf::from(self.var("HOME")?).join(".cargo")))
+    }
+    /// What a program that is not the unit's own can go by. Cargo's variables for the unit are
+    /// left out, and the name of this session.
+    pub fn surroundings(&self) -> impl Serialize + '_ {
+        let own = |k: &OsStr| {
+            k.as_encoded_bytes().starts_with(b"CARGO") || k == "OUT_DIR" || k == "KIRI_SESSION"
+        };
+        let env: Vec<_> = self.env.iter().filter(|(k, _)| !own(k)).collect();
+        (&self.cwd, env)
     }
     /// Another program, started the way this command is.
     pub fn start(&self, program: impl AsRef<OsStr>) -> Command {
@@ -191,24 +201,13 @@ pub fn announces(line: &[u8]) -> bool {
 /// The lock in a folder in `root` that the process `pid`, or one it started, has open.
 fn locked(pid: u32, root: &Path) -> Option<PathBuf> {
     let root = root.canonicalize().ok()?;
-    let mut todo = vec![pid.to_string()];
-    while let Some(pid) = todo.pop() {
-        // One that has ended since has nothing open.
-        let open = fs::read_dir(format!("/proc/{pid}/fd"));
-        for e in open.into_iter().flatten().flatten() {
-            let Ok(p) = fs::read_link(e.path()) else {
-                continue;
-            };
-            let here = p.parent().and_then(Path::parent) == Some(&*root);
-            if here && p.extension().is_some_and(|e| e == "lock") {
-                return Some(p);
-            }
-        }
-        let started = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"));
-        let started = started.unwrap_or_default();
-        todo.extend(started.split_whitespace().map(Into::into));
-    }
-    None
+    let first = Process::read(pid)?;
+    let mut all = first.below();
+    all.push(first);
+    all.iter().flat_map(Process::files).find(|p| {
+        let here = p.parent().and_then(Path::parent) == Some(&*root);
+        here && p.extension().is_some_and(|e| e == "lock")
+    })
 }
 /// Wait for a child. Also returns the processor time that it and its children took.
 fn wait(pid: u32) -> io::Result<(ExitStatus, Duration)> {
@@ -250,7 +249,8 @@ pub fn propagate(s: ExitStatus) -> io::Result<i32> {
 }
 /// Do `work` with only the processor and disk time that nobody else wants: Cargo is
 /// compiling the next crates now. It needs a thread of its own, as a thread that gave up
-/// its priority cannot take it back.
+/// its priority cannot take it back. On macOS the priority stays: a lower one made edits
+/// no faster.
 pub fn when_idle<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     let idle = || {
         #[cfg(target_os = "linux")]

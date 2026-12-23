@@ -172,10 +172,13 @@ fn simple(s: &str) -> bool {
             | "-fvisibility=hidden"
     ) || (s.len() > 2 && (s.starts_with("-D") || s.starts_with("-U")))
 }
-fn umask() -> Result<u32> {
-    let status = fs::read_to_string("/proc/self/status")?;
-    let mask = status.lines().find_map(|l| l.strip_prefix("Umask:"));
-    Ok(u32::from_str_radix(mask.context("umask")?.trim(), 8)?)
+/// Reading it means setting it. This process has one thread.
+fn umask() -> u32 {
+    unsafe {
+        let mask = libc::umask(0);
+        libc::umask(mask);
+        mask as u32
+    }
 }
 
 impl Job<'_> {
@@ -192,7 +195,7 @@ impl Job<'_> {
         } else {
             self.ar_inputs()?
         };
-        let mask = umask()?;
+        let mask = umask();
         // Both tools write an existing file in place, and ar adds to it.
         let (mode, prior) = match out.symlink_metadata() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (0o666 & !mask, None),

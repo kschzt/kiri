@@ -3,7 +3,7 @@
 use super::digest::key;
 use crate::Blob;
 use anyhow::Result;
-use std::{collections::BTreeSet, fs};
+use std::collections::BTreeSet;
 
 /// True if one of these arguments or variable values has an option such as
 /// `-march=native` or `-Ctarget-cpu=native`, also inside another argument.
@@ -22,11 +22,15 @@ pub fn bind<'a>(made: Blob, texts: impl IntoIterator<Item = &'a str>) -> Result<
     if !native(texts) {
         return Ok(made);
     }
-    let all = fs::read_to_string("/proc/cpuinfo")?;
-    key(&("kiri/native/1", made, model(&all)))
+    key(&("kiri/native/1", made, model()?))
 }
 /// What compilers look at: the model, its caches and its features.
-fn model(all: &str) -> BTreeSet<&str> {
+#[cfg(not(target_os = "macos"))]
+fn model() -> Result<BTreeSet<String>> {
+    Ok(kept(&std::fs::read_to_string("/proc/cpuinfo")?))
+}
+#[cfg(not(target_os = "macos"))]
+fn kept(all: &str) -> BTreeSet<String> {
     const KEEP: [&str; 13] = [
         "vendor_id",
         "cpu family",
@@ -42,12 +46,35 @@ fn model(all: &str) -> BTreeSet<&str> {
         "CPU revision",
         "Features",
     ];
-    all.lines()
-        .filter(|l| {
-            l.split_once(':')
-                .is_some_and(|(k, _)| KEEP.contains(&k.trim()))
-        })
-        .collect()
+    let counts = |l: &&str| {
+        let name = l.split_once(':').map(|(k, _)| k.trim());
+        name.is_some_and(|k| KEEP.contains(&k))
+    };
+    all.lines().filter(counts).map(Into::into).collect()
+}
+/// The same. Compilers go by the family, and on Intel by the features. Some of these are
+/// missing on some processors.
+#[cfg(target_os = "macos")]
+fn model() -> Result<BTreeSet<String>> {
+    let names = [
+        "hw.cputype",
+        "hw.cpusubtype",
+        "hw.cpufamily",
+        "hw.cpusubfamily",
+        "machdep.cpu.brand_string",
+        "machdep.cpu.family",
+        "machdep.cpu.model",
+        "machdep.cpu.stepping",
+        "machdep.cpu.features",
+        "machdep.cpu.leaf7_features",
+        "machdep.cpu.extfeatures",
+    ];
+    let o = std::process::Command::new("/usr/sbin/sysctl")
+        .args(names)
+        .output()?;
+    let text = String::from_utf8(o.stdout)?;
+    anyhow::ensure!(text.contains("hw.cpufamily"), "unknown processor");
+    Ok(text.lines().map(Into::into).collect())
 }
 #[cfg(test)]
 mod tests {
@@ -75,13 +102,14 @@ mod tests {
             assert!(!native([no]), "{no}");
         }
     }
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn processors_differ_by_features_not_speed() {
         let a = "processor\t: 0\nmodel name\t: X\ncpu MHz\t: 1.0\nflags\t: a b\n";
         assert_eq!(
-            model(a),
-            model(&a.replace("1.0", "2.0").replace(": 0", ": 1"))
+            kept(a),
+            kept(&a.replace("1.0", "2.0").replace(": 0", ": 1"))
         );
-        assert_ne!(model(a), model(&a.replace("a b", "a")));
+        assert_ne!(kept(a), kept(&a.replace("a b", "a")));
     }
 }

@@ -50,6 +50,10 @@ impl Digests {
     pub fn new(dir: Option<PathBuf>) -> Self {
         Self { dir }
     }
+    /// What the processes of this user share.
+    pub fn folder(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
     /// A digest that is made once for each `key`. Losing the memory only costs time.
     /// `settled` says whether a new one may be remembered.
     pub fn remembered(

@@ -8,11 +8,12 @@ use crate::{
             generated, libraries, listing, macro_inputs, modified, newest, wait_for_writers,
             Listing, Time,
         },
+        kinds::archive::{pack, unpack},
         linker,
         pipeline::Action,
         places::{Bound, Places},
         processor,
-        rustc::{parse, state_root, values, without_state_folder, Unit},
+        rustc::{parse, state_root, values, without_state_folder, Unit, APART},
         services::Services,
         stage::Stage,
         state,
@@ -25,9 +26,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    env::consts::{DLL_EXTENSION, DLL_SUFFIX},
     ffi::{OsStr, OsString},
-    fs,
-    os::unix::{ffi::OsStrExt, fs::symlink},
+    fs, io,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -125,7 +127,10 @@ impl Compile<'_> {
                 continue;
             }
             let output = fs::read(self.unit.out.join(n))?;
-            for s in output.split(|b| *b == 0).filter(|s| s.ends_with(b".dwo")) {
+            for s in output
+                .split(|b| *b == 0)
+                .filter(|s| s.ends_with(APART.as_bytes()))
+            {
                 named.extend(files.keys().find(|f| s.ends_with(f.as_bytes())).cloned());
             }
         }
@@ -155,7 +160,11 @@ impl Action for Compile<'_> {
         self.unit.debug_file(name)
     }
     fn read_by_compiles(&self) -> bool {
-        let library = |n: &String| [".rlib", ".rmeta", ".so"].iter().any(|e| n.ends_with(e));
+        let library = |n: &String| {
+            [".rlib", ".rmeta", DLL_SUFFIX]
+                .iter()
+                .any(|e| n.ends_with(e))
+        };
         self.unit.slots.iter().any(library)
     }
     fn event(&self, what: &str) -> Value {
@@ -222,7 +231,7 @@ impl Action for Compile<'_> {
                 let e = e?;
                 let name = e.file_name().into_string().ok();
                 if let Some(name) = name.filter(|n| self.unit.debug_file(n)) {
-                    apart.insert(name, newest(&e.metadata()?) >= start);
+                    apart.insert(name, last_change(&e.path())? >= start);
                 }
             }
         }
@@ -230,12 +239,15 @@ impl Action for Compile<'_> {
         // state rustc links them again. Code that it reuses still names its old file.
         let named = self.named(&apart)?;
         for (name, new) in &apart {
-            let wanted = match name.ends_with(".dwo") && !named.is_empty() {
+            let wanted = match name.ends_with(APART) && !named.is_empty() {
                 true => named.contains(name),
                 false => *new,
             };
-            if wanted {
-                stage.hold(name, &self.unit.out.join(name))?;
+            let from = self.unit.out.join(name);
+            if wanted && from.is_dir() {
+                pack(&from, &stage.join(name))?;
+            } else if wanted {
+                stage.hold(name, &from)?;
             }
         }
         if let Some(list) = &self.linked {
@@ -249,9 +261,10 @@ impl Action for Compile<'_> {
         let reused = self.unit.incremental && inputs.assemble();
         ensure!(!reused, "an incremental compile with assembler includes");
         if self.unit.links {
-            let list = fs::read_to_string(stage.join(LINKED))?;
-            let read = linker::consumed(&self.unit, &self.sys, &list)?;
+            let list = fs::read(stage.join(LINKED))?;
+            let (read, absent) = linker::consumed(&self.unit, &self.sys, &list)?;
             inputs.linked.extend(read);
+            inputs.absent = absent;
         }
         Ok(inputs)
     }
@@ -270,7 +283,14 @@ impl Action for Compile<'_> {
     fn install(&self, stage: &Path, reads: &Inputs, files: &[(String, Blob)]) -> Result<()> {
         let (slots, apart) = files.split_at(self.unit.slots.len());
         for (n, _) in apart {
-            fs::rename(stage.join(n), self.unit.out.join(n))?;
+            let (from, to) = (stage.join(n), self.unit.out.join(n));
+            if to.extension() == Some(OsStr::new("dSYM")) {
+                let _ = fs::remove_dir_all(&to);
+                fs::create_dir(&to)?;
+                unpack(&from, &to)?;
+            } else {
+                fs::rename(from, to)?;
+            }
         }
         for (n, b) in slots {
             note(self, reads, n, b);
@@ -282,6 +302,17 @@ impl Action for Compile<'_> {
 }
 const LINKED: &str = "linked";
 
+/// Of a file, or of anything in a directory.
+fn last_change(p: &Path) -> io::Result<Time> {
+    let mut last = newest(&fs::metadata(p)?);
+    if p.is_dir() {
+        for e in fs::read_dir(p)? {
+            last = last.max(last_change(&e?.path())?);
+        }
+    }
+    Ok(last)
+}
+
 const SELECTOR: &str = "kiri/runner-library/selector/4";
 /// The command and its tools, whatever the sources contain now.
 fn command(c: &Compile, kind: &str, source: Option<Blob>) -> Result<Blob> {
@@ -292,7 +323,10 @@ fn command(c: &Compile, kind: &str, source: Option<Blob>) -> Result<Blob> {
         .given
         .env
         .iter()
-        .filter(|(k, _)| k.as_bytes().starts_with(b"RUSTC_") && !k.as_bytes().ends_with(b"WRAPPER"))
+        .filter(|(k, _)| {
+            k.as_bytes().starts_with(b"RUSTC_") && !k.as_bytes().ends_with(b"WRAPPER")
+                || k.as_bytes().ends_with(b"_DEPLOYMENT_TARGET")
+        })
         .collect();
     // The width of the terminal only changes how messages are wrapped.
     let args: Vec<_> = without_state_folder(&c.given.args)
@@ -351,6 +385,9 @@ pub struct Inputs {
     macros: BTreeSet<PathBuf>,
     /// What the linker read, or what a static library holds a copy of.
     linked: BTreeSet<PathBuf>,
+    /// Where the linker looked for a library and found none, if its list says so.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    absent: BTreeSet<PathBuf>,
 }
 /// `mod x;` is an error when both x.rs and x/mod.rs exist.
 fn other_module(p: &Path) -> Option<PathBuf> {
@@ -368,8 +405,12 @@ fn package_variable(k: &str) -> bool {
 impl Inputs {
     /// Whether anything but a proc macro can read files: it mentions assembler includes.
     fn assemble(&self) -> bool {
-        let shared = |p: &PathBuf| p.extension() == Some(OsStr::new("so"));
+        let shared = |p: &PathBuf| p.extension() == Some(OsStr::new(DLL_EXTENSION));
         !self.macros.iter().all(shared)
+    }
+    /// Files the linker would take now instead of what it took.
+    fn appeared(&self) -> impl Iterator<Item = &PathBuf> {
+        self.absent.iter().filter(|p| p.is_file())
     }
 }
 /// Files of `OUT_DIR`, if anything mentions assembler includes.
@@ -430,9 +471,13 @@ fn product(c: &Compile, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
         let candidates: BTreeMap<_, _> = candidates.into_iter().map(|p| (p, ())).collect();
         let kind = "kiri/runner-link/product/3";
         let linked = (linked, candidates, names);
-        let link = c
+        let mut link = c
             .places
             .key(&(kind, selector, files, extra, vars, externs, linked))?;
+        if !inputs.absent.is_empty() {
+            let now: Vec<_> = inputs.appeared().collect();
+            link = c.places.key(&("kiri/runner-link/absent/1", link, now))?;
+        }
         return match u.bundles {
             true => c
                 .places
@@ -464,6 +509,7 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
         env: d.env.into_keys().collect(),
         macros: BTreeSet::new(),
         linked: BTreeSet::new(),
+        absent: BTreeSet::new(),
     };
     let mut unread: Vec<_> = inputs.files.iter().cloned().collect();
     while let Some(p) = unread.pop() {
@@ -504,8 +550,7 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
     let none = stage.describe(&u.slots[1])?.0.size == 0;
     if !u.links && !u.bundles && !none && u.search.iter().any(other) {
         // rustc goes by the name of the file.
-        let metadata = stage.join(&u.slots[1]);
-        symlink(stage.source(&u.slots[1]), &metadata)?;
+        let metadata = stage.named(&u.slots[1])?;
         for p in loaded(c, &metadata)? {
             if shared(&p) || exports_unreported(digests, &p)? {
                 inputs.macros.insert(p);
@@ -518,7 +563,7 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
     Ok(inputs)
 }
 fn shared(p: &Path) -> bool {
-    p.extension() == Some(OsStr::new("so"))
+    p.extension() == Some(OsStr::new(DLL_EXTENSION))
 }
 /// Change it together with the rule for what comes with a library.
 const BELOW: &str = "below/1";
@@ -597,7 +642,7 @@ fn loaded(c: &Compile, p: &Path) -> Result<Vec<PathBuf>> {
             Some(&"Unconditional" | &"Conditional" | &"Explicit" | &"Implicit") => {
                 &["rmeta", "rlib"]
             }
-            Some(&"MacrosOnly") => &["so"],
+            Some(&"MacrosOnly") => &[DLL_EXTENSION],
             _ => bail!("unknown crate listing"),
         };
         let find = |all: &BTreeMap<OsString, PathBuf>| {
@@ -647,6 +692,7 @@ fn unchanged(c: &Compile, inputs: &Inputs, mut old: Listing, start: Time) -> Res
     built.extend(assembles(c, inputs)?);
     built.extend(inputs.linked.iter().cloned());
     built.extend(linker::candidates(&c.linker_dirs, &inputs.linked));
+    built.extend(inputs.appeared().cloned());
     for (k, dir) in u.search.iter().filter(|_| !u.links || u.bundles) {
         if let Some(found) = libraries(digests, k, dir)? {
             built.push(dir.clone());

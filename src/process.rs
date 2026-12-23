@@ -1,0 +1,171 @@
+//! Facts about other processes: from /proc, or from the kernel's library on macOS.
+#[cfg(target_os = "macos")]
+use macos as system;
+#[cfg(not(target_os = "macos"))]
+use proc as system;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// A running process, told apart from a later one of that number.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Process {
+    pub pid: u32,
+    pub parent: u32,
+    pub started: String,
+}
+impl Process {
+    /// None if it has ended, or if this system does not tell.
+    pub fn read(pid: u32) -> Option<Self> {
+        let (parent, started) = system::parent_and_start(pid)?;
+        Some(Self {
+            pid,
+            parent,
+            started,
+        })
+    }
+    /// The file it runs.
+    pub fn program(&self) -> Option<PathBuf> {
+        system::program(self.pid)
+    }
+    /// The files it has open. One that has ended has none.
+    pub fn files(&self) -> Vec<PathBuf> {
+        system::files(self.pid)
+    }
+    /// Everything it started, directly or not, that still runs below it.
+    pub fn below(&self) -> Vec<Self> {
+        let mut found = Vec::new();
+        for child in system::children(self.pid) {
+            if let Some(child) = Self::read(child) {
+                let rest = child.below();
+                found.push(child);
+                found.extend(rest);
+            }
+        }
+        found
+    }
+    pub fn signal(&self, sig: i32) {
+        if Self::read(self.pid).is_some_and(|now| now.started == self.started) {
+            unsafe { libc::kill(self.pid as i32, sig) };
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod proc {
+    use std::{fs, path::PathBuf};
+    pub fn parent_and_start(pid: u32) -> Option<(u32, String)> {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+        let parent = fields.nth(1)?.parse().ok()?;
+        Some((parent, fields.nth(17)?.into()))
+    }
+    pub fn program(pid: u32) -> Option<PathBuf> {
+        fs::read_link(format!("/proc/{pid}/exe")).ok()
+    }
+    pub fn files(pid: u32) -> Vec<PathBuf> {
+        let open = fs::read_dir(format!("/proc/{pid}/fd"));
+        let open = open.into_iter().flatten().flatten();
+        open.filter_map(|e| fs::read_link(e.path()).ok()).collect()
+    }
+    pub fn children(pid: u32) -> Vec<u32> {
+        let tasks = fs::read_dir(format!("/proc/{pid}/task"));
+        let lists = tasks.into_iter().flatten().flatten().map(|task| {
+            let list = fs::read_to_string(task.path().join("children"));
+            list.unwrap_or_default()
+        });
+        lists
+            .flat_map(|l| {
+                let pids = l.split_whitespace().filter_map(|c| c.parse().ok());
+                pids.collect::<Vec<_>>()
+            })
+            .collect()
+    }
+}
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::{ffi::OsString, mem, os::unix::ffi::OsStringExt, path::PathBuf, ptr};
+    /// From sys/proc_info.h, like the number of the question.
+    #[repr(C)]
+    struct Named {
+        about: [u64; 3],
+        file: libc::vnode_info_path,
+    }
+    const NAMED: i32 = 2;
+    pub fn parent_and_start(pid: u32) -> Option<(u32, String)> {
+        let mut info: libc::proc_bsdinfo = unsafe { mem::zeroed() };
+        let (at, size) = ((&raw mut info).cast(), mem::size_of_val(&info) as i32);
+        let got = unsafe { libc::proc_pidinfo(pid as i32, libc::PROC_PIDTBSDINFO, 0, at, size) };
+        let started = format!("{}.{:06}", info.pbi_start_tvsec, info.pbi_start_tvusec);
+        (got == size).then_some((info.pbi_ppid, started))
+    }
+    pub fn program(pid: u32) -> Option<PathBuf> {
+        let mut path = vec![0; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        let (at, size) = (path.as_mut_ptr().cast(), path.len() as u32);
+        let got = unsafe { libc::proc_pidpath(pid as i32, at, size) };
+        path.truncate(usize::try_from(got).ok().filter(|n| *n > 0)?);
+        Some(OsString::from_vec(path).into())
+    }
+    pub fn files(pid: u32) -> Vec<PathBuf> {
+        let list = |to: *mut libc::proc_fdinfo, size: usize| unsafe {
+            let (what, to) = (libc::PROC_PIDLISTFDS, to.cast());
+            libc::proc_pidinfo(pid as i32, what, 0, to, size as i32).max(0) as usize
+        };
+        let one = mem::size_of::<libc::proc_fdinfo>();
+        let room = list(ptr::null_mut(), 0) / one + 16;
+        let mut open: Vec<libc::proc_fdinfo> = Vec::with_capacity(room);
+        let got = list(open.as_mut_ptr(), room * one) / one;
+        unsafe { open.set_len(got.min(room)) };
+        let files = open
+            .iter()
+            .filter(|f| f.proc_fdtype == libc::PROX_FDTYPE_VNODE as u32);
+        let path = |f: &libc::proc_fdinfo| {
+            let mut named: Named = unsafe { mem::zeroed() };
+            let (at, size) = ((&raw mut named).cast(), mem::size_of_val(&named) as i32);
+            let got = unsafe { libc::proc_pidfdinfo(pid as i32, f.proc_fd, NAMED, at, size) };
+            let path = named.file.vip_path.as_flattened().iter();
+            let path: Vec<_> = path.take_while(|c| **c != 0).map(|c| *c as u8).collect();
+            (got == size).then(|| OsString::from_vec(path).into())
+        };
+        files.filter_map(path).collect()
+    }
+    pub fn children(pid: u32) -> Vec<u32> {
+        let room = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
+        let mut pids = vec![0u32; room.max(0) as usize + 64];
+        let (at, size) = (pids.as_mut_ptr().cast(), mem::size_of_val(&*pids) as i32);
+        let got = unsafe { libc::proc_listchildpids(pid as i32, at, size) };
+        pids.truncate(got.max(0) as usize);
+        pids
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{id, Command, Stdio};
+    #[test]
+    fn a_child_is_found_until_it_ends() {
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", "sleep 60 & wait"]).stdin(Stdio::null());
+        let mut child = shell.spawn().unwrap();
+        let me = Process::read(id()).unwrap();
+        let mine = |p: &Process| p.pid == child.id() && p.parent == me.pid;
+        let sleeps = |p: &Process| p.parent == child.id();
+        while !(me.below().iter().any(mine) && me.below().iter().any(sleeps)) {}
+        assert_eq!(
+            me.program(),
+            std::env::current_exe().unwrap().canonicalize().ok()
+        );
+        let file = tempfile::NamedTempFile::new().unwrap();
+        assert!(me.files().contains(&file.path().canonicalize().unwrap()));
+        let known = Process::read(child.id()).unwrap();
+        let mut other = known.clone();
+        other.started.push('1');
+        other.signal(libc::SIGKILL);
+        assert_eq!(Process::read(child.id()).as_ref(), Some(&known));
+        let sleep = known.below();
+        known.signal(libc::SIGKILL);
+        child.wait().unwrap();
+        assert_eq!(Process::read(known.pid), None);
+        sleep.iter().for_each(|p| p.signal(libc::SIGKILL));
+    }
+}

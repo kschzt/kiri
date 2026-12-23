@@ -4,37 +4,19 @@ use crate::Blob;
 use anyhow::{Context, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    env::consts::DLL_EXTENSION,
     ffi::OsStr,
     fs, io,
-    os::{
-        fd::AsRawFd,
-        unix::{ffi::OsStrExt, fs::MetadataExt},
-    },
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
-    thread,
-    time::{Duration, Instant},
 };
 
-/// Call this on a file that this process wrote, before anyone may run it: a program
-/// that is open for writing does not start. A tool that another thread is starting has
-/// a copy of our open files, and keeps it for a moment even after `spawn` returns.
-pub fn wait_for_writers(p: &Path) {
-    let Ok(f) = fs::File::open(p) else { return };
-    if !f.metadata().is_ok_and(|m| m.mode() & 0o111 != 0) {
-        return;
-    }
-    let lease = |kind: libc::c_int| unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, kind) };
-    // The kernel refuses a lease as long as there is a writer. Not every file system
-    // has leases, and a writer that stays is not one of ours.
-    let start = Instant::now();
-    while lease(libc::F_RDLCK) != 0
-        && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
-        && start.elapsed() < Duration::from_secs(10)
-    {
-        thread::sleep(Duration::from_micros(100));
-    }
-    lease(libc::F_UNLCK);
-}
+#[cfg(target_os = "linux")]
+pub use writers::wait_for_writers;
+/// Only Linux refuses to start a program that is open for writing.
+#[cfg(not(target_os = "linux"))]
+pub fn wait_for_writers(_: &Path) {}
+
 /// Seconds and nanoseconds.
 pub type Time = (i64, i64);
 pub fn modified(m: &fs::Metadata) -> Time {
@@ -158,7 +140,7 @@ pub fn libraries(
         }
         let ext = p.extension().and_then(OsStr::to_str).unwrap_or("");
         if !(matches!(ext, "a" | "o" | "lib")
-            || (kind != "native" && matches!(ext, "rlib" | "rmeta" | "so")))
+            || (kind != "native" && (matches!(ext, "rlib" | "rmeta") || ext == DLL_EXTENSION)))
             || !p.is_file()
         {
             continue;
@@ -169,9 +151,36 @@ pub fn libraries(
     Ok(Some(found))
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(target_os = "linux")]
+mod writers {
     use super::*;
+    use std::{
+        os::fd::AsRawFd,
+        thread,
+        time::{Duration, Instant},
+    };
+    /// Call this on a file that this process wrote, before anyone may run it: a program
+    /// that is open for writing does not start. A tool that another thread is starting has
+    /// a copy of our open files, and keeps it for a moment even after `spawn` returns.
+    pub fn wait_for_writers(p: &Path) {
+        let Ok(f) = fs::File::open(p) else { return };
+        if !f.metadata().is_ok_and(|m| m.mode() & 0o111 != 0) {
+            return;
+        }
+        let lease =
+            |kind: libc::c_int| unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, kind) };
+        // The kernel refuses a lease as long as there is a writer. Not every file system
+        // has leases, and a writer that stays is not one of ours.
+        let start = Instant::now();
+        while lease(libc::F_RDLCK) != 0
+            && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
+            && start.elapsed() < Duration::from_secs(10)
+        {
+            thread::sleep(Duration::from_micros(100));
+        }
+        lease(libc::F_UNLCK);
+    }
+
     #[test]
     fn a_program_is_ready_when_nobody_writes_to_it() {
         let dir = tempfile::tempdir().unwrap();

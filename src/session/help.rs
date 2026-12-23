@@ -13,12 +13,12 @@ const CARGO: &str = "
       does the same.
 ";
 
-const STORE: &str = if cfg!(target_os = "linux") {
+const STORE: &str = if cfg!(unix) {
     "      Set KIRI_STORE_URL to a shared store, or to file:///a/directory, and the
       results of compiles are restored from there and saved there.
 "
 } else {
-    "      The cache works on Linux only for now. Here this is plain Cargo.
+    "      The cache works on Linux and macOS for now. Here this is plain Cargo.
 "
 };
 

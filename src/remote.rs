@@ -245,8 +245,10 @@ impl AsyncRead for Prompt {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let read = Pin::new(&mut self.0).poll_read(cx, buf);
+        // Linux forgets this after a while, so it is asked for after every read. Other
+        // systems have no such option.
+        #[cfg(target_os = "linux")]
         if read.is_ready() {
-            // Linux forgets this after a while, so it is asked for after every read.
             let _ = self.0.set_quickack(true);
         }
         read

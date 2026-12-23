@@ -19,6 +19,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// Each part says the same about the linkers of its system: which programs and variables
+// take part, how they are asked for a list of what they read, and how to read that.
+#[cfg(target_os = "macos")]
+mod apple;
+#[cfg(target_os = "macos")]
+use apple as system;
+#[cfg(not(target_os = "macos"))]
+mod gnu;
+#[cfg(not(target_os = "macos"))]
+use gnu as system;
+pub use system::ENDINGS;
+
 /// Every argument for the linker driver.
 fn link_args(raw: &[OsString]) -> Vec<&str> {
     codegen(raw)
@@ -61,28 +73,33 @@ fn search_args(raw: &[OsString]) -> Vec<PathBuf> {
     }
     dirs
 }
+/// Where the driver looks for programs and libraries, in its own words, if it says so.
+fn ask(request: &Request, driver: &Path) -> Result<(String, bool)> {
+    let o = request
+        .start(driver)
+        .arg("-print-search-dirs")
+        .args(link_args(&request.args))
+        .env("LC_ALL", "C")
+        .output()?;
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    Ok((text, o.status.success()))
+}
 /// Contents of the driver and of each linker it could start, in search order, and the
 /// directories in which they look for libraries.
 pub fn programs(digests: &Digests, request: &Request, sys: &Path) -> Result<(Blob, Vec<PathBuf>)> {
     let raw = &request.args;
     let driver = driver(request)?;
-    let mut names = vec!["ld".to_owned(), "collect2".to_owned()];
+    let mut names: Vec<String> = system::PROGRAMS.iter().map(|n| (*n).into()).collect();
     let mut dirs = vec![];
     for a in choosing(raw) {
         if let Some(d) = a.strip_prefix("-B") {
             dirs.push(PathBuf::from(d));
         } else if let Some((_, n)) = a.split_once('=') {
             // Joining an absolute path to any directory gives that path.
-            names.extend([format!("ld.{n}"), n.to_owned()]);
+            names.extend([format!("{}{n}", system::PREFIX), n.to_owned()]);
         }
     }
-    let o = request
-        .start(&driver)
-        .arg("-print-search-dirs")
-        .args(link_args(raw))
-        .env("LC_ALL", "C")
-        .output()?;
-    let text = String::from_utf8_lossy(&o.stdout);
+    let text = system::searched(digests, request, &driver)?;
     let listed = |kind: &str| -> Vec<PathBuf> {
         let line = text.lines().find_map(|l| l.strip_prefix(kind));
         line.into_iter().flat_map(env::split_paths).collect()
@@ -98,6 +115,7 @@ pub fn programs(digests: &Digests, request: &Request, sys: &Path) -> Result<(Blo
     }
     dirs.extend(request.split("PATH"));
     let mut files = vec![driver];
+    files.extend(system::unlisted(request));
     // The driver expands these itself, so the linker does not report them.
     files.extend(
         link_args(raw)
@@ -127,14 +145,10 @@ pub fn programs(digests: &Digests, request: &Request, sys: &Path) -> Result<(Blo
         .filter(|p| p.is_file() && seen.insert(*p))
         .map(|p| Ok((p.strip_prefix(sys).unwrap_or(p), digests.of(p)?)))
         .collect::<Result<Vec<_>>>()?;
-    // GNU ld writes LD_RUN_PATH into the program.
-    let vars = [
-        "COMPILER_PATH",
-        "GCC_EXEC_PREFIX",
-        "LIBRARY_PATH",
-        "LD_RUN_PATH",
-    ]
-    .map(|k| request.var(k));
+    let vars: Vec<_> = system::VARIABLES.iter().map(|k| request.var(k)).collect();
+    if system::LISTS_ABSENT {
+        libraries.clear();
+    }
     Ok((key(&("kiri/linker/2", files, vars))?, libraries))
 }
 /// The rustc argument that makes the linker list what it read, or an error if this
@@ -147,7 +161,9 @@ pub fn report(
 ) -> Result<OsString> {
     let raw = &request.args;
     ensure!(
-        !link_args(raw).iter().any(|a| a.contains("dependency-file")),
+        !link_args(raw)
+            .iter()
+            .any(|a| a.contains("dependency-file") || a.contains("dependency_info")),
         "the build asks for its own linker dependency file"
     );
     ensure!(
@@ -157,43 +173,42 @@ pub fn report(
         "the linker is started without a driver"
     );
     digests.remembered(&("linker-reports/1", programs, choosing(raw)), true, || {
-        let o = request
-            .start(driver(request)?)
-            .args(choosing(raw))
-            .arg("-Wl,--help")
-            .output()?;
-        ensure!(
-            String::from_utf8_lossy(&o.stdout).contains("--dependency-file"),
-            "the linker cannot list its inputs"
-        );
+        system::can_list(request, &driver(request)?)?;
         Ok(Blob::bytes(b""))
     })?;
-    let mut a = OsString::from("-Clink-arg=-Wl,--dependency-file=");
-    a.push(list);
+    let mut a = OsString::from("-Clink-arg=");
+    a.push(listing(list));
     Ok(a)
 }
-/// The first rule of a linker dependency file.
-fn prerequisites(text: &str) -> Result<Vec<PathBuf>> {
-    let text = text.replace("\\\n", " ");
-    let (_, files) = text
-        .lines()
-        .next()
-        .and_then(|l| l.split_once(": "))
-        .context("unknown linker dependency file")?;
-    Ok(files
-        .replace("\\ ", "\0")
-        .split_whitespace()
-        .map(|p| p.replace('\0', " ").into())
-        .collect())
+/// What makes the linker write its list.
+fn listing(list: &Path) -> OsString {
+    let mut a = OsString::from(system::LIST);
+    a.push(list);
+    a
 }
-/// Files the link read, without the toolchain's own, which `compiler` covers.
-pub fn consumed(u: &Unit, sys: &Path, list: &str) -> Result<BTreeSet<PathBuf>> {
+/// Files the link read, without the toolchain's own, which `compiler` covers. Then those
+/// it would have preferred, if the linker tells; see `candidates` for the others.
+pub fn consumed(
+    u: &Unit,
+    sys: &Path,
+    list: &[u8],
+) -> Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)> {
+    let (read, absent) = system::read(list)?;
+    let (real, out) = (sys.canonicalize()?, u.out.canonicalize()?);
+    // What this compile made itself and leaves there for debuggers. The linker lists paths
+    // as they were given, which can lead through a link.
+    let own = |p: &Path| {
+        let name = p.file_name().and_then(OsStr::to_str);
+        let here = || p.parent()?.canonicalize().ok();
+        name.is_some_and(|n| u.debug_file(n)) && here().as_ref() == Some(&out)
+    };
     let mut found = BTreeSet::new();
-    for p in prerequisites(list)? {
+    for p in read {
         let p = u.cwd.join(p);
-        if p.starts_with(sys) {
+        if p.starts_with(sys) || p.starts_with(&real) || own(&p) {
             continue;
         }
+        found.extend(system::beside(&p));
         if p.exists() {
             found.insert(p);
         } else if p.extension() == Some(OsStr::new("rlib")) {
@@ -204,7 +219,9 @@ pub fn consumed(u: &Unit, sys: &Path, list: &str) -> Result<BTreeSet<PathBuf>> {
         }
         // Anything else that is gone was rustc's own temporary object.
     }
-    Ok(found)
+    let absent = absent.into_iter().map(|p| u.cwd.join(p));
+    let absent = absent.filter(|p| !p.starts_with(sys) && !p.starts_with(&real));
+    Ok((found, absent.collect()))
 }
 /// Every file that has the name of a linked one and is in `dirs`, where the linker looks. It took
 /// the first that fits, and its own list does not say what it would have preferred.
@@ -236,7 +253,7 @@ pub fn names(dir: &Path) -> BTreeSet<OsString> {
         .filter(|n| {
             Path::new(n)
                 .extension()
-                .is_some_and(|x| x == "a" || x == "so" || x == "o")
+                .is_some_and(|x| ENDINGS.iter().any(|e| x == *e))
         })
         .collect()
 }
@@ -244,17 +261,6 @@ pub fn names(dir: &Path) -> BTreeSet<OsString> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn both_linker_dialects() {
-        let want: Vec<PathBuf> = vec!["/a b".into(), "/c".into()];
-        for s in [
-            "/o: \\\n  /a\\ b \\\n  /c\n\n/c:\n",
-            "/o: /a\\ b \\\n  /c\n",
-        ] {
-            assert_eq!(prerequisites(s).unwrap(), want);
-        }
-        assert!(prerequisites("").is_err());
-    }
     #[test]
     fn only_linker_choices_select_programs() {
         let raw: Vec<OsString> = [
