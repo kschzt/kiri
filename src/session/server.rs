@@ -4,7 +4,7 @@
 //! It is a process of its own, because uploads may go on after the command has ended.
 use super::wire::{recv, send, Reply};
 use crate::worker::{
-    executor::{Request, Run},
+    executor::{when_idle, Request, Run},
     limit, serve,
     services::{ci, Services},
     Host, Streams,
@@ -153,7 +153,7 @@ fn listen(services: &Services, listener: &UnixListener, mut command: UnixStream,
         drop(s);
         let _ = send(&mut command, &services.events.take_said());
         drop(dir);
-        limit::keep();
+        when_idle(limit::keep);
         // The listener still waits. Whoever connects now finds no session.
         unsafe { libc::_exit(0) }
     });
