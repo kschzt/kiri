@@ -63,28 +63,23 @@ def actions(log, tree):
                     else "binary" if types == ["bin"] else "+".join(types))
             package = Path(after("--out-dir").removesuffix("/out"))
             package = package.parent.name if re.fullmatch(r"[0-9a-f]{16}", package.name) else re.sub(r"-[0-9a-f]{16}$", "", package.name)
-            found.append(dict(kind=kind, name=name, input=source.replace(f"{tree}/", ""), package=package, test="--test" in a, why=refused(a, kind, types)))
+            found.append(dict(kind=kind, name=name, input=source.replace(f"{tree}/", ""), package=package, test="--test" in a, why=refused(a, kind)))
     return found
 
 
-def refused(a, kind, types):
+def refused(a, kind):
     """The worker does not report commands it never tries, so say it here."""
     codegen = [a[i + 1] for i in range(len(a) - 1) if a[i] == "-C"] + [w[2:] for w in a if re.match(r"-C.", w)]
     if kind in ("clippy", "check"):
         return "only metadata is asked for"
-    if kind == "test executable":
-        return "test executable"
-    if any(c.startswith("incremental=") for c in codegen):
-        return "incremental"
     if "--target" in a:
         return "--target"
-    if types not in (["lib"], ["rlib"], ["bin"], ["proc-macro"]):
-        return "crate type " + "+".join(types)
     for c in codegen:
-        if c == "target-cpu=native" or re.match(r"split-debuginfo=(?!off)|profile-|save-temps|llvm-args|remark|passes", c):
+        if re.match(r"split-debuginfo=(?!off)|profile-|save-temps|llvm-args|remark|passes", c):
             return "codegen option " + c.split("=/")[0]
-    odd = [w for w in a if re.match(r"-Z.", w) and not w.startswith("-Zthreads=")]
+    odd = [w for w in a if re.match(r"-Z.", w)]
     odd += [f"-Z {a[i + 1]}" for i in range(len(a) - 1) if a[i] == "-Z"]
+    odd = [w for w in odd if not re.fullmatch(r"-Z ?(threads=.*|embed-metadata=no)", w)]
     return "unstable option " + " ".join(odd) if odd else None
 
 
@@ -248,7 +243,7 @@ class Project:
         hits = collections.Counter()
         for line in metrics.read_text().splitlines() if metrics.exists() else []:
             e = json.loads(line)
-            unit = (e["crate"], str(e.get("input")).replace(f"{self.tree(ARMS[0])}/", "")) if e.get("crate") else (e.get("package"), "")
+            unit = (e["crate"], str(e.get("input")).replace(f"{self.tree(ARMS[0])}/", ""), e.get("role") == "test_harness") if e.get("crate") else (e.get("package"), "", False)
             if e["phase"] in ("library_hit", "script_hit"):
                 hits[unit] += 1
             elif e["phase"].endswith("_published"):
@@ -259,7 +254,7 @@ class Project:
         # The worker's word counts. The guessed reasons only decide between two actions on the
         # same source, such as a library that is both compiled and checked.
         for x in sorted(found, key=lambda x: x["why"] is not None):
-            unit = (x["name"], x["input"])
+            unit = (x["name"], x["input"], x.get("test", False))
             x["restored"] = hits[unit] > 0
             if x["restored"]:
                 hits[unit] -= 1
