@@ -1,0 +1,282 @@
+"""Proc macros and build-script programs in combined runner mode, on Linux with a C compiler:
+
+    python3 -I host_links.py WORKER SDK_BIN
+
+Three generated workspaces: one, a renamed copy, and an unrelated shape. After
+every change the result must equal what plain Cargo builds at the same paths.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+worker, sdk = (Path(a).resolve(strict=True) for a in sys.argv[1:3])
+top = Path(tempfile.mkdtemp(prefix='host-links.')).resolve()
+
+LAUNCHER = b'#!/bin/sh\n# Placed by kiri-build-worker'
+SHIM = '''#!/usr/bin/python3 -I
+import json, os, sys
+a = sys.argv[1:]
+if '--crate-name' in a and '___' not in a:
+    with open(os.environ['CONTROL_LOG'], 'a') as f:
+        f.write(json.dumps(a) + '\\n')
+os.execv(RUSTC, [RUSTC, *a])
+'''
+ARCHIVE = '''use std::process::Command;
+fn main() {
+    let out = std::env::var("OUT_DIR").unwrap();
+    assert!(Command::new("cc").args(["-fPIC", "-c", "c.c", "-o"]).arg(format!("{out}/c.o")).status().unwrap().success());
+    assert!(Command::new("ar").args(["crsD"]).arg(format!("{out}/libcontrolc.a")).arg(format!("{out}/c.o")).status().unwrap().success());
+    println!("cargo::rerun-if-changed=c.c");
+    println!("cargo::rustc-link-search=native={out}");
+    println!("cargo::rustc-link-lib=static:-bundle=controlc");
+}
+'''
+
+
+def write(p, text):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+
+
+def package(d, name, body=''):
+    write(d / 'Cargo.toml', f'[package]\nname="{name}"\nversion="0.1.0"\nedition="2021"\n{body}\n')
+
+
+def many(ws, n):
+    """macro -> words and a C archive; generated's build script -> words; app -> both."""
+    write(ws / 'Cargo.toml', '[workspace]\nresolver="2"\nmembers=["*"]\nexclude=["target"]\n')
+    package(ws / n['words'], n['words'], '[features]\nloud=[]')
+    write(ws / n['words'] / 'src/lib.rs', 'pub fn word()->i32 {if cfg!(feature="loud") {400} else {40}}\n')
+    package(ws / n['native'], n['native'], 'build="build.rs"')
+    write(ws / n['native'] / 'build.rs', ARCHIVE)
+    write(ws / n['native'] / 'c.c', 'int control_c(void) { return 2; }\n')
+    write(ws / n['native'] / 'src/lib.rs', 'extern "C" { fn control_c()->i32; }\npub fn two()->i32 {unsafe{control_c()}}\n')
+    package(ws / n['macro'], n['macro'], f'[lib]\nproc-macro=true\n[dependencies]\n{n["words"]}={{path="../{n["words"]}"}}\n{n["native"]}={{path="../{n["native"]}"}}')
+    write(ws / n['macro'] / 'src/lib.rs', f'use proc_macro::TokenStream;\n#[proc_macro] pub fn answer(_: TokenStream)->TokenStream {{format!("{{}}", {n["words"]}::word() + {n["native"]}::two() + 0).parse().unwrap()}}\n')
+    package(ws / n['generated'], n['generated'], f'[build-dependencies]\n{n["words"]}={{path="../{n["words"]}"}}')
+    write(ws / n['generated'] / 'build.rs', f'fn main() {{std::fs::write(std::env::var("OUT_DIR").unwrap()+"/n", format!("{{}}", {n["words"]}::word() + 1)).unwrap(); println!("cargo::rerun-if-changed=build.rs");}}\n')
+    write(ws / n['generated'] / 'src/lib.rs', 'pub const TEXT: &str = include_str!(concat!(env!("OUT_DIR"), "/n"));\n')
+    package(ws / n['app'], n['app'], f'[dependencies]\n{n["macro"]}={{path="../{n["macro"]}"}}\n{n["generated"]}={{path="../{n["generated"]}"}}')
+    write(ws / n['app'] / 'src/lib.rs', f'pub fn answer()->i32 {{{n["macro"]}::answer!()}}\n#[test] fn verdict() {{assert_eq!((answer(), {n["generated"]}::TEXT), (42, "41"));}}\n')
+    return dict(app=ws / n['app'], macro=ws / n['macro'] / 'src/lib.rs', script=ws / n['generated'] / 'build.rs',
+                words=ws / n['words'] / 'src/lib.rs', c=ws / n['native'] / 'c.c', manifest=ws / n['macro'] / 'Cargo.toml', links=3)
+
+
+def single(ws, n):
+    """A root package whose own build script uses a dependency; the macro has none."""
+    package(ws, n['app'], f'build="make/main.rs"\n[workspace]\n[dependencies]\n{n["macro"]}={{path="deep/m"}}\n[build-dependencies]\n{n["words"]}={{path="deep/w"}}')
+    package(ws / 'deep/w', n['words'], '[features]\nloud=[]')
+    write(ws / 'deep/w/src/lib.rs', 'pub fn word()->i32 {if cfg!(feature="loud") {400} else {40}}\n')
+    package(ws / 'deep/m', n['macro'], '[lib]\nproc-macro=true')
+    write(ws / 'deep/m/src/lib.rs', 'use proc_macro::TokenStream;\n#[proc_macro_derive(Answer)] pub fn answer(_: TokenStream)->TokenStream {format!("impl A {{pub fn n()->i32 {{{}}}}}", 42 + 0).parse().unwrap()}\n')
+    write(ws / 'make/main.rs', f'fn main() {{println!("cargo::rustc-env=WORD={{}}", {n["words"]}::word() + 1);}}\n')
+    write(ws / 'src/lib.rs', f'#[derive({n["macro"]}::Answer)] pub struct A;\n#[test] fn verdict() {{assert_eq!((A::n(), env!("WORD")), (42, "41"));}}\n')
+    return dict(app=ws, macro=ws / 'deep/m/src/lib.rs', script=ws / 'make/main.rs', words=ws / 'deep/w/src/lib.rs',
+                c=None, manifest=None, links=2)
+
+
+class Case:
+    def __init__(self, label, make, names):
+        self.root, self.count = top / label, 0
+        self.ws = self.root / 'ws'
+        self.target = self.ws / 'target'
+        self.at, self.n = make(self.ws, names), names
+        shim = self.root / 'rustc'
+        write(shim, SHIM.replace('RUSTC', repr(str(sdk / 'rustc'))))
+        shim.chmod(0o755)
+        write(self.root / 'home/config.toml', '[build]\nincremental=false\n')
+        self.stock = dict(PATH=f'{sdk}:/usr/bin:/bin', HOME=str(self.root), CARGO_HOME=str(self.root / 'home'),
+                          RUSTC=str(shim), LC_ALL='C', TMPDIR=str(self.root))
+        self.on = dict(RUSTC_WRAPPER=str(worker), KIRI_RUNNER_MODE='combined', KIRI_STORE_URL=f'file://{self.root}/store')
+
+    def run(self, on=True, rc=0, keep=False, **extra):
+        """cargo test, normally from an empty target; return (exit code, linked files).
+
+        A build script's launcher counts as the program it starts.
+        """
+        if not keep:
+            shutil.rmtree(self.target, ignore_errors=True)
+        self.count += 1
+        log, events = self.root / f'{self.count}.rustc', self.root / f'{self.count}.events'
+        env = dict(self.stock, CONTROL_LOG=str(log), KIRI_RUN_ID=str(self.count), **extra)
+        if on:
+            env.update(self.on, KIRI_NATIVE_METRICS=str(events), **extra)
+        q = self.q = subprocess.run([sdk / 'cargo', 'test', '--offline', '--lib', '-p', self.n['app']], cwd=self.ws, env=env, capture_output=True, text=True)
+        assert rc is None or q.returncode == rc, (self.count, q.returncode, q.stdout[-1500:], q.stderr[-3000:])
+        self.settle()
+        argv = [json.loads(s) for s in log.read_text().splitlines()] if log.exists() else []
+        kind = lambda a: a[a.index('--crate-type') + 1] if '--crate-type' in a else 'test'
+        self.links = [a[a.index('--crate-name') + 1] for a in argv if kind(a) in ('proc-macro', 'bin')]
+        self.others = [a[a.index('--crate-name') + 1] for a in argv if kind(a) == 'lib']
+        self.events = [json.loads(s) for s in events.read_text().splitlines()] if events.exists() else []
+        files, self.launchers = {}, set()
+        for p in self.target.rglob('*'):
+            if p.is_file() and p.stat().st_mode & 0o100 and not p.name.startswith(self.n['app']) and p.suffix != '.program':
+                data = p.read_bytes()
+                if data.startswith(LAUNCHER):
+                    self.launchers.add(str(p))
+                    data = Path(re.search(rb"\|\| kiri_program='(.*)'", data)[1].decode()).read_bytes()
+                files[str(p.relative_to(self.target))] = (hashlib.sha256(data).hexdigest(), p.stat().st_mode)
+        return q.returncode, files
+
+    def runs(self, what):
+        return sorted(e['package'] for e in self.events if e.get('phase') == what)
+
+    def settle(self):
+        """Wait for uploads that go on after Cargo has ended."""
+        mine, home = f'KIRI_RUN_ID={self.count}\0'.encode(), f'HOME={self.root}\0'.encode()
+        deadline = time.time() + 120
+
+        def busy():
+            for p in Path('/proc').glob('[0-9]*'):
+                try:
+                    env = (p / 'environ').read_bytes()
+                    if mine in env and home in env and b'Z' not in (p / 'stat').read_bytes().rsplit(b')', 1)[1][:3]:
+                        return True
+                except OSError:
+                    pass
+        while busy():
+            assert time.time() < deadline, 'upload does not end'
+            time.sleep(0.01)
+
+    def local(self):
+        return [(e.get('crate'), e.get('reason')) for e in self.events if e.get('phase') in ('library_local', 'local_exec_attempt', 'library_store_error')]
+
+
+def with_runs(c, stock):
+    """Restored programs together with restored runs of them."""
+    script, text = c.at['script'], c.at['script'].read_text()
+    # The job that compiled a script stored its run; a job that restores it finds that run.
+    shutil.rmtree(c.root / 'store')
+    assert c.run() == stock and c.launchers and c.links
+    stored = c.runs('script_published')
+    assert stored and not c.runs('script_hit'), c.events
+    for keep in (False, True):
+        if keep:
+            # The output path now holds a launcher.
+            os.utime(script)
+        assert c.run(keep=keep) == stock and not c.links and c.launchers
+        assert keep or c.runs('script_hit') == stored, (stored, c.events)
+        assert not c.runs('script_published')
+    # Compiled over the launcher: the new program is stored, not the launcher.
+    script.write_text(text.replace('+ 1', '+ 2'))
+    assert c.run(rc=101, keep=True) and len(c.links) == 1 and c.launchers
+    # A run is stored only when OUT_DIR started empty, so it takes one more job.
+    got = c.run(rc=101)
+    assert not c.links and c.launchers
+    assert c.run(rc=101) == got == c.run(on=False, rc=101)
+    assert c.run(rc=101) == got and not c.links and c.runs('script_hit') == stored
+    assert not any(p.read_bytes().startswith(LAUNCHER) for p in (c.root / 'store/objects').iterdir())
+    # A script that does not compile: one report, no launcher in its place.
+    script.write_text(text + 'fn broken()->i32 {"text"}\n')
+    c.run(on=False, rc=101)
+    want = c.q.stderr.count('E0308')
+    for keep in (False, True):
+        script.write_text(text)
+        c.run(keep=keep)
+        before = c.launchers
+        script.write_text(text + 'fn broken()->i32 {"text"}\n')
+        c.run(rc=101, keep=keep)
+        assert c.q.stderr.count('E0308') == want and (keep or len(c.launchers) < len(before)), c.q.stderr
+    script.write_text(text)
+    # The worker turned off runs the same programs.
+    assert c.run() == stock and c.run(keep=True, KIRI_RUNNER_MODE='off') == stock
+
+
+def control(label, make, names):
+    c = Case(label, make, names)
+    at, count = c.at, c.at['links']
+    stock = c.run(on=False)
+    assert len(c.links) == count and len(stock[1]) >= count, (c.links, stock)
+    assert c.run() == stock and len(c.links) == count, c.links
+    assert c.run() == stock, 'restored files differ'
+    assert not c.links, (c.links, c.local())
+    assert 'verdict ... ok' in c.q.stdout
+
+    changes = 0
+
+    def changed(what, relinked, change, undo, **extra):
+        """After `change` exactly `relinked` programs link, and the result is plain Cargo's."""
+        nonlocal changes
+        change()
+        want = c.run(on=False, rc=None, **extra)
+        got = c.run(rc=None, **extra)
+        assert got == want, 'wrong restore: ' + what
+        assert len(c.links) == relinked, (what, c.links, c.local())
+        assert c.run(rc=None, **extra) == want and not c.links, (what, 'not restored', c.links, c.local())
+        undo()
+        changes += 1
+
+    def edit(what, path, a, b, relinked, verdict=101, **extra):
+        text = path.read_text()
+        assert a in text
+
+        def change():
+            path.write_text(text.replace(a, b))
+        changed(what, relinked, change, lambda: path.write_text(text), **extra)
+        assert c.q.returncode == verdict, (what, c.q.returncode)
+
+    edit('macro source', at['macro'], '+ 0', '+ 1', 1)
+    edit('build script source', at['script'], '+ 1', '+ 2', 1)
+    edit('dependency', at['words'], '{40}', '{50}', 2 if at['c'] else 1)
+    if at['c']:
+        edit('static library', at['c'], 'return 2', 'return 3', 1)
+        edit('feature', at['manifest'], f'path="../{names["words"]}"', f'path="../{names["words"]}", features=["loud"]', 2)
+
+    # The linker: its arguments, itself, and the files only it knows about.
+    nothing = lambda: None
+    changed('linker argument', count, nothing, nothing, RUSTFLAGS='-Clink-arg=-Wl,--build-id=none')
+    cc = c.root / 'bin/cc'
+    script = '#!/bin/sh\nexec /usr/bin/cc "$@"%s\n'
+    path = f'{c.root}/bin:' + c.stock['PATH']
+
+    def tool(p, text):
+        write(p, text)
+        p.chmod(0o755)
+    changed('linker found first in PATH', count, lambda: tool(cc, script % ''), nothing, PATH=path)
+    changed('contents of that linker', count, lambda: tool(cc, script % ' -Wl,--build-id=md5'), nothing, PATH=path)
+    named = c.root / 'other-cc'
+    flag = f'-Clinker={named}'
+    changed('named linker', count, lambda: tool(named, script % ''), nothing, RUSTFLAGS=flag)
+    changed('contents of the named linker', count, lambda: tool(named, script % ' -Wl,--build-id=uuid -Wl,--build-id=md5'), nothing, RUSTFLAGS=flag)
+    crt = c.root / 'crt'
+    crt.mkdir()
+    found = subprocess.run(['cc', '-print-file-name=crti.o'], capture_output=True, text=True, check=True).stdout.strip()
+
+    def runtime(data):
+        (c.root / 'data').write_text(data)
+        subprocess.run(['objcopy', '--add-section', f'.control={c.root}/data', '--set-section-flags', '.control=alloc,readonly', found, str(crt / 'crti.o')], check=True)
+    flag = f'-Clink-arg=-B{crt}'
+    changed('C runtime directory', count, lambda: runtime('one!'), nothing, RUSTFLAGS=flag)
+    changed('C runtime object', count, lambda: runtime('two!'), nothing, RUSTFLAGS=flag)
+
+    # A linker that cannot list its inputs: an ordinary build, nothing stored.
+    tool(cc, '#!/bin/sh\ncase "$*" in *--help*) exit 0;; *--dependency-file*) exit 1;; esac\nexec /usr/bin/cc "$@"\n')
+    for _ in range(2):
+        assert c.run(PATH=path) == stock and len(c.links) == count
+    # A compiler error is the compiler's.
+    text = at['macro'].read_text()
+    at['macro'].write_text(text + 'fn broken()->i32 {"text"}\n')
+    assert c.run(rc=None)[0] == c.run(on=False, rc=None)[0] == 101 and 'E0308' in c.q.stderr
+    at['macro'].write_text(text)
+    assert c.run() == stock and not c.links
+    with_runs(c, stock)
+    print(f'{label}: passed; {count} links restored, {changes} changes missed and matched Cargo, {c.count} cargo runs')
+
+
+ROLES = ('words', 'native', 'macro', 'generated', 'app')
+try:
+    control('first', many, {r: r + '_a' for r in ROLES})
+    control('renamed', many, dict(zip(ROLES, ('oak', 'elm', 'ash', 'fir', 'yew'))))
+    control('unrelated', single, dict(app='report', words='unit', macro='shape'))
+except BaseException:
+    print('kept', top, file=sys.stderr)
+    raise
+shutil.rmtree(top)

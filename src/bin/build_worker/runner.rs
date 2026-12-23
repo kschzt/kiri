@@ -29,6 +29,8 @@ use std::{
     sync::OnceLock,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+#[path = "host_link.rs"]
+mod host_link;
 
 const MODE: &str = "KIRI_RUNNER_MODE";
 const OPT0: &str = "KIRI_HARNESS_OPT0";
@@ -68,7 +70,19 @@ fn say(reason: &str) {
 pub(super) fn run(tool: OsString, raw: Vec<OsString>) -> io::Result<i32> {
     if let Some(program) = script_runs::program(&raw) {
         super::editable::occurrence(&tool, &raw);
-        return script_runs::compile(&tool, &raw, &program);
+        let (mut outcome, mut plain) = (Completion::Ready, None);
+        let attempt = library(&tool, &raw, &mut outcome);
+        let done = outcome.finish(attempt, || {
+            plain = Some(script_runs::compile(&tool, &raw, &program));
+            io::Error::other("compiled without a store")
+        });
+        if let Some(done) = plain {
+            return done;
+        }
+        if matches!(done, Ok(0)) {
+            script_runs::place(&tool, &raw, &program);
+        }
+        return done;
     }
     let stock = || Command::new(&tool).args(&raw).exec();
     // Cargo starts a workspace wrapper as `tool` with rustc as its first argument.
@@ -273,10 +287,21 @@ struct Unit {
     source: PathBuf,
     cwd: PathBuf,
     out: PathBuf,
+    /// Where the finished files are read for publishing.
+    upload: PathBuf,
     slots: Vec<String>,
     externs: Vec<(String, PathBuf)>,
     dependency: Vec<PathBuf>,
     search: Vec<(String, PathBuf)>,
+    /// A proc macro or a program: the linker's inputs belong in the key too.
+    links: bool,
+}
+impl Unit {
+    /// Where dependencies are. Newer Cargo lists only indirect ones for searching.
+    fn library_dirs(&self) -> impl Iterator<Item = &Path> {
+        let direct = self.externs.iter().filter_map(|(_, p)| p.parent());
+        self.dependency.iter().map(PathBuf::as_path).chain(direct)
+    }
 }
 /// Options that neither read files nor add outputs. The full argument list is in
 /// the key, so this only has to reject options whose effect is not bound there.
@@ -334,19 +359,14 @@ fn parse(raw: &[OsString]) -> Option<Unit> {
     }
     let cwd = env::current_dir().ok()?;
     let (mut name, mut out, mut source, mut suffix) = (None, None, None, None);
-    let (mut lib, mut emit) = (false, false);
+    let (mut kind, mut emit) = (None, None);
     let mut it = a.iter().map(String::as_str);
     while let Some(w) = it.next() {
         match w {
             "--crate-name" if name.is_none() => name = Some(it.next()?.to_owned()),
             "--out-dir" if out.is_none() => out = Some(cwd.join(it.next()?)),
-            "--crate-type" if !lib => {
-                lib = matches!(it.next()?, "lib" | "rlib");
-                if !lib {
-                    return None;
-                }
-            }
-            "--emit=dep-info,metadata,link" => emit = true,
+            "--crate-type" if kind.is_none() => kind = Some(it.next()?),
+            "--emit=dep-info,metadata,link" | "--emit=dep-info,link" => emit = Some(w),
             "-l" => {
                 if it.next()?.contains("verbatim") {
                     return None;
@@ -411,20 +431,34 @@ fn parse(raw: &[OsString]) -> Option<Unit> {
             _ => return None,
         }
     }
-    if !lib || !emit {
-        return None;
+    let links = match (kind?, emit?) {
+        ("lib" | "rlib", "--emit=dep-info,metadata,link") => false,
+        ("proc-macro" | "bin", "--emit=dep-info,link") => true,
+        _ => return None,
+    };
+    let mut a = a.clone();
+    // The toolchain's own crate, named without a path.
+    if let Some(i) = a.windows(2).position(|v| v == ["--extern", "proc_macro"]) {
+        a.drain(i..i + 2);
     }
     let ops = rust_inputs::every_operand(&a).ok()?;
-    let (name, suffix) = (name?, suffix?);
+    // Newer Cargo gives every build script its own directory and no suffix.
+    let (name, suffix) = (name?, suffix.unwrap_or_default());
     let stem = format!("{name}{suffix}");
     Some(Unit {
         source: source?,
+        upload: out.clone()?,
         out: out?,
-        slots: vec![
-            format!("{stem}.d"),
-            format!("lib{stem}.rmeta"),
-            format!("lib{stem}.rlib"),
-        ],
+        slots: match kind? {
+            "proc-macro" => vec![format!("{stem}.d"), format!("lib{stem}.so")],
+            "bin" => vec![format!("{stem}.d"), stem],
+            _ => vec![
+                format!("{stem}.d"),
+                format!("lib{stem}.rmeta"),
+                format!("lib{stem}.rlib"),
+            ],
+        },
+        links,
         externs: ops.externs,
         dependency: ops.dependency.into_iter().map(|p| cwd.join(p)).collect(),
         search: ops
@@ -487,8 +521,10 @@ pub(super) fn digest(p: &Path) -> Result<Blob> {
     let stamp = tool_cache::stamp(&m);
     let read = || -> Result<Blob> {
         let b = Blob::read(&f)?;
+        let now = f.metadata()?;
+        // Not ctime: hard links to finished files come and go all the time.
         ensure!(
-            tool_cache::stamp(&f.metadata()?) == stamp,
+            (now.len(), now.mtime(), now.mtime_nsec()) == (m.len(), m.mtime(), m.mtime_nsec()),
             "input changed while reading"
         );
         Ok(b)
@@ -579,10 +615,12 @@ struct Inputs {
     env: BTreeSet<String>,
     /// Loaded proc macros, also those reached through a dependency.
     macros: BTreeSet<PathBuf>,
+    /// What the linker read.
+    linked: BTreeSet<PathBuf>,
 }
 /// What a macro may read without reporting it: the files of the package being
 /// compiled, and the files and variables its build script told Cargo to watch.
-fn macro_inputs() -> Result<(BTreeSet<PathBuf>, BTreeSet<String>)> {
+fn macro_inputs(source: &Path) -> Result<(BTreeSet<PathBuf>, BTreeSet<String>)> {
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").context("manifest directory")?);
     let script = env::var_os("OUT_DIR").and_then(|d| {
         let dir = Path::new(&d).parent()?;
@@ -605,15 +643,22 @@ fn macro_inputs() -> Result<(BTreeSet<PathBuf>, BTreeSet<String>)> {
     for p in declared("rerun-if-changed") {
         walk(root.join(p), false, &mut files)?;
     }
-    walk(root, true, &mut files)?;
+    walk(root.clone(), true, &mut files)?;
+    // These only matter to a target that is in them, such as an example.
+    for dir in ASIDE.map(|d| root.join(d)) {
+        if env::current_dir()?.join(source).starts_with(&dir) {
+            walk(dir, true, &mut files)?;
+        }
+    }
     let vars = declared("rerun-if-env-changed").into_iter().map(Into::into);
     Ok((files, vars.collect()))
 }
+const ASIDE: [&str; 3] = ["tests", "benches", "examples"];
 type Listing = BTreeMap<PathBuf, Option<(u64, u64)>>;
 /// The same files, each with the inode it is now, so that a deleted file, a renamed
 /// directory or a retargeted link shows although no remaining file is newer.
-fn listing() -> Listing {
-    let files = macro_inputs().map(|v| v.0).unwrap_or_default();
+fn listing(source: &Path) -> Listing {
+    let files = macro_inputs(source).map(|v| v.0).unwrap_or_default();
     files
         .into_iter()
         .map(|p| {
@@ -624,7 +669,7 @@ fn listing() -> Listing {
 }
 /// Missing files are listed too. Follows links; a directory met again is listed by name.
 fn walk(root: PathBuf, package: bool, found: &mut BTreeSet<PathBuf>) -> Result<()> {
-    let unused = ["tests", "benches", "examples"].map(|d| root.join(d));
+    let aside = ASIDE.map(|d| root.join(d));
     let (mut seen, mut todo) = (BTreeSet::new(), vec![root]);
     while let Some(p) = todo.pop() {
         if !p.is_dir() || !seen.insert(p.canonicalize()?) {
@@ -641,7 +686,7 @@ fn walk(root: PathBuf, package: bool, found: &mut BTreeSet<PathBuf>) -> Result<(
                 .is_some_and(|n| n.as_bytes().starts_with(b"."));
             let other = package
                 && (hidden
-                    || unused.contains(p)
+                    || aside.contains(p)
                     || p.extension().is_some_and(|e| e == "md")
                     || p.join("Cargo.toml").exists());
             !other && !p.join("CACHEDIR.TAG").exists()
@@ -700,7 +745,7 @@ fn product(u: &Unit, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
     let mut names = inputs.env.clone();
     let mut extra = Vec::new();
     if !inputs.macros.is_empty() {
-        let (read, vars) = macro_inputs()?;
+        let (read, vars) = macro_inputs(&u.source)?;
         for p in read.into_iter().chain(inputs.macros.clone()) {
             let b = p.is_file().then(|| digest(&p)).transpose()?;
             let dir = p.is_dir().then(|| p.canonicalize()).transpose()?;
@@ -720,6 +765,20 @@ fn product(u: &Unit, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
         .iter()
         .map(|(n, p)| Ok((n, p, digest(p)?)))
         .collect::<Result<Vec<_>>>()?;
+    if u.links {
+        let linked = inputs
+            .linked
+            .iter()
+            .map(|p| Ok((p, digest(p)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let names: Vec<_> = u
+            .search
+            .iter()
+            .map(|(k, d)| (k, d, host_link::names(d)))
+            .collect();
+        let kind = "kiri/runner-link/product/1";
+        return Blob::of(&(kind, selector, files, extra, vars, externs, linked, names));
+    }
     let search = u
         .search
         .iter()
@@ -788,7 +847,7 @@ async fn publish(
     guard: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     db.publish_guarded(
-        &key.hash, &u.slots, &u.out, streams.0, streams.1, None, guard,
+        &key.hash, &u.slots, &u.upload, streams.0, streams.1, None, guard,
     )
     .await?;
     let t = tempfile::tempdir()?;
@@ -799,14 +858,21 @@ async fn publish(
     Ok(())
 }
 fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<Option<i32>> {
-    let Some(u) = parse(raw) else {
+    let Some(mut u) = parse(raw) else {
         return Ok(None);
     };
     let stores = stores();
     if stores.is_empty() {
         return Ok(None);
     }
-    let (sys, id) = compiler(tool)?;
+    let (sys, mut id) = compiler(tool)?;
+    let mut report = None;
+    if u.links {
+        let programs = host_link::programs(raw, &sys)?;
+        let list = tempfile::NamedTempFile::new()?.into_temp_path();
+        report = Some((host_link::report(raw, &programs, &list)?, list));
+        id = Blob::of(&(id, programs))?;
+    }
     let sel = selector(&u, raw, &id)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -874,13 +940,23 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
             outcome.restore_missed();
         }
     }
-    let listed = listing();
+    let listed = listing(&u.source);
     // Same clock as the files it is compared with.
     let start = tempfile::tempfile()?.metadata()?;
     let start = (start.mtime(), start.mtime_nsec());
-    let (status, stdout, stderr) = run_streaming(Command::new(tool).args(raw))?;
+    let mut args = raw.to_vec();
+    args.extend(report.iter().map(|(arg, _)| arg.clone()));
+    let (status, stdout, stderr) = run_streaming(Command::new(tool).args(&args))?;
     if !status.success() {
         return completion::propagate(status).map(Some).map_err(Into::into);
+    }
+    let read = report.map(|(_, list)| fs::read_to_string(&list));
+    if u.links {
+        // A build script's launcher may take the program's place during the upload.
+        let Ok(dir) = host_link::keep(&u) else {
+            return Ok(Some(0));
+        };
+        u.upload = dir;
     }
     // Cargo need not wait for the upload. If this process dies, the next job misses.
     let made = outputs(&u);
@@ -890,7 +966,10 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
     }
     let published = (|| -> Result<Blob> {
         let made = made?;
-        let inputs = observed(&u, tool, &sys)?;
+        let mut inputs = observed(&u, tool, &sys)?;
+        if let Some(read) = read {
+            inputs.linked = host_link::consumed(&u, &sys, &read?)?;
+        }
         let key = product(&u, &sel, &inputs)?;
         unchanged(&u, &inputs, listed, start)?;
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -923,6 +1002,9 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
         Ok(k) => json!({"phase":"library_published","crate":u.name,"key":k.hash}),
         Err(e) => json!({"phase":"library_local","crate":u.name,"reason":format!("{e:#}")}),
     });
+    if u.links {
+        let _ = fs::remove_dir_all(&u.upload);
+    }
     unsafe { libc::_exit(0) }
 }
 /// Run rustc or a build script and pass its messages on as they come: Cargo starts dependents as soon
@@ -952,7 +1034,7 @@ fn outputs(u: &Unit) -> Result<Vec<(u64, u64, i64, i64)>> {
     u.slots
         .iter()
         .map(|n| {
-            let m = fs::metadata(u.out.join(n))?;
+            let m = fs::metadata(u.upload.join(n))?;
             Ok((m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
         })
         .collect()
@@ -985,33 +1067,45 @@ fn observed(u: &Unit, tool: &OsStr, sys: &Path) -> Result<Inputs> {
         files: d.files.into_iter().map(|p| u.cwd.join(p)).collect(),
         env: d.env.into_keys().collect(),
         macros: BTreeSet::new(),
+        linked: BTreeSet::new(),
     };
     for p in &inputs.files {
         unreported(&fs::read(p)?)?;
     }
     // The new metadata lists every crate that was loaded, including proc macros
     // reached through a dependency.
-    let o = Command::new(tool)
-        .env("RUSTC_BOOTSTRAP", "1")
-        .arg("-Zls=root")
-        .arg(u.out.join(&u.slots[1]))
-        .output()?;
-    ensure!(o.status.success(), "cannot list loaded crates");
-    let text = String::from_utf8(o.stdout)?;
-    let (_, list) = text
-        .split_once("=External Dependencies=\n")
-        .context("unknown crate listing")?;
+    // Macros and programs have no such list, but their direct dependencies do.
+    let roots: Vec<PathBuf> = if u.links {
+        u.externs.iter().map(|(_, p)| p.clone()).collect()
+    } else {
+        vec![u.out.join(&u.slots[1])]
+    };
+    let mut list = String::new();
+    for p in &roots {
+        if p.extension() == Some(OsStr::new("so")) {
+            inputs.macros.insert(p.clone());
+            continue;
+        }
+        if u.links {
+            reported(p)?;
+        }
+        let o = Command::new(tool)
+            .env("RUSTC_BOOTSTRAP", "1")
+            .arg("-Zls=root")
+            .arg(p)
+            .output()?;
+        ensure!(o.status.success(), "cannot list loaded crates");
+        let text = String::from_utf8(o.stdout)?;
+        let (_, deps) = text
+            .split_once("=External Dependencies=\n")
+            .context("unknown crate listing")?;
+        list += deps;
+    }
     let mut sdk = vec![sys.join("lib")];
     for e in fs::read_dir(sys.join("lib/rustlib"))? {
         sdk.push(e?.path().join("lib"));
     }
-    // Newer Cargo lists only indirect dependencies as search directories.
-    let mut dependency = u.dependency.clone();
-    dependency.extend(
-        u.externs
-            .iter()
-            .filter_map(|(_, p)| Some(p.parent()?.into())),
-    );
+    let dependency: Vec<PathBuf> = u.library_dirs().map(Into::into).collect();
     let mut count = 0;
     for line in list.lines().filter(|l| !l.trim().is_empty()) {
         let w: Vec<_> = line.split_whitespace().collect();
@@ -1035,25 +1129,28 @@ fn observed(u: &Unit, tool: &OsStr, sys: &Path) -> Result<Inputs> {
             Some(p) if types == ["so"] => {
                 inputs.macros.insert(p);
             }
-            // Only a clean result is remembered. Change the name together with the rule.
-            Some(p) => {
-                let m = fs::metadata(&p)?;
-                let name = ("unreported/2", &p, tool_cache::stamp(&m));
-                remembered(&name, settled(&m), || {
-                    unreported(&fs::read(&p)?)?;
-                    Ok(Blob::bytes(b""))
-                })?;
-            }
+            Some(p) => reported(&p)?,
             None => ensure!(find(&sdk).is_some(), "loaded crate not found: {}", w[1]),
         }
     }
-    ensure!(count > 0, "unknown crate listing");
+    ensure!(count > 0 || u.links, "unknown crate listing");
     Ok(inputs)
+}
+/// Fails if a library can make its users read files that rustc does not report.
+fn reported(p: &Path) -> Result<()> {
+    let m = fs::metadata(p)?;
+    // Only a clean result is remembered. Change the name together with the rule.
+    let name = ("unreported/2", p, tool_cache::stamp(&m));
+    remembered(&name, settled(&m), || {
+        unreported(&fs::read(p)?)?;
+        Ok(Blob::bytes(b""))
+    })?;
+    Ok(())
 }
 /// Called after the inputs were digested: anything written since just before the
 /// compiler started may not be what it read.
 fn unchanged(u: &Unit, inputs: &Inputs, mut old: Listing, start: (i64, i64)) -> Result<()> {
-    let mut now = listing();
+    let mut now = listing(&u.source);
     if inputs.macros.is_empty() {
         old.retain(|p, _| inputs.files.contains(p));
         now.retain(|p, _| inputs.files.contains(p));
@@ -1074,7 +1171,8 @@ fn unchanged(u: &Unit, inputs: &Inputs, mut old: Listing, start: (i64, i64)) -> 
     // Cargo hard-links finished libraries, which moves their ctime, so use mtime there.
     let mut built: Vec<PathBuf> = u.externs.iter().map(|(_, p)| p.clone()).collect();
     built.extend(inputs.macros.iter().cloned());
-    for (k, dir) in &u.search {
+    built.extend(inputs.linked.iter().cloned());
+    for (k, dir) in u.search.iter().filter(|_| !u.links) {
         if let Some(found) = libraries(k, dir)? {
             built.push(dir.clone());
             built.extend(found.into_keys());
@@ -1154,6 +1252,14 @@ mod tests {
             );
         }
         assert!(parse(&words(&base.replace("lib --emit", "proc-macro --emit"))).is_none());
+        let link = base.replace(",metadata", "");
+        let of = |kind| parse(&words(&link.replace("type lib", kind)));
+        assert!(of("type lib").is_none());
+        assert_eq!(of("type bin").unwrap().slots, ["a-1.d", "a-1"]);
+        let m = parse(&words(
+            &link.replace("type lib", "type proc-macro --extern proc_macro"),
+        ));
+        assert_eq!(m.unwrap().slots, ["a-1.d", "liba-1.so"]);
     }
     #[test]
     fn unreported_file_reads_are_found() {
