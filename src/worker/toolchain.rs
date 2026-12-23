@@ -65,6 +65,21 @@ pub fn compiler(digests: &Digests, request: &Request, tool: &OsStr) -> Result<(P
     }
     make()
 }
+/// Whether `request` starts a program of the toolchain `sys` around rustc, as Cargo does
+/// for Clippy. Another wrapper can read files that nobody reports.
+pub fn part_of(sys: &Path, request: &Request) -> Result<bool> {
+    let home = own(&executable(request, &request.program)?);
+    Ok(home.is_some() && home == fs::canonicalize(sys).ok())
+}
+/// The name of the machine that the compiler `id` runs on.
+pub fn host(digests: &Digests, request: &Request, id: &Blob) -> Result<String> {
+    digests.once(&("host/1", id), true, || {
+        let o = request.compiler().arg("-vV").output()?;
+        let text = String::from_utf8(o.stdout)?;
+        let host = text.lines().find_map(|l| l.strip_prefix("host: "));
+        Ok(host.context("the compiler does not name its host")?.into())
+    })
+}
 /// The toolchain that `file` is a compiled program of. That one gives the same answer
 /// until a file of the toolchain changes. What a script starts depends on more.
 fn own(file: &Path) -> Option<PathBuf> {
@@ -108,8 +123,11 @@ fn contents(sys: &Path) -> Result<Contents> {
 }
 fn ask(digests: &Digests, request: &Request, tool: &OsStr, file: &Path) -> Result<(PathBuf, Blob)> {
     let front = digests.of(file)?;
-    let o = request
-        .start(tool)
+    let mut question = request.start(tool);
+    if tool == request.program && request.wrapped() {
+        question = request.compiler();
+    }
+    let o = question
         .args(["--crate-name", "___", "--print=sysroot", "--print=cfg"])
         .output()?;
     ensure!(o.status.success(), "cannot query the compiler");

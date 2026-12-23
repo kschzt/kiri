@@ -128,7 +128,7 @@ class Case:
         self.root = top / label
         self.ws, self.n = self.root / 'ws', names
         self.target = self.ws / 'target'
-        self.shared, self.count = shared, 0
+        self.shared, self.count, self.cmd, self.steady = shared, 0, 'test', False
         make(self.ws, names)
         self.app = self.ws / names['app'] if make is many else self.ws
         self.leaf = self.ws / names['leaf'] if make is many else self.ws / 'vendor/two'
@@ -148,7 +148,7 @@ class Case:
         if not keep and self.target.exists():
             shutil.rmtree(self.target)
         self.count += 1
-        self.turn = self.turn if again else self.count
+        self.turn = self.turn if again else 0 if self.steady else self.count
         # The store that `kiri` keeps by itself starts empty each time.
         shutil.rmtree(self.root / '.cache', ignore_errors=True)
         log, events = self.root / f'{self.count}.rustc', self.root / f'{self.count}.events'
@@ -157,7 +157,7 @@ class Case:
             env.update(self.on, KIRI_NATIVE_METRICS=str(events), **extra)
         # Another wrapper that a case puts in front of the worker stays in charge.
         program = front if env.get('RUSTC_WRAPPER') == str(worker) else sdk / 'cargo'
-        q = subprocess.run([program, 'test', '--offline', '--locked', *(args or ['-p', self.n['app']])],
+        q = subprocess.run([program, self.cmd, '--offline', '--locked', *(args or ['-p', self.n['app']])],
                            cwd=self.ws, env=env, capture_output=True, text=True)
         assert rc is None or q.returncode == rc, (self.count, extra, q.returncode, q.stdout[-1500:], q.stderr[-3000:])
         self.settle()
@@ -201,7 +201,7 @@ class Case:
 
     def libraries(self):
         found = {str(p.relative_to(self.target)): (hashlib.sha256(p.read_bytes()).hexdigest(), p.stat().st_mode)
-                 for p in (self.target / 'debug').rglob('lib*') if p.suffix in ('.rlib', '.rmeta')}
+                 for p in self.target.rglob('lib*') if p.suffix in ('.rlib', '.rmeta')}
         assert found
         return found
 
@@ -218,7 +218,7 @@ class Case:
 
 def text(q):
     """rustc's own part of stderr. Units finish in any order, and after a failure Cargo may or may not name a second one."""
-    return sorted(s for s in q.stderr.splitlines() if not re.match(' *(Compiling|warning: build failed|error: could not compile)', s))
+    return sorted(s for s in q.stderr.splitlines() if not re.match(' *(Compiling|Checking|Finished|warning: build failed|error: could not compile)', s))
 
 
 def notices(q):
@@ -671,6 +671,121 @@ def below_dynamic(shared):
     stock = c.libraries()
     c.run({})
     assert c.libraries() == stock, 'wrong restore: assembler include below a dynamic library'
+    print(f'{c.root.name}: passed')
+
+
+def same(c, what, hits=(), misses=(), args=None):
+    """The worker gives what plain Cargo gives: status, libraries and messages."""
+    want = c.run(rc=None, args=args)
+    stock = c.libraries()
+    got = c.run({}, rc=None, args=args)
+    assert (got.returncode, c.libraries()) == (want.returncode, stock), 'wrong restore: ' + what
+    # Cargo counts a message for one unit and its duplicate for the other, by who ends first.
+    a, b = ([s for s in text(q) if not re.search(r'generated \d+ (warning|error)|\(\d+ duplicate', s)] for q in (got, want))
+    assert a == b, (what, got.stderr, want.stderr)
+    found = c.phase('library_hit')
+    assert found >= set(hits) and not found & set(misses), (what, found, [(e['crate'], e['reason']) for e in c.events if 'reason' in e])
+
+
+def target_controls(shared):
+    """Release builds with --target naming the host."""
+    c = Case('target-' + shared.split(':')[0], facts, dict(app='app', leaf='uses'), shared)
+    c.cmd, c.steady = 'build', True
+    c.stock['CARGO_PROFILE_RELEASE_STRIP'] = 'symbols'
+    build = ['--release', '--workspace', '--lib']
+    host = re.search('host: (.*)', subprocess.check_output([sdk / 'rustc', '-vV'], text=True))[1]
+    # `fact` is built for the host here, below the macro.
+    same(c, 'no target', misses={'fact', 'uses', 'top'}, args=build)
+    args = [*build, '--target', host]
+    same(c, 'first with a target', hits={'fact'}, misses={'uses', 'top'}, args=args)
+    same(c, 'second with a target', hits={'fact', 'uses', 'top', 'app'}, args=args)
+    c.edit(c.ws / 'fact/src/lib.rs', '{1}', '{2}')
+    same(c, 'edit', misses={'fact', 'uses', 'top'}, args=args)
+    print(f'{c.root.name}: passed')
+
+
+def check_controls(shared):
+    """cargo check and Clippy: metadata and every message."""
+    c = Case('check-' + shared.split(':')[0], facts, dict(app='app', leaf='uses'), shared)
+    c.steady = True
+    ws, every, args = c.ws, {'fact', 'uses', 'top', 'app'}, ['--workspace', '--all-targets']
+    lib, conf = ws / 'uses/src/lib.rs', ws / 'clippy.toml'
+    lib.write_text(lib.read_text() + 'fn unused_one() {}\npub fn many(_: i32, _: i32, _: i32)->i32 {return 1;}\n')
+    write(ws / 'app/src/main.rs', 'fn main() {}\nfn unused_two() {}\n')
+    manifest = ws / 'uses/Cargo.toml'
+    manifest.write_text(manifest.read_text() + '[lints]\nworkspace=true\n')
+    root = (ws / 'Cargo.toml').read_text()
+    # A test with a macro that may read what lies next to the tests.
+    c.edit(ws / 'app/Cargo.toml', '[dependencies]\n', '[dependencies]\nuses={path="../uses"}\n')
+    write(ws / 'app/data/a', '')
+    write(ws / 'app/tests/reads.rs', '#[derive(uses::Facts)] pub struct T;\n#[test] fn reads() {assert!(!FACTS.is_empty());}\n')
+
+    def lints(s):
+        (ws / 'Cargo.toml').write_text(root + '[workspace.lints.rust]\n' + s)
+    lints('')
+    subprocess.run([sdk / 'cargo', 'generate-lockfile', '--offline'], cwd=ws, env=c.stock, check=True, capture_output=True)
+    config = c.root / 'home/config.toml'
+    saved = config.read_text()
+
+    def flags(s):
+        config.write_text(saved + s)
+    for c.cmd in ('check', 'clippy'):
+        def step(what, act=lambda: None, a=args):
+            act()
+            same(c, what, misses={'uses'}, args=a)
+            same(c, what, hits=every - ({'uses'} if 'error' in what else set()), args=a)
+        lints('')
+        step(c.cmd)
+        q = c.run({}, args=args)
+        assert 'unused_one' in q.stderr and 'unused_two' in q.stderr
+        # Nothing of these units is compiled again, tests and binaries included.
+        assert not {a[a.index('--crate-name') + 1] for a in c.argv if '--emit=dep-info,metadata' in a} - {'mac'}, c.argv
+        step('lint in the manifest', lambda: lints('dead_code="allow"\n'))
+        step('lint in RUSTFLAGS', lambda: flags('rustflags=["-Wunused-results"]\n'))
+        flags('')
+        lints('dead_code="deny"\n')
+        for _ in range(2):
+            same(c, 'denied lint', misses={'uses'}, args=args)
+            assert c.run({}, 101, args=args).returncode == 101
+        lints('')
+        write(ws / f'app/tests/{c.cmd}.txt', '')
+        # The tests and the binary of that package are compiled again, its library is not.
+        same(c, 'file next to the tests', hits={'uses', 'top', 'app'}, args=args)
+        assert c.phase('library_miss') == {'reads', 'app'}, c.phase('library_miss')
+        step('edit', lambda: c.edit(lib, 'return 1', 'return 11'))
+    step('clippy.toml', lambda: conf.write_text('too-many-arguments-threshold=2\n'))
+    assert 'too many arguments' in c.run({}, args=args).stderr
+    step('changed clippy.toml', lambda: conf.write_text('too-many-arguments-threshold=9\n'))
+    step('nearer clippy.toml', lambda: write(ws / 'uses/.clippy.toml', 'too-many-arguments-threshold=1\n'))
+    write(c.root / 'conf/clippy.toml', 'too-many-arguments-threshold=8\n')
+    step('CLIPPY_CONF_DIR', lambda: c.stock.update(CLIPPY_CONF_DIR=str(c.root / 'conf')))
+    # Clippy looks above the real folder of a package that is reached through a link.
+    real = c.root / 'real/linked'
+    package(real, 'linked')
+    write(real / 'src/lib.rs', 'pub fn many(_: i32, _: i32, _: i32) {}\n')
+    (ws / 'linked').symlink_to(real)
+    subprocess.run([sdk / 'cargo', 'generate-lockfile', '--offline'], cwd=ws, env=c.stock, check=True, capture_output=True)
+    del c.stock['CLIPPY_CONF_DIR']
+    same(c, 'linked package', args=args)
+    same(c, 'linked package', hits={'linked'}, args=args)
+    write(c.root / 'real/clippy.toml', 'too-many-arguments-threshold=2\n')
+    same(c, 'clippy.toml above the real folder', misses={'linked'}, args=args)
+    step('Clippy arguments', a=[*args, '--', '-Aclippy::needless_return'])
+    step('other Clippy arguments', a=[*args, '--', '-Wclippy::missing_const_for_fn'])
+    # Another lint driver may read files that Kiri does not know of.
+    lints = c.root / 'lints'
+    lints.write_text('#!/bin/sh\nexec "$@"\n')
+    lints.chmod(0o755)
+    c.cmd = 'check'
+    c.stock['RUSTC_WORKSPACE_WRAPPER'] = str(lints)
+    for _ in range(2):
+        same(c, 'another workspace wrapper', misses=every, args=args)
+    del c.stock['RUSTC_WORKSPACE_WRAPPER']
+    c.cmd = 'clippy'
+    # These lints look at the manifests of all packages.
+    more = [*args, '--', '-Wclippy::cargo']
+    for _ in range(2):
+        same(c, 'package lints', misses=every, args=more)
     print(f'{c.root.name}: passed')
 
 
@@ -1149,6 +1264,8 @@ try:
         key_controls(url)
         macro_controls(url)
         below_dynamic(url)
+        target_controls(url)
+        check_controls(url)
         watched(url)
         incremental(url)
         selections(url)
