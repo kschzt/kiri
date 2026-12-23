@@ -2,6 +2,7 @@
 use serde_json::json;
 use std::time::Instant;
 
+mod help;
 #[cfg(unix)]
 mod native;
 
@@ -14,13 +15,14 @@ pub(crate) fn allow_tool_entry() -> anyhow::Result<()> {
     crate::checkout::allow_checkout()
 }
 
-async fn dispatch(start: Instant, argv: Vec<String>) -> anyhow::Result<bool> {
-    let args = if argv.first().is_some_and(|s| s == "kiri") {
-        &argv[1..]
-    } else {
-        &argv[..]
-    };
-    if args.first().is_some_and(|s| s == "local") {
+async fn dispatch(start: Instant, args: &[String], runner: bool) -> anyhow::Result<bool> {
+    let op = args[0].as_str();
+    let cargo = !runner && matches!(op, "build" | "check" | "test");
+    if (cargo || op == "local") && std::env::var_os("KIRI_STORE_URL").is_some_and(|v| !v.is_empty())
+    {
+        eprintln!("kiri: KIRI_STORE_URL is set, but this command does not use it. Nothing is restored from or saved to that store, unless a compiler wrapper you configured does so.");
+    }
+    if op == "local" {
         anyhow::ensure!(
             !cfg!(feature = "managed-runner"),
             "managed runner forbids local mode"
@@ -28,21 +30,21 @@ async fn dispatch(start: Instant, argv: Vec<String>) -> anyhow::Result<bool> {
         return crate::checkout::run(&args[1..]).await;
     }
     #[cfg(unix)]
-    if matches!(
-        args.first().map(String::as_str),
-        Some("build" | "test" | "check")
-    ) && !native::managed(std::path::Path::new("/etc/gl-hermetic"))?
-    {
+    if cargo {
         return native::run(args).await;
     }
     #[cfg(target_os = "linux")]
     {
-        crate::linux_run(start, &argv, args).await
+        anyhow::ensure!(
+            runner || !matches!(op, "explain" | "compare"),
+            "`explain` and `compare` need a runner configured for Kiri's shared cache. Use `build`, `check` or `test` here, or see https://github.com/kschzt/kiri/blob/main/docs/native-buildbarn.md to set one up."
+        );
+        crate::linux_run(start, args).await
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = start;
-        anyhow::bail!("only cargo kiri local is available on this platform")
+        anyhow::bail!("unknown command") // help::answer has already refused it
     }
 }
 
@@ -57,12 +59,34 @@ pub fn run() -> std::process::ExitCode {
             }
         };
     }
-    run_session()
+    let args: Result<Vec<_>, _> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string())
+        .collect();
+    let Ok(mut args) = args else {
+        eprintln!("kiri: an argument is not valid UTF-8. Rename it, or run Cargo directly.");
+        return std::process::ExitCode::FAILURE;
+    };
+    // Cargo runs `cargo kiri test` as `cargo-kiri kiri test`.
+    if args.first().is_some_and(|s| s == "kiri") {
+        args.remove(0);
+    }
+    if let Some(code) = help::answer(&args) {
+        return code;
+    }
+    run_session(args)
 }
 
 #[tokio::main(worker_threads = 4)]
-async fn run_session() -> std::process::ExitCode {
+async fn run_session(args: Vec<String>) -> std::process::ExitCode {
     let start = Instant::now();
+    #[cfg(unix)]
+    let runner = native::managed(std::path::Path::new("/etc/gl-hermetic"));
+    #[cfg(not(unix))]
+    let runner = anyhow::Ok(false);
+    // Scripts on configured runners read a JSON line. Elsewhere a person reads the error.
+    let json = !matches!(runner, Ok(false));
+    let run = async { dispatch(start, &args, runner?).await };
     #[cfg(unix)]
     let mut term =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
@@ -71,16 +95,27 @@ async fn run_session() -> std::process::ExitCode {
         biased;
         _ = term.recv() => Err(anyhow::anyhow!("cancelled")),
         _ = tokio::signal::ctrl_c() => Err(anyhow::anyhow!("cancelled")),
-        result = dispatch(start, std::env::args().skip(1).collect()) => result,
+        result = run => result,
     };
     #[cfg(not(unix))]
     let result = tokio::select! {
         _ = tokio::signal::ctrl_c() => Err(anyhow::anyhow!("cancelled")),
-        result = dispatch(start, std::env::args().skip(1).collect()) => result,
+        result = run => result,
     };
     match result {
         Ok(true) => std::process::ExitCode::SUCCESS,
         Ok(false) => std::process::ExitCode::from(101),
+        Err(error) if !json => {
+            // Cargo has already explained its own failure, so only pass on its status.
+            if let Some(code) = error
+                .downcast_ref::<std::process::ExitStatus>()
+                .and_then(|s| s.code())
+            {
+                return std::process::ExitCode::from(u8::try_from(code).unwrap_or(1));
+            }
+            eprintln!("kiri: {error:#}");
+            std::process::ExitCode::FAILURE
+        }
         Err(error)
             if error
                 .downcast_ref::<std::process::ExitStatus>()

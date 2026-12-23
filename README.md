@@ -93,7 +93,7 @@ In a four-core Linux app-edit fixture, the best parent-primed reader made the ed
 | **Shared cache** | Run `cargo kiri test --workspace --tests` on a [configured writer, then a reader](#share-builds-between-runners). | The writer publishes the build. On a hit, the reader verifies the outputs and runs the tests fresh. A read-only miss stops. |
 | **Shared cache + RBE pool** *(experimental)* | On an authorized setup, run the [fixed compiler trial](docs/rustc-execution.md): `kiri-rustc-re execute`, then `kiri-rustc-re expect-cache-hit`. | The first run requests worker execution; a verified client cache hit on the second needs no dispatch. This trial does not build arbitrary workspaces. |
 
-On an unmanaged Linux or macOS checkout, `kiri test` and `cargo kiri test` both run your workspace-selected Cargo. Connecting a cache does not enable workers. See the [architecture diagram](docs/architecture.md#intended-architecture-avoid-the-action-first) and [measured RE results](docs/results.md#remote-execution-which-actions-ran-on-workers).
+On an unmanaged Linux or macOS checkout, `kiri test` and `cargo kiri test` both run your workspace-selected Cargo with your arguments and return its exit status. They do not restore or save compiled code, and they do not use `KIRI_STORE_URL`; if it is set, Kiri says so on stderr. Connecting a cache does not enable workers. See the [architecture diagram](docs/architecture.md#intended-architecture-avoid-the-action-first) and [measured RE results](docs/results.md#remote-execution-which-actions-ran-on-workers).
 
 ## Try it locally on Linux or macOS
 
@@ -104,6 +104,8 @@ git clone https://github.com/kschzt/kiri.git
 cd kiri
 cargo install --locked --path . --bin kiri --bin cargo-kiri
 ```
+
+`cargo kiri --help` lists what each command does on your platform. `kiri` takes the same commands as `cargo kiri`.
 
 For a first run, make a small library and give Kiri a private directory outside the checkout:
 

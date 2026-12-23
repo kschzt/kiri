@@ -17,6 +17,18 @@ mod platform;
 mod platform;
 use platform::*;
 
+/// Hosts where `local --cargo-owned` works.
+pub(crate) const CARGO_OWNED: bool = cfg!(any(
+    all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "macos")
+    ),
+    all(windows, target_arch = "x86_64", target_env = "msvc")
+));
+const CONFIG_REFUSED: &str = "`local` does not support this Cargo configuration file (.cargo/config.toml in the project, a parent directory or Cargo's home). Run Cargo directly.";
+const ROOT_CONFIG_REFUSED: &str = "unsupported root Cargo config. See https://github.com/kschzt/kiri/blob/main/docs/checkout.md for what `local --cargo-owned` accepts, or run Cargo directly.";
+const OPTION_REFUSED: &str = "unsupported local operation or option. Use build, check or test with the flags listed in https://github.com/kschzt/kiri/blob/main/docs/checkout.md, or run Cargo directly.";
+
 pub(crate) fn allow_checkout() -> Result<()> {
     unprivileged()?;
     ensure!(
@@ -27,7 +39,7 @@ pub(crate) fn allow_checkout() -> Result<()> {
     #[cfg(unix)]
     ensure!(
         absent(Path::new("/etc/gl-hermetic/kiri")),
-        "runner policy prevents local mode"
+        "this machine is configured as a Kiri runner, which does not allow `local`"
     );
     Ok(())
 }
@@ -48,7 +60,7 @@ fn configuration(root: &Path, cargo_owned: bool) -> Result<Option<String>> {
     {
         ensure!(
             absent(&dir.join("config")) && absent(&dir.join("config.toml")),
-            "Cargo configuration unsupported in local mode"
+            CONFIG_REFUSED
         );
     }
     for key in [
@@ -64,15 +76,12 @@ fn configuration(root: &Path, cargo_owned: bool) -> Result<Option<String>> {
     ] {
         ensure!(
             env::var_os(key).is_none_or(|v| v.is_empty()),
-            "unsupported host compiler override"
+            "unsupported host compiler override. Unset RUSTC, RUSTDOC, RUSTFLAGS, RUSTDOCFLAGS and the RUSTC_WRAPPER variables, or run Cargo directly."
         );
     }
     let dir = root.join(".cargo");
     let config = dir.join("config.toml");
-    ensure!(
-        absent(&dir.join("config")),
-        "Cargo configuration unsupported in local mode"
-    );
+    ensure!(absent(&dir.join("config")), CONFIG_REFUSED);
     if cargo_owned {
         for (key, value) in env::vars_os() {
             // Windows looks up environment names without regard to ASCII case.
@@ -83,22 +92,16 @@ fn configuration(root: &Path, cargo_owned: bool) -> Result<Option<String>> {
                 !k.starts_with(b"CARGO_")
                     || k == b"CARGO_HOME"
                     || (k == b"CARGO_NET_OFFLINE" && value == "true"),
-                "unsupported Cargo environment override"
+                "unsupported Cargo environment override. Unset the CARGO_* variables other than CARGO_HOME, or run Cargo directly."
             );
         }
     }
     if absent(&config) {
         return Ok(None);
     }
-    ensure!(
-        cargo_owned && directory(&dir),
-        "Cargo configuration unsupported in local mode"
-    );
+    ensure!(cargo_owned && directory(&dir), CONFIG_REFUSED);
     let meta = config.symlink_metadata()?;
-    ensure!(
-        regular(&config) && meta.len() <= 65536,
-        "unsupported root Cargo config"
-    );
+    ensure!(regular(&config) && meta.len() <= 65536, ROOT_CONFIG_REFUSED);
     Ok(Some(fs::read_to_string(config)?))
 }
 
@@ -367,16 +370,6 @@ async fn cargo_owned_id(
     package: Option<&str>,
     target: Option<&str>,
 ) -> Result<String> {
-    ensure!(
-        cfg!(any(
-            all(
-                target_arch = "aarch64",
-                any(target_os = "linux", target_os = "macos")
-            ),
-            all(windows, target_arch = "x86_64", target_env = "msvc")
-        )),
-        "unsupported native cargo-owned host"
-    );
     let tool = |name: &'static str| async move {
         let output = host_tool(name)?.arg("-Vv").output().await?;
         let report = std::str::from_utf8(&output.stdout)?;
@@ -386,7 +379,7 @@ async fn cargo_owned_id(
                     .lines()
                     .any(|l| l.strip_prefix("host: ") == Some(HOST))
                 && report.lines().any(|l| l == "release: 1.100.1"),
-            "cargo-owned requires pinned native tools"
+            "`local --cargo-owned` needs Rust 1.100.1. Install it with `rustup toolchain install 1.100.1` and put its bin directory first on PATH."
         );
         Ok::<_, anyhow::Error>(output.stdout)
     };
@@ -406,7 +399,7 @@ async fn cargo_owned_id(
         env::split_paths(&path)
             .next()
             .is_some_and(|p| p.is_absolute() && p.canonicalize().ok().as_ref() == Some(&bin)),
-        "put the direct pinned toolchain bin first on PATH"
+        "put the direct pinned toolchain bin first on PATH: export PATH=\"$(rustc +1.100.1 --print sysroot)/bin:$PATH\""
     );
     let mut tools = BTreeMap::new();
     for name in ["cargo", "rustc", "rustdoc"] {
@@ -430,13 +423,13 @@ async fn cargo_owned_id(
         if let Some(text) = config {
             let table = text
                 .parse::<toml::Table>()
-                .map_err(|_| anyhow::anyhow!("unsupported root Cargo config"))?;
+                .map_err(|_| anyhow::anyhow!(ROOT_CONFIG_REFUSED))?;
             ensure!(
                 match target {
                     Some(triple) => cross_config(&table, triple),
                     None => inactive_target_config(&table, HOST, HOST, builtins),
                 },
-                "unsupported root Cargo config"
+                ROOT_CONFIG_REFUSED
             );
             Some(Blob::bytes(text.as_bytes()))
         } else {
@@ -447,7 +440,10 @@ async fn cargo_owned_id(
     };
     let cargo = tool("cargo").await?;
     let lock = root.join("Cargo.lock");
-    ensure!(regular(&lock), "cargo-owned requires regular Cargo.lock");
+    ensure!(
+        regular(&lock),
+        "`local --cargo-owned` needs a Cargo.lock in the current directory. Run it from the workspace root, after `cargo generate-lockfile` if there is none."
+    );
     let out = host_tool("cargo")?
         .args(["metadata", "--locked", "--offline", "--format-version=1"])
         // Cross builds can compile host build-dependencies and target dependencies.
@@ -468,7 +464,7 @@ async fn cargo_owned_id(
         .await?;
     ensure!(
         out.status.success(),
-        "locked offline workspace metadata unavailable"
+        "locked offline workspace metadata unavailable. Run `cargo fetch --locked` first; if that fails, Cargo will say why."
     );
     #[derive(Deserialize)]
     struct Graph {
@@ -486,7 +482,7 @@ async fn cargo_owned_id(
     let graph: Graph = serde_json::from_slice(&out.stdout)?;
     ensure!(
         normal_path(&graph.workspace_root)? == root,
-        "invoke from the workspace root"
+        "run this from the workspace root, where Cargo.lock is"
     );
     if let Some(name) = package {
         let mut matches = graph.packages.iter().filter(|p| p.name == name);
@@ -514,7 +510,7 @@ async fn cargo_owned_id(
                 manifests.insert(p, digest);
             }
             Some("registry+https://github.com/rust-lang/crates.io-index") => (),
-            _ => anyhow::bail!("unsupported dependency source"),
+            _ => anyhow::bail!("unsupported dependency source: `local --cargo-owned` accepts only workspace members and crates.io. Run Cargo directly for this project."),
         }
     }
     let (dev, ino) = workspace_id(root)?;
@@ -545,10 +541,7 @@ fn local_options<'a>(
     op: &str,
     flags: &'a [String],
 ) -> Result<(Option<&'a str>, Option<&'a str>)> {
-    ensure!(
-        matches!(op, "build" | "check" | "test"),
-        "unsupported local operation or option"
-    );
+    ensure!(matches!(op, "build" | "check" | "test"), OPTION_REFUSED);
     let mut args = flags.iter();
     let mut package = None;
     let mut named_test = None;
@@ -597,7 +590,7 @@ fn local_options<'a>(
             | "--no-default-features"
             | "--verbose"
             | "--message-format=json" => (),
-            _ => anyhow::bail!("unsupported local operation or option"),
+            _ => anyhow::bail!(OPTION_REFUSED),
         }
     }
     ensure!(
@@ -620,8 +613,12 @@ pub async fn run(args: &[String]) -> Result<bool> {
     allow_checkout()?;
     let cargo_owned = args.first().is_some_and(|s| s == "--cargo-owned");
     let [directory, op, flags @ ..] = &args[usize::from(cargo_owned)..] else {
-        anyhow::bail!("local /absolute/private/cache build|check|test [flags]");
+        anyhow::bail!("`local` needs a private directory and then build, check or test. For example: mkdir -m 700 ~/kiri-targets && cargo kiri local ~/kiri-targets test");
     };
+    ensure!(
+        !cargo_owned || CARGO_OWNED,
+        "`local --cargo-owned` does not support this platform. Use `local` without it, or run Cargo directly."
+    );
     let (package, triple) = local_options(cargo_owned, op, flags)?;
     let root = env::current_dir()?;
     #[cfg(unix)]
@@ -639,7 +636,7 @@ pub async fn run(args: &[String]) -> Result<bool> {
                 all(target_os = "macos", target_arch = "aarch64"),
                 all(windows, target_arch = "x86_64", target_env = "msvc")
             )),
-            "unsupported native checkout host"
+            "`local` does not support this platform. Run Cargo directly."
         );
         for name in ["cargo", "rustc"] {
             let report = host_tool(name)?.arg("-Vv").output().await?;
@@ -648,7 +645,7 @@ pub async fn run(args: &[String]) -> Result<bool> {
                     && std::str::from_utf8(&report.stdout)?
                         .lines()
                         .any(|l| l.strip_prefix("host: ") == Some(HOST)),
-                "local mode requires native host tools"
+                "`local` needs a Rust toolchain built for this machine, not an emulated one"
             );
         }
     }
@@ -702,14 +699,21 @@ pub async fn run(args: &[String]) -> Result<bool> {
         .arg(&target)
         .args(flags)
         .status()
-        .await?;
+        .await
+        .context(
+            "could not start Cargo. Install Rust from https://rustup.rs or add cargo to PATH",
+        )?;
     // A successful build must leave a usable artifact. Never select this directory again.
     if status.success() && op == "build" {
         if let Some(dir) = scratch {
             let _ = dir.keep();
         }
     }
-    Ok(status.success())
+    if status.success() {
+        Ok(true)
+    } else {
+        Err(anyhow::Error::msg(status))
+    }
 }
 
 #[cfg(test)]
