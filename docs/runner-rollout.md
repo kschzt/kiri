@@ -1,7 +1,5 @@
 # Opt-in edit runner: rollout and rollback
 
-The candidate ports mechanisms from the [45.096 s target-only edit configuration](results.md#linux-runner-first-build-after-an-app-edit), not the slower broad native-cache experiment. The public binary is not the measured binary. In project mode the port has verified ordinary-library reuse; test harnesses still compile locally. Do not assign the benchmark time to a runner image without measuring that image. This is a local-disk, parent-primed development workflow; it does not require installing a system libgit2, modifying Cargo to intercept build scripts, or giving developers cache credentials. The timing is a single Linux x86-64 observation, not an ARM prediction.
-
 If your workspace uses `libgit2-sys`, you can separately [prebuild libgit2 into the runner image](static-libgit2.md). That step is optional and is not part of the measured configuration.
 
 1. **Keep the default unchanged.** Install a pinned release worker in a versioned runner image; the same file is the native tool helper. Verify architecture, digests and tool versions there. Route only opted-in builder edits through the image; clients continue to submit ordinary Cargo requests. Leave workspace gates and other projects untouched.

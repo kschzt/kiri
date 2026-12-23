@@ -2,7 +2,7 @@
 
 Crates that use `git2` depend on `libgit2-sys`, whose build script normally compiles its own copy of libgit2. On a runner with an empty target, that C build runs again. The [recipe](../scripts/libgit2-image/build.sh) builds the same libgit2 source once, as a static library in a prefix you can ship in the runner image. Cargo still runs the `libgit2-sys` build script, which finds the prefix through pkg-config and links it.
 
-This is optional and separate from Kiri's caches. It only helps if your lockfile contains `libgit2-sys` 0.18.8+1.9.7 and your builds often start without a retained target; a warm Cargo target already keeps the compiled library. `libz-sys` is a separate crate and may still compile zlib. We have not published a timing for this change, and the [runner results](results.md#linux-runner-first-build-after-an-app-edit) do not measure it.
+This is optional and separate from Kiri's caches. It only helps if your lockfile contains `libgit2-sys` 0.18.8+1.9.7 and your builds often start without a retained target; a warm Cargo target already keeps the compiled library. `libz-sys` is a separate crate and may still compile zlib. We have not published a timing for this change.
 
 **Status:** verified on native x86-64 and ARM64 Linux. Build and accept a separate prefix on each architecture.
 
