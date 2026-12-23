@@ -137,16 +137,16 @@ fn ask(digests: &Digests, request: &Request, tool: &OsStr, file: &Path) -> Resul
     let (sys, cfg) = o.stdout.split_at(end.context("sysroot")?);
     let sys = PathBuf::from(OsString::from_vec(sys.to_vec()));
     let found = contents(&sys)?;
-    let name = ("compiler/1", &found.stamps, found.sources);
+    let name = ("compiler/2", &found.stamps, found.sources);
     let id = digests.once(&name, found.settled, || {
         let all: Vec<_> = found
             .stamps
             .keys()
-            .map(|p| Ok((p, digests.of(p)?)))
+            .map(|p| Ok((p.strip_prefix(&sys)?, digests.of(p)?)))
             .collect::<Result<_>>()?;
-        Blob::of(&("compiler/1", all, found.sources))
+        Blob::of(&("compiler/2", all, found.sources))
     })?;
-    let id = key(&("compiler/3", front, cfg, id))?;
+    let id = key(&("compiler/4", front, cfg, id))?;
     Ok((sys, id))
 }
 /// CC, HOST_CC, CC_x86_64_unknown_linux_gnu, TARGET_CFLAGS and so on.

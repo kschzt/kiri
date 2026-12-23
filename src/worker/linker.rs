@@ -125,7 +125,7 @@ pub fn programs(digests: &Digests, request: &Request, sys: &Path) -> Result<(Blo
     let files = files
         .iter()
         .filter(|p| p.is_file() && seen.insert(*p))
-        .map(|p| Ok((p, digests.of(p)?)))
+        .map(|p| Ok((p.strip_prefix(sys).unwrap_or(p), digests.of(p)?)))
         .collect::<Result<Vec<_>>>()?;
     // GNU ld writes LD_RUN_PATH into the program.
     let vars = [
@@ -135,7 +135,7 @@ pub fn programs(digests: &Digests, request: &Request, sys: &Path) -> Result<(Blo
         "LD_RUN_PATH",
     ]
     .map(|k| request.var(k));
-    Ok((key(&("kiri/linker/1", files, vars))?, libraries))
+    Ok((key(&("kiri/linker/2", files, vars))?, libraries))
 }
 /// The rustc argument that makes the linker list what it read, or an error if this
 /// linker cannot. The list does not change the linked file.

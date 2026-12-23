@@ -20,7 +20,7 @@ use tempfile::TempDir;
 pub struct Stage {
     dir: TempDir,
     held: BTreeMap<String, (File, fs::Metadata)>,
-    /// Digests of held files.
+    /// Digests that were already made.
     known: Mutex<BTreeMap<String, Blob>>,
 }
 impl Stage {
@@ -74,12 +74,32 @@ impl Stage {
             None => self.join(name),
         }
     }
-    /// Tell `digests` what the held files contain, for the commands that read them next.
-    /// `dir` is where the build has them. One that was replaced is left out.
-    pub fn teach(&self, digests: &Digests, dir: &Path) -> Result<()> {
+    /// Change a file that is not held.
+    pub fn rewrite(&self, name: &str, change: impl FnOnce(&[u8]) -> Vec<u8>) -> io::Result<()> {
+        let path = self.join(name);
+        fs::write(&path, change(&fs::read(&path)?))
+    }
+    /// Make the digest of `name` with `read`, which can look at the contents meanwhile.
+    pub fn read(&self, name: &str, read: impl FnOnce(&File) -> Result<Blob>) -> Result<()> {
+        let blob = read(&File::open(self.source(name))?)?;
+        self.known.lock().unwrap().insert(name.into(), blob);
+        Ok(())
+    }
+    pub fn is_read(&self, name: &str) -> bool {
+        self.known.lock().unwrap().contains_key(name)
+    }
+    /// Read the held files, and tell `digests` what they contain, for the commands that
+    /// need it next. `dir` is where the build has them. One that was replaced is left out.
+    pub fn teach(
+        &self,
+        digests: &Digests,
+        dir: &Path,
+        read: impl Fn(&File) -> Result<Blob>,
+    ) -> Result<()> {
         // File times move in steps of a few milliseconds. A change from now on shows in them.
         thread::sleep(Duration::from_millis(20));
         for (name, (_, finished)) in &self.held {
+            self.read(name, &read)?;
             let contents = self.describe(name)?.0;
             let _ = digests.learn(&dir.join(name), finished, &contents);
         }
