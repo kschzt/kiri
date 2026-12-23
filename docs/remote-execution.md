@@ -22,7 +22,7 @@ If `left` and `right` compile remotely and a remote linker needs both libraries,
 
 CAS eviction complicates this optimization. If a worker cannot find a required blob, identify the missing digest, recover it from a verified copy or rebuild the responsible dependency, then retry within a bound. Do not treat digest mismatches as routine eviction. A production design must also handle cancellation and avoid repeated recovery loops.
 
-## Offline protocol evidence for experimental RE 1.0
+## Offline protocol tests
 
 The tests below drive client code with scripted streams, cache replies and graph events. These are assertions to run on Linux, not observations from a service.
 

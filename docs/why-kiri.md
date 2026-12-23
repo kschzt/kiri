@@ -43,7 +43,7 @@ On a developer machine with an intact `target/`, plain Cargo may already be fast
 | [reclient](https://github.com/bazelbuild/reclient) | Remote caching and execution for commands supplied by a build system. | The caller chooses the action boundary. Wrapping a whole build enables an early lookup but makes invalidation coarse. Kiri's unit experiment aims to retain that early lookup **and** reuse smaller pieces after a miss. |
 | [Siso](https://chromium.googlesource.com/build/+/refs/heads/main/siso/) | Uses knowledge of a Ninja graph to schedule work and manage artifacts. | Kiri takes inspiration from that approach but starts from Cargo requests rather than Ninja files. |
 | [Bazel](https://bazel.build/) and [Buck2](https://buck2.build/) | Build systems with explicit action graphs and remote execution support. | Kiri targets teams that want to keep Cargo as their project interface. It does not offer equivalent general-purpose execution today. |
-| [Buildbarn](https://github.com/buildbarn) and [NativeLink](https://github.com/TraceMachina/nativelink) | Infrastructure that serves the Remote Execution API (REAPI). | These are potential backends, not competing Cargo frontends. Speaking the protocol does not by itself establish interoperability with a particular deployment. |
+| [Buildbarn](https://github.com/buildbarn) and [NativeLink](https://github.com/TraceMachina/nativelink) | Infrastructure that serves the Remote Execution API (REAPI). | These are backends, not competing Cargo frontends. The [results](results.md) include storage trials with both. Speaking the protocol does not by itself establish interoperability with a particular deployment. |
 
 ## What you can verify today
 

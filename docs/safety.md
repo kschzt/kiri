@@ -1,6 +1,6 @@
 # Unsafe Rust boundaries
 
-These are the contracts at Kiri's own Linux FFI sites, including the native-wrapper tests. A valid pointer or descriptor is not evidence that a path, parent process, or cache entry is trusted.
+These are the contracts at some of Kiri's own Linux FFI sites, including the native-wrapper tests. This is not a complete list. For example, the runner worker (`src/bin/build_worker`), the session code (`src/session*`, `src/native_session*`), `src/artifacts*` and the Windows calls in `src/checkout/windows.rs` are not covered; read those sites in the source. A valid pointer or descriptor is not evidence that a path, parent process, or cache entry is trusted.
 
 | Site | Contract and alternative |
 | --- | --- |

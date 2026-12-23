@@ -227,7 +227,7 @@ Clippy and `cargo doc` did not reuse Kiri’s 1.5 GB build export. That repeated
 
 For wall time, distinguish two questions: what each tool delivers with its stock settings, and what happens with matched compiler settings and resources. Time through the same verified output. Report cold builds, empty runners with an exact-revision cache, and parent-only edits separately. The 731.7 s and 707.30 s observations above do not establish a matched speed advantage.
 
-To reproduce the command scope on the pinned NativeLink checkout and Rust 1.97.1, start with cold build state, offline dependencies, a fresh `CARGO_TARGET_DIR` and an unused absolute `export_dir`. Run these phases in order without resetting Cargo’s target between HTML and doctests:
+The commands below record the scope that was measured. The first one cannot be run with the public client: the public client does not have `--kiri-cold-remote` and rejects it. On the pinned NativeLink checkout and Rust 1.97.1, the scope calls for cold build state, offline dependencies, a fresh `CARGO_TARGET_DIR` and an unused absolute `export_dir`, with the phases in this order and no reset of Cargo’s target between HTML and doctests:
 
 ```bash
 packages=(-p nativelink-macro -p nativelink-metric-macro-derive -p nativelink-metric
