@@ -9,13 +9,15 @@ an empty target, then Kiri twice, each time in an empty target. Everything Cargo
 the second Kiri build is either restored or a gap, and a gap costs what plain Cargo spent on
 that action. After a one-line edit only actions that plain Cargo repeats in a kept target
 may run. Exit codes, messages, products and test verdicts must be those of plain Cargo, also
-with a test that fails on purpose. --times adds edits in a kept target, for a quiet machine.
+with a test that fails on purpose. Without incremental compilation every file in the target
+directory must also have the same bytes, unless two plain builds already differ in it.
+--times adds edits in a kept target, for a quiet machine.
 
 The arm "kiri" leaves Cargo's settings as a developer has them. The arm "no-incremental" sets
 CARGO_INCREMENTAL=0. Each has its own store. The network is used only to fetch.
 WORKDIR/results has every action and the compiler output.
 """
-import argparse, collections, json, os, re, shlex, shutil, subprocess, time, tomllib
+import argparse, collections, hashlib, json, os, re, shlex, shutil, subprocess, time, tomllib
 from pathlib import Path
 
 COMMANDS = {"build": "build", "test": "test --no-fail-fast", "check": "check", "clippy": "clippy", "release": "build --release"}
@@ -131,6 +133,7 @@ class Project:
         self.why, self.stored = {a: {} for a in ARMS}, {a: set() for a in ARMS}
 
     def tree(self, arm):
+        # "plain-here" is plain Cargo at Kiri's path, because compiled files contain paths.
         return self.dir / ("plain" if arm == "plain" else "cache")
 
     def at(self, arm):
@@ -163,11 +166,11 @@ class Project:
         e = {k: v for k, v in os.environ.items() if not k.startswith(("KIRI_", "RUSTC", "CARGO_"))}
         e |= {"CARGO_HOME": os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")), "CARGO_TERM_COLOR": "never", "CARGO_NET_OFFLINE": "true"}
         e |= {k: v.replace("$WORK", str(self.opt.work)) for k, v in self.spec.get("env", {}).items()}
-        if arm != "plain":
+        if not arm.startswith("plain"):
             e |= {"RUSTC_WRAPPER": str(self.opt.worker), "RUSTC": shutil.which("rustc"), "KIRI_RUNNER_MODE": "combined",
                   "KIRI_STORE_URL": f"file://{self.dir}/{arm}/store", "KIRI_INCREMENTAL_ROOT": f"{self.dir}/{arm}/state",
                   "KIRI_NATIVE_METRICS": f"{self.dir}/metrics"}
-        if arm == "no-incremental":
+        if arm in ("no-incremental", "plain-here"):
             e["CARGO_INCREMENTAL"] = "0"
         return e
 
@@ -209,7 +212,7 @@ class Project:
                    messages=sorted(set(re.findall(r"^(?:warning|error).*", text.replace(str(self.tree(arm)), ""), re.M))),
                    products=sorted(str(p.relative_to(here)) for d in ("*", "*/examples", "*/*", "*/*/examples") for p in here.glob(f"target/{d}/*")
                                    if p.is_file() and p.parent.name not in ("deps", "incremental", "cargo-timings", "build") and not re.search(r"-[0-9a-f]{16}", p.name)))
-        if arm == "plain":
+        if arm.startswith("plain"):
             row["unpriced"] = round(price(found, costs(here, text)), 2)
             # Older editions compile each doctest while it runs, so this includes running them.
             sections = text.split("   Doc-tests ")[1:]
@@ -266,6 +269,36 @@ def compare(p, plain, mine):
         print(f"{p.name:12} {mine['state']:14} {mine['arm']:14} compared {len(plain['tests'])} tests", flush=True)
 
 
+def digests(target):
+    found = {}
+    for folder, inner, files in os.walk(target):
+        inner[:] = [d for d in inner if d not in ("incremental", ".fingerprint", "cargo-timings")]
+        for f in files:
+            path = Path(folder, f)
+            if f == ".rustc_info.json" or f.endswith(".program") or path.is_symlink():
+                continue
+            # Kiri puts a launcher in a build script's place and the script beside it.
+            real = path.with_name(f + ".program")
+            with open(real if real.exists() else path, "rb") as opened:
+                found[str(path.relative_to(target))] = hashlib.file_digest(opened, "sha256").hexdigest()
+    return found
+
+
+def compare_bytes(p, state, args, arm="no-incremental"):
+    """Plain Cargo twice and Kiri once, at the same path."""
+    builds = []
+    for side in ("plain-here", "plain-here", arm):
+        p.run("bytes-" + state, side, args)
+        builds.append(digests(p.at(side) / "target"))
+    one, two, mine = builds
+    alike = {f for f in one if one[f] == two.get(f)}
+    changed = sorted(f for f in alike if one[f] != mine.get(f))
+    row = dict(project=p.name, state=state, arm="bytes", same=len(alike) - len(changed), different=changed, varies=sorted(one.keys() ^ two.keys() | one.keys() - alike))
+    with open(p.opt.work / "results" / f"{p.name}.jsonl", "a") as f:
+        f.write(json.dumps(row) + "\n")
+    print(f"{p.name:12} {state:14} bytes: {row['same']} files same,", f"{len(changed)} DIFFERENT {changed[:5]}," if changed else "none different,", f"{len(row['varies'])} vary in plain Cargo {row['varies'][:3]}", flush=True)
+
+
 def survey(p):
     s = p.spec
     p.prepare()
@@ -278,6 +311,8 @@ def survey(p):
         for arm in arms:
             compare(p, plain, p.run(name + "-fill", arm, command(s, name)))
             compare(p, plain, p.run(name, arm, command(s, name)))
+        if name in ("build", "release"):
+            compare_bytes(p, name, command(s, name), arms[-1])
         if name == "test":
             p.edit(s.get("red", s["leaf"]), "\n#[cfg(test)]\n#[test]\nfn red_on_purpose() { panic!() }\n")
             compare(p, p.run("test-red", "plain", command(s, name)), p.run("test-red", ARMS[0], command(s, name)))
@@ -290,6 +325,7 @@ def survey(p):
             plain = p.run("edit-" + where, "plain", build, empty=False)
             for arm in ARMS:
                 compare(p, plain, p.run("edit-" + where, arm, build))
+            compare_bytes(p, "edit-" + where, command(s, "build"))
             p.revert()
     for arm in ARMS if p.opt.times else ():
         for side in ("plain", arm):
@@ -310,6 +346,12 @@ def report(work):
     files = [f.read_text().splitlines() for f in sorted((work / "results").glob("*.jsonl"))]
     projects = [{(r["state"], r["arm"]): r for r in map(json.loads, lines)} for lines in files]
     states = [*COMMANDS, "edit-leaf", "edit-deep", "edit-native"]
+    print("\n## Bytes, against two plain builds at the same path\n")
+    print("| project | build | same | different | vary by themselves |\n|---|---|---:|---|---|")
+    for rows in projects:
+        for r in rows.values():
+            if r["arm"] == "bytes":
+                print(f"| {r['project']} | {r['state']} | {r['same']} | {len(r['different'])} {' '.join(r['different'][:3])} | {len(r['varies'])} {' '.join(r['varies'][:2])} |")
     for arm in ARMS:
         gaps = collections.defaultdict(lambda: [0.0, 0, set(), ""])
         print("\n##", "Cargo's own settings" if arm == ARMS[0] else "With CARGO_INCREMENTAL=0")
