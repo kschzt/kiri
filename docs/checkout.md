@@ -1,12 +1,11 @@
-# Private disk targets for a trusted checkout
+# Keep a target directory outside the checkout
 
-Use the default binary, an unprivileged user, a preinstalled native Cargo/Rust toolchain on PATH and a new, dedicated, private local directory outside the checkout. Use an absolute canonical path (no symlinks), mode 0700, on a machine and filesystem you trust. Do not share, sync or seed this directory. Do not use a runner cache or a directory from another user.
+Use the default binary, a preinstalled native Cargo/Rust toolchain on PATH and a directory outside the checkout. Kiri creates the directory if it is missing. Do not share or sync it between machines.
 
 ```sh
-mkdir -m 700 "$HOME/kiri-private"
-cargo kiri local "$HOME/kiri-private" build --release
-cargo kiri local "$HOME/kiri-private" check
-cargo kiri local "$HOME/kiri-private" test --verbose
+cargo kiri local "$HOME/kiri-targets" build --release
+cargo kiri local "$HOME/kiri-targets" check
+cargo kiri local "$HOME/kiri-targets" test --verbose
 ```
 
 Supported options: `--workspace`, `--all-targets`, `--lib`, `--bins`, `--tests`, `--all-features`, `--no-default-features`, `--release`, `--verbose`, `--message-format=json`. Cargo validates combinations. No configuration, wrapper or target-directory arguments.
@@ -30,7 +29,7 @@ If the build is slow despite `Fresh`, check whether the time is spent **running 
 
 ## What if I build the same checkout in another directory?
 
-Expect a **safe miss**, not reuse across checkouts. Even with identical sources, a lockfile and the same private Kiri directory, a different canonical checkout path selects a different keyed target. In a native Apple Silicon macOS trial (Rust/Cargo 1.100.1), a dependency-free binary built `cold` and then `retained` with Cargo `Fresh` **in each location**, in both default `local` and `local --cargo-owned` mode. `retained` meant that location's own target, not a result imported from the first checkout.
+Expect a **safe miss**, not reuse across checkouts. Even with identical sources, a lockfile and the same Kiri directory, a different canonical checkout path selects a different keyed target. In a native Apple Silicon macOS trial (Rust/Cargo 1.100.1), a dependency-free binary built `cold` and then `retained` with Cargo `Fresh` **in each location**, in both default `local` and `local --cargo-owned` mode. `retained` meant that location's own target, not a result imported from the first checkout.
 
 The path can affect the program itself. After changing the binary in both copies to print `env!("CARGO_MANIFEST_DIR")`, we ran each binary and compared its output to plain Cargo built with an empty target in the same checkout. Both Kiri modes printed the correct local directory in each copy. Default `local` reported `uncached reason=external-input-marker` and compiled on every request. `--cargo-owned` retained each checkout's target, but Cargo recompiled the edit and reported `Fresh` only on the unchanged repeat.
 
@@ -38,7 +37,7 @@ This Mac trial did not test a configured shared-cache hit, byte-identical binari
 
 ## What gets reused
 
-* `local cold` creates a private target directory. `local retained` selects an existing directory, **not** a successful action. Cargo still checks its fingerprints and toolchain, decides whether to recompile and executes tests. Look for Cargo's `Fresh` with `--verbose`. There is no serialized success verdict, manifest upload, CAS export or independent reader.
+* `local cold` creates a target directory. `local retained` selects an existing directory, **not** a successful action. Cargo still checks its fingerprints and toolchain, decides whether to recompile and executes tests. Look for Cargo's `Fresh` with `--verbose`. There is no serialized success verdict, manifest upload, CAS export or independent reader.
 * The initial partition is for one dependency-free package at the workspace root with ordinary library/binary targets under `src/`. The key hashes the canonical checkout path, Cargo and rustc version reports, current Cargo.toml, Cargo.lock and sorted names and bytes of ordinary Rust sources under `src/`. No Git index, commit, file timestamp, archive or environment dump. New and dirty Rust files count. Cargo can create/update Cargo.lock as in a normal build. A change selects a different target tree, even if its mtime was restored. This trades disk for conservative invalidation; edits don't share intermediate units. Remove unused private targets only when idle.
 * `local uncached` runs the requested offline Cargo operation with a fresh target. A package with any dependency, or a workspace with more than one member, is uncached, so default mode compiles it from scratch every time; use [`--cargo-owned`](#opt-in-to-cargo-owned-workspace-targets) where it is supported, or plain Cargo. Other examples include build scripts, proc macros, non-Rust source assets, links, large files and possible external input markers. The marker filter is conservative, not a Rust parser or proof of hermeticity. Cargo remains authoritative even if a marker isn't recognized. Successful builds retain the reported directory for the user; uncached tests/checks and failed uncached builds discard it. Nothing selects that directory for reuse. Dependencies must already be available offline. Unsupported options, unsafe caches, discovered Cargo config files and compiler overrides are refused rather than retried under different trust settings.
 
@@ -47,7 +46,7 @@ This Mac trial did not test a configured shared-cache hit, byte-identical binari
 For `cargo kiri local` only, the unit to discard is **one complete target directory**, not individual Cargo fingerprints, lock files or compiler outputs. Use this procedure to free space or when you no longer trust the contents of a target after an interruption:
 
 1. Stop jobs that could start another build. Wait for Kiri, Cargo and their children (including compilers, build scripts and tests) to exit. If you cannot establish that the target is idle, leave it alone. A `target=` line identifies a directory; it doesn't show that the writer has finished.
-2. Locate the exact `target=` path from the run's Kiri status line. Check that it is a real directory, not a link, directly inside the dedicated private directory you passed to `local`. Save any final binaries you still need, then delete **only that child directory**. Don't guess from a timestamp, use a wildcard, or delete the parent, checkout or Cargo home: dependencies may be needed offline. If you can't identify the child, use a new empty private directory for recovery and defer cleanup.
+2. Locate the exact `target=` path from the run's Kiri status line. Check that it is a real directory, not a link, directly inside the directory you passed to `local`. Save any final binaries you still need, then delete **only that child directory**. Don't guess from a timestamp, use a wildcard, or delete the parent, checkout or Cargo home: dependencies may be needed offline. If you can't identify the child, use a new empty private directory for recovery and defer cleanup.
 3. Rerun the original command. With unchanged inputs a previously keyed target should now report `cold`, not `retained`; an uncached request gets another fresh directory. Check Cargo's exit status and, for tests, the actual test verdict. `retained` alone never verifies a partially written artifact.
 
 The [checkout test](../tests/checkout.rs) truncates a Cargo-reported library **after** a synthetic build exits, discards just that target, then checks that a cold build produces a nonempty library and the named test passes. This tests recovery by rebuilding, not atomic writes, live eviction or automatic repair after a crash. It does not apply to a configured shared cache.
@@ -57,7 +56,7 @@ The [checkout test](../tests/checkout.rs) truncates a Cargo-reported library **a
 This mode accepts only Rust and Cargo **1.100.1** on ARM64 GNU Linux, Apple Silicon macOS or Windows x64 MSVC. It refuses x86-64 Linux and other Rust releases. From the trusted workspace root, with that native toolchain's real `bin` directory (not rustup's proxies) first on PATH:
 
 ```sh
-cargo kiri local --cargo-owned "$HOME/kiri-private" test --workspace --verbose
+cargo kiri local --cargo-owned "$HOME/kiri-targets" test --workspace --verbose
 ```
 
 This is a different contract, never an automatic fallback. `KIRI local cargo-owned retained` means only that this checkout's directory already exists. Every request runs Cargo with `--locked --offline`. Cargo owns source freshness, build-script rerun rules, native inputs and test execution. Changing a source normally reuses the directory and rebuilds affected units. Backdating a file or omitting a script input can give stale results just as with ordinary Cargo; **do not use this mode if same-mtime correctness or independently verified artifacts are required**. The default `local` rules above are unchanged.
@@ -72,24 +71,22 @@ This is a different contract, never an automatic fallback. `KIRI local cargo-own
 On an already admitted Cargo-owned host, first establish that plain Cargo can build the trusted project for the chosen target. Supply the target Rust standard library, C compiler/linker, headers and libraries yourself. Kiri does not install or select them. Keep the direct pinned **host** toolchain bin first on PATH; put the target tools on that same trusted PATH. From the workspace root:
 
 ```sh
-cargo kiri local --cargo-owned "$HOME/kiri-private" build --target "$triple"
+cargo kiri local --cargo-owned "$HOME/kiri-targets" build --target "$triple"
 ```
 
 Only an explicit `build` in this mode takes `--target` (not on a Windows host), once, as a separate literal name from the pinned rustc's built-in target list. No custom target files. For this invocation the optional root config may contain **only** `[target.<selected-triple>]` with `linker`, `runner`, or both. The linker must be a preinstalled driver basename: `gcc`, `clang` or a toolchain-prefixed name ending in `-gcc` or `-clang` (for example `x86_64-w64-mingw32-gcc`). The runner declaration may name one program (`name` or `./name`, as a string or singleton string array), not a command line. This table matches the selected target; it is **not inactive**. Cargo's `build` does not launch a target runner, and Kiri does not resolve or dispatch it. This does not admit `run` or `test --target`. No rustflags, host overrides or new environment passthrough. In particular, native mode's inactive rustflags exceptions do not apply here.
 
-For this trial the locked offline metadata check includes **all platforms**, so it can reject a project that plain Cargo accepts; the admission check does not omit host build dependencies or target-only packages. The selected triple partitions the private directory in addition to the normal identity. Cargo builds and runs `build.rs` on the host; the script must select target C tools and declare C inputs to Cargo. The target binary is an output, not something Kiri runs. A retained directory is not a cache-hit verdict. Discard it after changing the BYO toolchain or SDK. No shared cache, remote execution, target test execution, SDK distribution or general platform qualification is implied.
-
-The two-job rehearsal is `.github/workflows/byo-cross.yml`. On hosted Ubuntu ARM64 it compares an unwrapped Cargo build with `cargo kiri local` on a Rust CLI that calls a target-compiled C function. It requires the same private target on the unchanged repeat and after the C edit. A separate `wasm32-wasip1` build in the Linux job checks the module magic and byte equality against clean Cargo, requires a fresh repeat, and checks that the fixture runner never launched although its host build script did. No WASI module is uploaded or executed. The Windows job has no checkout: it verifies the Linux manifest digest and each executable before requiring `answer=41` from the original pair and `answer=42` from the edited pair. Both jobs must pass for evidence about this one toolchain; Linux build success or different file hashes alone are insufficient.
+For this trial the locked offline metadata check includes **all platforms**, so it can reject a project that plain Cargo accepts; the admission check does not omit host build dependencies or target-only packages. The selected triple partitions the directory in addition to the normal identity. Cargo builds and runs `build.rs` on the host; the script must select target C tools and declare C inputs to Cargo. The target binary is an output, not something Kiri runs. A retained directory is not a cache-hit verdict. Discard it after changing the BYO toolchain or SDK. No shared cache, remote execution, target test execution, SDK distribution or general platform qualification is implied.
 
 ## Reading an uncached reason
 
-For example, add a `build.rs` containing `fn main() {}` to an otherwise eligible dependency-free crate and run `cargo kiri local "$HOME/kiri-private" check`. Expect `KIRI local uncached reason=build-script`: Cargo discovered a build-script target, whose inputs Kiri doesn't try to predict. Even an empty build script selects a fresh target on every invocation. Keep the script if the package needs it; this message explains reuse, not a build failure.
+For example, add a `build.rs` containing `fn main() {}` to an otherwise eligible dependency-free crate and run `cargo kiri local "$HOME/kiri-targets" check`. Expect `KIRI local uncached reason=build-script`: Cargo discovered a build-script target, whose inputs Kiri doesn't try to predict. Even an empty build script selects a fresh target on every invocation. Keep the script if the package needs it; this message explains reuse, not a build failure.
 
 The reason is one fixed category, not an inventory of files or environment values. `nonstandard-source`, for example, can mean a non-Rust asset under `src/`; `metadata-unavailable` means Cargo's metadata probe failed, while `identity-unavailable` covers unclassified probe errors. Read the following Cargo diagnostics for the result of the requested operation.
 
 ## Stop using local mode
 
-Run `cargo` directly. Local mode writes no Kiri configuration to your project and leaves its `target/` alone. Once no build is using it, you can delete the private directory. `cargo uninstall cargo-kiri` removes the installed commands.
+Run `cargo` directly. Local mode writes no Kiri configuration to your project and leaves its `target/` alone. Once no build is using it, you can delete the directory. `cargo uninstall cargo-kiri` removes the installed commands.
 
 ## Boundary
 
@@ -103,7 +100,7 @@ In a clean unconfigured user environment with no runner policy, run from the pac
 cargo test --locked --offline --test checkout -- --ignored --nocapture
 ```
 
-Require one passing test. It exercises independent CLI invocations, actual Cargo freshness, fresh test failure despite unchanged sources, a same-mtime edit, deletion, uncached build-script failure, environment filtering, role refusal and cache ownership boundary checks. It is not a benchmark.
+Require one passing test. It exercises independent CLI invocations, actual Cargo freshness, fresh test failure despite unchanged sources, a same-mtime edit, deletion, uncached build-script failure, environment filtering and refusal of a directory inside the checkout. It is not a benchmark.
 
 On the pinned native GNU ARM64 gate, also run all three oracles with the direct toolchain on PATH:
 
@@ -118,7 +115,7 @@ Require three passing tests, not a filtered or skipped result. The input oracle 
 
 Use a disposable native ARM64 GNU checkout of BLAKE3 1.8.9 at `3d2992d47ca48a023da9f20dd458d1dadc3ab895`, one generated lockfile shared by all arms (record its SHA-256), and its prefetched crates. Use Rust/Cargo 1.100.1, GCC 13.3.0, GNU ld 2.42, default features, direct toolchain bin first on PATH and an unconfigured Cargo home. Run without network. **Leave `.cargo/config.toml` tracked and byte-identical** throughout; do not install a substitute runner or disable NEON.
 
-For each of parent, edit and revert, from that same workspace root run all three commands below. Set `PLAIN` and `PRIVATE` to separate initially empty canonical directories outside the checkout (`PRIVATE` mode 0700); keep both across phases. Save exit codes, verbose stderr and sorted named libtest verdicts separately for each run. `mktemp -d` must also allocate outside the checkout.
+For each of parent, edit and revert, from that same workspace root run all three commands below. Set `PLAIN` and `PRIVATE` to separate initially empty canonical directories outside the checkout ; keep both across phases. Save exit codes, verbose stderr and sorted named libtest verdicts separately for each run. `mktemp -d` must also allocate outside the checkout.
 
 ```sh
 cargo test --locked --offline --target-dir "$(mktemp -d)" -p blake3 --lib --verbose

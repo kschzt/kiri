@@ -19,7 +19,7 @@ const CARGO: &str = "  \
 const LOCAL: &str = "  \
   local DIR build|check|test [flags]
       Run Cargo offline with a target directory kept inside DIR, an absolute path
-      to a private directory (mode 0700) outside the project. Running it again
+      to a directory outside the project, created if missing. Running it again
       without edits compiles nothing; tests still run. This works for a single
       package without dependencies or a build script. Others build from scratch.
 ";

@@ -137,7 +137,7 @@ impl Trial<'_> {
 }
 
 #[test]
-#[ignore = "requires unprivileged Linux user, plain host Cargo"]
+#[ignore = "requires Linux, plain host Cargo"]
 fn checkout_input_mutations_match_clean_cargo() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let base = tmp.path().canonicalize()?;
@@ -145,7 +145,6 @@ fn checkout_input_mutations_match_clean_cargo() -> Result<()> {
     let cache = base.join("cache");
     fs::create_dir_all(root.join("src"))?;
     fs::create_dir(&cache)?;
-    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700))?;
     let t = Trial {
         root: &root,
         cache: &cache,
@@ -243,7 +242,6 @@ fn native_archive_edit_matches_clean_cargo() -> Result<()> {
     let cache = base.join("cache");
     fs::create_dir_all(root.join("src"))?;
     fs::create_dir(&cache)?;
-    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700))?;
     fs::write(
         root.join("Cargo.toml"),
         "[package]\nname='native_probe'\nversion='0.1.0'\nedition='2021'\n",
@@ -314,7 +312,6 @@ fn locked_workspace_matches_clean_cargo() -> Result<()> {
     fs::create_dir_all(root.join("helper/src"))?;
     fs::create_dir_all(root.join(".cargo"))?;
     fs::create_dir(&cache)?;
-    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700))?;
     fs::write(root.join("Cargo.toml"), "[workspace]\nmembers=['helper']\n[package]\nname='input_probe'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nhelper={path='helper'}\n")?;
     fs::write(
         root.join("helper/Cargo.toml"),

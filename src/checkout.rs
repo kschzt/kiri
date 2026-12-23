@@ -596,10 +596,9 @@ fn local_options<'a>(
 }
 
 pub async fn run(args: &[String]) -> Result<ExitStatus> {
-    unprivileged()?;
     let cargo_owned = args.first().is_some_and(|s| s == "--cargo-owned");
     let [directory, op, flags @ ..] = &args[usize::from(cargo_owned)..] else {
-        anyhow::bail!("`local` needs a private directory and then build, check or test. For example: mkdir -m 700 ~/kiri-targets && cargo kiri local ~/kiri-targets test");
+        anyhow::bail!("`local` needs a directory outside the project and then build, check or test. For example: cargo kiri local ~/kiri-targets test");
     };
     ensure!(
         !cargo_owned || CARGO_OWNED,
@@ -611,7 +610,10 @@ pub async fn run(args: &[String]) -> Result<ExitStatus> {
     let root = root.canonicalize()?;
     let root = normal_path(&root)?;
     let cache = Path::new(directory);
-    private(cache)?;
+    std::fs::create_dir_all(cache)
+        .with_context(|| format!("cannot create the directory {directory}"))?;
+    #[cfg(unix)]
+    let cache = &cache.canonicalize()?;
     let cache = normal_path(cache)?;
     separate(&root, &cache)?;
     let config = configuration(&root, cargo_owned)?;
@@ -648,12 +650,11 @@ pub async fn run(args: &[String]) -> Result<ExitStatus> {
     let target = match selection {
         Ok(id) => {
             let target = cache.join(format!("{namespace}-{id}"));
-            let mode = match create_private(&target) {
+            let mode = match std::fs::create_dir(&target) {
                 Ok(()) => "cold",
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => "retained",
                 Err(e) => return Err(e.into()),
             };
-            private(&target)?;
             eprintln!("KIRI local {label}{mode} target={target:?}");
             if mode == "retained" && op == "test" && flags.iter().any(|flag| flag == "--verbose") {
                 eprintln!("KIRI: Reusing the target directory, not a test result. Cargo decides what to rebuild and runs the tests.");
@@ -667,8 +668,6 @@ pub async fn run(args: &[String]) -> Result<ExitStatus> {
             let dir = tempfile::Builder::new()
                 .prefix("uncached-")
                 .tempdir_in(&cache)?;
-            #[cfg(windows)]
-            private(dir.path())?;
             let path = dir.path().to_owned();
             scratch = Some(dir);
             eprintln!("KIRI local uncached reason={reason} target={path:?}");

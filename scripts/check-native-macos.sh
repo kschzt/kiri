@@ -66,16 +66,7 @@ reject() {
 }
 cp -R "$work/crate" "$work/other workspace"
 (cd "$work/other workspace" && probe 'cargo-owned cold' 0 ok yes)
-mkdir -m 700 inside
 reject cargo kiri local --cargo-owned "$PWD/inside" test
-ln -s "$work/cache" "$work/link"
-reject cargo kiri local "$work/link" test
-chmod 755 "$work/cache"
-reject cargo kiri local "$work/cache" test
-chmod 700 "$work/cache"
-chmod +a "everyone allow list" "$work/cache"
-reject cargo kiri local "$work/cache" test
-chmod -N "$work/cache"
 reject env RUSTC_WRAPPER=/bin/false cargo kiri local --cargo-owned "$work/cache" test
 mkdir .cargo
 printf '[build]\ntarget-dir="inside"\n' > .cargo/config.toml

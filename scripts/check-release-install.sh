@@ -7,7 +7,7 @@ unset CDPATH
 
 die() { printf 'check-release-install: %s\n' "$*" >&2; exit 1; }
 [ "$#" -eq 0 ] || die 'expected no arguments'
-[ "$(uname -s)" = Linux ] && [ "$(id -u)" != 0 ] || die 'requires unprivileged Linux'
+[ "$(uname -s)" = Linux ] || die 'requires Linux'
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 cd "$repo"
 status=$(git status --porcelain --untracked-files=all)
