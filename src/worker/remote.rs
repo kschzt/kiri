@@ -27,7 +27,7 @@ use crate::{
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs,
     future::Future,
@@ -242,18 +242,20 @@ async fn compile(client: &Client, services: &Services, job: &Compile<'_>) -> Res
             bail!("the compile failed there: {}", text.trim());
         }
         let made = tempfile::tempdir_in(&u.out)?;
-        let mut fetch = BTreeMap::new();
-        for n in &u.slots {
-            fetch.insert(done.output(n)?, made.path().join(n));
+        let debug = done.names().filter(|n| u.debug_file(n));
+        let outputs: Vec<_> = u.slots.iter().map(String::as_str).chain(debug).collect();
+        let (mut fetch, mut copies) = (BTreeMap::new(), vec![]);
+        for n in outputs.iter().copied().chain(u.links.then_some(LINKED)) {
+            let to = made.path().join(n);
+            match fetch.entry(done.output(n)?) {
+                Entry::Vacant(e) => drop(e.insert(to)),
+                Entry::Occupied(e) => copies.push((e.get().clone(), to)),
+            }
         }
-        if u.links {
-            fetch.insert(done.output(LINKED)?, made.path().join(LINKED));
-        }
-        ensure!(
-            fetch.len() == u.slots.len() + usize::from(u.links),
-            "two outputs with the same bytes"
-        );
         client.fetch(fetch).await?;
+        for (from, to) in copies {
+            fs::copy(from, to)?;
+        }
         let read = depinfo::parse(&fs::read(made.path().join(&u.slots[0]))?)?.env;
         let more: Vec<_> = read
             .into_keys()
@@ -278,10 +280,7 @@ async fn compile(client: &Client, services: &Services, job: &Compile<'_>) -> Res
             }
             fs::write(&link.list, list)?;
         }
-        let all = fs::read_dir(made.path())?;
-        let all = all.filter_map(|e| e.ok()?.file_name().into_string().ok());
-        let debug: Vec<_> = all.filter(|n| u.debug_file(n)).collect();
-        for n in u.slots.iter().chain(&debug) {
+        for n in outputs {
             let p = made.path().join(n);
             let mode = if done.executable(n)? { 0o755 } else { 0o644 };
             fs::set_permissions(&p, fs::Permissions::from_mode(mode))?;

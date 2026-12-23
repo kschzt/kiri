@@ -48,9 +48,15 @@ impl Done {
     pub fn executable(&self, name: &str) -> Result<bool> {
         Ok(self.file(name)?.is_executable)
     }
+    /// The files at the top of the output directory.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.files().map(|f| &*f.name)
+    }
+    fn files(&self) -> impl Iterator<Item = &x::FileNode> {
+        self.tree.root.iter().flat_map(|d| &d.files)
+    }
     fn file(&self, name: &str) -> Result<&x::FileNode> {
-        let mut files = self.tree.root.iter().flat_map(|d| &d.files);
-        let file = files.find(|f| f.name == name);
+        let file = self.files().find(|f| f.name == name);
         file.with_context(|| format!("the action did not make {name}"))
     }
 }

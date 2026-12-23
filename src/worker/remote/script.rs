@@ -88,7 +88,7 @@ pub(super) async fn run(
     sent.folder(&out);
     let mut vars = environment(request, relevant)?;
     vars.extend(chosen(request, job.sys)?);
-    let mut round = 0;
+    let (mut round, mut lacked) = (0, vec![]);
     loop {
         round += 1;
         // Also what other scripts have found meanwhile.
@@ -112,6 +112,7 @@ pub(super) async fn run(
         let done = client.run(&command, inputs, OUT, tmp.path()).await?;
         facts["remote_ms"] = json!(ms(began));
         facts["rounds"] = json!(round);
+        facts["lacked"] = json!(lacked);
         let error = || String::from_utf8_lossy(&done.stderr).trim().to_owned();
         ensure!(done.exit == 0, "the worker cannot run it: {}", error());
         let looked = read(client, &done, LOOKED, tmp.path()).await?;
@@ -147,11 +148,13 @@ pub(super) async fn run(
                 .extend(shared.cloned());
         }
         if !new.is_empty() || sent.len() > before {
-            let few: Vec<_> = new.iter().take(5).collect();
+            let few = new.iter().take(5).map(|p| p.to_string_lossy().into_owned());
+            let few: Vec<_> = few.collect();
             ensure!(
                 round < ROUNDS,
                 "it lacked files in run {round} too: {few:?}"
             );
+            lacked.push(few);
             continue;
         }
         let code = read(client, &done, CODE, tmp.path()).await?;
