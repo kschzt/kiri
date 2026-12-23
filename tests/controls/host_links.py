@@ -28,6 +28,20 @@ if '--crate-name' in a and '___' not in a:
         f.write(json.dumps(a) + '\\n')
 os.execv(RUSTC, [RUSTC, *a])
 '''
+# Between Cargo and the worker: compiles the crates in CONTROL_APART as Cargo 1.102 does.
+FRONT = '''#!/usr/bin/python3 -I
+import os, sys
+a, apart, out = sys.argv[1:], os.environ['CONTROL_APART'].split(), []
+for i, w in enumerate(a):
+    out.append(w)
+    if a[i - 1] == '--extern' and w.endswith('.rlib') and w.split('=')[0] in apart and w[:-4] + 'rmeta' not in a:
+        out += ['--extern', w[:-4] + 'rmeta']
+if '--emit=dep-info,metadata,link' in a and a[a.index('--crate-name') + 1] in apart and 'embed-metadata=no' not in a:
+    out += ['-Z', 'embed-metadata=no']
+worker = os.environ.get('CONTROL_WORKER')
+out = [worker, *out] if worker else out
+os.execv(out[0], out)
+'''
 ARCHIVE = '''use std::process::Command;
 fn main() {
     let out = std::env::var("OUT_DIR").unwrap();
@@ -94,7 +108,7 @@ class Case:
         write(self.root / 'home/config.toml', '[build]\nincremental=false\n')
         self.stock = dict(PATH=f'{sdk}:/usr/bin:/bin', HOME=str(self.root), CARGO_HOME=str(self.root / 'home'),
                           RUSTC=str(shim), LC_ALL='C', TMPDIR=str(self.root))
-        self.on = dict(RUSTC_WRAPPER=str(worker), KIRI_STORE_URL=f'file://{self.root}/store')
+        self.on = dict(RUSTC_WRAPPER=str(worker), CONTROL_WORKER=str(worker), KIRI_STORE_URL=f'file://{self.root}/store')
 
     def run(self, on=True, rc=0, keep=False, args=None, **extra):
         """cargo test, normally from an empty target; return (exit code, linked files).
@@ -443,6 +457,35 @@ def executables(label, names):
     print(f'{label}: passed; {len(alone + linked)} harnesses restored, {c.count} cargo runs')
 
 
+def separate_metadata():
+    """One library has its metadata only in a file beside it, another one inside."""
+    c = Case('metadata', many, {r: r + '_m' for r in ROLES})
+    front = c.root / 'front'
+    write(front, FRONT)
+    front.chmod(0o755)
+    extra = dict(RUSTC_WRAPPER=str(front), RUSTC_BOOTSTRAP='1', CONTROL_APART='words_m')
+    words, macro = c.at['words'], c.at['macro']
+    words.write_text(words.read_text() + 'pub const EXTRA: i32 = 0;\n')
+    macro.write_text(macro.read_text().replace('+ 0', '+ words_m::EXTRA'))
+    # The library and its metadata, wherever this Cargo keeps them.
+    both = lambda: {p.suffix: p.read_bytes() for p in c.target.rglob('libwords_m-*') if p.is_file()}
+    stock = c.run(on=False, **extra)
+    files = both()
+    assert set(files) == {'.rlib', '.rmeta'}, set(files)
+    assert c.run(**extra) == stock and len(c.links) == 3
+    assert c.run(**extra) == stock and not c.links and not c.others, c.local()
+    assert both() == files and 'verdict ... ok' in c.q.stdout
+    # A constant is only in the metadata.
+    words.write_text(words.read_text().replace('EXTRA: i32 = 0', 'EXTRA: i32 = 1'))
+    want = c.run(on=False, rc=101, **extra)
+    assert c.run(rc=101, **extra) == want != stock and 'macro_m' in c.links, c.links
+    # A new job links an edited program against the restored libraries.
+    macro.write_text(macro.read_text() + '// edited\n')
+    want = c.run(on=False, rc=101, **extra)
+    assert c.run(rc=101, **extra) == want and c.links == ['macro_m'] and not c.others, (c.links, c.others)
+    print(f'metadata: passed; {c.count} cargo runs')
+
+
 ROLES = ('words', 'native', 'macro', 'generated', 'app')
 try:
     control('first', many, {r: r + '_a' for r in ROLES})
@@ -450,6 +493,7 @@ try:
     control('unrelated', single, dict(app='report', words='unit', macro='shape'))
     executables('harnesses', dict(leaf='leaf_a', middle='middle_a', app='app_a', alone='alone_a'))
     executables('harnesses-renamed', dict(leaf='oak', middle='elm', app='ash', alone='fir'))
+    separate_metadata()
 except BaseException:
     print('kept', top, file=sys.stderr)
     raise
