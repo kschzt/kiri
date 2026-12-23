@@ -760,7 +760,9 @@ def check_controls(shared):
         write(ws / f'app/tests/{c.cmd}.txt', '')
         # The tests and the binary of that package are compiled again, its library is not.
         same(c, 'file next to the tests', hits={'uses', 'top', 'app'}, args=args)
-        assert c.phase('library_miss') == {'reads', 'app'}, c.phase('library_miss')
+        # `kiri` looks into its own store first, which starts empty.
+        missed = {e['crate'] for e in c.events if e.get('phase') == 'library_miss' and e['tier'] == 'shared'}
+        assert missed == {'reads', 'app'}, missed
         step('edit', lambda: c.edit(lib, 'return 1', 'return 11'))
     step('clippy.toml', lambda: conf.write_text('too-many-arguments-threshold=2\n'))
     assert 'too many arguments' in c.run({}, args=args).stderr
