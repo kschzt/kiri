@@ -27,6 +27,10 @@ pub trait Action {
     fn out(&self) -> &Path;
     /// The stored files.
     fn names(&self) -> &[String];
+    /// True for a file that a run may also write, under a name known only afterwards.
+    fn may_add(&self, _name: &str) -> bool {
+        false
+    }
     fn event(&self, what: &str) -> Value;
 
     /// Everything known before a run. It leads to what the last run read.
@@ -36,8 +40,9 @@ pub trait Action {
 
     /// An error means that this run cannot be stored.
     fn before(&self) -> Result<Self::Before>;
-    /// Hand over the stored files. Cargo waits for this, so nothing large is copied.
-    fn collect(&self, stage: &mut Stage) -> Result<()>;
+    /// Hand over the stored files of the run that began at `start`. Cargo waits for this,
+    /// so nothing large is copied.
+    fn collect(&self, start: Time, stage: &mut Stage) -> Result<()>;
     /// An error means that the list may be incomplete.
     fn reads(&self, run: &Run, stage: &Stage) -> Result<Self::Reads>;
     /// Asked after the key was made: an error means that something it covers may have
@@ -82,7 +87,7 @@ pub fn run<'a, A: Action>(
     let upload = status.success().then(|| {
         let (selector, before, start) = ready?;
         let mut stage = Stage::new()?;
-        action.collect(&mut stage)?;
+        action.collect(start, &mut stage)?;
         anyhow::Ok(Upload::Ran(Ran {
             services,
             action,
@@ -223,7 +228,7 @@ fn lookup<'a, A: Action>(
             let stage = Stage::beside(action.out())?;
             let dir = stage.dir();
             let list = [A::LIST.into()];
-            if within(LOOKUP, db.restore(selector, &list, dir))
+            if within(LOOKUP, db.restore(selector, &list, |_| false, dir))
                 .await?
                 .is_none()
             {
@@ -234,15 +239,17 @@ fn lookup<'a, A: Action>(
             let Ok(key) = action.key(selector, &reads) else {
                 return Ok(None);
             };
-            let hit = db.restore(&key, action.names(), dir);
+            let hit = db.restore(&key, action.names(), |n| action.may_add(n), dir);
             let Some(streams) = within(TRANSFER, hit).await? else {
                 return Ok(None);
             };
             let copy = (i > 0).then(|| -> Result<_> {
                 let mut held = Stage::new()?;
                 fs::copy(dir.join(A::LIST), held.join(A::LIST))?;
-                for n in action.names() {
-                    held.hold(n, &dir.join(n))?;
+                for n in stage.names()? {
+                    if action.names().contains(&n) || action.may_add(&n) {
+                        held.hold(&n, &dir.join(&n))?;
+                    }
                 }
                 Ok(Copied {
                     services,
@@ -281,7 +288,9 @@ async fn publish<A: Action>(
     streams: &Streams,
 ) -> Result<()> {
     if !db.whole(key).await.unwrap_or(false) {
-        db.publish(key, action.names(), stage, streams).await?;
+        let added = stage.names()?.into_iter().filter(|n| action.may_add(n));
+        let names: Vec<_> = action.names().iter().cloned().chain(added).collect();
+        db.publish(key, &names, stage, streams).await?;
     }
     let list = [A::LIST.into()];
     db.publish(selector, &list, stage, &Streams::default())
