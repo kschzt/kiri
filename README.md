@@ -1,8 +1,10 @@
 # Kiri
 
-Kiri makes any Rust project build faster, with or without remote workers.
+Kiri makes any Rust project build faster, with or without remote build execution (RBE). It reuses build outputs across builds and machines through the [Remote Execution API (REAPI)](https://github.com/bazelbuild/remote-apis). Cargo still resolves your dependencies and decides what needs building. You don’t have to write a second set of build rules.
 
-Put `kiri` where you would write `cargo`. Your project, its dependencies and its settings stay as they are. Cargo still decides what to build; Kiri remembers what earlier builds produced and restores it instead of compiling it again. That works across branches, checkouts of the same folder, deleted `target` directories and, with a shared store, across machines.
+Inspired by Chromium’s [Siso](https://chromium.googlesource.com/build/+/refs/heads/main/siso/README.md), Kiri looks for stored outputs before starting a compiler. You can use it without a server, connect a shared cache, or build on remote workers. Any standard REAPI service will do, such as [NativeLink](https://github.com/TraceMachina/nativelink) or [Buildbarn](https://github.com/buildbarn).
+
+To use it, type `kiri` where you would type `cargo`.
 
 ## Try it
 
@@ -39,7 +41,7 @@ If something can't be cached, or a store doesn't answer, you get a normal Cargo 
 | **With a team or CI** | `KIRI_STORE_URL` | What one machine built, the others restore. |
 | **With remote workers** | also `KIRI_REMOTE=on` | What isn't stored yet is compiled [on a worker](docs/remote-execution.md), and stored for everyone. |
 
-A shared store is any service that speaks the [Remote Execution API](https://github.com/bazelbuild/remote-apis), such as [NativeLink](https://github.com/TraceMachina/nativelink):
+A shared store is any REAPI service. Give Kiri its address:
 
 ```sh
 export KIRI_STORE_URL=grpc://cache.example:50051
@@ -66,6 +68,6 @@ One run each, with the cache already filled. The [results page](docs/results.md)
 
 A useful bug report is a small project, the edit you made, and what happened under both Kiri and plain Cargo. See [Contributing](CONTRIBUTING.md).
 
-Kiri was inspired by Chromium's [Siso](https://chromium.googlesource.com/build/+/refs/heads/main/siso/README.md). In Finnish, *kiri* is the burst of speed at the end of a race.
+In Finnish, *kiri* is the burst of speed at the end of a race.
 
 [MIT license](LICENSE)
