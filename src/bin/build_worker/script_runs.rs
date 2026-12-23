@@ -8,6 +8,7 @@
 use super::{
     completion::propagate,
     editable::installed_event as note,
+    processor,
     runner::{
         background, compiler, digest, on, open, operand, run_streaming, store_failed, stores,
         within, LOOKUP, TRANSFER,
@@ -195,14 +196,15 @@ impl Script {
                 }
             }
         }
-        Blob::of(&(
+        let key = Blob::of(&(
             "kiri/script-run/selector/1",
             &self.parts,
             &self.cwd,
-            vars,
+            &vars,
             upstream,
             tools()?,
-        ))
+        ))?;
+        processor::bind(key, vars.iter().filter_map(|(_, v)| v.to_str()))
     }
     fn fixed(&self, p: &Path) -> bool {
         self.immutable.iter().any(|d| p.starts_with(d))
@@ -230,7 +232,8 @@ impl Script {
             .filter(|k| !matches!(k.as_str(), "NUM_JOBS" | "CARGO_MAKEFLAGS" | "RUSTC_WRAPPER"))
             .map(|k| (k, env::var_os(k)))
             .collect();
-        Blob::of(&("kiri/script-run/1", &self.selector, d, found, vars))
+        let key = Blob::of(&("kiri/script-run/1", &self.selector, d, found, &vars))?;
+        processor::bind(key, vars.iter().filter_map(|(_, v)| v.as_ref()?.to_str()))
     }
     fn package(&self, read: bool) -> Result<Vec<Found>> {
         let (mut found, walk) = (

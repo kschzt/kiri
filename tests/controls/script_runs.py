@@ -141,7 +141,7 @@ class Job:
                        KIRI_STORE_INSTANCE=instance)
         (top / 'tmp').mkdir(exist_ok=True)
 
-    def run(self, extra=None, rc=0, keep=False, command=('test', '--workspace')):
+    def run(self, extra=None, rc=0, keep=False, command=('test', '--workspace'), under=()):
         if not keep and self.target.exists():
             shutil.rmtree(self.target)
         self.count += 1
@@ -151,13 +151,14 @@ class Job:
         if extra is not None:
             env.update(self.on, KIRI_NATIVE_METRICS=str(events), **extra)
         began = time.monotonic()
-        q = subprocess.run([sdk / 'cargo', *command, '--offline', '--locked', '-j', args.jobs],
+        q = subprocess.run([*under, sdk / 'cargo', *command, '--offline', '--locked', '-j', args.jobs],
                            cwd=self.ws, env=env, capture_output=True, text=True)
         self.seconds = time.monotonic() - began
         assert rc is None or q.returncode == rc, (self.count, extra, q.returncode, q.stdout[-1500:], q.stderr[-3000:])
         self.q = q
         self.settle()
         self.events = [json.loads(s) for s in events.read_text().splitlines()] if events.exists() else []
+        self.hits = {e['crate'] for e in self.events if e.get('phase') == 'library_hit'}
         self.events = [{k: v for k, v in e.items() if k not in ('occurrence', 'argv_cwd_digest')}
                        for e in self.events if e['phase'].startswith('script') or e['phase'] == 'library_store_error']
         ran = self.log.read_text().split()
@@ -346,11 +347,24 @@ def generated():
     j.target = ws / 'target'
     del j.stock['CARGO_TARGET_DIR']
 
-    # Two jobs at once at the same paths, as in two containers, filling one store.
-    twins = []
     ways = (['unshare', '-rm'], ['podman', 'unshare', 'unshare', '-m'])
     way = next((w for w in ways if shutil.which(w[0])
                 and not subprocess.run([*w, 'true'], capture_output=True).returncode), None)
+    # Code for "native" is found again on this processor, and not on another one.
+    other_cpu = top / 'cpuinfo'
+    other_cpu.write_text(Path('/proc/cpuinfo').read_text().replace('fp', 'xx'))
+    for extra in ({'CFLAGS': '-O1 -march=native'}, {'RUSTFLAGS': '-Ctarget-cpu=native'}):
+        assert j.run(extra) == every and j.run(extra) == NEVER, (extra, j.events)
+        assert 'generated' in j.hits
+        if way:
+            under = [*way, 'sh', '-ec', f'mount --bind {other_cpu} /proc/cpuinfo; exec "$@"', 'sh']
+            assert j.run(extra, under=under) == every, (extra, 'reused on another processor')
+            assert 'RUSTFLAGS' not in extra or not j.hits, j.hits
+        else:
+            print('another processor: not tested, needs a mount namespace')
+
+    # Two jobs at once at the same paths, as in two containers, filling one store.
+    twins = []
     for n in 'xy' if way else '':
         shutil.copytree(ws, top / n, symlinks=True, ignore=shutil.ignore_patterns('target'))
         for b in (top / n).glob('*/build.rs'):
