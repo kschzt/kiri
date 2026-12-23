@@ -21,6 +21,7 @@ use crate::{
     Blob,
 };
 use anyhow::{bail, ensure, Context, Result};
+use memchr::{memmem, memrchr};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -113,22 +114,24 @@ impl<'a> Compile<'a> {
 }
 impl Compile<'_> {
     /// Which of these files with debug info the finished outputs name. Only asked with
-    /// incremental state: elsewhere the times tell.
-    fn named(&self, files: &BTreeMap<String, bool>) -> Result<BTreeSet<String>> {
+    /// incremental state: elsewhere the times tell. A kept target can have thousands.
+    fn named(&self, files: &BTreeSet<String>) -> Result<BTreeSet<String>> {
         let mut named = BTreeSet::new();
         if files.is_empty() || !self.unit.incremental {
             return Ok(named);
         }
+        let end = [APART.as_bytes(), b"\0"].concat();
         for n in &self.unit.slots {
             if n.ends_with(".d") || n.ends_with(".rmeta") {
                 continue;
             }
             let output = fs::read(self.unit.out.join(n))?;
-            for s in output
-                .split(|b| *b == 0)
-                .filter(|s| s.ends_with(APART.as_bytes()))
-            {
-                named.extend(files.keys().find(|f| s.ends_with(f.as_bytes())).cloned());
+            for i in memmem::find_iter(&output, &end) {
+                let path = &output[..i + APART.len()];
+                let path = &path[memrchr(0, path).map_or(0, |z| z + 1)..];
+                let name = memmem::rfind(path, self.unit.stem().as_bytes()).map(|s| &path[s..]);
+                let name = name.and_then(|n| std::str::from_utf8(n).ok());
+                named.extend(name.and_then(|n| files.get(n)).cloned());
             }
         }
         Ok(named)
@@ -190,25 +193,22 @@ impl Action for Compile<'_> {
                 stage.hold(n, &from)?;
             }
         }
-        let mut apart = BTreeMap::new();
+        let mut apart = BTreeSet::new();
         if self.unit.split {
             for e in fs::read_dir(&self.unit.out)? {
-                let e = e?;
-                let name = e.file_name().into_string().ok();
-                if let Some(name) = name.filter(|n| self.unit.debug_file(n)) {
-                    apart.insert(name, last_change(&e.path())? >= start);
-                }
+                let name = e?.file_name().into_string().ok();
+                apart.extend(name.filter(|n| self.unit.debug_file(n)));
             }
         }
         // Many can be from earlier compiles, and their times do not tell: with incremental
         // state rustc links them again. Code that it reuses still names its old file.
         let named = self.named(&apart)?;
-        for (name, new) in &apart {
+        for name in &apart {
+            let from = self.unit.out.join(name);
             let wanted = match name.ends_with(APART) && !named.is_empty() {
                 true => named.contains(name),
-                false => *new,
+                false => last_change(&from)? >= start,
             };
-            let from = self.unit.out.join(name);
             if wanted && from.is_dir() {
                 pack(&from, &stage.join(name))?;
             } else if wanted {
