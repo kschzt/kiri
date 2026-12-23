@@ -27,7 +27,7 @@ use std::{
 
 /// None if there is no store, or this run cannot be stored.
 pub fn recognise<'a>(services: &'a Services, request: &'a Request) -> Option<Script<'a>> {
-    if services.stores.tiers().is_empty() {
+    if services.stores.none() {
         return None;
     }
     let script = Script::new(services, request);

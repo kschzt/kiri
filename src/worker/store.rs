@@ -123,6 +123,11 @@ impl Stores {
                 .block_on(f),
         }
     }
+    /// Whether there is no store at all. While one only does not answer, compiles go on
+    /// as usual: it may answer again when they end.
+    pub fn none(&self) -> bool {
+        self.tiers.is_empty()
+    }
     /// Those that answer, the nearest first.
     pub fn tiers(&self) -> Vec<&Arc<Tier>> {
         let up = |t: &&Arc<Tier>| match &t.kept {

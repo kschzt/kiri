@@ -57,7 +57,7 @@ pub struct Compile<'a> {
 pub fn recognise<'a>(services: &'a Services, request: &'a Request) -> Option<Compile<'a>> {
     // Not a compile: Cargo asks the compiler what it can do.
     let name = request.operand("--crate-name")?;
-    if name == "___" || services.stores.tiers().is_empty() {
+    if name == "___" || services.stores.none() {
         return None;
     }
     let failed = |e: &anyhow::Error| {

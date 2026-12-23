@@ -856,6 +856,8 @@ sys.exit(subprocess.run([{str(worker)!r}, *sys.argv[1:]], close_fds=False).retur
         q = c.run(dict(KIRI_STORE_URL=f'reapi+unix://{c.root}/silent', CARGO_BUILD_JOBS='1'))
     waits = [e for e in c.events if e.get('phase') == 'library_store_error']
     assert notices(q) == 1 and len(waits) == 1, (q.stderr, waits)
+    # The others are compiled as usual, and the events say that they were not stored.
+    assert c.phase('library_local') >= libs and not c.phase('library_published'), c.events
     print(f'{c.root.name}: passed')
 
 
