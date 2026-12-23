@@ -28,7 +28,7 @@ rev = "3d2992d47ca48a023da9f20dd458d1dadc3ab895"
 restores = { kiri = 100, no-incremental = 100 }
 dir = "b3sum"
 # Names with a hyphen are easily lost on the way to a build script.
-env = { "CFLAGS_aarch64-unknown-linux-gnu" = "-O1", "CFLAGS_x86_64-unknown-linux-gnu" = "-O1" }
+env = { "CFLAGS_aarch64-unknown-linux-gnu" = "-O1", "CFLAGS_aarch64-apple-darwin" = "-O1", "CFLAGS_x86_64-unknown-linux-gnu" = "-O1" }
 leaf = "b3sum/src/main.rs"
 deep = "src/lib.rs"
 native = "c/blake3_neon.c"
