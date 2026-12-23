@@ -18,7 +18,7 @@ pub const ENDPOINT: &str = "KIRI_SESSION";
 pub enum Reply {
     /// There is no result: run this and send its exit status, both streams and what it took.
     Run(Request),
-    /// The raw exit status. What a restored command printed is not printed yet.
+    /// The raw exit status, and what the command said if nobody has printed it yet.
     Done(i32, Option<Streams>),
     /// Its results are not reused: Cargo's process runs it.
     NotReused,
@@ -51,8 +51,8 @@ pub fn ask(request: &Request) -> Option<Option<ExitStatus>> {
                 // If the session is gone, the result is only not stored.
                 let _ = send(&mut session, &run);
             }
-            Ok(Reply::Done(status, restored)) => {
-                restored.map_or(Ok(()), |s| print(&s)).ok()?;
+            Ok(Reply::Done(status, unsaid)) => {
+                unsaid.map_or(Ok(()), |s| print(&s)).ok()?;
                 return Some(Some(ExitStatus::from_raw(status)));
             }
             Ok(Reply::NotReused) => return Some(None),

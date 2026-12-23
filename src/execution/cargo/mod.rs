@@ -1,9 +1,9 @@
 //! `kiri-re`: stock Cargo decides what to build; every rustc run, link and build script
 //! runs on a REAPI worker. There is no local fallback: an action that cannot run
 //! remotely fails the build. See docs/remote-execution.md.
-mod client;
-mod rustc;
-mod tree;
+pub mod client;
+pub mod rustc;
+pub mod tree;
 mod wire;
 
 use crate::{proto::Digest, Blob};

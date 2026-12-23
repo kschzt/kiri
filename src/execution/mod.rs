@@ -1,3 +1,3 @@
-//! Feature-gated remote execution: Cargo builds on REAPI workers through `kiri-re`.
+//! Remote execution. The worker uses the client; Cargo builds on REAPI workers through `kiri-re`.
 pub mod cargo;
 mod wire;

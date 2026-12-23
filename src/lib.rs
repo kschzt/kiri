@@ -1,7 +1,7 @@
 //! Cargo builds with a shared cache. The compiler wrapper is in `src/worker`.
 pub mod session;
 
-#[cfg(all(target_os = "linux", feature = "remote-execution"))]
+#[cfg(target_os = "linux")]
 pub mod execution;
 #[cfg(target_os = "linux")]
 mod proto;

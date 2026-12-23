@@ -157,7 +157,8 @@ impl Digests {
             // Not ctime: hard links to finished files come and go all the time.
             ensure!(
                 (now.len(), now.mtime(), now.mtime_nsec()) == (m.len(), m.mtime(), m.mtime_nsec()),
-                "input changed while reading"
+                "input changed while reading: {}",
+                p.display()
             );
             Ok(b)
         };

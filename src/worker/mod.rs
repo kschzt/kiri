@@ -12,7 +12,9 @@ mod native_tool;
 mod pieces;
 mod pipeline;
 mod processor;
+mod remote;
 mod rustc;
+mod sent;
 pub mod services;
 mod stage;
 mod state;
@@ -23,8 +25,10 @@ use kinds::{launcher, recognise, Kind};
 use pipeline::Action;
 use services::Services;
 use std::{
+    cell::RefCell,
     env,
     ffi::OsStr,
+    future::Future,
     io::{self, Write},
     os::unix::process::CommandExt,
     path::Path,
@@ -41,12 +45,17 @@ const WRAPPER: &str = "RUSTC_WRAPPER";
 
 /// Started as a C tool, or in a build script's place.
 pub fn is_tool() -> bool {
-    native_tool::requested().is_some() || launcher::launched().is_some()
+    native_tool::requested().is_some()
+        || remote::watch::requested().is_some()
+        || launcher::launched().is_some()
 }
 /// Do what Cargo or a launcher started this process for, and return its exit code.
 pub fn entry() -> io::Result<i32> {
     if let Some(args) = native_tool::requested() {
         return native_tool::run(&args);
+    }
+    if let Some(args) = remote::watch::requested() {
+        return remote::watch::run(&args);
     }
     let mut request = Request::from_process()?;
     let services = Services::from_process();
@@ -90,8 +99,15 @@ pub fn entry() -> io::Result<i32> {
 pub trait Host {
     /// Run it now, as there is no result to restore.
     fn run(&mut self, request: &Request) -> io::Result<Run>;
-    /// Cargo may go on. A command that ran has already printed its output.
-    fn done(&mut self, status: ExitStatus, restored: Option<Streams>) -> io::Result<()>;
+    /// Ends when nobody waits for the command any more.
+    fn gone(&self) -> impl Future<Output = ()>;
+    /// Cargo may go on, after it has seen what is still `unsaid`.
+    fn done(
+        &mut self,
+        status: ExitStatus,
+        unsaid: Option<Streams>,
+        restored: bool,
+    ) -> io::Result<()>;
     /// Do this when Cargo no longer waits.
     fn later(&mut self, work: impl FnOnce());
 }
@@ -113,11 +129,14 @@ fn reuse<A: Action>(
     host: &mut impl Host,
     then: impl FnOnce(),
 ) -> io::Result<()> {
-    let done = pipeline::run(services, action, |r| host.run(r))?;
+    let host = RefCell::new(host);
+    let elsewhere = || remote::run(services, action, host.borrow().gone());
+    let done = pipeline::run(services, action, elsewhere, |r| host.borrow_mut().run(r))?;
+    let host = host.into_inner();
     if done.status.success() {
         then();
     }
-    host.done(done.status, done.restored)?;
+    host.done(done.status, done.unsaid, done.restored)?;
     if let Some(upload) = done.upload {
         host.later(|| upload.publish());
     }
@@ -130,9 +149,13 @@ impl Host for Alone {
     fn run(&mut self, request: &Request) -> io::Result<Run> {
         local(request)
     }
-    fn done(&mut self, status: ExitStatus, restored: Option<Streams>) -> io::Result<()> {
+    /// This process ends with Cargo's interest in it.
+    async fn gone(&self) {
+        std::future::pending().await
+    }
+    fn done(&mut self, status: ExitStatus, unsaid: Option<Streams>, _: bool) -> io::Result<()> {
         self.0 = status;
-        restored.map_or(Ok(()), |s| print(&s))
+        unsaid.map_or(Ok(()), |s| print(&s))
     }
     fn later(&mut self, work: impl FnOnce()) {
         background(work);
@@ -166,6 +189,7 @@ mod tests {
             digests: digest::Digests::new(Some(dir.clone())),
             stores: store::Stores::at(&dir.join("store")),
             events: events::Events::for_session(),
+            needed: Default::default(),
         };
         let build = |out: &Path| {
             fs::create_dir_all(out).unwrap();
@@ -184,6 +208,7 @@ mod tests {
                 cwd: dir.clone(),
                 env,
                 script: false,
+                parent: std::process::id(),
                 id: String::new(),
                 watch: None,
                 announced: false,
@@ -214,7 +239,10 @@ mod tests {
             self.0 += 1;
             local(request)
         }
-        fn done(&mut self, status: ExitStatus, _: Option<Streams>) -> io::Result<()> {
+        async fn gone(&self) {
+            std::future::pending().await
+        }
+        fn done(&mut self, status: ExitStatus, _: Option<Streams>, _: bool) -> io::Result<()> {
             assert!(status.success());
             Ok(())
         }

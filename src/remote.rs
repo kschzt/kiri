@@ -9,13 +9,16 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Mutex,
+    },
     time::Duration,
 };
 use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{Semaphore, SemaphorePermit},
+    sync::{watch, Semaphore, SemaphorePermit},
 };
 use tonic::{
     client::Grpc, codec::ProstCodec, codegen::http::uri::PathAndQuery, transport::Channel, Code,
@@ -58,6 +61,7 @@ pub struct Remote {
     peak: AtomicU64,
     by_method: [AtomicU64; METHODS.len()],
     put_objects: AtomicU64,
+    sending: Sending,
     scope: String,
     writer: bool,
     calls: AtomicU64,
@@ -67,6 +71,25 @@ pub struct Remote {
     updates: AtomicU64,
     uploaded: AtomicU64,
     downloaded: AtomicU64,
+}
+
+/// What is being sent now, and whether the service has it. Parallel compiles need the
+/// same files, such as the toolchain. Nothing is remembered afterwards: a service may
+/// drop an object at any time.
+type Sending = Mutex<BTreeMap<Blob, watch::Receiver<bool>>>;
+/// Ends with the caller, however it ends. Whoever waited then sends the rest.
+struct Claim<'a> {
+    sending: &'a Sending,
+    keys: Vec<Blob>,
+    sent: watch::Sender<bool>,
+}
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        let mut sending = self.sending.lock().unwrap_or_else(|e| e.into_inner());
+        for key in &self.keys {
+            sending.remove(key);
+        }
+    }
 }
 
 fn batches(keys: impl IntoIterator<Item = Blob>) -> Vec<Vec<Blob>> {
@@ -223,6 +246,10 @@ impl Remote {
             format!("{}/{rest}", self.scope)
         }
     }
+    /// The connection and the instance, to run actions where the results are.
+    pub(crate) fn channel(&self) -> (Channel, String) {
+        (self.channel.clone(), self.scope.clone())
+    }
     pub fn from_channel(channel: Channel, scope: &str, writer: bool) -> Self {
         Self {
             channel,
@@ -233,6 +260,7 @@ impl Remote {
             peak: 0.into(),
             in_flight: 0.into(),
             put_objects: 0.into(),
+            sending: Sending::default(),
             calls: 0.into(),
             lookups: 0.into(),
             read_objects: 0.into(),
@@ -315,7 +343,6 @@ impl Remote {
         Ok(reply.into_inner())
     }
     /// Execution-instance AC read keyed by the actual Command/input Action, never index(recipe).
-    #[cfg(feature = "remote-execution")]
     pub(crate) async fn get_executable_action<O: Message + Default + Send + Sync + 'static>(
         &self,
         action: &Blob,
@@ -430,7 +457,49 @@ impl Remote {
         for key in files.keys() {
             key.validate()?;
         }
-        let keys: Vec<_> = files.keys().cloned().collect();
+        let mut left = files.keys().cloned().collect();
+        while !BTreeSet::is_empty(&left) {
+            let (mine, others) = self.claim(std::mem::take(&mut left));
+            // Before waiting, so that two callers never wait for each other.
+            if !mine.keys.is_empty() {
+                self.put_missing(files, &mine.keys).await?;
+                mine.sent.send_replace(true);
+            }
+            drop(mine);
+            for (key, mut sent) in others {
+                if sent.wait_for(|sent| *sent).await.is_err() {
+                    left.insert(key);
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Divide `keys` into those that this caller now sends and those that another does.
+    fn claim(&self, keys: BTreeSet<Blob>) -> (Claim<'_>, Vec<(Blob, watch::Receiver<bool>)>) {
+        let (sent, waiting) = watch::channel(false);
+        let mut sending = self.sending.lock().unwrap();
+        let (mut mine, mut others) = (Vec::new(), Vec::new());
+        for key in keys {
+            match sending.get(&key) {
+                Some(other) => others.push((key, other.clone())),
+                None => {
+                    sending.insert(key.clone(), waiting.clone());
+                    mine.push(key);
+                }
+            }
+        }
+        let sending = &self.sending;
+        let keys = mine;
+        (
+            Claim {
+                sending,
+                keys,
+                sent,
+            },
+            others,
+        )
+    }
+    async fn put_missing(&self, files: &BTreeMap<Blob, PathBuf>, keys: &[Blob]) -> Result<()> {
         let groups: Vec<Vec<Blob>> = stream::iter(keys.chunks(512))
             .map(|chunk| async move {
                 let missing: p::Missing = self.unary(FIND, self.many(chunk)).await?;
@@ -462,11 +531,13 @@ impl Remote {
                 let mut items = Vec::new();
                 for b in chunk {
                     let mut data = vec![0; b.size as usize];
-                    let mut file = File::open(&files[&b]).await?;
+                    let path = &files[&b];
+                    let mut file = File::open(path).await?;
                     file.read_exact(&mut data).await?;
                     ensure!(
                         file.read(&mut [0; 1]).await? == 0 && Blob::bytes(&data) == b,
-                        "input changed"
+                        "input changed: {}",
+                        path.display()
                     );
                     items.push(p::WriteItem {
                         digest: Some((&b).into()),
@@ -502,7 +573,8 @@ impl Remote {
             b.size
         ));
         let mut file = File::open(source).await?;
-        ensure!(file.metadata().await?.len() == b.size, "input changed");
+        let changed = || format!("input changed: {}", source.display());
+        ensure!(file.metadata().await?.len() == b.size, changed());
         let mut grpc = self.grpc().await?;
         let _rpc = self.start(slot, STREAM_PUT);
         let (tx, rx) = tokio::sync::mpsc::channel::<p::Write>(2);
@@ -515,7 +587,7 @@ impl Remote {
                 h.update(&data);
                 let end = offset + data.len() as u64;
                 if end == b.size {
-                    ensure!(crate::hex(h.clone().finalize()) == b.hash, "input changed");
+                    ensure!(crate::hex(h.clone().finalize()) == b.hash, changed());
                 }
                 let msg = p::Write {
                     resource: resource.clone(),

@@ -61,9 +61,23 @@ fn search_args(raw: &[OsString]) -> Vec<PathBuf> {
     }
     dirs
 }
-/// Contents of the driver and of each linker it could start, in search order, and the
-/// directories in which they look for libraries.
-pub fn programs(digests: &Digests, request: &Request, sys: &Path) -> Result<(Blob, Vec<PathBuf>)> {
+/// What starts when rustc links.
+pub struct Programs {
+    /// Their contents, and the variables they read.
+    pub key: Blob,
+    /// The driver and each linker it could start, in search order.
+    pub files: Vec<PathBuf>,
+    /// Where they look for libraries.
+    pub libraries: Vec<PathBuf>,
+}
+/// Variables the driver and the linkers read. GNU ld writes LD_RUN_PATH into the program.
+pub const VARIABLES: [&str; 4] = [
+    "COMPILER_PATH",
+    "GCC_EXEC_PREFIX",
+    "LIBRARY_PATH",
+    "LD_RUN_PATH",
+];
+pub fn programs(digests: &Digests, request: &Request, sys: &Path) -> Result<Programs> {
     let raw = &request.args;
     let driver = driver(request)?;
     let mut names = vec!["ld".to_owned(), "collect2".to_owned()];
@@ -122,20 +136,17 @@ pub fn programs(digests: &Digests, request: &Request, sys: &Path) -> Result<(Blo
         }
     }
     let mut seen = BTreeSet::new();
-    let files = files
+    files.retain(|p| p.is_file() && seen.insert(p.clone()));
+    let contents = files
         .iter()
-        .filter(|p| p.is_file() && seen.insert(*p))
         .map(|p| Ok((p, digests.of(p)?)))
         .collect::<Result<Vec<_>>>()?;
-    // GNU ld writes LD_RUN_PATH into the program.
-    let vars = [
-        "COMPILER_PATH",
-        "GCC_EXEC_PREFIX",
-        "LIBRARY_PATH",
-        "LD_RUN_PATH",
-    ]
-    .map(|k| request.var(k));
-    Ok((key(&("kiri/linker/1", files, vars))?, libraries))
+    let vars = VARIABLES.map(|k| request.var(k));
+    Ok(Programs {
+        key: key(&("kiri/linker/1", contents, vars))?,
+        files,
+        libraries,
+    })
 }
 /// The rustc argument that makes the linker list what it read, or an error if this
 /// linker cannot. The list does not change the linked file.

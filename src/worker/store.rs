@@ -115,6 +115,14 @@ impl Stores {
                 .block_on(f),
         }
     }
+    /// What a session has asked of its stores.
+    pub fn stats(&self) -> BTreeMap<&str, serde_json::Value> {
+        let open = |t: &Tier| match &**t.kept.as_ref()?.get()? {
+            Store::Remote(r) => Some((t.name, r.stats())),
+            Store::Directory(_) => None,
+        };
+        self.tiers.iter().filter_map(open).collect()
+    }
     /// Those that have not failed to answer during this Cargo run, the nearest first.
     pub fn tiers(&self) -> Vec<&Tier> {
         let down = |t: &&Tier| self.marks.is_set(&format!("down-{}", t.name));
@@ -213,13 +221,13 @@ struct Member {
 /// Entries lead from a key to the digest of a `Record`; objects are named by digest.
 pub enum Store {
     Directory(PathBuf),
-    Remote(Box<Remote>),
+    Remote(Arc<Remote>),
 }
 impl Store {
     async fn new(url: &str, instance: &str) -> Result<Self> {
         let Some(dir) = url.strip_prefix("file://").map(PathBuf::from) else {
             let r = Remote::connect(url, instance, true).await?;
-            return Ok(Self::Remote(Box::new(r)));
+            return Ok(Self::Remote(Arc::new(r)));
         };
         for n in ["objects", "entries", "results"] {
             fs::create_dir_all(dir.join(n))?;

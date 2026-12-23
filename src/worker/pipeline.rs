@@ -3,6 +3,7 @@
 use super::{
     executor::{announces, crashed, when_idle, Cost, Request, Run},
     files::{self, Time},
+    remote::Job,
     services::Services,
     stage::Stage,
     store::{within, Store, Streams, Tier, LOOKUP, TRANSFER},
@@ -49,6 +50,8 @@ pub trait Action: Sync {
     /// The full key: the present contents of what the last run read.
     fn key(&self, selector: &Blob, reads: &Self::Reads) -> Result<Blob>;
 
+    /// What a run on another machine needs; an error if it cannot run there.
+    fn elsewhere(&self) -> Result<Job<'_>>;
     /// An error means that this run cannot be stored.
     fn before(&self) -> Result<Self::Before>;
     /// Hand over the stored files of the run that began at `start`. Cargo waits for this,
@@ -60,12 +63,12 @@ pub trait Action: Sync {
     /// changed since `start`, just before the run.
     fn unchanged(&self, before: Self::Before, start: Time, reads: &Self::Reads) -> Result<()>;
 
-    /// Just before a run: fill a folder with what makes it quicker. It must not change the
+    /// Just before a run on this machine: fill a folder with what makes it quicker. It must not change the
     /// result.
     fn prepare(&self) -> Option<PathBuf> {
         None
     }
-    /// Only after the result was stored: keep what makes a later run quicker. `replace`:
+    /// Only after a run on this machine whose result was stored: keep what makes a later run quicker. `replace`:
     /// what is stored now made the command crash.
     fn keep(&self, _: &Cost, _replace: bool) {}
 
@@ -77,8 +80,10 @@ pub trait Action: Sync {
 /// What became of an action.
 pub struct Done<'a, A: Action> {
     pub status: ExitStatus,
-    /// What a restored command would have printed. A command that ran has printed it.
-    pub restored: Option<Streams>,
+    /// What the command said, if nobody has printed it yet.
+    pub unsaid: Option<Streams>,
+    /// It did not run at all.
+    pub restored: bool,
     /// What is left to do. Cargo need not wait for it.
     pub upload: Option<Upload<'a, A>>,
 }
@@ -86,6 +91,7 @@ pub struct Done<'a, A: Action> {
 pub fn run<'a, A: Action>(
     services: &'a Services,
     action: &'a A,
+    elsewhere: impl FnOnce() -> Option<Run>,
     mut execute: impl FnMut(&Request) -> io::Result<Run>,
 ) -> io::Result<Done<'a, A>> {
     let began = Instant::now();
@@ -94,28 +100,21 @@ pub fn run<'a, A: Action>(
         if let Some((streams, copy)) = lookup(services, action, selector, began) {
             return Ok(Done {
                 status: ExitStatus::default(),
-                restored: Some(streams),
+                unsaid: Some(streams),
+                restored: true,
                 upload: copy.map(Upload::Copied),
             });
         }
     }
     let ready = selector.and_then(|s| Ok((s, action.before()?, files::now()?)));
-    let filled = action.prepare();
     let looked = ms(began);
     let began = Instant::now();
-    let mut run = execute(action.request())?;
-    let crash = filled.filter(|_| crashed(run.status));
-    if let Some(folder) = &crash {
-        // Without what came from the store there would have been no crash. Cargo may have
-        // started dependents already.
-        let _ = fs::remove_dir_all(folder);
-        let mut request = action.request().clone();
-        request.announced = run.stderr.split(|b| *b == b'\n').any(announces);
-        tell(services, action, "crash", json!({"run_ms":ms(began)}));
-        run = execute(&request)?;
-    }
-    let replace = crash.is_some();
+    let (run, replace) = match elsewhere() {
+        Some(run) => (run, false),
+        None => here(services, action, &mut execute)?,
+    };
     let status = run.status;
+    let unsaid = (!run.printed).then(|| (run.stdout.clone(), run.stderr.clone()));
     let mut times = json!({"run_ms":ms(began),"own_ms":looked});
     let upload = status.success().then(|| {
         let (selector, before, start) = ready?;
@@ -142,9 +141,30 @@ pub fn run<'a, A: Action>(
     });
     Ok(Done {
         status,
-        restored: None,
+        unsaid,
+        restored: false,
         upload,
     })
+}
+/// Run it on this machine. True: what `prepare` brought made the command crash.
+fn here<A: Action>(
+    services: &Services,
+    action: &A,
+    execute: &mut impl FnMut(&Request) -> io::Result<Run>,
+) -> io::Result<(Run, bool)> {
+    let filled = action.prepare();
+    let began = Instant::now();
+    let run = execute(action.request())?;
+    let Some(folder) = filled.filter(|_| crashed(run.status)) else {
+        return Ok((run, false));
+    };
+    // Without what came from the store there would have been no crash. Cargo may have
+    // started dependents already.
+    let _ = fs::remove_dir_all(folder);
+    let mut request = action.request().clone();
+    request.announced = run.stderr.split(|b| *b == b'\n').any(announces);
+    tell(services, action, "crash", json!({"run_ms":ms(began)}));
+    Ok((execute(&request)?, true))
 }
 /// A result that is not stored yet, or not in the nearest store. Its files are out of the
 /// build's way.
@@ -224,7 +244,7 @@ impl<A: Action> Ran<'_, A> {
         tell(services, action, what, times);
         // Not after a run that read something it did not report: whoever went on from it
         // would not notice a change there either.
-        if good {
+        if let (true, Some(cost)) = (good, cost) {
             action.keep(&cost, replace);
         }
     }

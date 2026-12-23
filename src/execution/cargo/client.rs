@@ -10,6 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tonic::{
@@ -20,11 +21,13 @@ use tonic::{
 const EXECUTE: &str = "/build.bazel.remote.execution.v2.Execution/Execute";
 const WAIT: &str = "/build.bazel.remote.execution.v2.Execution/WaitExecution";
 const ATTEMPTS: u32 = 5;
+const QUEUE: Duration = Duration::from_secs(60);
+const EXECUTING: i32 = 3;
 const SCRIPT: &str = ".kiri/run.sh";
 
 pub struct Client {
     channel: Channel,
-    cas: Remote,
+    cas: Arc<Remote>,
     instance: String,
     salt: Vec<u8>,
 }
@@ -40,6 +43,29 @@ pub struct Done {
     pub metadata: x::ExecutionMetadata,
     /// Output files whose bytes are already here.
     pub read: BTreeMap<Blob, Vec<u8>>,
+}
+
+impl Done {
+    /// The digest of a file at the top of the output directory.
+    pub fn output(&self, name: &str) -> Result<Blob> {
+        Digest::parse(self.file(name)?.digest.clone())
+    }
+    pub fn executable(&self, name: &str) -> Result<bool> {
+        Ok(self.file(name)?.is_executable)
+    }
+    fn file(&self, name: &str) -> Result<&x::FileNode> {
+        let mut files = self.tree.root.iter().flat_map(|d| &d.files);
+        let file = files.find(|f| f.name == name);
+        file.with_context(|| format!("the action did not make {name}"))
+    }
+}
+
+/// A recorded success counts only while every output it names is still stored.
+enum Cached {
+    Hit(Box<Done>),
+    /// The service must not answer with this entry again.
+    Stale,
+    None,
 }
 
 async fn open<I: Message + Send + Sync + 'static>(
@@ -62,14 +88,27 @@ async fn follow(
     stream: &mut Streaming<w::Operation>,
     name: &mut Option<String>,
 ) -> Result<Option<x::ExecuteResponse>> {
+    // A queue that does not move has no worker for us.
+    let mut running = false;
     loop {
-        let op = match stream.message().await {
+        let next = stream.message();
+        let next = if running {
+            next.await
+        } else {
+            let next = tokio::time::timeout(QUEUE, next).await;
+            next.context("no worker took the action")?
+        };
+        let op = match next {
             Ok(Some(op)) => op,
             Ok(None) => return Ok(None),
             Err(s) if matches!(s.code(), Code::Unavailable | Code::Unknown) => return Ok(None),
             Err(s) => return Err(s.into()),
         };
         *name = Some(op.name);
+        let stage = op
+            .metadata
+            .and_then(|m| x::Stage::decode(m.value.as_slice()).ok());
+        running |= stage.is_some_and(|s| s.stage == EXECUTING);
         if op.done {
             ensure!(op.error.is_none(), "remote operation failed");
             let any = op.response.context("operation without a response")?;
@@ -87,11 +126,21 @@ impl Client {
             .await
             .context("connect to the remote execution service")?;
         Ok(Self {
-            cas: Remote::from_channel(channel.clone(), instance, true),
+            cas: Arc::new(Remote::from_channel(channel.clone(), instance, true)),
             channel,
             instance: instance.into(),
             salt: salt.into(),
         })
+    }
+    /// Execute where `cas` stores, on its connection.
+    pub fn over(cas: Arc<Remote>) -> Self {
+        let (channel, instance) = cas.channel();
+        Self {
+            cas,
+            channel,
+            instance,
+            salt: vec![],
+        }
     }
     pub fn stats(&self) -> serde_json::Value {
         self.cas.stats()
@@ -121,18 +170,28 @@ impl Client {
         let action = insert(&mut blobs, action.encode_to_vec());
 
         // Not every scheduler consults the action cache, so ask before uploading anything.
-        if let Some(done) = self.cached(&action, tmp).await? {
-            return Ok(done);
+        let known = self.cached(&action, tmp).await?;
+        if let Cached::Hit(done) = known {
+            return Ok(*done);
         }
-        self.upload(inputs.local, blobs, tmp).await?;
-
-        let (operation, response) = self.execute(&action).await?;
-        if let Some(status) = response.status.filter(|s| s.code != 0) {
-            if status.code == Code::FailedPrecondition as i32 {
-                bail!("an input is no longer in remote storage; remove the target directory and rebuild ({})", status.message);
-            }
-            bail!("remote execution error {}: {}", status.code, status.message);
-        }
+        let mut stale = matches!(known, Cached::Stale);
+        let mut again = false;
+        let (operation, response) = loop {
+            self.upload(inputs.local.clone(), blobs.clone(), tmp)
+                .await?;
+            let (operation, response) = self.execute(&action, stale).await?;
+            let Some(status) = response.status.as_ref().filter(|s| s.code != 0) else {
+                break (operation, response);
+            };
+            // An input was evicted after we asked for it. Uploading sends what is gone.
+            ensure!(
+                status.code == Code::FailedPrecondition as i32 && !again,
+                "remote execution error {}: {}",
+                status.code,
+                status.message
+            );
+            (again, stale) = (true, true);
+        };
         let result = response.result.context("no action result")?;
         let mut done = self.complete(action, result, tmp).await?;
         done.operation = operation;
@@ -162,14 +221,13 @@ impl Client {
         self.upload(inputs.local, blobs, tmp).await?;
         Ok(root)
     }
-    /// A recorded success counts only while every output it names is still stored.
-    async fn cached(&self, action: &Blob, tmp: &Path) -> Result<Option<Done>> {
+    async fn cached(&self, action: &Blob, tmp: &Path) -> Result<Cached> {
         let found = self.cas.get_executable_action::<x::ActionResult>(action);
         let Some(result) = found.await.context("query the action cache")? else {
-            return Ok(None);
+            return Ok(Cached::None);
         };
         let [dir] = result.directories.as_slice() else {
-            return Ok(None);
+            return Ok(Cached::Stale);
         };
         let direct = [
             &dir.tree_digest,
@@ -178,16 +236,16 @@ impl Client {
         ];
         let direct = direct.into_iter().flatten().cloned().collect();
         if result.exit_code != 0 || !self.stored(direct).await? {
-            return Ok(None);
+            return Ok(Cached::Stale);
         }
         let mut done = self.complete(action.clone(), result, tmp).await?;
         let dirs = done.tree.root.iter().chain(&done.tree.children);
         let files = dirs.flat_map(|d| d.files.iter().filter_map(|f| f.digest.clone()));
         if !self.stored(files.collect()).await? {
-            return Ok(None);
+            return Ok(Cached::Stale);
         }
         done.cached = true;
-        Ok(Some(done))
+        Ok(Cached::Hit(Box::new(done)))
     }
     async fn stored(&self, digests: Vec<Digest>) -> Result<bool> {
         let digests = digests.into_iter().filter(|d| d.size > 0);
@@ -238,7 +296,11 @@ impl Client {
             read: BTreeMap::new(),
         })
     }
-    async fn execute(&self, action: &Blob) -> Result<(String, x::ExecuteResponse)> {
+    async fn execute(
+        &self,
+        action: &Blob,
+        skip_cache_lookup: bool,
+    ) -> Result<(String, x::ExecuteResponse)> {
         let mut name = None;
         for attempt in 0..ATTEMPTS {
             if attempt > 0 {
@@ -250,7 +312,7 @@ impl Client {
                 None => {
                     let request = w::Execute {
                         instance_name: self.instance.clone(),
-                        skip_cache_lookup: false,
+                        skip_cache_lookup,
                         action_digest: Some(action.into()),
                     };
                     open(&self.channel, EXECUTE, request).await
@@ -262,10 +324,12 @@ impl Client {
                         return Ok((name.unwrap_or_default(), done));
                     }
                 }
-                Err(e)
-                    if e.downcast_ref::<Status>()
-                        .is_some_and(|s| s.code() == Code::Unavailable) => {}
-                Err(e) => return Err(e).context("start remote action"),
+                Err(e) => match e.downcast_ref::<Status>().map(Status::code) {
+                    Some(Code::Unavailable) => {}
+                    // The service restarted and forgot the operation.
+                    Some(Code::NotFound) if name.is_some() => name = None,
+                    _ => return Err(e).context("start remote action"),
+                },
             }
         }
         bail!("lost contact with the remote action after {ATTEMPTS} attempts")
@@ -289,3 +353,6 @@ impl Client {
             .context("download action outputs")
     }
 }
+
+#[cfg(test)]
+mod tests;

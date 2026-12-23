@@ -3,6 +3,7 @@ use anyhow::{bail, ensure, Context, Result};
 use std::{
     collections::BTreeSet,
     ffi::{OsStr, OsString},
+    fs,
     path::{Component, Path, PathBuf},
 };
 
@@ -63,11 +64,23 @@ pub struct Unit {
     pub target: Option<String>,
     /// A proc macro.
     pub macros: bool,
-    pub incremental: bool,
+    /// Where rustc keeps the state of an incremental compile.
+    pub incremental: Option<PathBuf>,
     /// Debug info goes to files of its own; see debug_file().
     pub split: bool,
 }
 impl Unit {
+    /// Whether an earlier compile left state here. All crates of a build share the folder,
+    /// and rustc keeps each crate's state below it in `NAME-ID`.
+    pub fn has_state(&self) -> bool {
+        let entries = self.incremental.iter().filter_map(|d| fs::read_dir(d).ok());
+        entries.flatten().flatten().any(|e| {
+            let name = e.file_name();
+            let id = name.to_str().and_then(|n| n.rsplit_once('-'));
+            let filled = || fs::read_dir(e.path()).is_ok_and(|mut d| d.next().is_some());
+            id.is_some_and(|(n, _)| n == self.name) && filled()
+        })
+    }
     /// True for a file with debug info that rustc writes beside its outputs, if asked for
     /// split-debuginfo: one .dwo for each unit of code, or one .dwp for what was linked.
     pub fn debug_file(&self, name: &str) -> bool {
@@ -364,7 +377,7 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Result<Unit> {
         macros: !checked && kinds == ["proc-macro"],
         incremental: codegen(raw)
             .iter()
-            .any(|(_, _, o)| o.starts_with("incremental=")),
+            .find_map(|(_, _, o)| Some(cwd.join(o.strip_prefix("incremental=")?))),
         split: codegen(raw)
             .iter()
             .any(|(_, _, o)| matches!(*o, "split-debuginfo=packed" | "split-debuginfo=unpacked")),

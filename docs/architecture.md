@@ -68,7 +68,7 @@ There are two keys because the inputs are known only after a run. The **selector
 
 The build comes first. A finished library is hashed at once, because the next compiles need its digest for their keys. Making the key of the finished command, and filling a local store, then only get the processor and disk time that nobody else wants (on Linux). The exchange with a shared store has normal priority: its time limits must measure the store, not a delay of Kiri's own.
 
-Two steps of an action concern speed only. `prepare` runs just before the command and may fill a folder with what makes it quicker; `keep` runs after the result was stored and saves that for others. A compile uses them for rustc's incremental state. Neither may change the result: if the command crashes over what `prepare` brought, it runs again without.
+Two steps of an action concern speed only. `prepare` runs just before the command on this machine and may fill a folder with what makes it quicker; `keep` runs after such a run's result was stored and saves that for others. A compile uses them for rustc's incremental state. Neither may change the result: if the command crashes over what `prepare` brought, it runs again without.
 
 **An action** is a command whose result can be stored. `trait Action` lists what is particular to its kind:
 
@@ -79,7 +79,7 @@ Two steps of an action concern speed only. `prepare` runs just before the comman
 
 Cargo starts build scripts itself. After one was compiled or restored, `kinds/launcher.rs` puts a copy of Kiri in its place, so that the start reaches Kiri.
 
-**An executor** is a function from a `Request` to a `Run`: the exit status and both streams, which Cargo has already seen. `executor.rs` has the local one. The key does not depend on which executor ran. One that cannot do the job says so before it has shown or left anything, and the next is tried; the local one is last. Remote workers need only the standard [Remote Execution API](https://github.com/bazelbuild/remote-apis).
+**An executor** is a function from a `Request` to a `Run`: the exit status and both streams, which Cargo has already seen. `executor.rs` has the local one. The key does not depend on which executor ran. One that cannot do the job says so before it has shown or left anything, and the next is tried; the local one is last. Remote workers need only the standard [Remote Execution API](https://github.com/bazelbuild/remote-apis). On a worker that does not allow unprivileged user namespaces only libraries are compiled; links and build scripts then run on this machine.
 
 **A `Request`** holds the program, arguments, directory and environment. **`Services`** holds what outlives a command. Nothing below `worker/mod.rs` looks at the process it runs in, because the session works on requests that came from other processes.
 

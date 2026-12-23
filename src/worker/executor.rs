@@ -27,6 +27,8 @@ pub struct Request {
     pub env: BTreeMap<OsString, OsString>,
     /// The program is a build script.
     pub script: bool,
+    /// The process that started this one: Cargo.
+    pub parent: u32,
     /// Marks the events of one command.
     pub id: String,
     /// Find out which lock the command holds in a folder in here.
@@ -62,6 +64,7 @@ impl Request {
             args: args.collect(),
             script: script.is_some(),
             cwd: env::current_dir()?,
+            parent: std::os::unix::process::parent_id(),
             env: env::vars_os().collect(),
             id: format!("{}-{}", process::id(), now.as_nanos()),
             watch: None,
@@ -104,12 +107,15 @@ impl Request {
 }
 /// How often to look for the lock.
 const LOOK: Duration = Duration::from_millis(20);
-/// How a command ended. Cargo has already seen both streams.
+/// How a command ended.
 pub struct Run {
     pub status: ExitStatus,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
-    pub cost: Cost,
+    /// Cargo has already seen both streams.
+    pub printed: bool,
+    /// None: it ran on another machine.
+    pub cost: Option<Cost>,
 }
 /// What a run took, and what it left for a later one.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -169,11 +175,12 @@ pub fn local(request: &Request) -> io::Result<Run> {
         status,
         stdout,
         stderr,
-        cost: Cost {
+        cost: Some(Cost {
             cpu,
             elapsed: began.elapsed(),
             lock,
-        },
+        }),
+        printed: true,
     })
 }
 /// Whether rustc says in this line that the metadata is ready.

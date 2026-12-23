@@ -10,7 +10,8 @@ use crate::{
         },
         linker,
         pipeline::Action,
-        processor,
+        processor::{self, native},
+        remote::{self, Job},
         rustc::{parse, state_root, without_state_folder, Unit},
         services::Services,
         stage::Stage,
@@ -41,12 +42,17 @@ pub struct Compile<'a> {
     sys: PathBuf,
     /// The compiler, and the linker if this links.
     tools: Blob,
-    /// Where the linker looks for libraries.
-    linker_dirs: Vec<PathBuf>,
     /// How long it took to identify the tools, in milliseconds.
     identified: u64,
+    link: Option<Link>,
+}
+pub struct Link {
+    /// The driver, and the linkers it can start.
+    pub programs: Vec<PathBuf>,
+    /// Where they look for libraries.
+    pub dirs: Vec<PathBuf>,
     /// Where the linker lists what it read.
-    linked: Option<tempfile::TempPath>,
+    pub list: tempfile::TempPath,
 }
 /// None if this command cannot be stored, or there is no store. An event tells why.
 pub fn recognise<'a>(services: &'a Services, request: &'a Request) -> Option<Compile<'a>> {
@@ -85,16 +91,19 @@ impl<'a> Compile<'a> {
             // The host's own name changes only where Cargo puts the files.
             ensure!(*t == host(digests, given, &tools)?, "argument --target {t}");
         }
-        let (mut request, mut linked, mut linker_dirs) = (given.clone(), None, vec![]);
+        let (mut request, mut link) = (given.clone(), None);
         request.watch = state_root(&given.args, &given.cwd);
         if unit.links {
-            let (programs, dirs) = linker::programs(digests, given, &sys)?;
-            linker_dirs = dirs.iter().map(|d| given.cwd.join(d)).collect();
+            let found = linker::programs(digests, given, &sys)?;
             let list = tempfile::NamedTempFile::new()?.into_temp_path();
-            let report = linker::report(digests, given, &programs, &list)?;
+            let report = linker::report(digests, given, &found.key, &list)?;
             request.args.push(report);
-            linked = Some(list);
-            tools = key(&(tools, programs))?;
+            tools = key(&(tools, found.key))?;
+            link = Some(Link {
+                programs: found.files,
+                dirs: found.libraries.iter().map(|d| given.cwd.join(d)).collect(),
+                list,
+            });
         }
         Ok(Self {
             services,
@@ -103,10 +112,12 @@ impl<'a> Compile<'a> {
             unit,
             sys,
             tools,
-            linker_dirs,
             identified: began.elapsed().as_millis() as u64,
-            linked,
+            link,
         })
+    }
+    fn linker_dirs(&self) -> &[PathBuf] {
+        self.link.as_ref().map_or(&[], |l| &l.dirs)
     }
 }
 impl Compile<'_> {
@@ -114,7 +125,7 @@ impl Compile<'_> {
     /// incremental state: elsewhere the times tell.
     fn named(&self, files: &BTreeMap<String, bool>) -> Result<BTreeSet<String>> {
         let mut named = BTreeSet::new();
-        if files.is_empty() || !self.unit.incremental {
+        if files.is_empty() || self.unit.incremental.is_none() {
             return Ok(named);
         }
         for n in &self.unit.slots {
@@ -168,6 +179,18 @@ impl Action for Compile<'_> {
     fn key(&self, selector: &Blob, reads: &Inputs) -> Result<Blob> {
         product(self, selector, reads)
     }
+    fn elsewhere(&self) -> Result<Job<'_>> {
+        let args = self.request.args.iter().filter_map(|a| a.to_str());
+        ensure!(!native(args), "asks for this machine's processor");
+        Ok(Job::Compile(remote::Compile {
+            request: &self.request,
+            unit: &self.unit,
+            sys: &self.sys,
+            tools: &self.tools,
+            crates: crates(self)?,
+            link: self.link.as_ref(),
+        }))
+    }
     fn before(&self) -> Result<Listing> {
         Ok(listing(self.given, &self.unit))
     }
@@ -203,15 +226,15 @@ impl Action for Compile<'_> {
                 stage.hold(name, &self.unit.out.join(name))?;
             }
         }
-        if let Some(list) = &self.linked {
-            fs::copy(list, stage.join(LINKED))?;
+        if let Some(link) = &self.link {
+            fs::copy(&link.list, stage.join(LINKED))?;
         }
         Ok(())
     }
     fn reads(&self, _: &Run, stage: &Stage) -> Result<Inputs> {
         let mut inputs = observed(self, stage)?;
         // rustc does not notice such a file change, and would reuse what it made before.
-        let reused = self.unit.incremental && inputs.assemble();
+        let reused = self.unit.incremental.is_some() && inputs.assemble();
         ensure!(!reused, "an incremental compile with assembler includes");
         if self.unit.links {
             let list = fs::read_to_string(stage.join(LINKED))?;
@@ -389,7 +412,7 @@ fn product(c: &Compile, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
             .iter()
             .map(|(k, d)| (k, d, linker::names(d)))
             .collect();
-        let candidates = linker::candidates(&c.linker_dirs, &inputs.linked);
+        let candidates = linker::candidates(c.linker_dirs(), &inputs.linked);
         let kind = "kiri/runner-link/product/2";
         let linked = (linked, candidates, names);
         let link = key(&(kind, selector, files, extra, vars, externs, linked))?;
@@ -524,15 +547,18 @@ fn comes_with(c: &Compile, p: &Path) -> Result<BTreeSet<PathBuf>> {
 /// Every crate that the finished library `p` loads, except those of the toolchain. A proc
 /// macro loads only itself: what it was made from does not reach the crates that use it.
 fn loaded(c: &Compile, p: &Path) -> Result<Vec<PathBuf>> {
-    let o = c
-        .given
-        .compiler()
-        .env("RUSTC_BOOTSTRAP", "1")
-        .arg("-Zls=root")
-        .arg(p)
-        .output()?;
-    ensure!(o.status.success(), "cannot list loaded crates");
-    let text = String::from_utf8(o.stdout)?;
+    let digests = &c.services.digests;
+    let text = digests.once(&("crates/1", digests.of(p)?), true, || {
+        let o = c
+            .given
+            .compiler()
+            .env("RUSTC_BOOTSTRAP", "1")
+            .arg("-Zls=root")
+            .arg(p)
+            .output()?;
+        ensure!(o.status.success(), "cannot list loaded crates");
+        Ok(String::from_utf8(o.stdout)?)
+    })?;
     let (about, list) = text
         .split_once("=External Dependencies=\n")
         .context("unknown crate listing")?;
@@ -566,6 +592,24 @@ fn loaded(c: &Compile, p: &Path) -> Result<Vec<PathBuf>> {
             Some(p) => found.push(p),
             None => ensure!(find(&sdk).is_some(), "loaded crate not found: {}", w[1]),
         }
+    }
+    Ok(found)
+}
+/// The compiled crates that rustc needs for this unit. Others in the same directories do
+/// not belong to it, and can be half written.
+fn crates(c: &Compile) -> Result<BTreeSet<PathBuf>> {
+    let u = &c.unit;
+    let mut found = BTreeSet::new();
+    for (_, p) in &u.externs {
+        let alone = p.with_extension("rmeta");
+        if *p == alone || !u.externs.iter().any(|(_, p)| *p == alone) {
+            found.extend(loaded(c, p)?);
+        }
+        found.insert(p.clone());
+    }
+    if u.links || u.bundles {
+        let whole: Vec<_> = found.iter().map(|p| p.with_extension("rlib")).collect();
+        found.extend(whole.into_iter().filter(|p| p.is_file()));
     }
     Ok(found)
 }
@@ -604,7 +648,7 @@ fn unchanged(c: &Compile, inputs: &Inputs, mut old: Listing, start: Time) -> Res
     built.extend(inputs.macros.iter().cloned());
     built.extend(assembles(c, inputs)?);
     built.extend(inputs.linked.iter().cloned());
-    built.extend(linker::candidates(&c.linker_dirs, &inputs.linked));
+    built.extend(linker::candidates(c.linker_dirs(), &inputs.linked));
     for (k, dir) in u.search.iter().filter(|_| !u.links || u.bundles) {
         if let Some(found) = libraries(digests, k, dir)? {
             built.push(dir.clone());
