@@ -4,7 +4,7 @@ use crate::{remote::Remote, Blob};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File},
     future::Future,
@@ -160,6 +160,34 @@ impl Store {
             done => done.map(|()| true),
         }
     }
+    /// What is stored under `entry`. `dir` is for its document.
+    async fn record(&self, entry: &Blob, dir: &Path) -> Result<Option<Record>> {
+        let Some(manifest) = self.lookup(entry).await? else {
+            return Ok(None);
+        };
+        let at = dir.join(name(&manifest));
+        if !self.fetch(&[(manifest, at.clone())].into()).await? {
+            return Ok(None);
+        }
+        let r: Record = serde_json::from_slice(&fs::read(at)?)?;
+        let same = r.action == *entry && r.format == FORMAT;
+        ensure!(same, "not the expected entry");
+        Ok(Some(r))
+    }
+    /// Whether everything stored under `key` is there. A server answers for the contents
+    /// of what it has.
+    pub async fn whole(&self, key: &Blob) -> Result<bool> {
+        let dir = tempfile::tempdir()?;
+        let Some(r) = self.record(&entry(key)?, dir.path()).await? else {
+            return Ok(false);
+        };
+        let mut objects: BTreeSet<_> = r.files.into_iter().map(|f| f.contents).collect();
+        objects.extend([r.stdout, r.stderr]);
+        match self {
+            Self::Directory(d) => Ok(objects.iter().all(|b| holds(&object(d, b), b))),
+            Self::Remote(r) => Ok(r.missing(&objects).await?.is_empty()),
+        }
+    }
     /// Put the files stored under `key` into `dir`: all of them or, without a result, some.
     pub async fn restore(
         &self,
@@ -167,23 +195,13 @@ impl Store {
         names: &[String],
         dir: &Path,
     ) -> Result<Option<Streams>> {
-        let entry = entry(key)?;
-        let Some(manifest) = self.lookup(&entry).await? else {
-            return Ok(None);
-        };
         let other = tempfile::tempdir_in(dir)?;
         let at = |b: &Blob| other.path().join(name(b));
-        let first = [(manifest.clone(), at(&manifest))].into();
-        if !self.fetch(&first).await? {
+        let Some(r) = self.record(&entry(key)?, other.path()).await? else {
             return Ok(None);
-        }
-        let r: Record = serde_json::from_slice(&fs::read(at(&manifest))?)?;
-        ensure!(
-            r.action == entry
-                && r.format == FORMAT
-                && r.files.iter().map(|f| &f.name).eq(names.iter()),
-            "not the expected entry"
-        );
+        };
+        let same = r.files.iter().map(|f| &f.name).eq(names.iter());
+        ensure!(same, "not the expected files");
         let mut objects = BTreeMap::new();
         for f in &r.files {
             objects

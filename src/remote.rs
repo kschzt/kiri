@@ -410,7 +410,7 @@ impl Remote {
             digests: keys.iter().map(Into::into).collect(),
         }
     }
-    #[cfg(feature = "remote-execution")]
+    /// Which of these the server does not have.
     pub(crate) async fn missing(&self, keys: &BTreeSet<Blob>) -> Result<BTreeSet<Blob>> {
         if keys.is_empty() {
             return Ok(BTreeSet::new());
