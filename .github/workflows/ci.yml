@@ -50,37 +50,15 @@ jobs:
             cargo clippy --locked --offline --all-targets --features runner-worker -- -D warnings
           fi
           cargo test --locked --offline --lib worker::
-      - name: Change only rustc and verify rollback
-        if: runner.arch == 'ARM64' && matrix.toolchain == 'pinned'
-        run: |
-          rustup toolchain install 1.94.0 --profile minimal
-          cargo build --locked --offline --bin cargo-kiri
-          ./scripts/check-toolchain-switch.sh "$CARGO_TARGET_DIR/debug/cargo-kiri" "$(rustc +1.94.0 --print sysroot)/bin" "$RUST_BIN"
-      - name: Check uncached fallback and fresh Cargo verdicts
-        if: runner.arch == 'ARM64' && matrix.toolchain == 'pinned'
-        run: |
-          set -o pipefail
-          cargo test --locked --offline --test checkout checkout_dirty_retained_and_fallback -- --exact --ignored | tee "$RUNNER_TEMP/checkout-result"
-          grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/checkout-result"
-      - name: Compare retained and bypassed Cargo tests to clean Cargo
+      - name: Switch the compiler and back
         if: matrix.toolchain == 'pinned'
         run: |
-          set -o pipefail
-          export PATH="$RUST_BIN:$PATH"
-          cargo test --locked --offline --test checkout_oracle checkout_input_mutations_match_clean_cargo -- --exact --ignored | tee "$RUNNER_TEMP/input-oracle-result"
-          grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/input-oracle-result"
-      - name: Compare Cargo-owned workspace targets to clean Cargo
+          rustup toolchain install 1.94.0 --profile minimal
+          cargo build --locked --offline --bin kiri
+          ./scripts/check-toolchain-switch.sh "$CARGO_TARGET_DIR/debug/kiri" "$(rustc +1.94.0 --print sysroot)/bin" "$RUST_BIN"
+      - name: Check the package as a user installs it
         if: runner.arch == 'ARM64' && matrix.toolchain == 'pinned'
-        run: |
-          set -o pipefail
-          export PATH="$RUST_BIN:$PATH"
-          cargo test --locked --offline --test checkout_oracle locked_workspace_matches_clean_cargo -- --exact --ignored | tee "$RUNNER_TEMP/workspace-oracle-result"
-          grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/workspace-oracle-result"
-          cargo test --locked --offline --test checkout_oracle native_archive_edit_matches_clean_cargo -- --exact --ignored | tee "$RUNNER_TEMP/native-archive-oracle-result"
-          grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/native-archive-oracle-result"
-      - name: Check downstream package install
-        if: runner.arch == 'ARM64' && matrix.toolchain == 'pinned'
-        run: ./scripts/check-release-install.sh
+        run: bash scripts/check-install.sh
       - name: Compare builds through Kiri with plain Cargo
         run: |
           sudo apt-get install -y --no-install-recommends strace
