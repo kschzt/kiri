@@ -109,4 +109,5 @@ rev = "f22e642f2a416d091888955525edbabc9e8e4513"
 env = { RUSTUP_TOOLCHAIN = "1.97.1" }
 test = "test -p nativelink-error -p nativelink-util -p nativelink-config --no-fail-fast"
 leaf = "src/bin/nativelink.rs"
+red = "nativelink-error/src/lib.rs"
 deep = "nativelink-error/src/lib.rs"
