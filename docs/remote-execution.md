@@ -14,9 +14,9 @@ The service has to speak the standard [Remote Execution API](https://github.com/
 
 Nothing about the build changes except where a compile runs. Kiri looks a command up as always. If it isn't stored, the command and its inputs go to a worker, and the result is stored under **the same key as a local run**. So what a worker built, a laptop without remote building restores, and the reverse.
 
-- **Your toolchain goes along.** The compiler is one of the inputs, uploaded once, so workers don't need Rust installed. They do need the same operating system and processor type as your machine, and the C libraries your build links against.
-- **Bytes move only where they are needed.** A library that only another remote compile reads stays in the store. Kiri doesn't download it just to send it back.
-- **What can't run there runs here.** If a command needs something a worker doesn't have, or the service fails, the command runs on your machine. Remote building never fails a build that would work locally.
+- **Your toolchain goes along.** The compiler, the linker and the libraries it needs are inputs, uploaded once, so workers need neither Rust nor a C compiler. They do need the same operating system and processor type as your machine. For now that means Linux.
+- **Every result comes back.** Kiri downloads what a worker made, so the target directory is the same as after a local build. It sends a file only when the store doesn't have it.
+- **What can't run there runs here.** A few things always do; the [runner guide](runner-rollout.md#remote-workers) lists them. If a command needs something a worker doesn't have, or the service fails, the command runs on your machine. Remote building never fails a build that would work locally.
 - **Interruptions are repaired.** After a dropped connection Kiri picks up the running command again. If the store has thrown an input away, Kiri sends it again or rebuilds it.
 
 Tests run on your machine, started by Cargo, whether or not their programs were built remotely.

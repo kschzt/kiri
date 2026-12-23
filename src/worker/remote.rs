@@ -17,9 +17,9 @@ use super::{
     toolchain::{self, executable},
 };
 use crate::{
-    execution::cargo::{
+    execution::{
         client::Client,
-        rustc::{quote, Roots},
+        paths::{quote, Roots},
         tree::Inputs,
     },
     Blob,

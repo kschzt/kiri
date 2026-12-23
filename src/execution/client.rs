@@ -3,7 +3,7 @@ use super::{
     tree::{insert, Inputs},
     wire as x,
 };
-use crate::{execution::wire as w, proto::Digest, remote::Remote, Blob};
+use crate::{proto::Digest, remote::Remote, Blob};
 use anyhow::{bail, ensure, Context, Result};
 use prost::Message;
 use std::{
@@ -29,20 +29,15 @@ pub struct Client {
     channel: Channel,
     cas: Arc<Remote>,
     instance: String,
-    salt: Vec<u8>,
 }
 
 pub struct Done {
-    pub action: Blob,
     pub operation: String,
     pub cached: bool,
     pub exit: i32,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub tree: x::Tree,
-    pub metadata: x::ExecutionMetadata,
-    /// Output files whose bytes are already here.
-    pub read: BTreeMap<Blob, Vec<u8>>,
 }
 
 impl Done {
@@ -72,20 +67,20 @@ async fn open<I: Message + Send + Sync + 'static>(
     channel: &Channel,
     path: &'static str,
     input: I,
-) -> Result<Streaming<w::Operation>> {
+) -> Result<Streaming<x::Operation>> {
     let mut grpc = Grpc::new(channel.clone()).max_decoding_message_size(16 << 20);
     grpc.ready()
         .await
         .map_err(|e| Status::unavailable(e.to_string()))?;
     let path = PathAndQuery::from_static(path);
-    let codec = ProstCodec::<I, w::Operation>::default();
+    let codec = ProstCodec::<I, x::Operation>::default();
     let reply = grpc.server_streaming(Request::new(input), path, codec);
     Ok(reply.await?.into_inner())
 }
 
 /// Follow one stream. `None` means it ended or broke before the operation finished.
 async fn follow(
-    stream: &mut Streaming<w::Operation>,
+    stream: &mut Streaming<x::Operation>,
     name: &mut Option<String>,
 ) -> Result<Option<x::ExecuteResponse>> {
     // A queue that does not move has no worker for us.
@@ -118,20 +113,6 @@ async fn follow(
 }
 
 impl Client {
-    pub async fn connect(endpoint: &str, instance: &str, salt: &str) -> Result<Self> {
-        let channel = tonic::transport::Endpoint::from_shared(endpoint.to_owned())?
-            .connect_timeout(Duration::from_secs(12))
-            .http2_adaptive_window(true)
-            .connect()
-            .await
-            .context("connect to the remote execution service")?;
-        Ok(Self {
-            cas: Arc::new(Remote::from_channel(channel.clone(), instance, true)),
-            channel,
-            instance: instance.into(),
-            salt: salt.into(),
-        })
-    }
     /// Execute where `cas` stores, on its connection.
     pub fn over(cas: Arc<Remote>) -> Self {
         let (channel, instance) = cas.channel();
@@ -139,11 +120,7 @@ impl Client {
             cas,
             channel,
             instance,
-            salt: vec![],
         }
-    }
-    pub fn stats(&self) -> serde_json::Value {
-        self.cas.stats()
     }
     /// `output` is a directory below the action root.
     pub async fn run(
@@ -165,7 +142,6 @@ impl Client {
         let action = x::Action {
             command_digest: Some((&command).into()),
             input_root_digest: Some((&root).into()),
-            salt: self.salt.clone(),
         };
         let action = insert(&mut blobs, action.encode_to_vec());
 
@@ -193,7 +169,7 @@ impl Client {
             (again, stale) = (true, true);
         };
         let result = response.result.context("no action result")?;
-        let mut done = self.complete(action, result, tmp).await?;
+        let mut done = self.complete(result, tmp).await?;
         done.operation = operation;
         done.cached = response.cached_result;
         Ok(done)
@@ -212,15 +188,6 @@ impl Client {
         }
         self.cas.put(&files).await.context("upload action inputs")
     }
-    /// Upload a directory once, so that later actions can name it by digest alone.
-    pub async fn store(&self, dir: &Path, tmp: &Path) -> Result<Blob> {
-        let mut inputs = Inputs::default();
-        inputs.tree(dir, &|_| false)?;
-        let mut blobs = BTreeMap::new();
-        let root = inputs.encode_at(dir, &mut blobs)?;
-        self.upload(inputs.local, blobs, tmp).await?;
-        Ok(root)
-    }
     async fn cached(&self, action: &Blob, tmp: &Path) -> Result<Cached> {
         let found = self.cas.get_executable_action::<x::ActionResult>(action);
         let Some(result) = found.await.context("query the action cache")? else {
@@ -238,7 +205,7 @@ impl Client {
         if result.exit_code != 0 || !self.stored(direct).await? {
             return Ok(Cached::Stale);
         }
-        let mut done = self.complete(action.clone(), result, tmp).await?;
+        let mut done = self.complete(result, tmp).await?;
         let dirs = done.tree.root.iter().chain(&done.tree.children);
         let files = dirs.flat_map(|d| d.files.iter().filter_map(|f| f.digest.clone()));
         if !self.stored(files.collect()).await? {
@@ -260,7 +227,7 @@ impl Client {
         }
         Ok(true)
     }
-    async fn complete(&self, action: Blob, result: x::ActionResult, tmp: &Path) -> Result<Done> {
+    async fn complete(&self, result: x::ActionResult, tmp: &Path) -> Result<Done> {
         let tree = match result.directories.as_slice() {
             [dir] => dir.tree_digest.clone(),
             [] if result.exit_code != 0 => None,
@@ -285,15 +252,12 @@ impl Client {
                 .unwrap_or(raw))
         };
         Ok(Done {
-            action,
             operation: String::new(),
             cached: false,
             exit: result.exit_code,
             stdout: bytes(result.stdout_raw, result.stdout_digest)?,
             stderr: bytes(result.stderr_raw, result.stderr_digest)?,
             tree: x::Tree::decode(bytes(vec![], tree)?.as_slice())?,
-            metadata: result.metadata.unwrap_or_default(),
-            read: BTreeMap::new(),
         })
     }
     async fn execute(
@@ -308,9 +272,9 @@ impl Client {
             }
             // Once an operation exists, resume it instead of submitting the action again.
             let stream = match name.clone() {
-                Some(name) => open(&self.channel, WAIT, w::Wait { name }).await,
+                Some(name) => open(&self.channel, WAIT, x::Wait { name }).await,
                 None => {
-                    let request = w::Execute {
+                    let request = x::Execute {
                         instance_name: self.instance.clone(),
                         skip_cache_lookup,
                         action_digest: Some(action.into()),

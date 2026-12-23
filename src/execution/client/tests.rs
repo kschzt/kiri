@@ -11,7 +11,7 @@ use std::{
 };
 use tonic::{codegen::http, server, Response};
 
-type Updates = Vec<Result<w::Operation, Status>>;
+type Updates = Vec<Result<x::Operation, Status>>;
 #[derive(Default)]
 struct Peer {
     stored: BTreeSet<Blob>,
@@ -28,8 +28,8 @@ struct Peer {
 }
 struct Reply(Option<Result<Updates, Status>>);
 impl<I> server::ServerStreamingService<I> for Reply {
-    type Response = w::Operation;
-    type ResponseStream = BoxStream<'static, Result<w::Operation, Status>>;
+    type Response = x::Operation;
+    type ResponseStream = BoxStream<'static, Result<x::Operation, Status>>;
     type Future = Ready<Result<Response<Self::ResponseStream>, Status>>;
     fn call(&mut self, _: Request<I>) -> Self::Future {
         let reply = self.0.take().unwrap();
@@ -37,11 +37,11 @@ impl<I> server::ServerStreamingService<I> for Reply {
     }
 }
 struct Execute(Arc<Mutex<Peer>>);
-impl server::ServerStreamingService<w::Execute> for Execute {
-    type Response = w::Operation;
-    type ResponseStream = BoxStream<'static, Result<w::Operation, Status>>;
+impl server::ServerStreamingService<x::Execute> for Execute {
+    type Response = x::Operation;
+    type ResponseStream = BoxStream<'static, Result<x::Operation, Status>>;
     type Future = Ready<Result<Response<Self::ResponseStream>, Status>>;
-    fn call(&mut self, q: Request<w::Execute>) -> Self::Future {
+    fn call(&mut self, q: Request<x::Execute>) -> Self::Future {
         let mut peer = self.0.lock().unwrap();
         peer.calls.push(("execute", q.get_ref().skip_cache_lookup));
         if std::mem::take(&mut peer.evict) {
@@ -116,7 +116,7 @@ async fn dispatch(
                 peer.calls.push(("wait", false));
                 Reply(Some(peer.script.remove(0)))
             };
-            let mut grpc = server::Grpc::new(ProstCodec::<w::Operation, w::Wait>::default());
+            let mut grpc = server::Grpc::new(ProstCodec::<x::Operation, x::Wait>::default());
             grpc.server_streaming(reply, req).await
         }
         _ => panic!("unexpected call {path}"),
@@ -150,7 +150,7 @@ async fn run(peer: Peer) -> (Result<Done>, Vec<(&'static str, bool)>) {
     (done, calls)
 }
 fn started() -> Updates {
-    vec![Ok(w::Operation {
+    vec![Ok(x::Operation {
         name: "one".into(),
         ..Default::default()
     })]
@@ -166,10 +166,10 @@ fn finished(status: Option<x::Status>) -> Updates {
         cached_result: false,
         status,
     };
-    vec![Ok(w::Operation {
+    vec![Ok(x::Operation {
         name: "one".into(),
         done: true,
-        response: Some(w::Any {
+        response: Some(x::Any {
             type_url: String::new(),
             value: response.encode_to_vec(),
         }),

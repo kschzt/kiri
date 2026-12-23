@@ -19,14 +19,6 @@ name = "kiri-build-worker"
 path = "src/bin/kiri-build-worker.rs"
 required-features = ["runner-worker"]
 
-[[test]]
-name = "remote_cargo"
-path = "tests/remote_cargo.rs"
-
-[[bin]]
-name = "kiri-re"
-path = "src/bin/kiri-re.rs"
-
 [dependencies]
 anyhow = "=1.0.104"
 serde = { version = "=1.0.228", features = ["derive"] }

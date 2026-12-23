@@ -5,9 +5,9 @@
 //! run does not count, and the script runs again with that file.
 use super::{environment, inputs, ms, needed, package_files, watch, ENTER, NO_START, OUT};
 use crate::{
-    execution::cargo::{
+    execution::{
         client::{Client, Done},
-        rustc::quote,
+        paths::quote,
     },
     worker::{
         executor::{Request, Run},

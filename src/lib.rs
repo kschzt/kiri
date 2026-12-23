@@ -2,7 +2,7 @@
 pub mod session;
 
 #[cfg(target_os = "linux")]
-pub mod execution;
+mod execution;
 #[cfg(target_os = "linux")]
 mod proto;
 #[cfg(target_os = "linux")]
