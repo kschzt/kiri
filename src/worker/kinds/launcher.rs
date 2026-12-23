@@ -6,11 +6,14 @@
 //! stores and runs the program when they have no answer. With the worker off, it just
 //! runs the program. See docs/runner-rollout.md.
 use crate::worker::{executor::Request, files::wait_for_writers, services::Services};
+use crate::Blob;
 use anyhow::{Context, Result};
 use serde_json::json;
 use std::{
-    env, fs,
+    env,
+    fs::{self, File},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 /// Where rustc writes the program, if this command compiles a build script. Cargo
@@ -41,7 +44,7 @@ pub fn place(services: &Services, request: &Request) {
     let Some(program) = program(request) else {
         return;
     };
-    if let Err(e) = launcher(request, &program) {
+    if let Err(e) = launcher(services, request, &program) {
         let event = json!({"phase":"script_launcher_skipped","reason":format!("{e:#}")});
         services.events.note(request, event);
     }
@@ -49,20 +52,46 @@ pub fn place(services: &Services, request: &Request) {
 /// A copy, because Cargo compares the file's time with those of the script's
 /// dependencies, and a linker may write over it. A shell script would not do: dash
 /// drops variables such as CFLAGS_x86_64-unknown-linux-gnu.
-fn launcher(request: &Request, program: &Path) -> Result<()> {
+fn launcher(services: &Services, request: &Request, program: &Path) -> Result<()> {
     let mut real = request.operand("--crate-name").context("name")?.to_owned();
     real.push(".program");
     let real = program.with_file_name(real);
     let mode = fs::metadata(program)?.permissions();
     let t = tempfile::NamedTempFile::new_in(program.parent().context("program directory")?)?;
     let t = t.into_temp_path();
-    fs::copy(env::current_exe()?, &t)?;
+    if cfg!(target_os = "macos") {
+        checked(services, program, &t)?;
+    } else {
+        fs::copy(env::current_exe()?, &t)?;
+    }
     fs::set_permissions(&t, mode)?;
     wait_for_writers(&t);
     fs::rename(program, &real)?;
     if let Err(e) = t.persist(program) {
         fs::rename(&real, program)?;
         return Err(e.into());
+    }
+    Ok(())
+}
+/// The first start of every new file takes macOS a tenth of a second or two, more than most
+/// scripts run. So keep the launcher of each program, and put the same file there again.
+fn checked(services: &Services, program: &Path, to: &Path) -> Result<()> {
+    let own = env::current_exe()?;
+    let name = Blob::of(&("launcher", program))?.hash;
+    let kept = services.digests.folder().map(|d| d.join(name));
+    let same = |kept: &PathBuf| fs::read(kept).is_ok_and(|b| Some(b) == fs::read(&own).ok());
+    if let Some(kept) = kept.as_ref().filter(|p| same(p)) {
+        fs::remove_file(to)?;
+        if fs::hard_link(kept, to).is_ok() {
+            File::open(to)?.set_modified(SystemTime::now())?;
+            return Ok(());
+        }
+    }
+    fs::copy(own, to)?;
+    if let Some(kept) = kept {
+        let _ = fs::remove_file(&kept);
+        // On another volume there is none to keep.
+        let _ = fs::hard_link(to, kept);
     }
     Ok(())
 }

@@ -28,11 +28,12 @@ pub fn folder() -> Option<PathBuf> {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
     };
-    let caches = if cfg!(target_os = "macos") {
-        set("HOME")?.join("Library/Caches")
+    let usual = if cfg!(target_os = "macos") {
+        "Library/Caches"
     } else {
-        set("XDG_CACHE_HOME").or_else(|| Some(set("HOME")?.join(".cache")))?
+        ".cache"
     };
+    let caches = set("XDG_CACHE_HOME").or_else(|| Some(set("HOME")?.join(usual)))?;
     Some(caches.join("kiri"))
 }
 /// `results/NAME` in a store directory, where NAME is the entry of the result. The

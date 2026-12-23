@@ -366,7 +366,7 @@ impl Store {
                 mode,
                 contents: contents.clone(),
             });
-            objects.insert(contents, stage.source(n));
+            objects.insert(contents, stage.source(n)?);
         }
         let mut add = |bytes: &[u8]| -> Result<Blob> {
             let b = Blob::bytes(bytes);

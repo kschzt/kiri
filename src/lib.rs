@@ -3,11 +3,13 @@ pub mod session;
 
 #[cfg(all(target_os = "linux", feature = "remote-execution"))]
 pub mod execution;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
+mod process;
+#[cfg(unix)]
 mod proto;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub mod remote;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub mod worker;
 
 use anyhow::{ensure, Result};
