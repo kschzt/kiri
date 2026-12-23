@@ -1,5 +1,5 @@
 #!/bin/sh
-# Cross-build the opt-in runner worker as one ELF with a low glibc floor.
+# Cross-build `kiri` for runners as one ELF with a low glibc floor.
 # Usage: scripts/build-linux-worker.sh [aarch64|x86_64] [GLIBC]
 # Needs cargo-zigbuild, zig and the Rust target for the active toolchain:
 #   cargo install --locked cargo-zigbuild
@@ -16,8 +16,8 @@ CARGO_ENCODED_RUSTFLAGS=$(printf '%s\037' \
     "--remap-path-prefix=$target=/target")--remap-path-prefix=$root=/kiri
 export CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_DIR="$target"
 cargo zigbuild --locked --release --features runner-worker \
-    --bin kiri-build-worker --target "$triple.$glibc"
-bin=$target/$triple/release/kiri-build-worker
+    --bin kiri --target "$triple.$glibc"
+bin=$target/$triple/release/kiri
 # The dynamic symbol versions are the actual floor.
 max=$(LC_ALL=C tr -c 'A-Z0-9_.' '\n' <"$bin" | sed -n 's/^GLIBC_\([0-9][0-9.]*\)$/\1/p' |
     sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
