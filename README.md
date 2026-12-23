@@ -87,7 +87,16 @@ The worker supports native x86-64 and ARM64 GNU/Linux with a Debian-style GCC. `
 
 The same ELF caches a build script's C objects and archives: run it as `kiri-build-worker --native-tool cc /usr/bin/cc -- ARGS` (or `ar /usr/bin/ar`), or through a link named `kiri-native-tool` without `--native-tool`. Set `KIRI_NATIVE_CACHE_DIR` to any directory to turn it on; every run restores what is there and adds what it had to build. Anything it does not recognize runs unchanged.
 
-In a four-core Linux app-edit fixture, the best parent-primed reader made the edited test harness runnable in **45.096 s**; unprimed stock Cargo took **234.916 s**. Both ran the named test fresh. These are different starting states, not a comparison with warm Cargo or a production rollout. See [runner measurements and limits](docs/results.md#linux-runner-first-build-after-an-app-edit) for the native reuse regression and the separate full-workspace results, and the [rollout guide](docs/runner-rollout.md) before enabling the worker on a runner.
+See the [rollout guide](docs/runner-rollout.md) before enabling the worker on a runner.
+
+## Results
+
+| Build | Plain Cargo | Kiri |
+|---|---:|---:|
+| Small app with SQLite, zstd and ring, new build folder, x86-64 | 10.7 s | **0.9 s** |
+| The same on ARM64 | 15.0 s | **1.7 s** |
+
+One run each, with the cache already filled. The [results page](docs/results.md) has more, including remote builds, the comparison with Bazel, and where Kiri is slower.
 
 ## Setups available today
 
@@ -97,7 +106,7 @@ In a four-core Linux app-edit fixture, the best parent-primed reader made the ed
 | **Shared cache** *(experimental)* | Give Cargo the [combined worker](docs/runner-rollout.md#combined-worker) as `RUSTC_WRAPPER` on Linux. | Every compile is looked up first. A miss compiles as usual and is stored. |
 | **Remote compilation** *(experimental)* | [`kiri-re cargo build`](docs/remote-execution.md) on Linux. | Every compile, link and build script runs on a worker. |
 
-On Linux and macOS, `kiri test` and `cargo kiri test` both run your workspace-selected Cargo with your arguments and return its exit status. They do not restore or save compiled code, and they do not use `KIRI_STORE_URL`; if it is set, Kiri says so on stderr. See the [measured remote execution results](docs/results.md#remote-execution-which-actions-ran-on-workers).
+On Linux and macOS, `kiri test` and `cargo kiri test` both run your workspace-selected Cargo with your arguments and return its exit status. They do not restore or save compiled code, and they do not use `KIRI_STORE_URL`; if it is set, Kiri says so on stderr. See the [measured remote execution results](docs/results.md#remote-builds-with-nativelink).
 
 ## Try it locally on Linux or macOS
 

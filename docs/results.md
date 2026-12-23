@@ -1,42 +1,77 @@
-# Kiri benchmarks
+# Results
 
-Older versions of this page also measured modes that no longer exist; see the Git history.
+Everything here can be repeated on public projects. Each table says what was compared and how often it ran. Where Kiri loses, the number is here too.
 
-## Linux runner: first build after an app edit
+Measured in December 2026 with development builds. A single run shows the size of an effect, not a precise speedup.
 
-These are single observations from an application-layer edit in a private Rust workspace, using native x86-64 Linux, Rust/Cargo 1.94.0, four pinned cores, four Cargo jobs and a local disk store. No compiler ran remotely. The requested target matters: a developer asking for one library test harness does not need every workspace target. The two tables use **different Cargo commands and different matched parents**; compare within each table.
+## New build folder, filled cache
 
-| Target-only edit (`cargo test -p <app> --lib --no-run`) | App runnable | Through fresh named test |
+`cargo test` on a small app with eight crates.io dependencies, among them SQLite, zstd and ring. The build folder is empty; the cache is a directory on the same machine. Rust 1.94.0, one run each, on shared machines.
+
+| | x86-64, 6 jobs | ARM64, 4 jobs |
 |---|---:|---:|
-| Stock Cargo, empty target, incremental off | 234.916 s | 234.933 s |
-| Parent-primed reader, Rust library products | 49.330 s | 49.347 s |
-| Parent-primed reader, also reusing native objects and archives | **45.096 s** | **45.115 s** |
-| Parent-primed reader, broader native command coverage | 51.161 s | 51.182 s |
+| Plain Cargo | 10.7 s | 15.0 s |
+| **Kiri** | **0.9 s** | **1.7 s** |
 
-Each reader began with an empty ordinary target, read-only parent products and the app’s incremental state retained at a stable local path. Parent priming is outside the timer; the edited harness still compiled and linked. Stock had neither parent products nor incremental state. The best time is for this fixture, not a comparison with warm stock Cargo or a deployed runner.
+Most of the gain comes from build scripts that compile C code:
 
-Broader coverage restored 202 of 206 objects and all eight archive operations for one native dependency. Its build script still ran and took 16.46 s instead of 10.83 s. The app became runnable **6.065 s later**, despite all 301 output files matching in bytes and modes.
-
-A separate whole-script experiment took **240.401 s** to runnable versus **85.592 s** with the hook disabled in the same patched Cargo. Neither build script was restored: both ran. The enabled reader also missed four Rust library products that the disabled reader restored. The **154.809 s** difference therefore includes recompilation, not just hook overhead; neither time measures successful whole-script replay.
-
-| Full workspace requested (`cargo test --workspace --no-run`) | App runnable | All workspace artifacts |
+| Build script | x86-64: run / restored | ARM64: run / restored |
 |---|---:|---:|
-| Stock cold parent, incremental off | 520.604 s | 851.866 s |
-| Experimental Kiri cold parent | 693.896 s | 906.131 s |
-| Stock app edit, empty target, incremental off | 489.641 s | 857.035 s |
-| Experimental Kiri app edit, empty target, read-only parent, warm app incremental state | **324.809 s** | **454.709 s** |
+| `libsqlite3-sys` | 7.3 s / 0.04 s | 5.0 s / 0.10 s |
+| `zstd-sys` | 4.7 s / 0.05 s | 6.0 s / 0.10 s |
+| `ring` | 0.96 s / 0.02 s | 0.93 s / 0.04 s |
 
-The workspace reader restored 134 libraries and 29 test harnesses (460 installed files verified); 18 harnesses rebuilt. The named test ran fresh and passed in 2.292 ms; this was not a run of the full test suite. Copying 586.5 MB of app incremental state locally took another 0.197 s outside the reader clock. The cold writer was slower than stock. These trials used private development builds, not the public CLI defaults or a released network service. The [runner port](../README.md#optional-linux-runner-worker) is opt-in. In particular, digest verification cannot detect an omitted input: a proc macro or assembler can read a file the compiler depfile never names. Do not share experimental entries as production results.
+Filling the cache costs a little: 5 to 60 ms per build script before Cargo goes on, with uploads in the background. A script that takes only a few milliseconds can cost more to restore than to run.
 
-## Remote execution: which actions ran on workers?
+## Remote builds with NativeLink
 
-These measurements used experimental clients, not `kiri-re`.
+The `nativelink` executable, about 550 compiler and build-script actions. Every one runs on a worker; the client has one CPU and starts no compiler or linker. Client and server are on the same machine. Three runs each.
 
-On NativeLink `f22e642f`, two successful cold builds used the **same six-slot worker capacity and SDK image**, with fresh stores for each. These are build times, not times to a test verdict:
+| Build | Mean |
+|---|---:|
+| From scratch, empty store | 102.9 s (98.1–105.7) |
+| Nothing changed, empty build folder | 8.1 s |
+| One-line edit, empty build folder | 13.5 s |
+| One-line edit, existing build folder | 6.7 s |
 
-| Requested build | Elapsed | Placement |
-|---|---:|---|
-| Bazel `build //...` | 731.7 s | 3,022 remote actions, 2,760 internal operations, zero local spawns |
-| Experimental Kiri: `build --workspace --lib --bins --tests --profile smol` | 424.6 s | 171 verified remote compiler results, 551 local compilations, zero cache hits |
+The build from scratch can't get much faster by adding workers. Its longest chain is 19 actions, each waiting for the one before.
 
-Bazel used the documented non-Nix Rust toolchain selection: 213 of 215 targets built; two examples were platform-incompatible, not failed. Its critical path was 313.9 s. Dependency fetch (20.9 s) and earlier toolchain downloads were outside the timed interval. The core Rust 1.97.1 compiler and standard library matched. **The requested outputs did not:** Bazel built HTML documentation, generated protocol sources and 12 doctest targets, as well as native runtimes. Its build configured lint and format aspects but did not request their check output groups. Kiri built Cargo libraries, binaries and test harnesses, without the documentation phase. The two walls do not establish a like-for-like speedup.
+The last three rows use NativeLink's `tcp_nodelay` setting, which the [guide](remote-execution.md) recommends.
+
+## Compared with Bazel
+
+**An older Kiri, 18 December.** It ran only a few of its compiles on workers and the rest on the client. The same comparison with fully remote Kiri is being repeated and will replace this table. Don't compare these times with the ones above: the machines and network differ.
+
+Both tools built the same `nativelink` executable from revision [`f22e642f`](https://github.com/TraceMachina/nativelink/tree/f22e642f2a416d091888955525edbabc9e8e4513), with Bazel 9.3.1 and NativeLink workers on another machine. The clock stops when the program passes the same check. Two runs each, in both orders.
+
+| Client CPUs / worker slots | Build | Bazel | Older Kiri |
+|---|---|---:|---:|
+| 1 / 24 | From scratch | 314.7 s, 297.6 s | 302.4 s, 292.0 s |
+| 1 / 24 | One edit, empty build folder | **207.7 s, 180.5 s** | 296.9 s, 297.1 s |
+| 6 / 6 | From scratch | 369.9 s, 402.3 s | **128.6 s, 129.5 s** |
+| 6 / 6 | One edit, empty build folder | **117.7 s, 115.4 s** | 127.6 s, 128.8 s |
+
+After an edit, Bazel was faster: it reused 2,285 results, and Kiri almost none. From scratch with six slots, Kiri was faster, but Bazel does more work there. It ran 2,287 actions, against 498 compiler runs for Kiri, partly because the project's Bazel setup brings its own C and C++ toolchain. On that client, plain Cargo needed 116.4 and 117.2 s.
+
+## Are the right things rebuilt?
+
+`cargo kiri local` keeps a build folder and leaves the decision to Cargo. These runs check that nothing stale is reused, not that Kiri is faster: with a kept folder, plain Cargo was faster in two of the three rows that compare them. Linux ARM64, Rust 1.100.1, one run each, 14 December.
+
+| Project and edit | Kiri | Cargo, same folder kept | Cargo, empty folder | Compiler runs |
+|---|---:|---:|---:|---:|
+| [ripgrep](https://github.com/BurntSushi/ripgrep/tree/3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f), command-line edit | 3.0 s | 2.3 s | 14.0 s | 2 / 2 / 64 |
+| ripgrep, library edit | 3.9 s | 3.5 s | 13.8 s | 4 / 4 / 64 |
+| Serde `0233d417`, change in the derive macro | 3.2 s | 3.6 s | 7.5 s | 23 / 23 / 57 |
+| BLAKE3 `3d2992d47ca4`, change in its C code | 1.3 s | – | 6.3 s | 1 / – / 63 |
+
+All 603 ripgrep tests gave the same result as with plain Cargo, including one made to fail on purpose. So did the Serde and BLAKE3 tests, including the ones their edits break.
+
+## Measuring it yourself
+
+- Name the revision, the command, the toolchain and the number of jobs.
+- Say what each side started with: an empty or a kept build folder, an empty or a filled cache.
+- Compare against plain Cargo from the same starting point, and stop the clock at the same result.
+- Include an edit that must make a test fail. A stale result would pass it.
+- Use a real edit in a real checkout. File times from an unpacked archive can make an edit look older than the last build.
+
+Results for modes that no longer exist are in the [history of this page](https://github.com/kschzt/kiri/commits/main/docs/results.md).
