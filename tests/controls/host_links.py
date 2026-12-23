@@ -1,6 +1,6 @@
 """Proc macros, build-script programs, binaries and test harnesses in combined runner mode, on Linux with a C compiler:
 
-    python3 -I host_links.py WORKER SDK_BIN
+    python3 -I host_links.py WORKER SDK_BIN [CASE...]
 
 Three generated workspaces: one, a renamed copy, and an unrelated shape. After
 every change the result must equal what plain Cargo builds at the same paths.
@@ -508,14 +508,17 @@ def libraries():
 
 
 ROLES = ('words', 'native', 'macro', 'generated', 'app')
+cases = dict(
+    first=lambda: control('first', many, {r: r + '_a' for r in ROLES}),
+    renamed=lambda: control('renamed', many, dict(zip(ROLES, ('oak', 'elm', 'ash', 'fir', 'yew')))),
+    unrelated=lambda: control('unrelated', single, dict(app='report', words='unit', macro='shape')),
+    harnesses=lambda: executables('harnesses', dict(leaf='leaf_a', middle='middle_a', app='app_a', alone='alone_a')),
+    harnesses_renamed=lambda: executables('harnesses-renamed', dict(leaf='oak', middle='elm', app='ash', alone='fir')),
+    metadata=separate_metadata,
+    libraries=libraries)
 try:
-    control('first', many, {r: r + '_a' for r in ROLES})
-    control('renamed', many, dict(zip(ROLES, ('oak', 'elm', 'ash', 'fir', 'yew'))))
-    control('unrelated', single, dict(app='report', words='unit', macro='shape'))
-    executables('harnesses', dict(leaf='leaf_a', middle='middle_a', app='app_a', alone='alone_a'))
-    executables('harnesses-renamed', dict(leaf='oak', middle='elm', app='ash', alone='fir'))
-    separate_metadata()
-    libraries()
+    for case in sys.argv[3:] or cases:
+        cases[case]()
 except BaseException:
     print('kept', top, file=sys.stderr)
     raise
