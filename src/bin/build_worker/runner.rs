@@ -613,6 +613,19 @@ fn macro_inputs() -> Result<(BTreeSet<PathBuf>, BTreeSet<String>)> {
     let vars = declared("rerun-if-env-changed").into_iter().map(Into::into);
     Ok((files, vars.collect()))
 }
+type Listing = BTreeMap<PathBuf, Option<(u64, u64)>>;
+/// The same files, each with the inode it is now, so that a deleted file, a renamed
+/// directory or a retargeted link shows although no remaining file is newer.
+fn listing() -> Listing {
+    let files = macro_inputs().map(|v| v.0).unwrap_or_default();
+    files
+        .into_iter()
+        .map(|p| {
+            let m = fs::metadata(&p).ok().map(|m| (m.dev(), m.ino()));
+            (p, m)
+        })
+        .collect()
+}
 /// Missing files are listed too. Follows links; a directory met again is listed by name.
 fn walk(root: PathBuf, package: bool, found: &mut BTreeSet<PathBuf>) -> Result<()> {
     let (mut seen, mut todo) = (BTreeSet::new(), vec![root]);
@@ -858,6 +871,7 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
             outcome.restore_missed();
         }
     }
+    let listed = listing();
     // Same clock as the files it is compared with.
     let start = tempfile::tempfile()?.metadata()?;
     let start = (start.mtime(), start.mtime_nsec());
@@ -875,7 +889,7 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
         let made = made?;
         let inputs = observed(&u, tool, &sys)?;
         let key = product(&u, &sel, &inputs)?;
-        unchanged(&u, &inputs, start)?;
+        unchanged(&u, &inputs, listed, start)?;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -1039,11 +1053,15 @@ fn observed(u: &Unit, tool: &OsStr, sys: &Path) -> Result<Inputs> {
 }
 /// Called after the inputs were digested: anything written since just before the
 /// compiler started may not be what it read.
-fn unchanged(u: &Unit, inputs: &Inputs, start: (i64, i64)) -> Result<()> {
-    let mut sources = inputs.files.clone();
-    if !inputs.macros.is_empty() {
-        sources.extend(macro_inputs()?.0);
+fn unchanged(u: &Unit, inputs: &Inputs, mut old: Listing, start: (i64, i64)) -> Result<()> {
+    let mut now = listing();
+    if inputs.macros.is_empty() {
+        old.retain(|p, _| inputs.files.contains(p));
+        now.retain(|p, _| inputs.files.contains(p));
     }
+    ensure!(old == now, "package changed during compilation");
+    let mut sources = inputs.files.clone();
+    sources.extend(now.into_keys());
     for p in sources.into_iter().filter(|p| p.exists()) {
         let other = other_module(&p).filter(|p| p.exists());
         for p in [Some(p), other].into_iter().flatten() {

@@ -394,7 +394,8 @@ sys.exit(rc)
             kill = dict(KILL_UNIT=unit, KILL_WITH=str(sig))
             seen.write_text('')
             q = c.run(dict(kill, RUSTC_WRAPPER=str(caller)), 101)
-            assert seen.read_text() == f'{-sig}\n', (unit, name, seen.read_text())
+            # Cargo compiles `report` twice, as a library and as a harness.
+            assert set(seen.read_text().split()) == {str(-sig)}, (unit, name, seen.read_text())
             assert f'(signal: {sig}, {name}' in q.stderr, q.stderr
             assert unit not in c.phase('library_published'), c.events
             c.run({})
