@@ -6,7 +6,6 @@ fn cmd(c: &mut Command) -> Result<()> {
     Ok(())
 }
 #[test]
-#[cfg_attr(not(target_arch = "x86_64"), ignore = "links x86-64 assembly")]
 fn actual_lld_nested_group() -> Result<()> {
     let t = tempfile::tempdir()?;
     let root = t.path().canonicalize()?;
@@ -27,14 +26,20 @@ fn actual_lld_nested_group() -> Result<()> {
     };
     archive(late, 7)?;
     let outer = scripts.join("libouter.so");
-    fs::write(&outer,"/* sample */ OUTPUT_FORMAT(elf64-x86-64) GROUP ( delegate.so AS_NEEDED ( -l:libempty.a ) )")?;
+    fs::write(
+        &outer,
+        format!(
+            "/* sample */ OUTPUT_FORMAT({}) GROUP ( delegate.so AS_NEEDED ( -l:libempty.a ) )",
+            crate::host::bfd_format()
+        ),
+    )?;
     fs::write(cwd.join("delegate.so"), "GROUP ( -lchosen )")?;
     fs::write(late.join("libempty.a"), b"!<arch>\n")?;
     let asm = root.join("start.s");
     let o = root.join("start.o");
     let exe = root.join("demo");
     let dep = root.join("actual.d");
-    fs::write(&asm,".text\n.global _start\n_start: call number\nmov %eax,%edi\nmov $60,%eax\nsyscall\n.section .note.GNU-stack,\"\",@progbits\n")?;
+    fs::write(&asm, crate::host::test_start())?;
     cmd(Command::new("cc").arg("-c").arg(&asm).arg("-o").arg(&o))?;
     let a = vec![
         "-flavor".into(),
@@ -42,7 +47,7 @@ fn actual_lld_nested_group() -> Result<()> {
         "--nostdlib".into(),
         "--no-dependent-libraries".into(),
         "-m".into(),
-        "elf_x86_64".into(),
+        crate::host::test_emulation().into(),
         "-o".into(),
         exe.to_str().unwrap().into(),
         o.to_str().unwrap().into(),

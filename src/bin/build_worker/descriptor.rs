@@ -50,7 +50,8 @@ fn selector(tool: &OsStr, raw: &[OsString], r: &Route) -> Result<Blob> {
         .collect::<Vec<_>>();
     e.sort();
     Blob::of(&(
-        "kiri/stock-product-reported-inputs-v1/selector/1",
+        "kiri/stock-product-reported-inputs-v1/selector/2",
+        env::consts::ARCH,
         tool,
         raw,
         &r.cwd,

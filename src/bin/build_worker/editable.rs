@@ -273,6 +273,10 @@ pub(super) fn installed(
         );
         return Ok(Some(rc));
     }
+    ensure!(
+        crate::host::LINKS_WITH_LLD,
+        "executable links of this target stay local"
+    );
     super::app_phase::mark("prelookup_setup");
     let live = super::live_frontend::HarnessFiles::new(&invocation)?;
     let job = tempfile::Builder::new()
@@ -313,12 +317,13 @@ pub(super) fn installed(
         .parent()
         .and_then(Path::parent)
         .context("installed compiler")?
-        .join("lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld");
+        .join(crate::host::rustlib())
+        .join("bin/gcc-ld");
     let m = Manifest::discover(&Profile {
         compiler: r.compiler.clone(),
         cc: realcc.clone(),
         prefixes: vec![prefix.clone()],
-        flags: vec!["-m64".into(), "-fuse-ld=lld".into()],
+        flags: crate::host::lld_driver_flags(),
     })?;
     let libdir = &m.libdir;
     let linker = libdir.parent().context("target bin")?.join("bin/rust-lld");
@@ -337,7 +342,13 @@ pub(super) fn installed(
         .filter(|(k, _)| !k.as_encoded_bytes().starts_with(b"KIRI_"))
         .collect::<Vec<_>>();
     vars.sort();
-    let idx = Blob::of(&("installed-discovery-hint/1", raw, &r.cwd, vars))?;
+    let idx = Blob::of(&(
+        "installed-discovery-hint/2",
+        env::consts::ARCH,
+        raw,
+        &r.cwd,
+        vars,
+    ))?;
     let hd = tempfile::tempdir_in(job)?;
     let hn = vec!["h.json".to_owned()];
     let blob_hint: Option<super::live_frontend::Hint> = if rt

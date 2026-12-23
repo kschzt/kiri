@@ -132,7 +132,7 @@ impl Manifest {
             .lines()
             .find_map(|l| l.strip_prefix("host: "))
             .context("rustc host")?;
-        ensure!(host == "x86_64-unknown-linux-gnu");
+        ensure!(host == crate::host::triple());
         let gcc = |arg: &str| {
             let mut cmd = memo::cmd(&p.cc);
             for d in &p.prefixes {
@@ -282,7 +282,8 @@ impl Manifest {
             }
             let lines = String::from_utf8(o.stdout)?;
             for l in lines.lines() {
-                if l.contains("linux-vdso.so.") {
+                // The loader may also list the program itself, without a name.
+                if l.contains("linux-vdso.so.") || l.trim_start().starts_with("(0x") {
                     continue;
                 }
                 let s = l
@@ -327,7 +328,7 @@ impl Manifest {
         let libdir = absolute(&output(
             memo::cmd(&p.compiler).args(["--print", "target-libdir"]),
         )?)?;
-        ensure!(libdir == sysroot.join("lib/rustlib/x86_64-unknown-linux-gnu/lib"));
+        ensure!(libdir == sysroot.join(crate::host::rustlib()).join("lib"));
         let searchdirs = std::env::split_paths(
             search
                 .lines()
@@ -392,7 +393,7 @@ mod tests {
             compiler,
             cc,
             prefixes: vec![tmp.path().into(), sdk],
-            flags: vec!["-m64".into(), "-fuse-ld=lld".into()],
+            flags: crate::host::lld_driver_flags(),
         };
         let start = Instant::now();
         let m = Manifest::discover(&profile)?;

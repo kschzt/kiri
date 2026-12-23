@@ -42,100 +42,49 @@ fn env_value(k: &str) -> Result<Option<String>> {
         Err(e) => Err(e.into()),
     }
 }
-/// This release pairs with the pinned Linux 1.94 rustc-private helper.
-/// A listing, matching crate name alone, or process exit 0 alone is insufficient.
-#[derive(Clone)]
-struct Query {
-    helper: PathBuf,
-    sys: PathBuf,
-    name: String,
-    search: Vec<PathBuf>,
+/// `-L native` directories can change an rlib only by supplying a static library
+/// that rustc copies into it. Prove from the product that none was copied.
+struct NativeSearch {
+    dirs: Vec<PathBuf>,
+    /// This compile's `-C extra-filename`, which marks its own objects.
+    suffix: Option<String>,
 }
-impl Query {
-    fn new(tool: &std::ffi::OsStr, raw: &[OsString], inv: &Invocation) -> Result<Self> {
-        let helper = PathBuf::from(
-            env::var_os("KIRI_NATIVE_REQUEST_QUERY")
-                .context("native metadata query helper unavailable")?,
-        )
-        .canonicalize()?;
-        let compiler = PathBuf::from(tool).canonicalize()?;
-        let sys = compiler
-            .parent()
-            .and_then(Path::parent)
-            .context("compiler root")?
-            .to_owned();
-        ensure!(
-            pin(&compiler)?.1.hash
-                == "103b60e1b1339968c1d74202ea1d45686037e82c4ea3e0569de24b18a1e6836a",
-            "different compiler build"
-        );
-        let mut values = raw.windows(2).filter(|v| v[0] == "--crate-name");
-        let name = values
-            .next()
-            .and_then(|v| v[1].to_str())
-            .context("crate name")?
-            .to_owned();
-        ensure!(values.next().is_none());
-        Ok(Self {
-            helper,
-            sys,
-            name,
-            search: inv.search.clone(),
-        })
-    }
-    fn zero(&self, artifact: &Path, job: &Path) -> Result<()> {
-        ensure!(
-            pin(&self.helper)?.1.hash
-                == "ce8223f5855f6521b8e5b511d5c9a4cb090363b90c80711374af6d7f2eaf2040",
-            "query helper mismatch"
-        );
-        let libs = self.sys.join("lib");
-        ensure!(
-            pin(&libs.join("librustc_driver-24b10b5e3eb5af70.so"))?
-                .1
-                .hash
-                == "d3bc8f47353620a1160177e68121224a0ee5a40a832112b5e78468535e2ff62b",
-            "query driver mismatch"
-        );
-        let before = pin(artifact)?;
-        let tmp = tempfile::tempdir_in(job)?;
-        let shim = tmp.path().join("inspect.rs");
-        fs::write(&shim, b"extern crate inspect_target;\n")?;
-        let mut c = Command::new(&self.helper);
-        c.env_clear()
-            .env("LD_LIBRARY_PATH", libs)
-            .env("LC_ALL", "C")
-            .env("INSPECT_CRATE", &self.name)
-            .current_dir(tmp.path())
-            .arg("--sysroot")
-            .arg(&self.sys)
-            .args([
-                "--crate-type=rlib",
-                "--crate-name",
-                "inspect_shell",
-                "--emit=metadata",
-                "--out-dir",
-            ])
-            .arg(tmp.path())
-            .arg("--extern")
-            .arg(format!("inspect_target={}", artifact.display()));
-        for dir in &self.search {
-            c.arg("-L").arg(format!("dependency={}", dir.display()));
+impl NativeSearch {
+    fn absent_from(&self, rlib: &Path) -> Result<()> {
+        let suffix = self.suffix.as_ref().context("unmarked compiler objects")?;
+        for (name, _) in crate::host::archive(&fs::read(rlib)?)? {
+            // rustc's own members: its metadata and this compile's codegen units.
+            ensure!(
+                name.starts_with(b"lib.rmeta")
+                    || (name.ends_with(b".rcgu.o")
+                        && name.windows(suffix.len()).any(|w| w == suffix.as_bytes())),
+                "bundled native library input"
+            );
         }
-        let start = Instant::now();
-        let o = c.arg(shim).output()?;
-        ensure!(pin(artifact)? == before);
-        let zero = o.status.success() && o.stdout == b"request_count=0\n" && o.stderr.is_empty();
-        super::editable::installed_event(
-            serde_json::json!({"phase":"native_request_query","artifact":before.1,"explicit_zero":zero,"rc":o.status.code(),"elapsed_ns":start.elapsed().as_nanos() as u64}),
-        );
-        ensure!(zero, "nonzero or unverified native-library request table");
+        // Bundling an archive with no members leaves no trace in the product.
+        for dir in &self.dirs {
+            let entries = match fs::read_dir(dir) {
+                Ok(v) => v,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            for e in entries {
+                let p = e?.path();
+                if p.is_file() && p.metadata()?.len() < 4096 {
+                    let b = fs::read(&p)?;
+                    ensure!(
+                        !b.starts_with(b"!<arch>\n") || !crate::host::archive(&b)?.is_empty(),
+                        "empty native library candidate"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 }
 pub(super) struct Observation {
     pub held: Group,
-    query: Option<Query>,
+    native: NativeSearch,
     pub namespace: Blob,
     pub direct: Blob,
     files: BTreeMap<PathBuf, (PathBuf, u32, Blob)>,
@@ -164,10 +113,17 @@ impl Observation {
                 .all(|(k, _)| matches!(k.as_str(), "dependency" | "crate" | "native")),
             "unqualified search scope"
         );
-        let query = if scopes.iter().any(|(k, _)| k == "native") {
-            Some(Query::new(tool, raw, inv)?)
-        } else {
-            None
+        let native = NativeSearch {
+            dirs: scopes
+                .iter()
+                .filter(|(k, _)| k == "native")
+                .map(|(_, p)| inv.cwd.join(p))
+                .collect(),
+            suffix: raw
+                .iter()
+                .find_map(|a| a.to_str()?.strip_prefix("extra-filename="))
+                .filter(|v| !v.is_empty())
+                .map(|v| format!("{v}.")),
         };
         ensure!(
             env::var_os("RUSTC_BOOTSTRAP").is_none(),
@@ -216,9 +172,6 @@ impl Observation {
                         })),
             "discovery emitted non-artifact diagnostics"
         );
-        if let Some(q) = &query {
-            q.zero(&m, job)?;
-        }
         let rawdep = fs::read(&d)?;
         let report = dep::parse(&rawdep)?;
         ensure!(report.outputs.iter().collect::<BTreeSet<_>>() == BTreeSet::from([&d, &m]));
@@ -273,7 +226,7 @@ impl Observation {
         ))?;
         Ok(Self {
             held,
-            query,
+            native,
             namespace,
             direct: Blob::of(&direct)?,
             files,
@@ -286,11 +239,12 @@ impl Observation {
         ensure!(self.env.is_empty(), "env-dep output stays local");
         Ok(self.files.keys().cloned().collect())
     }
-    pub fn stock_zero(&self, artifact: &Path, job: &Path) -> Result<()> {
-        if let Some(q) = &self.query {
-            q.zero(artifact, job)?;
+    /// Call on the finished product, before publication.
+    pub fn no_native_inputs(&self, rlib: &Path) -> Result<()> {
+        if self.native.dirs.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        self.native.absent_from(rlib)
     }
     pub fn check(&self) -> Result<()> {
         self.held.check()?;
