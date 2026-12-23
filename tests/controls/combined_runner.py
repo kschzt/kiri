@@ -274,6 +274,21 @@ def key_controls(shared):
     del c.stock['RUSTFLAGS']
     lib.write_text(text)
 
+    # An edit of a large file that keeps its size and its modification time.
+    blob = c.root / 'large'
+    blob.write_bytes(b'A' * 100_000)
+    old = blob.stat()
+
+    def edit():
+        with open(blob, 'r+b') as f:
+            f.write(b'B')
+        os.utime(blob, ns=(old.st_atime_ns, old.st_mtime_ns))
+    lib.write_text(text + f'pub static LARGE: &[u8] = include_bytes!("{blob}");\n')
+    c.run({})
+    time.sleep(2)  # Until then a digest of the file is not remembered.
+    stale('same size and modification time', edit)
+    lib.write_text(text)
+
     # An edit between the end of the compile and the digest of its sources.
     hook = f"if '-Zls=root' in a and '{c.n['leaf']}' in a[-1] and os.path.exists({str(c.root / 'new')!r}): os.rename({str(c.root / 'new')!r}, {str(part)!r})"
     real.write_text(script.replace('a = sys.argv[1:]', 'a = sys.argv[1:]\n' + hook))
@@ -405,6 +420,76 @@ sys.exit(rc)
             shutil.rmtree(c.state)
             c.state.mkdir()
             c.edit(c.ws / 'vendor/one/src/lib.rs', 'pub fn', f'// {unit} {sig}\npub fn')
+    # The command reaches the program byte for byte, also when it is not UTF-8.
+    q = subprocess.run([worker, '/usr/bin/printf', '%s', b'raw\xff'], capture_output=True, env=dict(os.environ, **c.on))
+    assert (q.returncode, q.stdout) == (0, b'raw\xff'), q
+    print(f'{c.root.name}: passed')
+
+
+def places(ws, n):
+    """Libraries from git, a vendored registry, a patch, and a path outside the workspace."""
+    def crate(d, name, value, extra=''):
+        write(d / 'Cargo.toml', f'[package]\nname="{name}"\nversion="1.0.0"\nedition="2021"\n{extra}')
+        write(d / 'src/lib.rs', f'pub fn number()->i32 {{{value}}}\n')
+    at = ws.parent
+    write(at / 'repo/Cargo.toml', '[workspace]\nmembers=["git", "mac"]\n')
+    crate(at / 'repo/git', 'git', 'mac::one!()', '[dependencies]\nmac={path="../mac"}\n')
+    crate(at / 'repo/mac', 'mac', 1, '[lib]\nproc-macro=true\n')
+    write(at / 'repo/mac/src/lib.rs', 'use proc_macro::TokenStream;\n#[proc_macro] pub fn one(_: TokenStream)->TokenStream {"1".parse().unwrap()}\n')
+    for a in (['init', '-q'], ['add', '.'], ['-c', 'user.name=control', '-c', 'user.email=control@example.invalid', 'commit', '-qm', 'control']):
+        subprocess.run(['git', *a], cwd=at / 'repo', check=True)
+    for name, value in (('vendored', 10), ('patched', 0)):
+        crate(at / 'vendor' / name, name, value)
+        write(at / 'vendor' / name / '.cargo-checksum.json', json.dumps(dict(files={}, package='0' * 64)))
+    crate(at / 'patch', 'patched', 100)
+    crate(at / 'outside', 'outside', 1000)
+    write(ws / '.cargo/config.toml', f'[source.crates-io]\nreplace-with="vendor"\n[source.vendor]\ndirectory="{at}/vendor"\n[net]\noffline=false\n')
+    crate(ws, n['app'], 'git::number() + vendored::number() + patched::number() + outside::number()',
+          f'[workspace]\n[dependencies]\ngit={{git="file://{at}/repo"}}\nvendored="1"\npatched="1"\noutside={{path="../outside"}}\n'
+          '[patch.crates-io]\npatched={path="../patch"}\n')
+    write(ws / 'src/lib.rs', (ws / 'src/lib.rs').read_text() + '#[test] fn verdict() {assert_eq!(number(), 1111);}\n')
+    write(at / 'home/config.toml', '')
+    subprocess.run([sdk / 'cargo', 'fetch'], cwd=ws, check=True, capture_output=True,
+                   env=dict(PATH=f'{sdk}:/usr/bin:/bin', HOME=str(at), CARGO_HOME=str(at / 'home'), RUSTC=str(sdk / 'rustc')))
+
+
+def sources():
+    """Where a dependency comes from does not matter, nor does a store that lost files or is full."""
+    c = Case('sources', places, dict(app='report', middle='', leaf=''), f'file://{top}/sources')
+    libs = {'git', 'mac', 'vendored', 'patched', 'outside'}
+    c.run()
+    stock = c.libraries()
+    c.run({})
+    assert c.libraries() == stock and c.phase('library_published') >= libs, c.events
+    c.run({})
+    assert c.libraries() == stock and c.phase('library_hit') >= libs, c.events
+    for path in ('patch', 'outside'):
+        c.edit(c.root / path / 'src/lib.rs', '{1', '{2')
+        c.run({}, 101)
+        assert path.replace('patch', 'patched') not in c.phase('library_hit') and 'vendored' in c.phase('library_hit')
+        c.edit(c.root / path / 'src/lib.rs', '{2', '{1')
+
+    # Something cleaned the store and left the entries that lead to its files.
+    for keep in (0, 1):
+        for i, p in enumerate(sorted((top / 'sources/objects').iterdir())):
+            if not keep or i % 2:
+                p.unlink()
+        c.run({})
+        assert c.libraries() == stock
+        c.run({})
+        assert c.libraries() == stock and c.phase('library_hit') >= libs, 'the store was not repaired'
+
+    way = ['unshare', '-rm']
+    if not shutil.which(way[0]) or subprocess.run([*way, 'true'], capture_output=True).returncode:
+        print('full disk: not tested, needs a mount namespace')
+    else:
+        full = c.root / 'full'
+        full.mkdir()
+        shutil.rmtree(c.target)
+        env = {**c.stock, **c.on, 'CONTROL_LOG': os.devnull, 'KIRI_STORE_URL': f'file://{full}'}
+        q = subprocess.run([*way, 'sh', '-ec', 'mount -t tmpfs -o size=64k,mode=700 none "$0"; exec "$@"', str(full),
+                            str(sdk / 'cargo'), 'test', '--offline', '--locked'], cwd=c.ws, env=env, capture_output=True, text=True)
+        assert q.returncode == 0 and 'verdict ... ok' in q.stdout and c.libraries() == stock, q.stderr
     print(f'{c.root.name}: passed')
 
 
@@ -630,6 +715,8 @@ ROLES = ('leaf', 'middle', 'clib', 'macros', 'expands', 'above', 'asm', 'app')
 try:
     stores = [('file', f'file://{top}/shared')] + ([('reapi', remote)] if remote else [])
     (top / 'shared').mkdir(mode=0o700)
+    (top / 'sources').mkdir(mode=0o700)
+    sources()
     for kind, url in stores:
         pipeline(url)
         killed(url)
