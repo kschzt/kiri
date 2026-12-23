@@ -1,9 +1,7 @@
-//! Build-owned content identity. The optional protocol describes TWO complete
-//! sealed volumes; a directory timestamp or caller-supplied digest is not a proof.
-//! This component does not establish that the caller listed all external reads.
+//! Content identity of the installed tools selected for one unit.
+//! This does not establish that the caller listed all external reads.
 use anyhow::{ensure, Result};
 use cargo_kiri::Blob;
-use serde::Serialize;
 use std::{
     fs::{self, File},
     os::{
@@ -13,8 +11,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Serialize)]
-pub(super) struct Identity(Blob, #[serde(skip)] Mutable);
+/// Digest of the tools a unit uses, rechecked on every read.
+pub(super) struct Identity(Blob, Mutable);
 impl Identity {
     pub(super) fn digest(&self) -> Result<&Blob> {
         ensure!(self.1.check()? == self.0, "mutable tool/runtime changed");
@@ -180,7 +178,6 @@ pub(super) fn mutable_current(s: MutableSelection<'_>) -> Result<Identity> {
     };
     Ok(Identity(state.check()?, state))
 }
-
 #[cfg(test)]
 mod controls {
     use super::*;

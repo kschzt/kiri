@@ -13,7 +13,7 @@ pub(super) struct Route {
     pub compiler: PathBuf,
     pub cwd: PathBuf,
     pub out_dir: PathBuf,
-    pub role: &'static str,
+    pub executable: bool,
 }
 fn resolve(tool: &OsStr, cwd: &Path) -> Option<PathBuf> {
     let p = Path::new(tool);
@@ -27,7 +27,6 @@ fn resolve(tool: &OsStr, cwd: &Path) -> Option<PathBuf> {
 impl Route {
     pub fn discover(tool: &OsStr, args: &[OsString]) -> Option<Self> {
         let cwd = env::current_dir().ok()?;
-        env::var_os("CARGO_MANIFEST_DIR")?;
         let cargo = fs::read_link(format!("/proc/{}/exe", unsafe { libc::getppid() })).ok()?;
         let expected = resolve(&env::var_os("CARGO")?, &cwd)?;
         let (a, b) = (fs::metadata(&cargo).ok()?, fs::metadata(expected).ok()?);
@@ -35,35 +34,28 @@ impl Route {
             return None;
         }
         let mut out = None;
-        let mut harness = false;
-        let mut bin = false;
+        let mut executable = false;
         let mut it = args.iter();
         while let Some(v) = it.next() {
             if v == "--" {
                 break;
             }
             if v == "--test" {
-                harness = true
+                executable = true
             } else if v == "--out-dir" {
                 if out.is_some() {
                     return None;
                 }
                 out = Some(cwd.join(it.next()?));
             } else if v == "--crate-type" {
-                bin = it.next()? == "bin";
+                executable |= it.next()? == "bin";
             }
         }
         Some(Self {
             compiler: resolve(tool, &cwd)?,
             cwd,
             out_dir: out?,
-            role: if harness {
-                "test_harness"
-            } else if bin {
-                "bin"
-            } else {
-                "other"
-            },
+            executable,
         })
     }
 }
