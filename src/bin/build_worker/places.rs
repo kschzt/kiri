@@ -58,7 +58,7 @@ impl Places {
             plain.then_some(Place { name, path, real })
         })
         .collect();
-        found.sort_by(|a, b| b.path.len().cmp(&a.path.len()));
+        found.sort_by_key(|p| std::cmp::Reverse(p.path.len()));
         found.dedup_by(|a, b| a.path == b.path);
         Self(found)
     }
@@ -182,7 +182,9 @@ fn shifted(text: &[u8]) -> Vec<Vec<u8>> {
             .collect();
         for skip in 0..8 {
             let bytes = bits[skip..]
-                .chunks_exact(8)
+                .as_chunks::<8>()
+                .0
+                .iter()
                 .map(|b| b.iter().rev().fold(0, |v, b| v << 1 | u8::from(*b)))
                 .collect();
             if (width, skip) != (8, 0) {
