@@ -15,11 +15,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     ffi::{OsStr, OsString},
-    fs::{self, DirBuilder, File},
+    fs::{self, File},
     io::{self, Write},
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
-        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+        fs::MetadataExt,
         process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
@@ -32,7 +32,7 @@ mod dep;
 const MODE: &str = "KIRI_RUNNER_MODE";
 const OPT0: &str = "KIRI_HARNESS_OPT0";
 const LOOKUP: Duration = Duration::from_secs(3);
-const TRANSFER: Duration = Duration::from_secs(60);
+const TRANSFER: Duration = Duration::from_secs(300);
 
 /// None: variable absent, so the older entry points apply. Any value other than
 /// `combined` is off and must behave exactly like running rustc.
@@ -62,10 +62,7 @@ fn say(reason: &str) {
 pub(super) fn run(tool: OsString, raw: Vec<OsString>) -> io::Result<i32> {
     let stock = || Command::new(&tool).args(&raw).exec();
     // Cargo starts a workspace wrapper as `tool` with rustc as its first argument.
-    // It may come from a config file, so the variable alone is not enough.
-    if env::var_os("RUSTC_WORKSPACE_WRAPPER").is_some_and(|v| !v.is_empty())
-        || !raw.first().is_some_and(|a| a.as_bytes().starts_with(b"-"))
-    {
+    if !raw.first().is_some_and(|a| a.as_bytes().starts_with(b"-")) {
         return Err(stock());
     }
     super::editable::occurrence(&tool, &raw);
@@ -176,24 +173,21 @@ fn harness(tool: &OsStr, raw: &[OsString], depfile: &Path) -> io::Result<i32> {
         c.args(&args);
         c
     };
-    let prepared = if incremental_local::enabled(tool) {
+    let root = env::var_os("KIRI_INCREMENTAL_ROOT").filter(|v| !v.is_empty());
+    let prepared = root.as_ref().and_then(|root| {
         let mut args = args.clone();
         if !incremental_local::requested(&args) {
             // prepare() replaces this value.
             args.push("-Cincremental=state".into());
         }
+        let _ = fs::create_dir_all(root);
         incremental_local::prepare(tool, &args)
             .map_err(|e| {
                 say(&format!("incremental state unavailable: {e}"));
                 note(json!({"phase":"incremental_local_fallback","reason":"state_unavailable","published":false}))
             })
             .ok()
-    } else {
-        if env::var_os("KIRI_INCREMENTAL_ROOT").is_some_and(|v| !v.is_empty()) {
-            say("incremental state needs an absolute RUSTC; compiling without it");
-        }
-        None
-    };
+    });
     let event = |state: Option<&str>| {
         note(json!({"phase":"selected_harness","opt0":fast,"state_key":state,"published":false}))
     };
@@ -203,7 +197,7 @@ fn harness(tool: &OsStr, raw: &[OsString], depfile: &Path) -> io::Result<i32> {
             stock().status()?
         }
         Some((mut cmd, _lock, key)) => {
-            let dir = PathBuf::from(env::var_os("KIRI_INCREMENTAL_ROOT").unwrap()).join(&key.hash);
+            let dir = PathBuf::from(root.unwrap()).join(&key.hash);
             // rustc cannot see that a file read by the assembler changed, and would
             // reuse the old object. The marker only saves the first of two compiles:
             // the check below runs either way.
@@ -292,13 +286,31 @@ fn known_codegen(o: &str) -> bool {
         | "force-frame-pointers"
         | "force-unwind-tables"
         | "relocation-model"
+        | "code-model"
         | "symbol-mangling-version"
         | "target-feature"
+        | "dwarf-version"
+        | "instrument-coverage"
+        | "inline-threshold"
+        | "no-prepopulate-passes"
+        | "no-redzone"
+        | "no-vectorize-loops"
+        | "no-vectorize-slp"
+        | "prefer-dynamic"
+        | "relro-level"
+        | "rpath"
+        | "lto"
+        | "linker-plugin-lto"
+        | "linker-flavor"
+        | "link-self-contained"
+        | "link-dead-code"
+        | "default-linker-libraries"
         | "linker"
         | "link-arg"
         | "link-args" => true,
         "target-cpu" => v != "native",
-        "split-debuginfo" | "lto" => v == "off",
+        // Other values add output files.
+        "split-debuginfo" => v == "off",
         _ => false,
     }
 }
@@ -356,6 +368,8 @@ fn parse(raw: &[OsString]) -> Option<Unit> {
                     suffix = Some(s.to_owned());
                 }
             }
+            "-g" | "-O" => {}
+            w if w.starts_with("-l") && !w.contains("verbatim") => {}
             w if rust_inputs::json_messages(w) => {}
             w if w.starts_with("-C") && known_codegen(&w[2..]) => {}
             w if [
@@ -369,6 +383,10 @@ fn parse(raw: &[OsString]) -> Option<Unit> {
                 "--forbid=",
                 "--force-warn=",
                 "--remap-path-prefix=",
+                "--cfg=",
+                "--check-cfg=",
+                "--extern=",
+                "-L",
                 "-A",
                 "-W",
                 "-D",
@@ -414,9 +432,8 @@ fn parse(raw: &[OsString]) -> Option<Unit> {
 fn memo_dir() -> Option<PathBuf> {
     let uid = unsafe { libc::geteuid() };
     let d = env::temp_dir().join(format!("kiri-runner-{uid}"));
-    let _ = DirBuilder::new().mode(0o700).create(&d);
-    let m = d.symlink_metadata().ok()?;
-    (m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0).then_some(d)
+    fs::create_dir_all(&d).ok()?;
+    Some(d)
 }
 fn remembered(
     key: &impl Serialize,
@@ -471,24 +488,11 @@ fn digest(p: &Path) -> Result<Blob> {
     remembered(&("file/1", p, stamp), settled(&m), read)
 }
 
-/// The file that running `tool` executes.
-fn executable(tool: &OsStr) -> Result<PathBuf> {
-    if tool.as_bytes().contains(&b'/') {
-        return Ok(env::current_dir()?.join(tool));
-    }
-    env::split_paths(&env::var_os("PATH").context("PATH")?)
-        .map(|d| d.join(tool))
-        .find(|p| {
-            p.metadata()
-                .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
-        })
-        .context("compiler not found")
-}
 /// `tool` may be rustc or anything that starts it, such as a script or a version
 /// proxy, so the identity has three parts: the file executed, what it reports as
 /// its configuration, and the contents of the toolchain it leads to.
 fn compiler(tool: &OsStr) -> Result<(PathBuf, Blob)> {
-    let front = digest(&executable(tool)?)?;
+    let front = digest(&incremental_local::executable(tool)?)?;
     let o = Command::new(tool)
         .args(["--crate-name", "___", "--print=sysroot", "--print=cfg"])
         .stdin(std::process::Stdio::null())
@@ -497,7 +501,6 @@ fn compiler(tool: &OsStr) -> Result<(PathBuf, Blob)> {
     let end = o.stdout.iter().position(|b| *b == b'\n');
     let (sys, cfg) = o.stdout.split_at(end.context("sysroot")?);
     let sys = PathBuf::from(OsString::from_vec(sys.to_vec()));
-    ensure!(sys.is_absolute(), "unexpected sysroot");
     let mut dirs = vec![sys.join("lib")];
     for e in fs::read_dir(sys.join("lib/rustlib"))? {
         let d = e?.path().join("lib");
@@ -534,13 +537,8 @@ fn compiler(tool: &OsStr) -> Result<(PathBuf, Blob)> {
     let id = Blob::of(&("compiler/2", tool, front, cfg, id))?;
     Ok((sys, id))
 }
-fn umask() -> Result<u32> {
-    let s = fs::read_to_string("/proc/thread-self/status")?;
-    let v = s.lines().find_map(|s| s.strip_prefix("Umask:"));
-    Ok(u32::from_str_radix(v.context("umask")?.trim(), 8)?)
-}
 /// Everything known before reading the input list, which it locates.
-fn selector(u: &Unit, raw: &[OsString], compiler: &Blob, mask: u32) -> Result<Blob> {
+fn selector(u: &Unit, raw: &[OsString], compiler: &Blob) -> Result<Blob> {
     // Variables rustc itself reads. Source-level env!() reads are listed in the
     // depfile and bound by value; product() adds those a proc macro commonly reads.
     let mut vars: Vec<_> = env::vars_os()
@@ -548,7 +546,13 @@ fn selector(u: &Unit, raw: &[OsString], compiler: &Blob, mask: u32) -> Result<Bl
             let k = k.as_bytes();
             (k.starts_with(b"RUST")
                 && !k.starts_with(b"RUSTUP_")
-                && !matches!(k, b"RUSTC" | b"RUSTC_WRAPPER" | b"RUST_RECURSION_COUNT"))
+                && !matches!(
+                    k,
+                    b"RUSTC"
+                        | b"RUSTC_WRAPPER"
+                        | b"RUSTC_WORKSPACE_WRAPPER"
+                        | b"RUST_RECURSION_COUNT"
+                ))
                 || k.starts_with(b"LD_")
                 || k.starts_with(b"LC_")
                 || matches!(k, b"LANG" | b"SOURCE_DATE_EPOCH")
@@ -563,7 +567,6 @@ fn selector(u: &Unit, raw: &[OsString], compiler: &Blob, mask: u32) -> Result<Bl
         digest(&u.source)?,
         &u.cwd,
         vars,
-        mask,
     ))
 }
 /// Which inputs one successful compile read. Contents are never taken from here.
@@ -613,7 +616,6 @@ fn package() -> Result<Vec<PathBuf>> {
                 todo.push(p);
             }
         }
-        ensure!(found.len() <= 20_000, "too many files in the package");
     }
     found.sort();
     Ok(found)
@@ -625,7 +627,6 @@ fn libraries(kind: &str, dir: &Path) -> Result<Option<BTreeMap<PathBuf, Blob>>> 
         v => v?,
     };
     let mut found = BTreeMap::new();
-    let mut total = 0;
     for e in entries {
         let p = e?.path();
         // The library named `sub/x` is DIR/libsub/x.a.
@@ -640,11 +641,6 @@ fn libraries(kind: &str, dir: &Path) -> Result<Option<BTreeMap<PathBuf, Blob>>> 
         {
             continue;
         }
-        total += p.metadata()?.len();
-        ensure!(
-            found.len() < 512 && total <= 512 << 20,
-            "library search directory too large"
-        );
         let b = digest(&p)?;
         found.insert(p, b);
     }
@@ -732,8 +728,8 @@ impl std::fmt::Display for Unreachable {
 async fn within<T>(limit: Duration, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     tokio::time::timeout(limit, f).await.context(Unreachable)?
 }
-async fn open(url: &str, writer: bool) -> Result<Backend> {
-    within(LOOKUP, Backend::new(url, writer))
+async fn open(url: &str) -> Result<Backend> {
+    within(LOOKUP, Backend::new(url, true))
         .await
         .context(Unreachable)
 }
@@ -756,45 +752,26 @@ async fn publish(
     key: &Blob,
     inputs: &Inputs,
     streams: (&[u8], &[u8]),
-    modes: &[u32],
 ) -> Result<()> {
-    db.publish(
-        &key.hash,
-        &u.slots,
-        &u.out,
-        streams.0,
-        streams.1,
-        Some(modes),
-    )
-    .await?;
+    db.publish(&key.hash, &u.slots, &u.out, streams.0, streams.1, None)
+        .await?;
     let t = tempfile::tempdir()?;
     let p = t.path().join(LIST);
     fs::write(&p, serde_json::to_vec(inputs)?)?;
-    fs::set_permissions(&p, fs::Permissions::from_mode(0o600))?;
-    db.publish(
-        &selector.hash,
-        &[LIST.into()],
-        t.path(),
-        &[],
-        &[],
-        Some(&[0o600]),
-    )
-    .await?;
+    db.publish(&selector.hash, &[LIST.into()], t.path(), &[], &[], None)
+        .await?;
     Ok(())
 }
 fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<Option<i32>> {
     let Some(u) = parse(raw) else {
         return Ok(None);
     };
-    let writer = env::var_os("KIRI_STORE_ROLE").is_some_and(|v| v == "writer");
     let stores = stores();
     if stores.is_empty() {
         return Ok(None);
     }
     let (sys, id) = compiler(tool)?;
-    let mask = umask()?;
-    let sel = selector(&u, raw, &id, mask)?;
-    let modes = vec![0o666 & !mask; u.slots.len()];
+    let sel = selector(&u, raw, &id)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -806,13 +783,13 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
                 .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
         })
     };
-    for (tier, url) in stores.iter().filter(|_| vacant()) {
+    for (tier, url) in &stores {
         let found = rt.block_on(async {
             let t = tempfile::tempdir()?;
-            let db = open(url, false).await?;
+            let db = open(url).await?;
             if within(
                 LOOKUP,
-                db.restore(&sel.hash, &[LIST.into()], t.path(), true, Some(&[0o600])),
+                db.restore(&sel.hash, &[LIST.into()], t.path(), true, None),
             )
             .await?
             .is_none()
@@ -824,10 +801,17 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
             let Ok(key) = product(&u, &sel, &inputs) else {
                 return Ok(None);
             };
+            // Left by the previous build of a retained target; Cargo wants new ones.
+            for n in &u.slots {
+                match fs::remove_file(u.out.join(n)) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                    _ => (),
+                }
+            }
             outcome.attempting_restore(&u.out, &u.slots)?;
             let hit = within(
                 TRANSFER,
-                db.restore(&key.hash, &u.slots, &u.out, true, Some(&modes)),
+                db.restore(&key.hash, &u.slots, &u.out, true, None),
             )
             .await?;
             anyhow::Ok(hit.map(|(o, e, ..)| (inputs, key, o, e)))
@@ -838,7 +822,7 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
                     // Best effort: the next job on this runner need not ask the shared store.
                     let _ = rt.block_on(async {
                         let db = Backend::new(&stores[0].1, true).await?;
-                        publish(&db, &u, &sel, &key, &inputs, (&o, &e), &modes).await
+                        publish(&db, &u, &sel, &key, &inputs, (&o, &e)).await
                     });
                 }
                 note(json!({"phase":"library_hit","crate":u.name,"tier":tier,"key":key.hash}));
@@ -849,11 +833,10 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
             Ok(None) => note(json!({"phase":"library_miss","crate":u.name,"tier":tier})),
             Err(e) => store_failed(tier, &u.name, &e),
         }
-        ensure!(vacant(), "incomplete restore");
-        outcome.restore_missed();
-    }
-    if !writer {
-        return Ok(None);
+        if outcome.restoring() {
+            ensure!(vacant(), "incomplete restore");
+            outcome.restore_missed();
+        }
     }
     // Same clock as the files it is compared with.
     let marker = tempfile::NamedTempFile::new()?;
@@ -870,13 +853,9 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
             // Asked again: the lookup may have found a store that does not answer.
             for (tier, url) in &self::stores() {
                 let sent = rt.block_on(async {
-                    let db = open(url, true).await?;
+                    let db = open(url).await?;
                     let streams = (&done.stdout[..], &done.stderr[..]);
-                    within(
-                        TRANSFER,
-                        publish(&db, &u, &sel, &key, &inputs, streams, &modes),
-                    )
-                    .await
+                    within(TRANSFER, publish(&db, &u, &sel, &key, &inputs, streams)).await
                 });
                 if let Err(e) = sent {
                     store_failed(tier, &u.name, &e);

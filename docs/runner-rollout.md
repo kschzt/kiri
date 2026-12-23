@@ -16,11 +16,10 @@ Build `kiri-build-worker` with `--features runner-worker` and give it to Cargo a
 | `RUSTC_WRAPPER` | Absolute path of the worker. |
 | `RUSTC` | Absolute path of rustc, or of a rustup proxy for it. |
 | `KIRI_RUNNER_MODE` | `combined` turns the worker on. `off` or empty runs rustc with its arguments untouched. |
-| `KIRI_STORE_URL` | Shared store: `reapi+unix:///absolute/socket` or `file:///absolute/directory`. |
+| `KIRI_STORE_URL` | Shared store, read and filled by every job that names it: `reapi+unix:///absolute/socket` or `file:///absolute/directory`. |
 | `KIRI_STORE_INSTANCE` | REAPI instance name. Default: empty. |
-| `KIRI_STORE_ROLE` | `writer` also publishes what it had to compile. Anything else only reads. Any number of jobs may write to one store at once. |
 | `KIRI_LOCAL_STORE` | Optional directory on the runner, asked before the shared store and filled from its hits. |
-| `KIRI_INCREMENTAL_ROOT` | Existing directory owned by the build user, mode 0700, kept between jobs. |
+| `KIRI_INCREMENTAL_ROOT` | Writable directory, kept between jobs. |
 | `KIRI_HARNESS_OPT0` | `1` compiles the selected test harnesses at opt-level 0. **Default off**: any other value, or none, keeps the level Cargo passed. |
 
 **What it restores.** Ordinary `lib` and `rlib` units built for the host with dep-info, metadata and link output, including crates that bundle a static library from a build script. The key holds the compiler, all arguments, the working directory, the contents of every source file and direct dependency, the variables rustc reads, and the static libraries in native search directories. A library that loads a proc macro, directly or through a dependency, is also keyed by the bytes of every such macro, all files of its own package, and the package variables Cargo sets. The compiler part covers the file `RUSTC` names, the `cfg` values it reports, and the toolchain it leads to, so a script or version proxy is treated like any other program. Paths are part of the key, so the workspace, target directory and Cargo home must be at the same place in every job.

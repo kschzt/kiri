@@ -4,13 +4,13 @@ use cargo_kiri::Blob;
 use std::{
     env,
     ffi::{OsStr, OsString},
-    fs::{self, DirBuilder, File, OpenOptions},
+    fs::{self, File, OpenOptions},
     io,
     os::{
         fd::AsRawFd,
         unix::{
             ffi::{OsStrExt, OsStringExt},
-            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+            fs::MetadataExt,
             process::CommandExt,
         },
     },
@@ -32,16 +32,18 @@ fn prefix<'a>(a: &'a [OsString], i: usize) -> Option<&'static [u8]> {
 pub fn requested(a: &[OsString]) -> bool {
     (0..a.len()).any(|i| prefix(a, i).is_some())
 }
-fn private(p: &Path) -> Result<()> {
-    let m = p.symlink_metadata()?;
-    ensure!(
-        m.is_dir()
-            && m.uid() == unsafe { libc::geteuid() }
-            && m.mode() & 0o077 == 0
-            && p.canonicalize()? == p,
-        "incremental directory must be canonical, private, and owned by the build user"
-    );
-    Ok(())
+/// The file that running `tool` executes.
+pub fn executable(tool: &OsStr) -> Result<PathBuf> {
+    if tool.as_bytes().contains(&b'/') {
+        return Ok(env::current_dir()?.join(tool));
+    }
+    env::split_paths(&env::var_os("PATH").context("PATH")?)
+        .map(|d| d.join(tool))
+        .find(|p| {
+            p.metadata()
+                .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+        })
+        .context("compiler not found")
 }
 /// Only explicit runner jobs get state. Never rewrite a workspace-wrapper command.
 /// Use absolute RUSTC on the runner so a PATH change cannot select another tool.
@@ -55,8 +57,8 @@ pub fn enabled(tool: &OsStr) -> bool {
 /// Keep the lock alive through exec. Every fallible state operation happens
 /// before any compiler launch, allowing the original argv to be used on failure.
 pub fn prepare(tool: &OsStr, a: &[OsString]) -> Result<(Command, File, Blob)> {
-    let root = PathBuf::from(env::var_os("KIRI_INCREMENTAL_ROOT").context("incremental root")?);
-    private(&root)?;
+    let root = env::var_os("KIRI_INCREMENTAL_ROOT").context("incremental root")?;
+    let root = Path::new(&root).canonicalize()?;
     let mut v = a.to_vec();
     let mut it = (0..v.len()).filter_map(|i| prefix(&v, i).map(|p| (i, p)));
     let (i, pre) = it.next().context("incremental option")?;
@@ -80,7 +82,7 @@ pub fn prepare(tool: &OsStr, a: &[OsString]) -> Result<(Command, File, Blob)> {
     // The complete argv binds source *path*, role, target triple, cfg/features,
     // metadata, profile, CGUs, linker, output layout and ordered externs, but not
     // edited source or dependency bytes: rustc owns incremental invalidation.
-    let canonical = Path::new(tool).canonicalize()?;
+    let canonical = executable(tool)?.canonicalize()?;
     let key = Blob::of(&(
         "kiri/incremental-local/1",
         &cwd,
@@ -92,21 +94,16 @@ pub fn prepare(tool: &OsStr, a: &[OsString]) -> Result<(Command, File, Blob)> {
         &v,
     ))?;
     let dir = root.join(&key.hash);
-    match DirBuilder::new().mode(0o700).create(&dir) {
+    match fs::create_dir(&dir) {
         Ok(()) => (),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
         Err(e) => return Err(e.into()),
     };
-    private(&dir)?;
     let lock = OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(dir.join(".kiri.lock"))?;
-    let m = lock.metadata()?;
-    ensure!(m.is_file() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0);
     loop {
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0 {
             break;

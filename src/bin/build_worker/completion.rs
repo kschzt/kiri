@@ -55,6 +55,9 @@ impl Completion {
         *self = Self::Installing(slots);
         Ok(())
     }
+    pub fn restoring(&self) -> bool {
+        matches!(self, Self::Installing(_))
+    }
     pub fn restore_missed(&mut self) {
         *self = Self::Ready;
     }

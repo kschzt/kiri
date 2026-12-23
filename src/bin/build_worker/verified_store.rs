@@ -24,41 +24,17 @@ fn blob_file(path: &Path, p: &Blob) -> Result<()> {
     let _tim = crate::worker::clock::span("cas_hash");
     crate::worker::clock::bytes("store_blob", p.size);
     ensure!(
-        fs::symlink_metadata(path)?.is_file()
-            && fs::metadata(path)?.len() == p.size
-            && Blob::read(File::open(path)?)? == *p,
+        fs::metadata(path)?.len() == p.size && Blob::read(File::open(path)?)? == *p,
         "corrupt blob"
     );
     Ok(())
 }
-/// Several compiler processes may set up one store at the same time.
-fn private_dir(p: &Path) -> Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    match fs::DirBuilder::new().mode(0o700).create(p) {
-        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e.into()),
-        _ => Ok(()),
-    }
-}
-/// Entries only point at verified objects; the last writer wins.
-fn put_entry(dir: &Path, n: &str, b: &[u8]) -> Result<()> {
+/// Atomic, and the last writer wins. Nothing is flushed to stable storage: contents
+/// are checked when read, so an entry damaged by a crash is compiled again.
+fn put(dir: &Path, n: &str, b: &[u8]) -> Result<()> {
     let mut f = tempfile::NamedTempFile::new_in(dir)?;
     f.write_all(b)?;
-    f.as_file().sync_all()?;
     f.persist(dir.join(n))?;
-    Ok(())
-}
-fn put_once(dir: &Path, n: &str, b: &[u8]) -> Result<()> {
-    let mut f = tempfile::NamedTempFile::new_in(dir)?;
-    f.write_all(b)?;
-    f.as_file().sync_all()?;
-    let dest = dir.join(n);
-    match f.persist_noclobber(&dest) {
-        Ok(_) => (),
-        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            blob_file(&dest, &Blob::bytes(b))?
-        }
-        Err(e) => return Err(e.error.into()),
-    };
     Ok(())
 }
 #[derive(Serialize, Deserialize)]
@@ -100,21 +76,9 @@ impl Backend {
             return Ok(Self::Remote(Box::new(r)));
         }
         let p = PathBuf::from(url.strip_prefix("file://").context("unsupported store")?);
-        ensure!(p.is_absolute());
         if writer {
-            private_dir(&p)?
-        }
-        if !p.exists() {
-            ensure!(
-                p.parent().context("missing store parent")?.canonicalize()? == p.parent().unwrap()
-            );
-            return Ok(Self::File(p, writer));
-        }
-        ensure!(p.canonicalize()? == p);
-        for n in ["objects", "entries"] {
-            let d = p.join(n);
-            if writer {
-                private_dir(&d)?
+            for n in ["objects", "entries"] {
+                fs::create_dir_all(p.join(n))?;
             }
         }
         Ok(Self::File(p, writer))
@@ -122,10 +86,7 @@ impl Backend {
     async fn lookup(&self, a: &Blob) -> Result<Option<Blob>> {
         match self {
             Self::File(d, _) => match fs::read(d.join("entries").join(name(a))) {
-                Ok(b) => {
-                    ensure!(b.len() <= 256);
-                    Ok(Some(serde_json::from_slice(&b)?))
-                }
+                Ok(b) => Ok(Some(serde_json::from_slice(&b)?)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(e.into()),
             },
@@ -141,7 +102,6 @@ impl Backend {
             Self::File(d, _) => {
                 for (b, f) in &files {
                     let src = d.join("objects").join(name(b));
-                    ensure!(src.symlink_metadata()?.is_file() && src.metadata()?.len() == b.size);
                     fs::copy(src, f)?;
                 }
             }
@@ -179,30 +139,19 @@ impl Backend {
             return Ok(None);
         };
         m.validate()?;
-        ensure!(m.size <= 1 << 20);
         let tmp = tempfile::tempdir_in(out)?;
         let d = tmp.path();
         self.fetch(&BTreeSet::from([m.clone()]), d).await?;
         let r: Record = serde_json::from_slice(&fs::read(d.join(name(&m)))?)?;
         ensure!(r.action == a && r.format == FORMAT && r.files.len() == names.len());
         let mut refs = BTreeSet::new();
-        let mut total = 0;
         for (i, (f, n)) in r.files.iter().zip(names).enumerate() {
-            ensure!(
-                f.name == *n
-                    && host_modes.map_or(matches!(f.mode, 0o644 | 0o600 | 0o700 | 0o755), |m| m
-                        .get(i)
-                        == Some(&f.mode))
-            );
+            ensure!(f.name == *n && host_modes.is_none_or(|m| m.get(i) == Some(&f.mode)));
             f.contents.validate()?;
-            ensure!(f.contents.size <= 512 << 20);
-            total += f.contents.size;
-            ensure!(total <= 1 << 30);
             refs.insert(f.contents.clone());
         }
         for b in [&r.stdout, &r.stderr] {
             b.validate()?;
-            ensure!(b.size <= 1 << 20);
             refs.insert(b.clone());
         }
         refs.remove(&m);
@@ -284,26 +233,16 @@ impl Backend {
         guard: impl FnOnce() -> Result<()>,
     ) -> Result<Option<Value>> {
         let _p = super::clock::span("store_publish");
-        ensure!(stdout.len() <= 1 << 20 && stderr.len() <= 1 << 20);
         let a = action(k)?;
         let tmp = tempfile::tempdir()?;
         let d = tmp.path();
         let mut objs = BTreeMap::new();
         let mut rows = Vec::new();
-        let mut total = 0;
         for (i, n) in names.iter().enumerate() {
             let p = out.join(n);
             let st = p.symlink_metadata()?;
             let mode = st.permissions().mode() & 0o7777;
-            ensure!(
-                st.is_file()
-                    && st.len() <= 512 << 20
-                    && host_modes
-                        .map_or(matches!(mode, 0o644 | 0o600 | 0o700 | 0o755), |m| m.get(i)
-                            == Some(&mode))
-            );
-            total += st.len();
-            ensure!(total <= 1 << 30);
+            ensure!(st.is_file() && host_modes.is_none_or(|m| m.get(i) == Some(&mode)));
             let b = Blob::read(File::open(&p)?)?;
             let f = d.join(name(&b));
             fs::copy(&p, &f)?;
@@ -336,12 +275,12 @@ impl Backend {
                 ensure!(*writer, "reader cannot publish");
                 let o = p.join("objects");
                 for (b, f) in objs {
-                    put_once(&o, &name(&b), &fs::read(f)?)?;
+                    let n = name(&b);
+                    if blob_file(&o.join(&n), &b).is_err() {
+                        put(&o, &n, &fs::read(f)?)?;
+                    }
                 }
-                File::open(&o)?.sync_all()?;
-                let idx = p.join("entries");
-                put_entry(&idx, &name(&a), &pack(&m)?)?;
-                File::open(idx)?.sync_all()?;
+                put(&p.join("entries"), &name(&a), &pack(&m)?)?;
             }
             Self::Remote(r) => r.publish_files(&a, &m, objs, d).await?,
         }

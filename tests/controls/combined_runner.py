@@ -192,7 +192,7 @@ def key_controls(shared):
     part, lib, real = c.leaf / 'src/part.rs', c.leaf / 'src/lib.rs', c.root / 'rustc'
 
     def stale(what, change):
-        c.run(dict(KIRI_STORE_ROLE='writer'))
+        c.run({})
         change()
         want = c.run(rc=None)
         stock = c.libraries()
@@ -202,7 +202,7 @@ def key_controls(shared):
     # RUSTC is a program that starts rustc. Unchanged, it still restores.
     source, script = part.read_text(), real.read_text()
     part.write_text('pub const PART: i32 = if cfg!(control) {43} else {42};\n')
-    c.run(dict(KIRI_STORE_ROLE='writer'))
+    c.run({})
     c.run({})
     assert c.phase('library_hit') >= {'unit', 'shape'}
     stale('changed RUSTC script', lambda: real.write_text(script.replace("a = sys.argv[1:]", "a = sys.argv[1:]\nif '--crate-name' in a and '___' not in a: a += ['--cfg', 'control']")))
@@ -248,7 +248,7 @@ def key_controls(shared):
     hook = f"if '-Zls=root' in a and '{c.n['leaf']}' in a[-1] and os.path.exists({str(c.root / 'new')!r}): os.rename({str(c.root / 'new')!r}, {str(part)!r})"
     real.write_text(script.replace('a = sys.argv[1:]', 'a = sys.argv[1:]\n' + hook))
     (c.root / 'new').write_text(source.replace('42', '43'))
-    c.run(dict(KIRI_STORE_ROLE='writer'))
+    c.run({})
     assert '43' in part.read_text(), 'the edit did not happen'
     stock = (c.run(rc=101).returncode, c.libraries())
     assert (c.run({}, rc=None).returncode, c.libraries()) == stock, 'wrong restore: source edited after its compile'
@@ -264,7 +264,7 @@ def key_controls(shared):
             c.run()
             stock, before = c.libraries(), len(list(entries.iterdir()))
             shutil.rmtree(c.target)
-            env = dict(c.stock, **c.on, CONTROL_LOG=os.devnull, KIRI_STORE_ROLE='writer')
+            env = dict(c.stock, **c.on, CONTROL_LOG=os.devnull)
             q = subprocess.Popen([sdk / 'cargo', 'test', '--offline'], cwd=c.ws, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
             while q.poll() is None and not any(p.stat().st_size > 1 << 25 for p in c.target.rglob(f'lib{c.n["leaf"]}*.rlib')):
                 time.sleep(0.002)
@@ -353,7 +353,7 @@ def macro_controls(shared):
             ('new file in the package', lambda: write(ws / 'uses/data/b', ''), set()),
             ('variable from the build script', lambda: write(ws / 'script.txt', '2'), set()),
             ('file of another package', lambda: write(ws / 'app/data/b', ''), {'uses', 'top'})):
-        c.run(dict(KIRI_STORE_ROLE='writer'))
+        c.run({})
         c.run({})
         assert c.phase('library_hit') >= {'uses', 'top'}, [e for e in c.events if e.get('phase') == 'library_miss']
         act()
@@ -371,7 +371,7 @@ def macro_controls(shared):
             lib.write_text(text)
             other = ws / 'uses/src/only_here.rs'
             write(other, '') if 'only_here' in text else other.unlink(missing_ok=True)
-            c.run(dict(KIRI_STORE_ROLE='writer'))
+            c.run({})
             assert not turn or 'uses' in c.phase('library_hit'), 'branches evict each other'
     print(f'{c.root.name}: passed')
 
@@ -388,7 +388,7 @@ def control(label, make, names, shared):
     c.run(dict(KIRI_RUNNER_MODE='off', KIRI_HARNESS_OPT0='1'))
     assert sorted(c.argv) == stock_argv and c.libraries() == stock and not c.events and not any(c.state.iterdir())
 
-    c.run(dict(KIRI_STORE_ROLE='writer'))
+    c.run({})
     assert c.phase('library_published') >= libs, [(e['crate'], e['reason']) for e in c.events if e.get('phase') == 'library_local']
     assert not c.phase('library_published') & local, c.events
     assert c.libraries() == stock
@@ -423,7 +423,7 @@ def control(label, make, names, shared):
 
     # A seat job with the switch, then gate jobs without it: same store and state
     # root, with a new target, the seat's target, and the worker off or absent.
-    seat = dict(KIRI_HARNESS_OPT0='1', KIRI_STORE_ROLE='writer')
+    seat = dict(KIRI_HARNESS_OPT0='1')
     for gate, keep in (({}, False), ({}, True), (dict(KIRI_RUNNER_MODE='off'), True), (None, True)):
         c.run(seat)
         fast = c.harnesses('0', size)
@@ -453,9 +453,8 @@ def control(label, make, names, shared):
         good = path.read_text()
         path.write_text(good + 'pub fn broken()->i32 {"text"}\n')
         want = c.run(rc=101)
-        for role in ('reader', 'writer'):
-            got = c.run(dict(KIRI_STORE_ROLE=role), 101)
-            assert 'E0308' in got.stderr and text(got) == text(want), (got.stderr, want.stderr)
+        got = c.run({}, 101)
+        assert 'E0308' in got.stderr and text(got) == text(want), (got.stderr, want.stderr)
         path.write_text(good)
 
     if c.many:
@@ -473,7 +472,7 @@ def control(label, make, names, shared):
     silent = socket.socket(socket.AF_UNIX)
     silent.bind(str(c.root / 'silent'))
     silent.listen(64)
-    q = c.run(dict(KIRI_STORE_URL=f'reapi+unix://{c.root}/silent', KIRI_STORE_ROLE='writer'))
+    q = c.run(dict(KIRI_STORE_URL=f'reapi+unix://{c.root}/silent'))
     assert notices(q) == 1, q.stderr
     assert not c.phase('library_hit')
     silent.close()
@@ -489,7 +488,7 @@ def control(label, make, names, shared):
     c.run(front)
     assert c.phase('library_hit') >= libs
 
-    q = c.run(dict(KIRI_INCREMENTAL_ROOT=str(c.root / 'missing'), KIRI_HARNESS_OPT0='1'))
+    q = c.run(dict(KIRI_INCREMENTAL_ROOT=str(c.root / 'silent/missing'), KIRI_HARNESS_OPT0='1'))
     assert notices(q) == 1 and all('incremental=' not in x for a in c.argv for x in a)
     q = c.run(dict(KIRI_RUNNER_MODE='typo'))
     got = sorted(c.argv)
