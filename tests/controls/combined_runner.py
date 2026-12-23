@@ -43,6 +43,9 @@ def package(d, name, deps=(), extra=''):
           + ''.join(f'{n}={{path="{p}"}}\n' for n, p in deps))
 
 
+# A harness that reads this is never restored: each job sets another value.
+# host_links.py tests harnesses that are.
+TURN = '#[cfg(test)] const _: Option<&str> = option_env!("CONTROL_TURN");\n'
 PROFILE = '[profile.test]\nopt-level=2\n[profile.dev]\nopt-level=2\n'
 
 
@@ -82,12 +85,13 @@ fn main() {
     package(ws / n['app'], n['app'], [(n[r], f'../{n[r]}') for r in ('middle', 'clib', 'above', 'asm')])
     write(ws / n['app'] / 'src/lib.rs', f'''pub fn total()->i32 {{{n["middle"]}::number() + {n["clib"]}::seven() + {n["above"]}::one()}}
 #[cfg(test)] mod tests {{
+    const _: Option<&str> = option_env!("CONTROL_TURN");
     #[test] fn verdict() {{assert_eq!(super::total(), 50); assert_eq!({n["asm"]}::blob(), b'A');}}
 }}
 ''')
     # Same target name as the library on purpose.
-    write(ws / n['app'] / 'src/main.rs', f'fn main() {{println!("{{}}", {n["app"]}::total())}}\n#[test] fn in_main() {{}}\n')
-    write(ws / n['app'] / 'tests/outside.rs', f'#[test] fn outside() {{assert_eq!({n["app"]}::total(), 50);}}\n')
+    write(ws / n['app'] / 'src/main.rs', f'fn main() {{println!("{{}}", {n["app"]}::total())}}\n#[test] fn in_main() {{}}\n' + TURN)
+    write(ws / n['app'] / 'tests/outside.rs', f'#[test] fn outside() {{assert_eq!({n["app"]}::total(), 50);}}\n' + TURN)
 
 
 def single(ws, n):
@@ -98,7 +102,7 @@ def single(ws, n):
     write(ws / 'vendor/two/src/lib.rs', 'mod part;\npub fn number()->i32 {part::PART}\n')
     write(ws / 'vendor/two/src/part.rs', 'pub const PART: i32 = 42;\n')
     write(ws / 'vendor/one/src/lib.rs', f'pub struct Pair<T>(pub T, pub T);\npub fn number()->i32 {{let p = Pair({n["leaf"]}::number(), 8); p.0 + p.1}}\n')
-    write(ws / 'src/lib.rs', f'pub fn total()->i32 {{{n["middle"]}::number()}}\n#[test] fn verdict() {{assert_eq!(total(), 50);}}\n')
+    write(ws / 'src/lib.rs', f'pub fn total()->i32 {{{n["middle"]}::number()}}\n#[test] fn verdict() {{assert_eq!(total(), 50);}}\n' + TURN)
 
 
 class Case:
@@ -123,13 +127,14 @@ class Case:
                        KIRI_INCREMENTAL_ROOT=str(self.state))
         subprocess.run([sdk / 'cargo', 'generate-lockfile', '--offline'], cwd=self.ws, env=self.stock, check=True, capture_output=True)
 
-    def run(self, extra=None, rc=0, keep=False, args=None):
+    def run(self, extra=None, rc=0, keep=False, args=None, again=False):
         """Run one cargo test. Return its output, compiles by crate, and worker events."""
         if not keep and self.target.exists():
             shutil.rmtree(self.target)
         self.count += 1
+        self.turn = self.turn if again else self.count
         log, events = self.root / f'{self.count}.rustc', self.root / f'{self.count}.events'
-        env = dict(self.stock, CONTROL_LOG=str(log), KIRI_RUN_ID=str(self.count))
+        env = dict(self.stock, CONTROL_LOG=str(log), KIRI_RUN_ID=str(self.count), CONTROL_TURN=str(self.turn))
         if extra is not None:
             env.update(self.on, KIRI_NATIVE_METRICS=str(events), **extra)
         q = subprocess.run([sdk / 'cargo', 'test', '--offline', '--locked', *(args or ['-p', self.n['app']])],
@@ -526,7 +531,7 @@ def facts(ws, n):
     write(ws / 'top/data/a', '')
     write(ws / 'top/src/lib.rs', '#[derive(uses::Facts)] pub struct T;\npub fn facts()->String {format!("{FACTS} {}", uses::facts())}\n')
     package(ws / 'app', 'app', [('top', '../top')])
-    write(ws / 'app/src/lib.rs', '#[test] fn shows() {assert!(!top::facts().is_empty());}\n')
+    write(ws / 'app/src/lib.rs', '#[test] fn shows() {assert!(!top::facts().is_empty());}\n' + TURN)
 
 
 def macro_controls(shared):
@@ -616,7 +621,7 @@ def control(label, make, names, shared):
         assert not c.compiled(False), c.compiled(False)
         dirs = c.harnesses(level, size)
         assert dirs.isdisjoint(first) if level == '0' else dirs == first
-        q = c.run(extra, keep=True)
+        q = c.run(extra, keep=True, again=True)
         assert not c.argv and 'verdict ... ok' in q.stdout
     c.run(dict(KIRI_HARNESS_OPT0='1'))
     c.harnesses('0', size)
@@ -628,7 +633,6 @@ def control(label, make, names, shared):
     for gate, keep in (({}, False), ({}, True), (dict(KIRI_RUNNER_MODE='off'), True), (None, True)):
         c.run(seat)
         fast = c.harnesses('0', size)
-        assert not any(e.get('phase') == 'library_published' and e['role'] == 'test_harness' for e in c.events)
         c.run(gate, keep=keep)
         rows = [a for a in c.argv if '--test' in a]
         assert len(rows) == size and all('opt-level=2' in a and not any('opt-level=0' in x for x in a) for a in rows)
@@ -641,7 +645,7 @@ def control(label, make, names, shared):
     q = c.run({}, 101)
     assert 'verdict ... FAILED' in q.stdout
     assert {n['leaf'], n['middle']} <= set(c.compiled(False)) and n['leaf'] not in c.phase('library_hit')
-    q = c.run({}, 101, keep=True)
+    q = c.run({}, 101, keep=True, again=True)
     assert 'verdict ... FAILED' in q.stdout and not c.argv
     c.edit(part, '43', '42')
     # A second candidate for the same module is an error in rustc.

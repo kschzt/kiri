@@ -149,11 +149,17 @@ pub(super) fn report(raw: &[OsString], programs: &Blob, list: &Path) -> Result<O
     a.push(list);
     Ok(a)
 }
-/// A directory of links to the finished files, for the upload to read and remove.
+/// The finished files as they are now, for the upload to read and remove.
 pub(super) fn keep(u: &Unit) -> Result<PathBuf> {
     let d = tempfile::tempdir_in(&u.out)?;
-    for n in &u.slots {
-        fs::hard_link(u.out.join(n), d.path().join(n))?;
+    for (i, n) in u.slots.iter().enumerate() {
+        let (from, to) = (u.out.join(n), d.path().join(n));
+        if i == 0 {
+            // The depfile is edited in place.
+            fs::copy(from, to)?;
+        } else {
+            fs::hard_link(from, to)?;
+        }
     }
     Ok(d.keep())
 }
