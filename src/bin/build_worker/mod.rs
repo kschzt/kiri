@@ -1,19 +1,12 @@
 //! Linux Cargo wrapper. Selection happens before launching any compiler.
 #![allow(clippy::too_many_arguments)]
-#[path = "../../trusted_unit_dep_info.rs"]
-mod dep;
-mod depfile_link;
 
 mod editable;
 
 mod binary_front;
 mod completion;
-mod crate_requests;
 mod descriptor;
-mod live_frontend;
 mod multiguard;
-mod ordinary_product;
-mod product;
 mod project;
 mod reported_product;
 mod route;
@@ -21,18 +14,16 @@ mod rust_inputs;
 mod verified_store;
 use std::{env, io, os::unix::process::CommandExt, process::Command};
 
-mod app_phase;
 mod clock;
-mod group_search;
+#[path = "../../trusted_unit_dep_info.rs"]
+mod dep;
 mod incremental_local;
-mod object_inputs;
 mod owner;
 mod runner;
 mod runtime_identity;
 mod tool_cache;
 mod tool_selection;
 pub fn entry() -> io::Result<i32> {
-    let _app = app_phase::begin();
     let _unit = clock::Unit::begin();
     if let Some(on) = runner::mode() {
         let mut a = env::args_os().skip(1);
@@ -47,34 +38,13 @@ pub fn entry() -> io::Result<i32> {
             return Err(Command::new(tool).args(a).exec());
         }
     }
-    if experiment_store() {
-        if let Some(rc) = editable::delegate_entry().map_err(io::Error::other)? {
-            return Ok(rc);
-        }
-    }
     let mut a = env::args_os().skip(1);
     let first = a
         .next()
         .ok_or_else(|| io::Error::other("expected command"))?;
-    let mut rest = a.collect::<Vec<_>>();
+    let rest = a.collect::<Vec<_>>();
     if first == "--project-run" {
         return project::run(rest);
-    }
-    if first == "--run" {
-        if rest.is_empty() {
-            return Err(io::Error::other("missing cargo"));
-        }
-        let cargo = rest.remove(0);
-        let mut c = Command::new(cargo);
-        c.args(rest);
-        if experiment_store()
-            && env::var_os("RUSTC_WRAPPER").is_none()
-            && env::var_os("RUSTC_WORKSPACE_WRAPPER").is_none()
-        {
-            c.env("RUSTC_WRAPPER", env::current_exe()?);
-            return owner::run(c).map_err(io::Error::other);
-        }
-        return Err(c.exec());
     }
     drop_own_wrapper();
     // Runner-local incremental state is independent of every store. Cargo's
@@ -87,7 +57,6 @@ pub fn entry() -> io::Result<i32> {
                     editable::installed_event(
                         serde_json::json!({"phase":"incremental_local_exec","state_key":key.hash,"published":false}),
                     );
-                    app_phase::finish();
                     return Err(cmd.exec());
                 }
                 Err(_) => editable::installed_event(
@@ -95,19 +64,15 @@ pub fn entry() -> io::Result<i32> {
                 ),
             }
         }
-        app_phase::finish();
         return Err(Command::new(first).args(rest).exec());
     }
-    if !experiment_store() {
+    if !descriptor::active() {
         return Err(Command::new(first).args(rest).exec());
     }
     editable::occurrence(&first, &rest);
     let mut outcome = completion::Completion::Ready;
     let attempt = editable::installed(&first, &rest, &mut outcome);
-    outcome.finish(attempt, || {
-        app_phase::finish();
-        Command::new(first).args(rest).exec()
-    })
+    outcome.finish(attempt, || Command::new(first).args(rest).exec())
 }
 
 fn drop_own_wrapper() {

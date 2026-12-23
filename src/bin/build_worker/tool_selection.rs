@@ -374,8 +374,7 @@ impl Manifest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::{io::Write, time::Instant};
+    use std::{fs, io::Write, time::Instant};
     #[test]
     #[ignore = "native installed GNU SDK profile control"]
     fn normal_install() -> Result<()> {
