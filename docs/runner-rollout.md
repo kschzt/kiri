@@ -9,7 +9,7 @@ Build `kiri-build-worker` with `--features runner-worker` and give it to Cargo a
 | Variable | Meaning |
 |---|---|
 | `RUSTC_WRAPPER` | Absolute path of the worker. |
-| `RUSTC` | Absolute path of rustc, or of a rustup proxy for it. |
+| `RUSTC` | Absolute path of rustc, or of a rustup proxy for it. Not needed when another wrapper starts the worker, as `worker /path/to/rustc ARGUMENTS`. |
 | `KIRI_RUNNER_MODE` | The kill switch: `off` runs rustc with its arguments untouched. Not needed otherwise. |
 | `KIRI_STORE_URL` | Shared store, read and filled by every job that names it: `grpc://host:port`, `grpcs://host:port` (encrypted, checked against the certificates the machine trusts), `reapi+unix:///absolute/socket` or `file:///absolute/directory`. |
 | `KIRI_STORE_INSTANCE` | REAPI instance name. Default: empty. |

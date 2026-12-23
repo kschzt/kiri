@@ -52,10 +52,18 @@ fn once_per_cargo(what: &str) -> Option<PathBuf> {
     // Kept, because a background upload soon has another parent.
     static CARGO: OnceLock<Option<String>> = OnceLock::new();
     let cargo = CARGO.get_or_init(|| {
-        let parent = unsafe { libc::getppid() };
-        let stat = fs::read_to_string(format!("/proc/{parent}/stat")).ok()?;
-        let started = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?;
-        Some(format!("{parent}-{started}"))
+        let stat = |pid: &str, field: usize| -> Option<String> {
+            let s = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            Some(s.rsplit_once(')')?.1.split_whitespace().nth(field)?.into())
+        };
+        let parent = unsafe { libc::getppid() }.to_string();
+        // Another wrapper may stand between Cargo and this process.
+        let exe = env::var_os("CARGO").and_then(|p| fs::canonicalize(p).ok());
+        let cargo = std::iter::successors(Some(parent.clone()), |p| stat(p, 1))
+            .take_while(|p| p != "0")
+            .find(|p| exe.is_some() && fs::read_link(format!("/proc/{p}/exe")).ok() == exe)
+            .unwrap_or(parent);
+        Some(format!("{cargo}-{}", stat(&cargo, 19)?))
     });
     Some(memo_dir()?.join(format!("{what}-{}", cargo.as_ref()?)))
 }
