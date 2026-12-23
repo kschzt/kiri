@@ -336,8 +336,16 @@ def key_controls(shared):
     lib.write_text(text)
 
     # An edit between the end of the compile and the digest of its sources.
-    hook = f"if '-Zls=root' in a and '{c.n['leaf']}' in a[-1] and os.path.exists({str(c.root / 'new')!r}): os.rename({str(c.root / 'new')!r}, {str(part)!r})"
-    real.write_text(script.replace('a = sys.argv[1:]', 'a = sys.argv[1:]\n' + hook))
+    end = 'os.execv(RUSTC, [RUSTC, *a])'.replace('RUSTC', repr(str(sdk / 'rustc')))
+    new = str(c.root / 'new')
+    hook = f"""if a[a.index('--crate-name') + 1:][:1] == [{c.n['leaf']!r}] and os.path.exists({new!r}):
+    import subprocess
+    rc = subprocess.run([{str(sdk / 'rustc')!r}, *a]).returncode
+    os.rename({new!r}, {str(part)!r})
+    sys.exit(rc)
+"""
+    assert end in script
+    real.write_text(script.replace(end, hook.replace("if a[", "if '--crate-name' in a and a[") + end))
     (c.root / 'new').write_text(source.replace('42', '43'))
     c.run({})
     assert '43' in part.read_text(), 'the edit did not happen'
