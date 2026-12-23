@@ -19,7 +19,8 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitStatus> {
     session.start(child.id());
     let cancelled = Cancelled::watch(child.id())?;
     let status = child.wait()?;
-    cancelled.finish();
-    session.finish();
+    if !cancelled.finish() {
+        session.finish();
+    }
     Ok(status)
 }

@@ -32,11 +32,8 @@ fn finish(result: Result<ExitStatus>) -> ExitCode {
         Ok(status) => {
             #[cfg(unix)]
             if let Some(sig) = std::os::unix::process::ExitStatusExt::signal(&status) {
-                // End by the same signal, as Cargo did.
-                unsafe {
-                    libc::signal(sig, libc::SIG_DFL);
-                    libc::raise(sig);
-                }
+                // As Cargo did.
+                signals::end_by(sig);
             }
             ExitCode::from(status.code().map_or(1, |c| u8::try_from(c).unwrap_or(1)))
         }
