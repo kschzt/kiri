@@ -46,7 +46,7 @@ pub fn prepare(job: &Path) -> Result<()> {
         version.status.success()
             && String::from_utf8(version.stdout)?
                 .lines()
-                .any(|l| l == "host: x86_64-unknown-linux-gnu")
+                .any(|l| l.strip_prefix("host: ") == Some(&crate::host::triple()))
     );
     let tl = Command::new(&compiler)
         .args(["--print", "target-libdir"])

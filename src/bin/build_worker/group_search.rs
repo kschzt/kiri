@@ -96,7 +96,7 @@ fn script(data: &[u8]) -> Result<Vec<(String, bool)>> {
         toks.push(std::str::from_utf8(&data[start..i])?);
     }
     let mut t = toks.as_slice();
-    if t.starts_with(&["OUTPUT_FORMAT", "(", "elf64-x86-64", ")"]) {
+    if t.starts_with(&["OUTPUT_FORMAT", "(", crate::host::bfd_format(), ")"]) {
         t = &t[4..]
     }
     ensure!(
@@ -423,10 +423,7 @@ impl Groups {
         if prefix.starts_with(b"!<arch>\n") {
             ensure!(n >= 8)
         } else if prefix.starts_with(b"\x7fELF") {
-            ensure!(
-                n >= 64 && prefix[4..7] == [2, 1, 1] && prefix[16..20] == [3, 0, 62, 0],
-                "not x86_64 ET_DYN"
-            )
+            ensure!(crate::host::elf(&prefix[..n], 3), "not a native ET_DYN")
         } else {
             ensure!(md.len() <= 65536 && !prefix.starts_with(b"!<thin>"));
             f.seek(SeekFrom::Start(0))?;

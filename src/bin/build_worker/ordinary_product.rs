@@ -177,7 +177,7 @@ pub(super) fn run(
         .and_then(Path::parent)
         .context("cannot locate sysroot")?
         .canonicalize()?;
-    let tl = sys.join("lib/rustlib/x86_64-unknown-linux-gnu/lib");
+    let tl = sys.join(crate::host::rustlib()).join("lib");
     let stdlib = sdk_slots(&tl)?;
     let cc = env::split_paths(&env::var_os("PATH").context("PATH")?)
         .map(|p| p.join("cc"))
@@ -188,7 +188,7 @@ pub(super) fn run(
         compiler: r.compiler.clone(),
         cc,
         prefixes: vec![prefix],
-        flags: vec!["-m64".into(), "-fuse-ld=lld".into()],
+        flags: crate::host::lld_driver_flags(),
     })?;
     ensure!(manifest.sysroot == sys);
     manifest.sdk.extend(stdlib.iter().cloned());
