@@ -77,6 +77,7 @@ pub struct Remote {
     updates: AtomicU64,
     uploaded: AtomicU64,
     downloaded: AtomicU64,
+    moved: AtomicU64,
 }
 
 fn batches(keys: impl IntoIterator<Item = Blob>) -> Vec<Vec<Blob>> {
@@ -256,6 +257,7 @@ impl Remote {
             updates: 0.into(),
             uploaded: 0.into(),
             downloaded: 0.into(),
+            moved: 0.into(),
         }
     }
     pub fn stats(&self) -> serde_json::Value {
@@ -285,6 +287,10 @@ impl Remote {
         while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+    /// Grows while anything is sent or received. If it does not, the server hangs.
+    pub fn moved(&self) -> u64 {
+        self.moved.load(Relaxed)
     }
     async fn slot(&self) -> Result<SemaphorePermit<'_>> {
         Ok(self.slots.acquire().await?)
@@ -342,8 +348,9 @@ impl Remote {
             ),
         )
         .await
-        .context(CLIENT_DEADLINE)??;
-        Ok(reply.into_inner())
+        .context(CLIENT_DEADLINE)?;
+        self.moved.fetch_add(1, Relaxed);
+        Ok(reply?.into_inner())
     }
     /// Execution-instance AC read keyed by the actual Command/input Action, never index(recipe).
     #[cfg(feature = "remote-execution")]
@@ -566,6 +573,7 @@ impl Remote {
                 if tx.send(msg).await.is_err() {
                     break;
                 }
+                self.moved.fetch_add(1, Relaxed);
                 offset = end;
             }
             drop(tx);
@@ -646,6 +654,7 @@ impl Remote {
         let mut size = 0;
         while let Some(chunk) = chunks.message().await? {
             size += chunk.data.len() as u64;
+            self.moved.fetch_add(1, Relaxed);
             ensure!(size <= b.size, "oversize stream");
             if chunk.data.is_empty() {
                 continue;
