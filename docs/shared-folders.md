@@ -61,15 +61,16 @@ What the prototype brings: processor seconds of a dev or release build with plai
 | ripgrep, release | 71.0 | 32.7 | 30 of 39 |
 | bat, dev | 78.8 | 30.2 | 136 of 143 |
 | bat, release | 155.8 | 39.1 | 162 of 167 |
-| ruff, dev | 410.8 | 283.7 | 342 of 409 |
+| ruff, dev | 365.5 | 243.6 | 342 of 409 |
+| uv, dev | 373.4 | 225.0 | 394 of 479 |
 
-The host was shared, so elapsed time is not reliable there.
+The hosts were shared with other work, so we do not compare elapsed time. Every restored file was the same as plain Cargo's in these builds, and in the same builds with Rust 1.100.1 (ruff in dev only, uv not run).
 
 What else could share, from the same builds:
 
 - **Another target directory, same checkout:** ripgrep 100%, bat 93%, ruff 52% of rustc time.
 - **Another Cargo home:** 0 to 1%. Nearly every library names its source folder.
-- **Another project:** 0 to 3% between ripgrep, bat and ruff. Every unit with the same `-C metadata` was byte-identical, but the lock files pick different versions, so few match.
+- **Another project:** 0 to 3% between ripgrep, bat and ruff, and 6 to 7% between uv and ruff. Every unit with the same `-C metadata` was byte-identical, but the lock files pick different versions, so few match.
 
 `-C metadata` and `-C extra-filename` were the same in both checkouts and both homes for every unit of these projects.
 
