@@ -23,6 +23,28 @@ Most of the gain comes from build scripts that compile C code:
 
 Filling the cache costs a little: 5 to 60 ms per build script before Cargo goes on, with uploads in the background. A script that takes only a few milliseconds can cost more to restore than to run.
 
+## Public projects, everything already built
+
+The first build fills the store. The same build then runs again with an empty target folder. Seconds; the store is a folder on the same machine, ARM64 Linux, each project with its own Rust version. One run each, and other work ran on the machine.
+
+| Project | `build` | `check` | `clippy` | `build --release` |
+|---|---:|---:|---:|---:|
+| bevy | 142.1 → **16.3** | 49.2 → **3.1** | 49.0 → **3.2** | 243.2 → **7.1** |
+| nativelink | 103.0 → **5.9** | | | |
+| ruff | 71.8 → **3.0** | 36.9 → **2.7** | 39.7 → **2.5** | 226.7 → **2.5** |
+| helix | 51.7 → **3.1** | 21.7 → **1.4** | 24.2 → **1.7** | 77.1 → **1.7** |
+| pydantic-core | 22.0 → **1.0** | 14.1 → **0.6** | 14.5 → **0.6** | 54.0 → **0.7** |
+| rustfmt | 13.8 → **0.8** | 6.4 → **0.5** | 6.7 → **0.5** | 21.1 → **0.5** |
+| tokio | 7.0 → **0.5** | 5.9 → **0.4** | 6.4 → **0.4** | 6.6 → **0.4** |
+| ripgrep | 6.8 → **0.5** | 3.4 → **0.4** | 3.6 → **0.4** | 11.1 → **0.4** |
+| blake3 | 3.8 → **0.5** | 3.1 → **0.5** | 3.4 → **0.5** | 4.3 → **0.5** |
+| embassy, for a microcontroller | 12.6 → **7.6** | 10.7 → **6.5** | 10.8 → **6.5** | 12.6 → **8.4** |
+
+- **What is restored:** every compile and build script, with two exceptions. One small Clippy run in ruff reads files that Kiri doesn't follow. In embassy only what runs on the host is restored, because Kiri does not yet store [builds for another platform](../ROADMAP.md).
+- **The files are the same.** We compared what `build` and `build --release` leave behind with a plain Cargo build at the same path, without incremental compilation. No file differed, leaving out the few that also differ between two plain builds. embassy's release build is not part of this: our script had given the two builds different settings.
+- **Tests gain less,** because the tests themselves still run and documentation tests are not stored yet: `cargo test` took 86.1 → 53.5 s in tokio, 96.7 → 24.7 s in bevy and 70.5 → 6.5 s in ruff.
+- **After an edit, your own target folder is still faster** than an empty one with Kiri. For `cargo test --no-run` after an edit in one of ruff's inner crates, plain Cargo with its folder took 10.9 s, and Kiri with an empty folder 49.0 s. This version of Kiri did not store [compiler state](cache.md#incremental-builds) yet; the edits will be measured again.
+
 ## A second worktree
 
 `cargo build` in one Git worktree fills the store, then the same build runs in another worktree with an empty target folder. ARM64, 4 jobs, Rust 1.94.0, without incremental compilation; medians of alternating rounds.
