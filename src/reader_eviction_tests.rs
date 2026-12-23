@@ -273,7 +273,11 @@ async fn check_recovery(no_run: bool) -> Result<()> {
         p.evict_on_fetch = Some(key.clone());
     }
     let refused = run(&next).await;
-    assert_ne!(refused.unwrap_err().to_string(), "reader-cache-miss");
+    // The command line prints only static reasons.
+    assert_eq!(
+        refused.unwrap_err().downcast_ref::<&'static str>(),
+        Some(&"CAS object not found")
+    );
     assert!(!next.try_exists()?);
     assert_eq!(launches.get(), if no_run { 0 } else { 1 });
     {
