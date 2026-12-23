@@ -6,6 +6,7 @@ fn cmd(c: &mut Command) -> Result<()> {
     Ok(())
 }
 #[test]
+#[cfg_attr(not(target_arch = "x86_64"), ignore = "links x86-64 assembly")]
 fn actual_lld_nested_group() -> Result<()> {
     let t = tempfile::tempdir()?;
     let root = t.path().canonicalize()?;
