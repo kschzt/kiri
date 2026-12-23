@@ -51,6 +51,8 @@ Use `grpcs://` for an encrypted connection. Share a store only among people and 
 
 If you can't start builds with `kiri`, for example because another tool runs Cargo, set Cargo's `RUSTC_WRAPPER` to the worker instead. The [worker guide](docs/runner-rollout.md) has the details.
 
+Already using sccache or a compiler wrapper of your own? Cargo has room for only one, so Kiri steps aside: it names the setting in one line and leaves the compiling to your wrapper. Remove the setting to use Kiri's cache.
+
 ## Platforms
 
 Linux on x86-64 and ARM64, and macOS on Apple Silicon. On Windows, `kiri` runs plain Cargo. Cross-compilation comes [after 1.0](ROADMAP.md).
