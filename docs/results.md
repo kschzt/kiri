@@ -55,21 +55,21 @@ The first build fills the store. The same build then runs again with an empty ta
 | ripgrep, release | 3 | 29 of 39 | 18.0 s | **9.1 s** | 66 s → 30 s |
 | bat 0.25.0 | 3 | 131 of 143 | 24.9 s | **13.2 s** | 74 s → 28 s |
 | bat, release | 3 | 157 of 167 | 63.2 s | **46.7 s** | 147 s → 79 s |
-| ruff 0.12.0 | 3 | 295 of 414 | 83.9 s | **60.0 s** | 377 s → 283 s |
+| ruff 0.12.0 | 3 | 290 of 414 | 87.6 s | **61.8 s** | 388 s → 293 s |
 
 The other crates are compiled again, and all build scripts run again: [their results can depend on the folder](cache.md#another-checkout-or-build-folder). In bat's release build that is mostly C code. For ripgrep, bat (both builds) and ruff, every file was compared with a plain Cargo build in that worktree. None differed, leaving out files that also differ between two plain builds.
 
-The first build, with an empty store, takes as long as before. These are the same rounds, with the version of Kiri before this feature next to it:
+The first build, with an empty store, takes as long as before. These are the same rounds, except where noted, with the version of Kiri before this feature next to it:
 
 | Project | Plain Cargo | Kiri before | Kiri |
 |---|---:|---:|---:|
 | ripgrep | 6.9 s | 7.2 s | 7.2 s |
 | ripgrep, release | 18.1 s | 18.4 s | 18.6 s |
 | bat | 25.0 s | 26.3 s | 25.9 s |
-| bat, release | 65.0 s | 62.9 s | 65.5 s |
-| ruff | 85.2 s | 85.2 s | 85.4 s |
+| bat, release | 65.0 s | 65.3 s | 65.5 s |
+| ruff | 85.6 s | 86.4 s | 88.0 s |
 
-Three rounds don't settle differences this small: bat's release build varies by 2 to 3 s between rounds, and in an earlier series of five rounds the new version was the faster one (64.6 s against 66.1 s). The ruff rows were measured with a slightly earlier version of this feature.
+For bat's release build, both versions of Kiri were measured again in eight rounds, in turn: they are 0.2 s apart, within the spread. The other rows are three rounds, which can't settle a difference of 1 or 2 s; ruff's rounds were 85.9 to 88.3 s before and 86.0 to 88.5 s after.
 
 ## Remote builds with NativeLink
 
