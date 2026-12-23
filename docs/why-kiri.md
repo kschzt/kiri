@@ -17,7 +17,7 @@ A test program `app` uses the libraries `left` and `right`.
 | Tool | Use it when | What Kiri adds |
 |---|---|---|
 | [Cargo](https://doc.rust-lang.org/cargo/) alone | You keep your target folder and edit on one machine. That is fast already. | Reuse after `cargo clean`, in a new checkout at the same path, on another machine, and after switching branches |
-| [sccache](https://github.com/mozilla/sccache) | You want a well-tested cache for compiler commands, also for C and C++. | The lookup for the whole request, plus linked programs, proc macros and build script runs, which sccache's Rust support leaves out |
+| [sccache](https://github.com/mozilla/sccache) | You want a well-tested cache for compiler commands, also for C and C++. | The lookup for the whole request. Linked programs and whole build script runs, which sccache [doesn't store](https://github.com/mozilla/sccache/blob/main/docs/Rust.md); proc macros without a setting |
 | [Bazel](https://bazel.build/), [Buck2](https://buck2.build/) | One build covers many languages, and you can maintain build rules for it. | Remote builds and shared results with only `Cargo.toml` and `Cargo.lock` |
 | [NativeLink](https://github.com/TraceMachina/nativelink), [Buildbarn](https://github.com/buildbarn) | You need a shared store or remote workers. | Kiri is a client for these. It works with any standard REAPI service and needs none for local use. |
 
