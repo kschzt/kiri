@@ -96,6 +96,11 @@ fn known_codegen(o: &str) -> bool {
         _ => false,
     }
 }
+/// Without embedded metadata, the key and the lists of loaded crates need the metadata
+/// file, which Cargo then names beside the library.
+fn known_unstable(o: &str) -> bool {
+    o.starts_with("threads=") || o.starts_with("embed-metadata=")
+}
 /// `--json` values that only choose which messages rustc writes to stderr. Stored
 /// results replay stderr, and the whole argument stays in the key. Anything else,
 /// such as timings, is left to rustc.
@@ -141,8 +146,9 @@ fn operands(args: &[String]) -> Result<SearchOperands> {
             let (name, path) = v.split_once('=').context("unbound extern")?;
             let p = PathBuf::from(path);
             ensure!(
+                // A library and its metadata can be two files, each named once.
                 ident(name)
-                    && names.insert(name)
+                    && names.insert((name, p.extension().map(OsStr::to_owned)))
                     && absolute(&p)
                     && (normal(&p) || p.extension().is_some_and(|e| e == "so")),
                 "unsupported explicit extern"
@@ -237,8 +243,12 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Result<Unit> {
                     suffix = Some(s.to_owned());
                 }
             }
+            "-Z" => {
+                let o = value()?;
+                ensure!(known_unstable(o), "argument -Z {o}");
+            }
             "-g" | "-O" => {}
-            w if w.starts_with("-Zthreads=") => {}
+            w if w.starts_with("-Z") && known_unstable(&w[2..]) => {}
             w if w.starts_with("-l") && keyed(&w[2..]) => {}
             w if json_messages(w) => {}
             w if w.starts_with("-C") && known_codegen(&w[2..]) => {}
@@ -346,6 +356,10 @@ mod tests {
             assert!(of(&format!("{base} {extra}")).is_err(), "{extra}");
         }
         assert!(of(&format!("{base} -l static:+verbatim=x.a")).is_ok());
+        let apart = "-Z embed-metadata=no --extern b=/t/libb.rlib --extern b=/t/libb.rmeta";
+        let u = of(&format!("{base} {apart}")).unwrap();
+        assert_eq!(u.externs.len(), 2);
+        assert!(of(&format!("{base} --extern b=/t/b.rlib --extern b=/u/b.rlib")).is_err());
         let link = base.replace(",metadata", "");
         let kind = |k| of(&link.replace("type lib", k));
         assert_eq!(kind("type bin").unwrap().slots, ["a-1.d", "a-1"]);

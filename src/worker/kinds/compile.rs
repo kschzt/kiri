@@ -313,6 +313,9 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
     };
     let mut list = String::new();
     for p in &roots {
+        // The metadata may be in a file of its own, and only there.
+        let alone = p.with_extension("rmeta");
+        let apart = *p != alone && roots.contains(&alone);
         if p.extension() == Some(OsStr::new("so")) {
             inputs.macros.insert(p.clone());
             continue;
@@ -322,6 +325,9 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
         }
         if u.bundles {
             inputs.linked.insert(p.clone());
+        }
+        if apart {
+            continue;
         }
         let o = c
             .given
