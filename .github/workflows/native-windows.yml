@@ -1,14 +1,15 @@
 name: Native Windows local acceptance
 on:
   pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       cargo_owned_only:
         description: Run only the Cargo-owned workspace acceptance
         type: boolean
         default: false
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
