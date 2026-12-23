@@ -1,7 +1,8 @@
 //! Storage-only REAPI. One persistent authenticated channel; no execution client.
 use crate::{proto as p, Blob};
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use futures_util::{stream, StreamExt, TryStreamExt};
+use hyper_util::{client::legacy::connect::HttpConnector, rt::TokioIo};
 use prost::Message;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -9,15 +10,18 @@ use std::{
     io::{self, Read, Write},
     os::fd::AsRawFd,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
         Arc,
     },
+    task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
     fs::File,
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    net::TcpStream,
     sync::{mpsc, OnceCell, Semaphore, SemaphorePermit},
 };
 use tokio_stream::wrappers::ReceiverStream;
@@ -28,6 +32,7 @@ use tonic::{
     transport::{Channel, ClientTlsConfig, Endpoint},
     Code, Request,
 };
+use tower::Service;
 
 const MAX_BATCH: u64 = 3 << 20;
 const SMALL: u64 = 512 << 10;
@@ -206,7 +211,7 @@ pub async fn channel(url: &str) -> Result<Channel> {
             let socket = socket.clone();
             async move {
                 let s = tokio::net::UnixStream::connect(socket).await?;
-                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(s))
+                Ok::<_, io::Error>(TokioIo::new(s))
             }
         });
         let endpoint = Endpoint::from_static("http://localhost");
@@ -221,7 +226,56 @@ pub async fn channel(url: &str) -> Result<Channel> {
         })?;
         Endpoint::from_shared(format!("http://{host}"))?
     };
-    Ok(wide(endpoint).connect().await?)
+    let mut tcp = HttpConnector::new();
+    tcp.enforce_http(false);
+    tcp.set_nodelay(true);
+    let connector = tower::service_fn(move |to: tonic::transport::Uri| {
+        let made = tcp.call(to);
+        async move { made.await.map(|s| TokioIo::new(Prompt(s.into_inner()))) }
+    });
+    Ok(wide(endpoint).connect_with_connector(connector).await?)
+}
+/// A connection that confirms what arrives at once. Many servers send an answer in two small
+/// parts and hold the second until the first is confirmed, for which Linux takes 40 ms.
+struct Prompt(TcpStream);
+impl AsyncRead for Prompt {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let read = Pin::new(&mut self.0).poll_read(cx, buf);
+        if read.is_ready() {
+            // Linux forgets this after a while, so it is asked for after every read.
+            let _ = self.0.set_quickack(true);
+        }
+        read
+    }
+}
+impl AsyncWrite for Prompt {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        parts: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write_vectored(cx, parts)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
 }
 /// What a server may send before it hears that it arrived. A window that adapts starts at
 /// 64 KiB for the whole connection, and a build would wait while it grows.
@@ -935,6 +989,35 @@ mod tests {
             assert!(group.len() <= 128);
             assert!(group.len() == 1 || group.iter().map(|b| b.size).sum::<u64>() <= MAX_BATCH);
         }
+    }
+    /// Over the whole connection, not only at its beginning.
+    #[tokio::test]
+    async fn answers_in_two_parts_do_not_wait() -> Result<()> {
+        const TIMES: u32 = 100;
+        let server = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let to = server.local_addr()?;
+        let answer = std::thread::spawn(move || -> io::Result<()> {
+            // Without TCP_NODELAY the second part leaves when the first is confirmed.
+            let (mut peer, _) = server.accept()?;
+            for _ in 0..TIMES {
+                peer.read_exact(&mut [0])?;
+                io::Write::write_all(&mut peer, b"a")?;
+                io::Write::write_all(&mut peer, b"b")?;
+            }
+            Ok(())
+        });
+        let stream = TcpStream::connect(to).await?;
+        stream.set_nodelay(true)?;
+        let (mut stream, began) = (Prompt(stream), std::time::Instant::now());
+        for _ in 0..TIMES {
+            stream.write_all(b"q").await?;
+            stream.read_exact(&mut [0; 2]).await?;
+        }
+        let took = began.elapsed();
+        answer.join().unwrap()?;
+        // Waiting takes 40 ms each time.
+        assert!(took < Duration::from_millis(10) * TIMES, "{took:?}");
+        Ok(())
     }
     #[test]
     fn index_binds_recipe_and_ignores_no_failure() {
