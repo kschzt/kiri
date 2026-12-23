@@ -29,7 +29,7 @@ It doesn't matter where a command ran. A result from a remote worker has the sam
 
 For your own crates, Cargo usually asks rustc to compile incrementally: rustc keeps its working state in the target directory and reuses it after an edit. Kiri leaves that folder alone while it has content, so an edit in a warm target directory costs what it costs with Cargo.
 
-On a new machine the folder is empty, and a first edit deep in the project would compile everything above it from nothing. So Kiri also stores the state, as one more output of the compile. When a crate has to be compiled and its folder is empty, Kiri loads the state of the last stored build of that crate, and rustc continues from there.
+On a new machine the folder is empty, and a first edit deep in the project would compile everything above it from nothing. So Kiri also stores the state, as one more output of the compile. When a crate has to be compiled and its folder is empty, Kiri loads the state that the last build of that crate with the same command and compiler stored, and rustc continues from there.
 
 - **An old state can't cause a wrong result.** rustc checks it against the present sources and compiles again whatever changed. It costs time, nothing else.
 - **State is large and changes with every edit.** It is stored after a compile that took long, not after each one, and loaded only when that is quicker than compiling without it.
