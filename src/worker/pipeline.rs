@@ -63,7 +63,7 @@ pub trait Action: Sync {
     /// changed since `start`, just before the run.
     fn unchanged(&self, before: Self::Before, start: Time, reads: &Self::Reads) -> Result<()>;
 
-    /// Just before a run on this machine: fill a folder with what makes it quicker. It must not change the
+    /// Just before a run: fill a folder with what makes it quicker. It must not change the
     /// result.
     fn prepare(&self) -> Option<PathBuf> {
         None
@@ -107,11 +107,13 @@ pub fn run<'a, A: Action>(
         }
     }
     let ready = selector.and_then(|s| Ok((s, action.before()?, files::now()?)));
+    // Before a worker is asked: with it this machine is quicker.
+    let filled = action.prepare();
     let looked = ms(began);
     let began = Instant::now();
     let (run, replace) = match elsewhere() {
         Some(run) => (run, false),
-        None => here(services, action, &mut execute)?,
+        None => here(services, action, filled, &mut execute)?,
     };
     let status = run.status;
     let unsaid = (!run.printed).then(|| (run.stdout.clone(), run.stderr.clone()));
@@ -150,9 +152,9 @@ pub fn run<'a, A: Action>(
 fn here<A: Action>(
     services: &Services,
     action: &A,
+    filled: Option<PathBuf>,
     execute: &mut impl FnMut(&Request) -> io::Result<Run>,
 ) -> io::Result<(Run, bool)> {
-    let filled = action.prepare();
     let began = Instant::now();
     let run = execute(action.request())?;
     let Some(folder) = filled.filter(|_| crashed(run.status)) else {

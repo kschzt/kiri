@@ -68,7 +68,7 @@ There are two keys because the inputs are known only after a run. The **selector
 
 The build comes first. A finished library is hashed at once, because the next compiles need its digest for their keys. Making the key of the finished command, and filling a local store, then only get the processor and disk time that nobody else wants (on Linux). The exchange with a shared store has normal priority: its time limits must measure the store, not a delay of Kiri's own.
 
-Two steps of an action concern speed only. `prepare` runs just before the command on this machine and may fill a folder with what makes it quicker; `keep` runs after such a run's result was stored and saves that for others. A compile uses them for rustc's incremental state. Neither may change the result: if the command crashes over what `prepare` brought, it runs again without.
+Two steps of an action concern speed only. `prepare` runs just before the command and may fill a folder with what makes it quicker, and then the command runs on this machine; `keep` runs after such a run's result was stored and saves that for others. A compile uses them for rustc's incremental state. Neither may change the result: if the command crashes over what `prepare` brought, it runs again without.
 
 **An action** is a command whose result can be stored. `trait Action` lists what is particular to its kind:
 
