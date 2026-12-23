@@ -20,6 +20,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::{mpsc, OnceCell, Semaphore, SemaphorePermit},
 };
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::{
     client::Grpc,
     codec::ProstCodec,
@@ -81,6 +82,7 @@ pub struct Remote {
     updates: AtomicU64,
     uploaded: AtomicU64,
     downloaded: AtomicU64,
+    moved: Arc<AtomicU64>,
 }
 
 fn batches(keys: impl IntoIterator<Item = Blob>) -> Vec<Vec<Blob>> {
@@ -276,6 +278,7 @@ impl Remote {
             updates: 0.into(),
             uploaded: 0.into(),
             downloaded: 0.into(),
+            moved: Default::default(),
         }
     }
     pub fn stats(&self) -> serde_json::Value {
@@ -305,6 +308,10 @@ impl Remote {
         while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+    /// Grows while anything is sent or received. If it does not, the server hangs.
+    pub fn moved(&self) -> u64 {
+        self.moved.load(Relaxed)
     }
     async fn slot(&self) -> Result<SemaphorePermit<'_>> {
         Ok(self.slots.acquire().await?)
@@ -362,8 +369,9 @@ impl Remote {
             ),
         )
         .await
-        .context(CLIENT_DEADLINE)??;
-        Ok(reply.into_inner())
+        .context(CLIENT_DEADLINE)?;
+        self.moved.fetch_add(1, Relaxed);
+        Ok(reply?.into_inner())
     }
     /// Execution-instance AC read keyed by the actual Command/input Action, never index(recipe).
     #[cfg(feature = "remote-execution")]
@@ -588,11 +596,15 @@ impl Remote {
             ensure!(read == b, "input changed");
             Ok(to.end()?)
         });
+        let moved = self.moved.clone();
+        let messages = ReceiverStream::new(rx).inspect(move |_| {
+            moved.fetch_add(1, Relaxed);
+        });
         let send = async {
             self.write_calls.fetch_add(1, Relaxed);
             let response = grpc
                 .client_streaming(
-                    Request::new(tokio_stream::wrappers::ReceiverStream::new(rx)),
+                    Request::new(messages),
                     PathAndQuery::from_static(STREAM_PUT),
                     ProstCodec::<p::Write, p::Written>::default(),
                 )
@@ -693,6 +705,7 @@ impl Remote {
             }
         });
         while let Some(chunk) = chunks.message().await? {
+            self.moved.fetch_add(1, Relaxed);
             // Its reader has stopped at an error, or has more than it should.
             if tx.send(chunk.data).await.is_err() {
                 break;

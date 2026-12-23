@@ -230,6 +230,13 @@ impl Store {
         }
         Ok(Self::Directory(dir))
     }
+    /// As `Remote::moved`. A folder does not hang.
+    pub fn moved(&self) -> Option<u64> {
+        match self {
+            Self::Directory(_) => None,
+            Self::Remote(r) => Some(r.moved()),
+        }
+    }
     async fn lookup(&self, entry: &Blob) -> Result<Option<Blob>> {
         match self {
             Self::Directory(d) => match fs::read(d.join("entries").join(name(entry))) {
