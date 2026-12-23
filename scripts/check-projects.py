@@ -256,11 +256,14 @@ class Project:
                 why.pop(unit, None)
             elif e.get("reason"):
                 why[unit] = re.sub(r"/[^\s:,\"]+", "PATH", e["reason"])
-        for x in found:
+        # The worker's word counts. The guessed reasons only decide between two actions on the
+        # same source, such as a library that is both compiled and checked.
+        for x in sorted(found, key=lambda x: x["why"] is not None):
             unit = (x["name"], x["input"])
-            x["restored"] = not x["why"] and hits[unit] > 0
+            x["restored"] = hits[unit] > 0
             if x["restored"]:
                 hits[unit] -= 1
+                x["why"] = None
             else:
                 x["why"] = x["why"] or why.get(unit) or ("stored before, but not found" if unit in stored else "no answer and no reason")
 
