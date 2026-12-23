@@ -16,7 +16,7 @@ pub const ENDPOINT: &str = "KIRI_SESSION";
 
 #[derive(Serialize, Deserialize)]
 pub enum Reply {
-    /// There is no result: run this and send its exit status and both streams.
+    /// There is no result: run this and send its exit status, both streams and what it took.
     Run(Request),
     /// The raw exit status. What a restored command printed is not printed yet.
     Done(i32, Option<Streams>),
@@ -47,7 +47,7 @@ pub fn ask(request: &Request) -> Option<Option<ExitStatus>> {
             Ok(Reply::Run(request)) => {
                 let run = local(&request).ok()?;
                 ran = Some(run.status);
-                let run = (run.status.into_raw(), run.stdout, run.stderr);
+                let run = (run.status.into_raw(), run.stdout, run.stderr, run.cost);
                 // If the session is gone, the result is only not stored.
                 let _ = send(&mut session, &run);
             }

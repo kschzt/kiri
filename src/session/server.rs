@@ -197,11 +197,12 @@ impl<F: FnMut()> Host for Asker<F> {
     /// compiler. If it goes away, so does this run.
     fn run(&mut self, request: &Request) -> io::Result<Run> {
         self.send(&Reply::Run(request.clone()))?;
-        let (status, stdout, stderr) = self.recv()?;
+        let (status, stdout, stderr, cost) = self.recv()?;
         Ok(Run {
             status: ExitStatus::from_raw(status),
             stdout,
             stderr,
+            cost,
         })
     }
     fn done(&mut self, status: ExitStatus, restored: Option<Streams>) -> io::Result<()> {

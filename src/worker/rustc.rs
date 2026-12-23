@@ -28,6 +28,12 @@ pub fn codegen(a: &[OsString]) -> Vec<(usize, &'static str, &str)> {
         })
         .collect()
 }
+/// The folder in which rustc keeps incremental state, if Cargo asked for that.
+pub fn state_root(args: &[OsString], cwd: &Path) -> Option<PathBuf> {
+    let options = codegen(args).into_iter();
+    let mut named = options.filter_map(|(_, _, o)| o.strip_prefix("incremental="));
+    Some(cwd.join(named.next_back()?))
+}
 /// Whether a compile is incremental changes its result; where the state is does not.
 pub fn without_state_folder(raw: &[OsString]) -> Vec<OsString> {
     let mut v = raw.to_vec();

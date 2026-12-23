@@ -5,14 +5,15 @@ use std::{
     collections::BTreeMap,
     env,
     ffi::{OsStr, OsString},
-    fs::File,
+    fs::{self, File},
     io::{self, BufRead, BufReader, Write},
     os::{fd::AsRawFd, unix::process::ExitStatusExt},
     panic::resume_unwind,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{self, Command, ExitStatus, Stdio},
+    sync::mpsc::{channel, RecvTimeoutError},
     thread,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// A command to run as it is. Everything the worker knows about it is in here, not in
@@ -28,6 +29,10 @@ pub struct Request {
     pub script: bool,
     /// Marks the events of one command.
     pub id: String,
+    /// Find out which lock the command holds in a folder in here.
+    pub watch: Option<PathBuf>,
+    /// Cargo already knows that the metadata is ready, and must not hear it twice.
+    pub announced: bool,
 }
 /// JSON has no objects with such keys.
 mod pairs {
@@ -59,6 +64,8 @@ impl Request {
             cwd: env::current_dir()?,
             env: env::vars_os().collect(),
             id: format!("{}-{}", process::id(), now.as_nanos()),
+            watch: None,
+            announced: false,
         })
     }
     pub fn var(&self, name: impl AsRef<OsStr>) -> Option<&OsStr> {
@@ -95,41 +102,125 @@ impl Request {
         c
     }
 }
+/// How often to look for the lock.
+const LOOK: Duration = Duration::from_millis(20);
 /// How a command ended. Cargo has already seen both streams.
 pub struct Run {
     pub status: ExitStatus,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    pub cost: Cost,
+}
+/// What a run took, and what it left for a later one.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Cost {
+    pub cpu: Duration,
+    pub elapsed: Duration,
+    /// The lock that `Request::watch` asks for.
+    pub lock: Option<PathBuf>,
 }
 /// Run a command here and pass its messages on as they come: Cargo starts dependents
 /// as soon as it hears that the metadata is ready.
 pub fn local(request: &Request) -> io::Result<Run> {
-    fn pass(from: impl io::Read, mut to: impl Write) -> Vec<u8> {
+    fn pass(from: impl io::Read, mut to: impl Write, skip: fn(&[u8]) -> bool) -> Vec<u8> {
         let (mut from, mut all) = (BufReader::new(from), Vec::new());
         loop {
             let old = all.len();
             if !matches!(from.read_until(b'\n', &mut all), Ok(n) if n > 0) {
                 return all;
             }
-            let _ = to.write_all(&all[old..]).and_then(|()| to.flush());
+            if !skip(&all[old..]) {
+                let _ = to.write_all(&all[old..]).and_then(|()| to.flush());
+            }
         }
     }
+    let began = Instant::now();
     let mut child = request
         .command()
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-    let (stdout, stderr) = std::thread::scope(|s| {
-        let out = s.spawn(|| pass(out, io::stdout()));
-        let err = pass(err, io::stderr());
-        (out.join().unwrap_or_default(), err)
+    let (pid, watch) = (child.id(), request.watch.as_ref());
+    let (done, running) = channel::<()>();
+    let skip = if request.announced {
+        announces
+    } else {
+        |_: &[u8]| false
+    };
+    let (stdout, stderr, lock) = thread::scope(|s| {
+        let out = s.spawn(|| pass(out, io::stdout(), |_| false));
+        let lock = s.spawn(move || {
+            let root = watch?;
+            while running.recv_timeout(LOOK) == Err(RecvTimeoutError::Timeout) {
+                if let Some(d) = locked(pid, root) {
+                    return Some(d);
+                }
+            }
+            None
+        });
+        let err = pass(err, io::stderr(), skip);
+        let out = out.join().unwrap_or_default();
+        drop(done);
+        (out, err, lock.join().ok().flatten())
     });
+    let (status, cpu) = wait(pid)?;
     Ok(Run {
-        status: child.wait()?,
+        status,
         stdout,
         stderr,
+        cost: Cost {
+            cpu,
+            elapsed: began.elapsed(),
+            lock,
+        },
     })
+}
+/// Whether rustc says in this line that the metadata is ready.
+pub fn announces(line: &[u8]) -> bool {
+    let line = String::from_utf8_lossy(line);
+    line.contains(r#""$message_type":"artifact""#) && line.contains(r#""emit":"metadata""#)
+}
+/// The lock in a folder in `root` that the process `pid`, or one it started, has open.
+fn locked(pid: u32, root: &Path) -> Option<PathBuf> {
+    let root = root.canonicalize().ok()?;
+    let mut todo = vec![pid.to_string()];
+    while let Some(pid) = todo.pop() {
+        // One that has ended since has nothing open.
+        let open = fs::read_dir(format!("/proc/{pid}/fd"));
+        for e in open.into_iter().flatten().flatten() {
+            let Ok(p) = fs::read_link(e.path()) else {
+                continue;
+            };
+            let here = p.parent().and_then(Path::parent) == Some(&*root);
+            if here && p.extension().is_some_and(|e| e == "lock") {
+                return Some(p);
+            }
+        }
+        let started = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"));
+        let started = started.unwrap_or_default();
+        todo.extend(started.split_whitespace().map(Into::into));
+    }
+    None
+}
+/// Wait for a child. Also returns the processor time that it and its children took.
+fn wait(pid: u32) -> io::Result<(ExitStatus, Duration)> {
+    let (mut status, mut used) = (0, unsafe { std::mem::zeroed::<libc::rusage>() });
+    while unsafe { libc::wait4(pid as i32, &mut status, 0, &mut used) } < 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+    let time = |t: libc::timeval| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000);
+    let cpu = time(used.ru_utime) + time(used.ru_stime);
+    Ok((ExitStatus::from_raw(status), cpu))
+}
+/// Whether the compiler failed by a mistake of its own. After errors in the source it ends
+/// with 1.
+pub fn crashed(s: ExitStatus) -> bool {
+    let signals = [libc::SIGABRT, libc::SIGBUS, libc::SIGILL, libc::SIGSEGV];
+    s.code() == Some(101) || s.signal().is_some_and(|s| signals.contains(&s))
 }
 /// End as the compiler did: with its exit code, or by the same signal.
 pub fn propagate(s: ExitStatus) -> io::Result<i32> {

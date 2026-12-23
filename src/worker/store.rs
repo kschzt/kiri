@@ -6,7 +6,7 @@ use super::{
     stage::Stage,
 };
 use crate::{remote::Remote, Blob};
-use anyhow::{ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -31,7 +31,7 @@ pub type Streams = (Vec<u8>, Vec<u8>);
 pub struct Stores {
     tiers: Vec<Tier>,
     dir: Option<PathBuf>,
-    marks: Marks,
+    pub marks: Marks,
     /// In a session: the connections live on it.
     runtime: Option<Runtime>,
 }
@@ -127,6 +127,39 @@ impl Stores {
         let f = File::create(self.dir.as_ref()?.join(slot)).ok()?;
         unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
         Some(f)
+    }
+    /// Store something in every store that answers. One that has it is enough, and one
+    /// that fails does not stop the others.
+    pub fn everywhere(
+        &self,
+        send: impl AsyncFn(&Store) -> Result<()>,
+        failed: impl Fn(&Tier, &anyhow::Error),
+    ) -> Result<()> {
+        let mut stored = Err(anyhow!("no store answers"));
+        for tier in self.tiers() {
+            let sent = self.block_on(async {
+                let db = tier.open().await?;
+                within(TRANSFER, send(&db)).await
+            });
+            if let Err(e) = &sent {
+                self.failed(tier, e);
+                failed(tier, e);
+            }
+            if stored.is_err() {
+                stored = sent;
+            }
+        }
+        stored
+    }
+    /// Where a large file can be made: /tmp may be in memory.
+    pub fn space(&self) -> PathBuf {
+        let mut dirs = self
+            .tiers
+            .iter()
+            .filter_map(|t| t.url.strip_prefix("file://"));
+        let objects = dirs.next().map(|d| Path::new(d).join("objects"));
+        let there = objects.filter(|d| fs::create_dir_all(d).is_ok());
+        there.unwrap_or_else(env::temp_dir)
     }
     /// The rest of this Cargo run skips a store that did not answer.
     pub fn failed(&self, tier: &Tier, e: &anyhow::Error) {
@@ -352,12 +385,13 @@ impl Store {
 /// Every use in a session has the same time, so `limit` can tell what one build used.
 static BUILD: LazyLock<SystemTime> = LazyLock::new(SystemTime::now);
 impl Store {
-    /// For `limit`: a new result, and which list leads to it.
-    pub fn file(&self, group: &Blob, key: &Blob, selector: &Blob) -> Result<()> {
+    /// For `limit`: a new result, and the other entry that belongs to it.
+    pub fn file(&self, group: &Blob, key: &Blob, other: &Blob, after: usize) -> Result<()> {
         if let Self::Directory(d) = self {
             let filed = Filed {
                 group: group.hash.clone(),
-                list: name(&entry(selector)?),
+                list: name(&entry(other)?),
+                after,
             };
             let mut f = tempfile::NamedTempFile::new_in(d.join("results"))?;
             serde_json::to_writer(&mut f, &filed)?;
