@@ -9,7 +9,6 @@ lab=$(mktemp -d)
 trap 'rm -rf -- "$lab"' EXIT
 lab=$(cd "$lab" && pwd -P)
 mkdir "$lab/project" "$lab/project/src" "$lab/bin" "$lab/home"
-mkdir -m 700 "$lab/cache"
 ln -s "$old/cargo" "$lab/bin/cargo"
 cd "$lab/project"
 printf '%s\n' '[package]' 'name = "switchprobe"' 'version = "0.1.0"' 'edition = "2021"' > Cargo.toml

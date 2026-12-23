@@ -5,7 +5,7 @@ $PSNativeCommandUseErrorActionPreference = $true
 $repo = (Resolve-Path "$PSScriptRoot/..").Path
 $bin = $env:KIRI_TOOL_BIN
 if ($Consumer) {
-    Write-Host 'Standard-user probe started.'
+    Write-Host 'Probe started.'
     $bin = "$PSScriptRoot\toolchain\bin"
     $env:USERPROFILE = [Environment]::GetFolderPath('UserProfile')
     $env:LOCALAPPDATA = [Environment]::GetFolderPath('LocalApplicationData')
@@ -18,12 +18,7 @@ if ((& "$bin/rustc.exe" -Vv) -notcontains 'host: x86_64-pc-windows-msvc') { thro
 $env:PATH = "$bin;$env:PATH"
 $env:CARGO_NET_OFFLINE = 'true'
 $base = Join-Path $env:USERPROFILE ("Kiri acceptance " + [guid]::NewGuid())
-$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-$acl = [Security.AccessControl.DirectorySecurity]::new()
-$acl.SetOwner($sid)
-$acl.SetAccessRuleProtection($true, $false)
-$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
-[IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($base), $acl)
+New-Item -ItemType Directory $base | Out-Null
 $cache = "$base\private cache"
 $project = "$base\workspace edit"
 function Put($name, $value) { [IO.File]::WriteAllText($name, $value) }
@@ -51,38 +46,19 @@ try {
         $source = Join-Path $extract.FullName $archive[0].BaseName
         Set-Location $base
         & $cargo install --locked --offline --path $source --root "$base\install" --target-dir "$base\install target"
-        # Hosted jobs are administrators. Do not waive the product's elevation gate:
-        # stage read-only tools for a disposable standard account and load its profile.
-        $stage = Join-Path $env:SystemDrive ("\KiriTools" + [guid]::NewGuid().ToString('N'))
-        $name = 'kiriprobe'
-        $secret = ConvertTo-SecureString ("1aA!" + [guid]::NewGuid()) -AsPlainText -Force
-        $user = New-LocalUser -Name $name -Password $secret
-        try {
-            New-Item -ItemType Directory $stage | Out-Null
-            icacls.exe $stage /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' "*$($user.SID):(OI)(CI)RX"
-            Copy-Item (Split-Path $bin) "$stage\toolchain" -Recurse
-            Copy-Item "$base\install\bin" "$stage\installed" -Recurse
-            Copy-Item $PSCommandPath "$stage\probe.ps1"
-            $cred = [pscredential]::new("$env:COMPUTERNAME\$name", $secret)
-            $pwsh = (Get-Process -Id $PID).Path
-            # Capture from process startup, not from inside the child's profile.
-            # Parent owns the logs. Don't pass job environment or log credentials.
-            $stdout = "$base\child.stdout"
-            $stderr = "$base\child.stderr"
-            $childArgs = @('-NoProfile','-NonInteractive','-File',"$stage\probe.ps1",'-Consumer')
-            if ($CargoOwned) {
-                & "$bin/rustc.exe" --edition=2021 "$PSScriptRoot\native-member-edit.rs" -o "$stage\member-edit.exe"
-                $childArgs += '-CargoOwned'
-            }
-            $p = Start-Process $pwsh -WorkingDirectory $stage -ArgumentList $childArgs -Credential $cred -LoadUserProfile -UseNewEnvironment -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
-            Write-Host "Standard-user pwsh exited $($p.ExitCode)"
-            Get-Content -LiteralPath $stdout,$stderr
-            if ($p.ExitCode -ne 0) { throw "standard user acceptance failed ($($p.ExitCode))" }
-            if (!(Select-String -LiteralPath $stdout -SimpleMatch 'Native Windows packaged install, real tests, edit and custody controls passed.' -Quiet)) { throw 'standard user did not complete acceptance' }
-        } finally {
-            Remove-LocalUser -Name $user.Name
-            if (Test-Path $stage) { Remove-Item -LiteralPath $stage -Force -Recurse }
+        # Test the installed tool from a copy outside this checkout.
+        $stage = "$base\stage"
+        New-Item -ItemType Directory $stage | Out-Null
+        Copy-Item (Split-Path $bin) "$stage\toolchain" -Recurse
+        Copy-Item "$base\install\bin" "$stage\installed" -Recurse
+        Copy-Item $PSCommandPath "$stage\probe.ps1"
+        $probe = @('-NoProfile','-NonInteractive','-File',"$stage\probe.ps1",'-Consumer')
+        if ($CargoOwned) {
+            & "$bin/rustc.exe" --edition=2021 "$PSScriptRoot\native-member-edit.rs" -o "$stage\member-edit.exe"
+            $probe += '-CargoOwned'
         }
+        Set-Location $stage
+        & (Get-Process -Id $PID).Path @probe
         return
     }
     $installed = "$PSScriptRoot\installed\cargo-kiri.exe"
@@ -103,22 +79,21 @@ try {
         $opts = @('test','--lib','--verbose')
         Put "$project\input" 'pass'
 
-        # The admin install does not prove that the standard account can discover
-        # the MSVC linker and SDK. Use the same staged Cargo, PATH and fixture,
+        # First show that plain Cargo finds the MSVC linker and SDK here. Use the same staged Cargo, PATH and fixture,
         # but a sibling checkout so Cargo.lock and target never prime Kiri's probe.
         $control = "$base\plain Cargo control"
         Copy-Item -LiteralPath $project -Destination $control -Recurse
         Push-Location -LiteralPath $control
         try {
-            Write-Host 'Standard-user plain Cargo link-and-run control started.'
+            Write-Host 'Plain Cargo link-and-run control started.'
             $PSNativeCommandUseErrorActionPreference = $false
             $output = @(& $cargo @opts --offline 2>&1 | ForEach-Object { "$_" })
             $status = $LASTEXITCODE
             $output | ForEach-Object { Write-Host $_ }
             if ($status -ne 0 -or $output -notcontains 'test runtime_input ... ok') {
-                throw "Standard-user plain Cargo did not link and run runtime_input (exit $status); Kiri not tested."
+                throw "Plain Cargo did not link and run runtime_input (exit $status); Kiri not tested."
             }
-            Write-Host 'Standard-user plain Cargo linked and ran runtime_input; testing Kiri next.'
+            Write-Host 'Plain Cargo linked and ran runtime_input; testing Kiri next.'
         } finally {
             $PSNativeCommandUseErrorActionPreference = $true
             Pop-Location
@@ -136,21 +111,6 @@ try {
         Probe $cache $opts 0 @('(?m)^KIRI local cold target=', 'test workspace_edit \.\.\. ok')
     }
 
-    $other = (New-Item -ItemType Directory "$base\other").FullName
-    $everyone = [Security.Principal.SecurityIdentifier]::new('S-1-1-0')
-    $weak = Get-Acl $other
-    $weak.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($everyone, 'ReadAndExecute', 'Allow'))
-    Set-Acl $other $weak
-    Probe $other $opts 0 @('ACL') -Refusal
-    $junction = (New-Item -ItemType Junction -Path "$base\alias" -Target $cache).FullName
-    Probe $junction $opts 0 @('reparse') -Refusal
-    [IO.Directory]::Delete($junction)
-    $target = @(Get-ChildItem $cache -Directory)[0].FullName
-    $junction = (New-Item -ItemType Junction -Path "$target\alias" -Target $other).FullName
-    try { Probe $cache $opts 0 @('reparse') -Refusal } finally { [IO.Directory]::Delete($junction) }
-    Put "$base\outside" 'sentinel'
-    $link = New-Item -ItemType HardLink -Path "$target\outside-link" -Target "$base\outside"
-    try { Probe $cache $opts 0 @('hard link') -Refusal } finally { Remove-Item -LiteralPath $link.FullName }
     Probe ($project.ToUpperInvariant()) $opts 0 @('outside checkout') -Refusal
     $savedPath = $env:PATH
     $fakeBin = (New-Item -ItemType Directory "$base\fake tools").FullName
@@ -159,7 +119,7 @@ try {
     try { Probe $cache $opts 0 @('direct native toolchain') -Refusal } finally { $env:PATH = $savedPath }
     $env:RUSTC_WRAPPER = 'forbidden.exe'
     try { Probe $cache $opts 0 @('override') -Refusal } finally { Remove-Item Env:RUSTC_WRAPPER }
-    Write-Host 'Native Windows packaged install, real tests, edit and custody controls passed.'
+    Write-Host 'Native Windows packaged install, real tests, edit and refusal controls passed.'
 } finally {
     Set-Location $repo
     Remove-Item -LiteralPath $base -Recurse -Force

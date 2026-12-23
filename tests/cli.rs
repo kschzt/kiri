@@ -77,9 +77,13 @@ fn errors_are_sentences_with_a_next_step() {
         });
     };
     refused(&["bogus"], 2, "Run `cargo kiri --help`");
-    refused(&["local"], 1, "mkdir -m 700");
+    refused(&["local"], 1, "outside the project");
     #[cfg(unix)]
-    refused(&["local", "/nonexistent/dir", "test"], 1, "mkdir -m 700");
+    refused(
+        &["local", "/dev/null/dir", "test"],
+        1,
+        "cannot create the directory",
+    );
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     refused(
         &["local", "--cargo-owned", "/tmp", "test"],

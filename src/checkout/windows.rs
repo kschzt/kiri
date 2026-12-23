@@ -1,25 +1,16 @@
-//! Narrow Windows host contract: fixed local NTFS, ordinary DOS names and a
-//! dedicated cache provisioned with a private inheritable ACL from the outset.
+//! Narrow Windows host contract: fixed local NTFS and ordinary DOS names.
 use anyhow::{ensure, Context, Result};
 use std::{
-    collections::HashMap,
-    env,
-    ffi::c_void,
-    fs, io, mem,
+    env, fs, io, mem,
     os::windows::{
         fs::{MetadataExt, OpenOptionsExt},
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::AsRawHandle,
     },
     path::{Path, PathBuf},
     ptr::null_mut,
 };
 use tokio::process::Command;
-use windows_sys::Win32::{
-    Foundation::LocalFree,
-    Security::{Authorization::*, *},
-    Storage::FileSystem::*,
-    System::Threading::{GetCurrentProcess, OpenProcessToken},
-};
+use windows_sys::Win32::Storage::FileSystem::*;
 
 pub(super) const HOST: &str = "x86_64-pc-windows-msvc";
 fn wide(s: &str) -> Vec<u16> {
@@ -151,198 +142,6 @@ pub(super) fn separate(a: &Path, b: &Path) -> Result<()> {
     Ok(())
 }
 
-struct Allocation(*mut c_void);
-impl Drop for Allocation {
-    fn drop(&mut self) {
-        unsafe {
-            LocalFree(self.0);
-        }
-    }
-}
-fn token() -> Result<OwnedHandle> {
-    unsafe {
-        let mut h = null_mut();
-        check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut h))?;
-        Ok(OwnedHandle::from_raw_handle(h))
-    }
-}
-pub(super) fn unprivileged() -> Result<()> {
-    unsafe {
-        let token = token()?;
-        let mut elevation: TOKEN_ELEVATION = mem::zeroed();
-        let mut size = 0;
-        check(GetTokenInformation(
-            token.as_raw_handle(),
-            TokenElevation,
-            (&raw mut elevation).cast(),
-            mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut size,
-        ))?;
-        ensure!(
-            elevation.TokenIsElevated == 0,
-            "local mode requires a non-elevated user"
-        );
-        Ok(())
-    }
-}
-struct Principals {
-    user_info: Vec<usize>,
-    installer: Allocation,
-}
-impl Principals {
-    fn current() -> Result<Self> {
-        unsafe {
-            let token = token()?;
-            let mut size = 0;
-            GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut size);
-            ensure!(
-                size as usize >= mem::size_of::<TOKEN_USER>(),
-                "token user unavailable"
-            );
-            let mut user_info = vec![0usize; (size as usize).div_ceil(mem::size_of::<usize>())];
-            check(GetTokenInformation(
-                token.as_raw_handle(),
-                TokenUser,
-                user_info.as_mut_ptr().cast(),
-                size,
-                &mut size,
-            ))?;
-            let mut sid = null_mut();
-            check(ConvertStringSidToSidW(
-                wide("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464").as_ptr(),
-                &mut sid,
-            ))?;
-            Ok(Self {
-                user_info,
-                installer: Allocation(sid),
-            })
-        }
-    }
-    fn user(&self) -> PSID {
-        unsafe { (*self.user_info.as_ptr().cast::<TOKEN_USER>()).User.Sid }
-    }
-    fn trusted(&self, sid: PSID) -> bool {
-        unsafe {
-            EqualSid(self.user(), sid) != 0
-                || EqualSid(self.installer.0, sid) != 0
-                || IsWellKnownSid(sid, WinLocalSystemSid) != 0
-                || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
-        }
-    }
-    fn acl(&self, file: &fs::File, private: bool, is_dir: bool) -> Result<()> {
-        unsafe {
-            let (mut owner, mut acl, mut descriptor) = (null_mut(), null_mut(), null_mut());
-            // Cargo's incremental files can exceed MAX_PATH. Query the open
-            // object, not its normalized DOS name through another Win32 API.
-            let status = GetSecurityInfo(
-                file.as_raw_handle(),
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                &mut owner,
-                null_mut(),
-                &mut acl,
-                null_mut(),
-                &mut descriptor,
-            );
-            if status != 0 {
-                return Err(io::Error::from_raw_os_error(status as i32).into());
-            }
-            let _owned = Allocation(descriptor);
-            ensure!(
-                !owner.is_null() && self.trusted(owner) && !acl.is_null(),
-                "untrusted owner or missing DACL"
-            );
-            let mut inheritance = false;
-            for index in 0..(*acl).AceCount {
-                let mut raw = null_mut();
-                check(GetAce(acl, index.into(), &mut raw))?;
-                let header = &*raw.cast::<ACE_HEADER>();
-                let flags = u32::from(header.AceFlags);
-                if !private && flags & INHERIT_ONLY_ACE != 0 {
-                    continue;
-                }
-                // Refuse unknown ACE forms instead of guessing at conditional rights.
-                ensure!(header.AceType <= 1, "unsupported ACL entry");
-                if header.AceType == 1 {
-                    continue;
-                }
-                let ace = &*raw.cast::<ACCESS_ALLOWED_ACE>();
-                let sid = (&raw const ace.SidStart).cast_mut().cast();
-                if self.trusted(sid) {
-                    if EqualSid(self.user(), sid) != 0
-                        && flags
-                            & (OBJECT_INHERIT_ACE
-                                | CONTAINER_INHERIT_ACE
-                                | NO_PROPAGATE_INHERIT_ACE)
-                            == OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
-                        && ace.Mask & FILE_ALL_ACCESS == FILE_ALL_ACCESS
-                    {
-                        inheritance = true;
-                    }
-                } else {
-                    // On an ancestor, list/read and creating unrelated children do
-                    // not grant replacement of this already-existing component.
-                    let readonly_or_add = FILE_GENERIC_READ
-                        | FILE_GENERIC_EXECUTE
-                        | FILE_ADD_FILE
-                        | FILE_ADD_SUBDIRECTORY;
-                    ensure!(
-                        !private && ace.Mask & !readonly_or_add == 0,
-                        "non-private ACL or replaceable ancestor"
-                    );
-                }
-            }
-            ensure!(
-                !private || !is_dir || inheritance,
-                "requires inheritable private user full control"
-            );
-            Ok(())
-        }
-    }
-}
-
-pub(super) fn private(p: &Path) -> Result<()> {
-    let root = normal_path(p)?;
-    ensure!(directory(&root), "expected private cache directory");
-    let who = Principals::current()?;
-    for parent in root
-        .ancestors()
-        .skip(1)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-    {
-        who.acl(&open_metadata(parent, READ_CONTROL)?, false, true)?;
-    }
-    // Verify pre-existing contents too. Cargo uses hard links internally: every
-    // name of a multiply-linked file must be accounted for within this tree.
-    let mut links = HashMap::new();
-    let mut stack = vec![root];
-    while let Some(path) = stack.pop() {
-        // Reject Win32-normalized names before opening anything by DOS path.
-        let path = normal_path(&path)?;
-        let file = open_metadata(&path, FILE_READ_ATTRIBUTES | READ_CONTROL)?;
-        let i = handle_info(&file)?;
-        let dir = i.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-        who.acl(&file, true, dir)?;
-        if dir {
-            for entry in path.read_dir()? {
-                stack.push(entry?.path());
-            }
-        } else if i.nNumberOfLinks != 1 {
-            let e = links.entry(id(&i)).or_insert((0usize, i.nNumberOfLinks));
-            e.0 += 1;
-        }
-    }
-    ensure!(
-        links.values().all(|&(seen, count)| seen == count as usize),
-        "external target hard link"
-    );
-    Ok(())
-}
-pub(super) fn create_private(path: &Path) -> io::Result<()> {
-    fs::create_dir(path)
-}
 pub(super) fn cargo_home() -> Result<PathBuf> {
     Ok(env::var_os("CARGO_HOME").map(PathBuf::from).unwrap_or(
         PathBuf::from(env::var_os("USERPROFILE").context("missing user profile")?).join(".cargo"),

@@ -1,11 +1,6 @@
 //! Real Cargo in a private, unconfigured user environment. No SDK or server.
 use anyhow::{ensure, Result};
-use std::{
-    fs,
-    os::unix::fs::{symlink, PermissionsExt},
-    path::Path,
-    process::Command,
-};
+use std::{fs, os::unix::fs::symlink, path::Path, process::Command};
 
 fn invoke(root: &Path, cache: &Path, op: &str, code: i32) -> Result<String> {
     Ok(run(root, cache, op, code, &["--verbose"])?.0)
@@ -95,7 +90,7 @@ fn unrelated_or_stale_rlib_does_not_qualify() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires unprivileged user, host Cargo"]
+#[ignore = "requires host Cargo"]
 fn checkout_dirty_retained_and_fallback() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let base = dir.path().canonicalize()?;
@@ -103,7 +98,6 @@ fn checkout_dirty_retained_and_fallback() -> Result<()> {
     let cache = base.join("cache");
     fs::create_dir_all(root.join("src"))?;
     fs::create_dir(&cache)?;
-    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700))?;
     fs::write(
         root.join("Cargo.toml"),
         "[package]\nname='diskprobe'\nversion='0.1.0'\nedition='2021'\n",
@@ -198,6 +192,9 @@ fn checkout_dirty_retained_and_fallback() -> Result<()> {
         "{rebuilt}"
     );
     verify_rlib(&report, &source, &target)?;
+    let alias = base.join("alias");
+    symlink(&cache, &alias)?;
+    ensure!(invoke(&root, &alias, "test", 0)?.contains("local retained"));
     let (_, verdict) = run(&root, &cache, "test", 0, &[])?;
     ensure!(
         verdict.lines().any(|l| l == "test check ... ok"),
@@ -227,10 +224,5 @@ fn checkout_dirty_retained_and_fallback() -> Result<()> {
     ensure!(check_reason(101, "build-script")?.contains("error: must execute"));
     fs::write(root.join("Cargo.toml"), "not valid toml")?;
     check_reason(101, "metadata-unavailable")?;
-    let alias = base.join("alias");
-    symlink(&cache, &alias)?;
-    invoke(&root, &alias, "build", 1)?;
-    fs::set_permissions(&cache, fs::Permissions::from_mode(0o755))?;
-    invoke(&root, &cache, "build", 1)?;
     Ok(())
 }
