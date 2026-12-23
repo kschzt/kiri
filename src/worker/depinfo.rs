@@ -194,27 +194,30 @@ fn literal(b: &[u8]) -> Option<PathBuf> {
 /// The places after each such word in any bytes. `field` tells, from what is before a
 /// word, that it is none.
 fn mentions(b: &[u8], field: impl Fn(&[u8]) -> bool) -> Result<Vec<usize>> {
-    let all = |word: &[u8], next: &[u8]| {
-        let mut found = vec![];
-        let mut at = 0;
-        while let Some(i) = b[at..].iter().position(|c| *c == word[0]) {
-            let (before, rest) = b.split_at(at + i);
-            if rest
-                .get(..word.len())
-                .is_some_and(|w| w.eq_ignore_ascii_case(word))
-                && (next.is_empty() || rest.get(word.len()).is_some_and(|c| next.contains(c)))
-                && !field(before)
-            {
-                found.push(at + i + word.len());
-            }
-            at += i + 1;
+    let mut found = vec![];
+    // Whole libraries are searched, so look only where one of the words can start.
+    for i in memchr::memchr2_iter(b'.', b'+', b) {
+        let (before, rest) = b.split_at(i);
+        let starts = |word: &[u8]| {
+            let start = rest.get(..word.len());
+            start.is_some_and(|w| w.eq_ignore_ascii_case(word))
+        };
+        let operand = |c: &u8| b" \t\"\\".contains(c);
+        let end = if starts(b".incbin") {
+            b".incbin".len()
+        } else if starts(b".include") && rest.get(b".include".len()).is_some_and(operand) {
+            b".include".len()
+        } else {
+            ensure!(
+                !starts(b"+verbatim") || field(before),
+                "a verbatim native library name"
+            );
+            continue;
+        };
+        if !field(before) {
+            found.push(i + end);
         }
-        found
-    };
-    let verbatim = !all(b"+verbatim", b"").is_empty();
-    ensure!(!verbatim, "a verbatim native library name");
-    let mut found = all(b".incbin", b"");
-    found.extend(all(b".include", b" \t\"\\"));
+    }
     Ok(found)
 }
 /// The same for a finished library, which can export a macro. In its metadata the byte
