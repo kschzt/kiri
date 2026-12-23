@@ -6,11 +6,15 @@ use std::{
     process::{ExitCode, ExitStatus},
 };
 
-#[cfg(unix)]
 mod cargo;
 mod help;
 #[cfg(target_os = "linux")]
 mod server;
+#[cfg(unix)]
+mod signals;
+#[cfg(windows)]
+#[path = "session/console.rs"]
+mod signals;
 #[cfg(target_os = "linux")]
 mod wire;
 #[cfg(target_os = "linux")]
@@ -65,36 +69,5 @@ pub fn run() -> ExitCode {
     if let Some(code) = help::answer(&args) {
         return code;
     }
-    #[cfg(unix)]
-    if args[0] != "local" {
-        return finish(cargo::run(&args));
-    }
-    let args: Result<Vec<_>, _> = args.into_iter().skip(1).map(|a| a.into_string()).collect();
-    match args {
-        Ok(args) => finish(local(&args)),
-        Err(_) => {
-            eprintln!("kiri: an argument is not valid UTF-8. Rename it, or run Cargo directly.");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-#[tokio::main]
-async fn local(args: &[String]) -> Result<ExitStatus> {
-    #[cfg(unix)]
-    let term = async {
-        use tokio::signal::unix::{signal, SignalKind};
-        match signal(SignalKind::terminate()) {
-            Ok(mut term) => term.recv().await,
-            Err(_) => std::future::pending().await,
-        }
-    };
-    #[cfg(not(unix))]
-    let term = std::future::pending::<()>();
-    tokio::select! {
-        biased;
-        _ = term => anyhow::bail!("cancelled"),
-        _ = tokio::signal::ctrl_c() => anyhow::bail!("cancelled"),
-        result = crate::checkout::run(args) => result,
-    }
+    finish(cargo::run(&args))
 }
