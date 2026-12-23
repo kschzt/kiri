@@ -1,8 +1,8 @@
 # Kiri
 
-Kiri makes any Rust project build faster, with or without remote build execution (RBE). It reuses build outputs across builds and machines through the [Remote Execution API (REAPI)](https://github.com/bazelbuild/remote-apis). Cargo still resolves your dependencies and decides what needs building. You don’t have to write a second set of build rules.
+Kiri lets you reuse Rust build outputs across machines through the [Remote Execution API (REAPI)](https://github.com/bazelbuild/remote-apis). Cargo still resolves your dependencies and decides what needs building. You don’t have to write a second set of build rules.
 
-Inspired by Chromium’s [Siso](https://chromium.googlesource.com/build/+/refs/heads/main/siso/README.md), Kiri looks for stored outputs before starting a compiler. You can use it without a server, connect a shared cache, or build on remote workers. Any standard REAPI service will do, such as [NativeLink](https://github.com/TraceMachina/nativelink) or [Buildbarn](https://github.com/buildbarn).
+It makes any Rust project build faster, with or without remote build execution (RBE). Inspired by Chromium’s [Siso](https://chromium.googlesource.com/build/+/refs/heads/main/siso/README.md), Kiri looks for stored outputs before starting a compiler. You can use it without a server, connect a shared cache, or build on remote workers. Any standard REAPI service will do, such as [NativeLink](https://github.com/TraceMachina/nativelink) or [Buildbarn](https://github.com/buildbarn).
 
 To use it, type `kiri` where you would type `cargo`.
 
