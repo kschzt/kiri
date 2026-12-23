@@ -2,8 +2,8 @@
 //!
 //! `cc|ar TOOL -- ARG...`. The key holds the tools, arguments, environment and
 //! every file read. A command whose inputs cannot all be known runs unchanged.
+use crate::Blob;
 use anyhow::{bail, ensure, Context, Result};
-use cargo_kiri::Blob;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -24,7 +24,7 @@ const USAGE: &str = "expected cc|ar TOOL -- [ARGS...]";
 
 /// Delegate arguments when this process was started as the native tool helper,
 /// by name (a link called `kiri-native-tool`) or as `--native-tool`.
-pub(crate) fn requested() -> Option<Vec<OsString>> {
+pub fn requested() -> Option<Vec<OsString>> {
     let mut args = env::args_os();
     let name = args.next().unwrap_or_default();
     let mut args = args.peekable();
@@ -34,7 +34,7 @@ pub(crate) fn requested() -> Option<Vec<OsString>> {
     Some(args.collect())
 }
 /// Returns only for a usage error or a completed product; otherwise becomes the tool.
-pub(crate) fn run(args: &[OsString]) -> io::Result<i32> {
+pub fn run(args: &[OsString]) -> io::Result<i32> {
     let [kind, tool, sep, raw @ ..] = args else {
         return Err(io::Error::other(USAGE));
     };

@@ -1,0 +1,144 @@
+//! Running a command and handing its outcome to Cargo.
+use super::{kinds::launcher, rustc::operand};
+use std::{
+    collections::BTreeMap,
+    env,
+    ffi::{OsStr, OsString},
+    fs::File,
+    io::{self, BufRead, BufReader, Write},
+    os::{fd::AsRawFd, unix::process::ExitStatusExt},
+    path::PathBuf,
+    process::{self, Command, ExitStatus, Stdio},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+/// A command to run as it is. Everything the worker knows about it is in here, not in
+/// the worker's own process, which may serve other commands too.
+#[derive(Clone)]
+pub struct Request {
+    pub program: OsString,
+    pub args: Vec<OsString>,
+    pub cwd: PathBuf,
+    pub env: BTreeMap<OsString, OsString>,
+    /// The program is a build script.
+    pub script: bool,
+    /// Marks the events of one command.
+    pub id: String,
+}
+impl Request {
+    /// What Cargo, or the launcher of a build script, started this process for.
+    pub fn from_process() -> io::Result<Self> {
+        let mut args = env::args_os().skip(1);
+        let script = launcher::launched();
+        let missing = || io::Error::other("expected command");
+        let program = script.clone().map(PathBuf::into_os_string);
+        let program = program.or_else(|| args.next()).ok_or_else(missing)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        Ok(Self {
+            program,
+            args: args.collect(),
+            script: script.is_some(),
+            cwd: env::current_dir()?,
+            env: env::vars_os().collect(),
+            id: format!("{}-{}", process::id(), now.as_nanos()),
+        })
+    }
+    pub fn var(&self, name: impl AsRef<OsStr>) -> Option<&OsStr> {
+        self.env.get(name.as_ref()).map(OsString::as_os_str)
+    }
+    /// The argument after `flag`.
+    pub fn operand(&self, flag: &str) -> Option<&OsStr> {
+        operand(&self.args, flag)
+    }
+    /// The directories in a variable such as PATH.
+    pub fn split(&self, name: &str) -> Vec<PathBuf> {
+        env::split_paths(self.var(name).unwrap_or_default()).collect()
+    }
+    /// Another program, started the way this command is.
+    pub fn start(&self, program: impl AsRef<OsStr>) -> Command {
+        let mut c = Command::new(program);
+        c.env_clear().envs(&self.env).current_dir(&self.cwd);
+        c
+    }
+    pub fn command(&self) -> Command {
+        let mut c = self.start(&self.program);
+        c.args(&self.args);
+        c
+    }
+}
+/// How a command ended. Cargo has already seen both streams.
+pub struct Run {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+/// Run a command here and pass its messages on as they come: Cargo starts dependents
+/// as soon as it hears that the metadata is ready.
+pub fn local(request: &Request) -> io::Result<Run> {
+    fn pass(from: impl io::Read, mut to: impl Write) -> Vec<u8> {
+        let (mut from, mut all) = (BufReader::new(from), Vec::new());
+        loop {
+            let old = all.len();
+            if !matches!(from.read_until(b'\n', &mut all), Ok(n) if n > 0) {
+                return all;
+            }
+            let _ = to.write_all(&all[old..]).and_then(|()| to.flush());
+        }
+    }
+    let mut child = request
+        .command()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let (stdout, stderr) = std::thread::scope(|s| {
+        let out = s.spawn(|| pass(out, io::stdout()));
+        let err = pass(err, io::stderr());
+        (out.join().unwrap_or_default(), err)
+    });
+    Ok(Run {
+        status: child.wait()?,
+        stdout,
+        stderr,
+    })
+}
+/// End as the compiler did: with its exit code, or by the same signal.
+pub fn propagate(s: ExitStatus) -> io::Result<i32> {
+    if let Some(code) = s.code() {
+        return Ok(code);
+    }
+    let sig = s
+        .signal()
+        .ok_or_else(|| io::Error::other("unknown compiler status"))?;
+    unsafe {
+        let mut set = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, sig);
+        libc::signal(sig, libc::SIG_DFL);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        libc::raise(sig);
+    }
+    // Still here: the signal is ignored for this process.
+    Ok(128 + sig)
+}
+/// Do `work` in a child that Cargo does not wait for, if there can be one. Only this
+/// thread may exist when it is called.
+pub fn background(work: impl FnOnce()) {
+    let Ok(null) = File::options().read(true).write(true).open("/dev/null") else {
+        return;
+    };
+    match unsafe { libc::fork() } {
+        -1 => {}
+        0 => {
+            for fd in 0..3 {
+                unsafe { libc::dup2(null.as_raw_fd(), fd) };
+            }
+            work();
+            unsafe { libc::_exit(0) }
+        }
+        // The child has it now, with the files it owns.
+        _ => std::mem::forget(work),
+    }
+}
