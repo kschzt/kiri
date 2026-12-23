@@ -1093,19 +1093,32 @@ def selections(shared):
     print(f'{c.root.name}: passed; {c.count} cargo runs')
 
 
+# Takes a moment to compile. Many more steps, and rustc would warn.
+SLOW = '#[allow(long_running_const_eval)] pub const %s: u64 = {let (mut x, mut i) = (%s, 0u64); while i < 300_000 {x = x ^ (x << 1) ^ i; i += 1;} x};\n'
+
+
 def states(shared):
     """A machine with an empty target goes on from the state that another one stored."""
     c = Case('states-' + shared.split(':')[0], chain, dict(app='app', leaf='low'), shared)
     write(c.root / 'home/config.toml', '')
     edited, show, state = c.ws / 'low/src/edited.rs', ['-p', 'app', '--', '--nocapture'], c.target / 'debug/incremental'
     good, crates = edited.read_text(), {'low', 'mid', 'high', 'app'}
+    # Large enough that loading its state is quicker, however busy the machine is.
+    with open(c.ws / 'low/src/lib.rs', 'a') as f:
+        f.writelines(SLOW % (f'LONG{i}', i) for i in range(5))
+
+    def loaded_for(wanted):
+        """The others are small. Then Kiri may find that compiling them is as quick."""
+        found = c.phase('state_loaded')
+        quick = {e['crate'] for e in c.events if e['phase'] == 'state_not_loaded' and 'a compile without state' in e['reason']}
+        return found <= wanted <= found | quick and wanted & {'low'} <= found
 
     def build(what, loaded, rc=0, **extra):
         """On an empty target: what plain Cargo says, and state loaded for these crates."""
         want = c.run(rc=rc, args=show)
         got = c.run(extra, rc, args=show)
         assert re.findall('^total .*', got.stdout, re.M) == re.findall('^total .*', want.stdout, re.M), what
-        assert not notices(got) and loaded in (None, c.phase('state_loaded')), (what, c.events)
+        assert not notices(got) and (loaded is None or loaded_for(loaded)), (what, c.events)
         return got
 
     build('first build', set())
@@ -1119,7 +1132,8 @@ def states(shared):
         edited.write_text(good.replace('1', value))
         build('edit', crates)
         assert set(c.compiled(False)) == crates and c.harnesses() == 1
-        assert sum(e['phase'] == 'state_loaded' for e in c.events) == 5
+        # The library and the test of `app` each ask.
+        assert sum(e['phase'] in ('state_loaded', 'state_not_loaded') for e in c.events) == 5
     # Cargo's folder is left alone when it has state.
     edited.write_text(good.replace('1', '4'))
     before = objects(state)
@@ -1192,16 +1206,16 @@ def states(shared):
     c.run(dict(CARGO_INCREMENTAL='0'), args=show)
     assert not any(e['phase'].startswith('state') for e in c.events)
     # Checking has state of its own. A warning in code that did not change comes from it.
-    # The constants take a while: state of a compile that is done in a moment is not stored.
+    # State of a compile that is done in a moment is not stored.
     c.cmd, warnings = 'check', lambda q: sorted(re.findall('^warning.*', q.stderr, re.M))
     libs = {c.ws / n / 'src/lib.rs': (c.ws / n / 'src/lib.rs').read_text() for n in crates}
     for value, loaded in ('12', set()), ('13', crates):
         for p, t in libs.items():
-            p.write_text(t + '#[allow(long_running_const_eval)] pub const SLOW: u64 = {let (mut x, mut i) = (%s, 0); while i < 300_000 {x = x ^ (x << 1) ^ i; i += 1;} x};\n' % value)
+            p.write_text(t + SLOW % ('SLOW', value))
         want = c.run(args=['-p', 'app'])
         got = c.run({}, args=['-p', 'app'])
         assert warnings(got) == warnings(want) and len(warnings(want)) > 4, (warnings(want), warnings(got))
-        assert c.phase('state_loaded') == loaded and c.phase('state_stored') == crates, c.events
+        assert loaded_for(loaded) and c.phase('state_stored') == crates, c.events
     print(f'{c.root.name}: passed; {c.count} cargo runs')
 
 
