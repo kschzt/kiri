@@ -8,6 +8,7 @@
 use super::{
     completion::propagate,
     editable::installed_event as note,
+    places::{Bound, Places},
     runner::{
         background, compiler, digest, open, operand, run_streaming, store_failed, stores, within,
         LOOKUP, TRANSFER,
@@ -152,6 +153,9 @@ pub(super) fn run(args: Vec<OsString>) -> io::Result<i32> {
 struct Declared {
     files: BTreeSet<PathBuf>,
     env: BTreeSet<String>,
+    /// The places the result belongs to. Set after the key of the rest was made.
+    #[serde(default)]
+    bound: Bound,
 }
 struct Script {
     label: String,
@@ -160,6 +164,7 @@ struct Script {
     immutable: Vec<PathBuf>,
     parts: (String, Blob, Vec<OsString>),
     selector: Blob,
+    places: Places,
     began: Instant,
 }
 const ARCHIVE: &str = "script-run";
@@ -174,6 +179,11 @@ impl Script {
             .or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".cargo")));
         let mut s = Self {
             label: env::var("CARGO_PKG_NAME").unwrap_or_default(),
+            places: Places::new(
+                Path::new(&env::var_os("OUT_DIR").context("no OUT_DIR")?),
+                &env::current_dir()?,
+                None,
+            ),
             out: env::var_os("OUT_DIR").context("no OUT_DIR")?.into(),
             cwd: env::current_dir()?,
             // Cargo never looks for changes in these.
@@ -198,6 +208,10 @@ impl Script {
             .filter(|(k, _)| k.to_str().is_none_or(relevant))
             .collect();
         vars.sort();
+        let named: Vec<_> = vars
+            .iter()
+            .map(|(k, v)| (k, self.places.name_os(v)))
+            .collect();
         // Another script's metadata names files it made or found. Cargo runs this
         // script again whenever that one ran again, so look at those files.
         let mut upstream = Vec::new();
@@ -213,10 +227,10 @@ impl Script {
             }
         }
         Blob::of(&(
-            "kiri/script-run/selector/1",
+            "kiri/script-run/selector/2",
             &self.parts,
-            &self.cwd,
-            vars,
+            self.places.name_path(&self.cwd),
+            named,
             upstream,
             tools()?,
         ))
@@ -232,7 +246,7 @@ impl Script {
             found = self.package(true)?;
         }
         for p in &d.files {
-            let p = self.cwd.join(p);
+            let p = self.cwd.join(self.places.real_path(p));
             if self.fixed(&p) || p.starts_with(&self.out) {
                 continue;
             }
@@ -245,9 +259,17 @@ impl Script {
             .env
             .iter()
             .filter(|k| !matches!(k.as_str(), "NUM_JOBS" | "CARGO_MAKEFLAGS" | "RUSTC_WRAPPER"))
-            .map(|k| (k, env::var_os(k)))
+            .map(|k| (k, env::var_os(k).map(|v| self.places.name_os(v))))
             .collect();
-        Blob::of(&("kiri/script-run/1", &self.selector, d, found, vars))
+        let key = (
+            "kiri/script-run/2",
+            &self.selector,
+            &d.files,
+            &d.env,
+            found,
+            vars,
+        );
+        Blob::of(&key)
     }
     fn package(&self, read: bool) -> Result<Vec<Found>> {
         let (mut found, walk) = (
@@ -270,6 +292,7 @@ impl Script {
     ) -> Result<()> {
         let mut add = |mode, time, contents| {
             found.push(Found {
+                named: self.places.name_path(p),
                 path: p.into(),
                 mode,
                 contents,
@@ -339,6 +362,7 @@ impl Script {
                 let Ok(key) = self.key(&list) else {
                     return Ok(None);
                 };
+                let key = self.places.bind(&key, &list.bound)?;
                 let hit = db.restore(&key.hash, &archive_name, t.path(), true, None);
                 let Some((out, err, ..)) = within(TRANSFER, hit).await? else {
                     return Ok(None);
@@ -358,7 +382,7 @@ impl Script {
                     note(
                         json!({"phase":"script_hit","package":self.label,"tier":tier,"key":key.hash,"ms":ms}),
                     );
-                    return Some((out, err));
+                    return Some((self.places.real(&out), self.places.real(&err)));
                 }
                 Ok(None) => note(json!({"phase":"script_miss","package":self.label,"tier":tier})),
                 Err(e) => store_failed(tier, &self.label, &e),
@@ -425,7 +449,18 @@ impl Script {
             return Ok(0);
         }
         let sent = Instant::now();
-        let done = self.upload(&key, &list, &dir, (&out, &err));
+        let (out, err) = (self.places.name(&out), self.places.name(&err));
+        let done = (|| {
+            let mut list = list;
+            self.places
+                .search_file(&dir.join(ARCHIVE), &mut list.bound)?;
+            for text in [&out, &err] {
+                self.places.search(text, &mut list.bound);
+            }
+            note(json!({"phase":"script_bound","package":self.label,"bound":list.bound}));
+            let key = self.places.bind(&key, &list.bound)?;
+            self.upload(&key, &list, &dir, (&out, &err))
+        })();
         let _ = fs::remove_dir_all(dir);
         let sent = sent.elapsed().as_millis() as u64;
         note(match done {
@@ -443,7 +478,7 @@ impl Script {
         start: (i64, i64),
         before: &[Found],
     ) -> Result<(Blob, Declared, tempfile::TempDir)> {
-        let list = declared(out);
+        let list = declared(&self.places.name(out));
         if let Some(p) = self.elsewhere(out) {
             bail!("it names its own file outside OUT_DIR: {}", p.display());
         }
@@ -458,7 +493,7 @@ impl Script {
             .find(|b| !now.iter().any(|f| f.path == b.path));
         ensure!(gone.is_none(), "a file of the package went away");
         for p in &list.files {
-            let p = self.cwd.join(p);
+            let p = self.cwd.join(self.places.real_path(p));
             if !p.starts_with(&self.out) && p.exists() {
                 let walk = Walk {
                     read: false,
@@ -547,7 +582,9 @@ impl Script {
 }
 #[derive(Serialize)]
 struct Found {
+    #[serde(skip)]
     path: PathBuf,
+    named: PathBuf,
     mode: u32,
     contents: Option<Blob>,
     /// For comparing with the start of a run; not part of any key.
@@ -582,6 +619,7 @@ fn declared(stdout: &[u8]) -> Declared {
     let mut d = Declared {
         files: BTreeSet::new(),
         env: BTreeSet::new(),
+        bound: Bound::new(),
     };
     for line in stdout.split(|b| *b == b'\n') {
         let Some(l) = std::str::from_utf8(line).ok().and_then(directive) else {

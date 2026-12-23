@@ -5,7 +5,9 @@ use super::dep;
 use super::{
     completion::{self, Completion},
     editable::installed_event as note,
-    incremental_local, rust_inputs, script_runs, tool_cache,
+    incremental_local,
+    places::{Bound, Places},
+    rust_inputs, script_runs, tool_cache,
     verified_store::Backend,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -295,6 +297,7 @@ struct Unit {
     search: Vec<(String, PathBuf)>,
     /// A proc macro or a program: the linker's inputs belong in the key too.
     links: bool,
+    places: Places,
 }
 impl Unit {
     /// Where dependencies are. Newer Cargo lists only indirect ones for searching.
@@ -445,6 +448,7 @@ fn parse(raw: &[OsString]) -> Option<Unit> {
     // Newer Cargo gives every build script its own directory and no suffix.
     let (name, suffix) = (name?, suffix.unwrap_or_default());
     let stem = format!("{name}{suffix}");
+    let place = out.clone()?;
     Some(Unit {
         source: source?,
         upload: out.clone()?,
@@ -468,6 +472,7 @@ fn parse(raw: &[OsString]) -> Option<Unit> {
             .map(|(k, p)| (k, cwd.join(p)))
             .collect(),
         name,
+        places: Places::new(&place, &cwd, None),
         cwd,
     })
 }
@@ -574,10 +579,10 @@ pub(super) fn compiler(tool: &OsStr) -> Result<(PathBuf, Blob)> {
         .iter()
         .map(|(p, m)| (p, tool_cache::stamp(m)))
         .collect();
-    let id = remembered(&("compiler/1", &stamps, sources), old, || {
+    let id = remembered(&("compiler/2", &stamps, sources), old, || {
         let all: Vec<_> = files
             .keys()
-            .map(|p| Ok((p, digest(p)?)))
+            .map(|p| Ok((p.strip_prefix(&sys)?, digest(p)?)))
             .collect::<Result<_>>()?;
         Blob::of(&("compiler/1", all, sources))
     })?;
@@ -590,20 +595,22 @@ fn selector(u: &Unit, raw: &[OsString], compiler: &Blob) -> Result<Blob> {
     // depfile and bound by value; product() adds those a proc macro commonly reads.
     let mut vars: Vec<_> = env::vars_os()
         .filter(|(k, _)| k.as_bytes().starts_with(b"RUSTC_") && !k.as_bytes().ends_with(b"WRAPPER"))
+        .map(|(k, v)| (k, u.places.name_os(v)))
         .collect();
     vars.sort();
     // The width of the terminal only changes how messages are wrapped.
     let args: Vec<_> = raw
         .iter()
         .filter(|a| !a.as_bytes().starts_with(b"--diagnostic-width="))
+        .map(|a| u.places.name_os(a))
         .collect();
     Blob::of(&(
-        "kiri/runner-library/selector/3",
+        "kiri/runner-library/selector/4",
         compiler,
         args,
         // Branches differ in which files they have; each gets its own input list.
         digest(&u.source)?,
-        &u.cwd,
+        u.places.name_path(&u.cwd),
         vars,
     ))
 }
@@ -617,6 +624,24 @@ struct Inputs {
     macros: BTreeSet<PathBuf>,
     /// What the linker read.
     linked: BTreeSet<PathBuf>,
+}
+impl Inputs {
+    fn each(&self, f: impl Fn(&Path) -> PathBuf) -> Self {
+        let all = |s: &BTreeSet<PathBuf>| s.iter().map(|p| f(p)).collect();
+        Self {
+            files: all(&self.files),
+            env: self.env.clone(),
+            macros: all(&self.macros),
+            linked: all(&self.linked),
+        }
+    }
+}
+/// What is stored under the selector: input names, with symbols for the places,
+/// and the places that the result belongs to.
+#[derive(Serialize, Deserialize)]
+struct Listed {
+    inputs: Inputs,
+    bound: Bound,
 }
 /// What a macro may read without reporting it: the files of the package being
 /// compiled, and the files and variables its build script told Cargo to watch.
@@ -733,13 +758,14 @@ fn package_variable(k: &str) -> bool {
         || matches!(k, "CARGO_CRATE_NAME" | "OUT_DIR")
 }
 fn product(u: &Unit, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
+    let name = |p: &Path| u.places.name_path(p);
     ensure!(inputs.files.contains(&u.source), "wrong input list");
     let files = inputs
         .files
         .iter()
         .map(|p| {
             let other = other_module(p).is_some_and(|p| p.exists());
-            Ok((p, digest(p)?, other))
+            Ok((name(p), digest(p)?, other))
         })
         .collect::<Result<Vec<_>>>()?;
     let mut names = inputs.env.clone();
@@ -749,7 +775,7 @@ fn product(u: &Unit, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
         for p in read.into_iter().chain(inputs.macros.clone()) {
             let b = p.is_file().then(|| digest(&p)).transpose()?;
             let dir = p.is_dir().then(|| p.canonicalize()).transpose()?;
-            extra.push((p, b, dir));
+            extra.push((name(&p), b, dir.map(|d| name(&d))));
         }
         names.extend(vars);
         names.extend(
@@ -758,34 +784,45 @@ fn product(u: &Unit, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
                 .filter(|k| package_variable(k)),
         );
     }
-    let vars: Vec<_> = names.iter().map(|k| (k, env::var_os(k))).collect();
+    let vars: Vec<_> = names
+        .iter()
+        .map(|k| (k, env::var_os(k).map(|v| u.places.name_os(v))))
+        .collect();
     // An extern's metadata carries the hashes of everything below it.
     let externs = u
         .externs
         .iter()
-        .map(|(n, p)| Ok((n, p, digest(p)?)))
+        .map(|(n, p)| Ok((n, name(p), digest(p)?)))
         .collect::<Result<Vec<_>>>()?;
     if u.links {
         let linked = inputs
             .linked
             .iter()
-            .map(|p| Ok((p, digest(p)?)))
+            .map(|p| Ok((name(p), digest(p)?)))
             .collect::<Result<Vec<_>>>()?;
         let names: Vec<_> = u
             .search
             .iter()
-            .map(|(k, d)| (k, d, host_link::names(d)))
+            .map(|(k, d)| (k, name(d), host_link::names(d)))
             .collect();
-        let kind = "kiri/runner-link/product/1";
+        let kind = "kiri/runner-link/product/2";
         return Blob::of(&(kind, selector, files, extra, vars, externs, linked, names));
     }
     let search = u
         .search
         .iter()
-        .map(|(k, d)| Ok((k, d, libraries(k, d)?)))
+        .map(|(k, d)| {
+            let found = libraries(k, d)?;
+            let found = found.map(|f| {
+                f.into_iter()
+                    .map(|(p, b)| (name(&p), b))
+                    .collect::<Vec<_>>()
+            });
+            Ok((k, name(d), found))
+        })
         .collect::<Result<Vec<_>>>()?;
     Blob::of(&(
-        "kiri/runner-library/product/2",
+        "kiri/runner-library/product/3",
         selector,
         files,
         extra,
@@ -836,23 +873,60 @@ pub(super) fn store_failed(tier: &str, name: &str, e: &anyhow::Error) {
     note(json!({"phase":"library_store_error","crate":name,"tier":tier,"reason":format!("{e:#}")}));
 }
 const LIST: &str = "inputs.json";
+/// The finished files as they are stored: dep-info names the places by symbol, the
+/// others are what the compiler wrote.
+fn staged(u: &Unit) -> Result<tempfile::TempDir> {
+    let d = tempfile::tempdir_in(&u.out)?;
+    for (i, n) in u.slots.iter().enumerate() {
+        let (from, to) = (u.upload.join(n), d.path().join(n));
+        if i == 0 {
+            fs::write(&to, u.places.name(&fs::read(&from)?))?;
+            fs::set_permissions(&to, fs::metadata(&from)?.permissions())?;
+        } else {
+            fs::hard_link(from, to)?;
+        }
+    }
+    Ok(d)
+}
+/// The places that a result belongs to: those its files or messages contain. `named`
+/// is the dep-info and messages, with symbols, which only hold what has no symbol.
+fn bound(u: &Unit, dir: &Path, named: &[&[u8]], inputs: &Inputs) -> Result<Bound> {
+    let mut bound = Bound::new();
+    for n in &u.slots[1..] {
+        u.places.search_file(&dir.join(n), &mut bound)?;
+    }
+    u.places
+        .search(&fs::read(dir.join(&u.slots[0]))?, &mut bound);
+    for text in named {
+        u.places.search(text, &mut bound);
+    }
+    // The optimizer can take a short string constant apart, so go by what was read.
+    // A macro does not say what it read; these are the variables that name a place.
+    let macros = ["OUT_DIR", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH"];
+    let macros = macros.iter().filter(|_| !inputs.macros.is_empty());
+    for k in inputs.env.iter().map(String::as_str).chain(macros.copied()) {
+        if let Some(v) = env::var_os(k) {
+            u.places.named_in(&v, &mut bound);
+        }
+    }
+    Ok(bound)
+}
 /// Publish the product before the list that leads to it.
 async fn publish(
     db: &Backend,
     u: &Unit,
     selector: &Blob,
     key: &Blob,
-    inputs: &Inputs,
+    list: &Listed,
+    dir: &Path,
     streams: (&[u8], &[u8]),
     guard: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    db.publish_guarded(
-        &key.hash, &u.slots, &u.upload, streams.0, streams.1, None, guard,
-    )
-    .await?;
+    db.publish_guarded(&key.hash, &u.slots, dir, streams.0, streams.1, None, guard)
+        .await?;
     let t = tempfile::tempdir()?;
     let p = t.path().join(LIST);
-    fs::write(&p, serde_json::to_vec(inputs)?)?;
+    fs::write(&p, serde_json::to_vec(list)?)?;
     db.publish(&selector.hash, &[LIST.into()], t.path(), &[], &[], None)
         .await?;
     Ok(())
@@ -873,6 +947,7 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
         report = Some((host_link::report(raw, &programs, &list)?, list));
         id = Blob::of(&(id, programs))?;
     }
+    u.places = Places::new(&u.out, &u.cwd, Some(&sys));
     let sel = selector(&u, raw, &id)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -898,11 +973,12 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
             {
                 return Ok(None);
             }
-            let inputs: Inputs = serde_json::from_slice(&fs::read(t.path().join(LIST))?)?;
+            let list: Listed = serde_json::from_slice(&fs::read(t.path().join(LIST))?)?;
             // A listed file may simply be gone now.
-            let Ok(key) = product(&u, &sel, &inputs) else {
+            let Ok(key) = product(&u, &sel, &list.inputs.each(|p| u.places.real_path(p))) else {
                 return Ok(None);
             };
+            let key = u.places.bind(&key, &list.bound)?;
             // Left by the previous build of a retained target; Cargo wants new ones.
             for n in &u.slots {
                 match fs::remove_file(u.out.join(n)) {
@@ -916,20 +992,29 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
                 db.restore(&key.hash, &u.slots, &u.out, true, None),
             )
             .await?;
-            anyhow::Ok(hit.map(|(o, e, ..)| (inputs, key, o, e)))
+            anyhow::Ok(hit.map(|(o, e, ..)| (list, key, o, e)))
         });
         match found {
-            Ok(Some((inputs, key, o, e))) => {
+            Ok(Some((list, key, o, e))) => {
+                // Not through a link: the stored copy keeps its symbols.
+                let depfile = u.out.join(&u.slots[0]);
+                let text = fs::read(&depfile)?;
+                let real = tempfile::NamedTempFile::new_in(&u.out)?;
+                fs::write(real.path(), u.places.real(&text))?;
+                fs::set_permissions(real.path(), fs::metadata(&depfile)?.permissions())?;
+                real.persist(&depfile)?;
                 if *tier == "shared" && stores.len() > 1 {
                     // Best effort: the next job on this runner need not ask the shared store.
                     let _ = rt.block_on(async {
                         let db = Backend::new(&stores[0].1, true).await?;
-                        publish(&db, &u, &sel, &key, &inputs, (&o, &e), || Ok(())).await
+                        let dir = staged(&u)?;
+                        let same = || Ok(());
+                        publish(&db, &u, &sel, &key, &list, dir.path(), (&o, &e), same).await
                     });
                 }
                 note(json!({"phase":"library_hit","crate":u.name,"tier":tier,"key":key.hash}));
-                io::stdout().write_all(&o)?;
-                io::stderr().write_all(&e)?;
+                io::stdout().write_all(&u.places.real(&o))?;
+                io::stderr().write_all(&u.places.real(&e))?;
                 return Ok(Some(0));
             }
             Ok(None) => note(json!({"phase":"library_miss","crate":u.name,"tier":tier})),
@@ -972,6 +1057,15 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
         }
         let key = product(&u, &sel, &inputs)?;
         unchanged(&u, &inputs, listed, start)?;
+        let dir = staged(&u)?;
+        let (stdout, stderr) = (u.places.name(&stdout), u.places.name(&stderr));
+        let bound = bound(&u, dir.path(), &[&stdout, &stderr], &inputs)?;
+        let key = u.places.bind(&key, &bound)?;
+        note(json!({"phase":"library_bound","crate":u.name,"bound":bound}));
+        let list = Listed {
+            inputs: inputs.each(|p| u.places.name_path(p)),
+            bound,
+        };
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -987,7 +1081,16 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
                 };
                 within(
                     TRANSFER,
-                    publish(&db, &u, &sel, &key, &inputs, (&stdout, &stderr), same),
+                    publish(
+                        &db,
+                        &u,
+                        &sel,
+                        &key,
+                        &list,
+                        dir.path(),
+                        (&stdout, &stderr),
+                        same,
+                    ),
                 )
                 .await
             });

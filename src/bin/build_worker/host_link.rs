@@ -79,7 +79,7 @@ pub(super) fn programs(raw: &[OsString], sys: &Path) -> Result<Blob> {
     let files = files
         .iter()
         .filter(|p| p.is_file() && seen.insert(*p))
-        .map(|p| Ok((p, digest(p)?)))
+        .map(|p| Ok((p.strip_prefix(sys).unwrap_or(p), digest(p)?)))
         .collect::<Result<Vec<_>>>()?;
     // GNU ld writes LD_RUN_PATH into the program.
     let vars = [
@@ -89,7 +89,7 @@ pub(super) fn programs(raw: &[OsString], sys: &Path) -> Result<Blob> {
         "LD_RUN_PATH",
     ]
     .map(env::var_os);
-    Blob::of(&("kiri/linker/1", files, vars))
+    Blob::of(&("kiri/linker/2", files, vars))
 }
 /// The rustc argument that makes the linker list what it read, or an error if this
 /// linker cannot. The list does not change the linked file.
