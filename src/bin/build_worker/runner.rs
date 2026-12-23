@@ -1,6 +1,7 @@
 //! Combined runner mode, used directly as RUSTC_WRAPPER: restore ordinary
 //! libraries, keep incremental state for the test harnesses of the packages the
 //! user asked for, and exec rustc with untouched arguments for everything else. See docs/runner-rollout.md.
+use super::dep;
 use super::{
     completion::{self, Completion},
     editable::installed_event as note,
@@ -28,8 +29,6 @@ use std::{
     sync::OnceLock,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-#[path = "../../trusted_unit_dep_info.rs"]
-mod dep;
 
 const MODE: &str = "KIRI_RUNNER_MODE";
 const OPT0: &str = "KIRI_HARNESS_OPT0";

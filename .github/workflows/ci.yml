@@ -43,6 +43,12 @@ jobs:
       - name: Compatibility tests
         if: runner.arch == 'X64' || matrix.toolchain == 'msrv'
         run: cargo test --locked --offline --all-targets
+      - name: Runner worker
+        run: |
+          if [[ '${{ matrix.toolchain }}' == pinned ]]; then
+            cargo clippy --locked --offline --all-targets --features runner-worker -- -D warnings
+          fi
+          cargo test --locked --offline --features runner-worker --bin kiri-build-worker
       - name: Change only rustc and verify rollback
         if: runner.arch == 'ARM64' && matrix.toolchain == 'pinned'
         run: |

@@ -1,4 +1,7 @@
 //! Linux Cargo wrapper. Selection happens before launching any compiler.
+#![allow(clippy::too_many_arguments)]
+#[path = "../../trusted_unit_dep_info.rs"]
+mod dep;
 mod depfile_link;
 
 mod editable;
@@ -16,12 +19,12 @@ mod reported_product;
 mod route;
 mod rust_inputs;
 mod verified_store;
-use std::{env, ffi::OsStr, io, os::unix::process::CommandExt, process::Command};
+use std::{env, io, os::unix::process::CommandExt, process::Command};
 
 mod app_phase;
 mod clock;
+mod group_search;
 mod incremental_local;
-mod native_search;
 mod object_inputs;
 mod owner;
 mod runner;

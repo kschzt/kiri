@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
-fn prefix<'a>(a: &'a [OsString], i: usize) -> Option<&'static [u8]> {
+fn prefix(a: &[OsString], i: usize) -> Option<&'static [u8]> {
     let b = a[i].as_bytes();
     if i > 0 && (a[i - 1] == "-C" || a[i - 1] == "--codegen") && b.starts_with(b"incremental=") {
         Some(b"incremental=")
@@ -101,6 +101,7 @@ pub fn prepare(tool: &OsStr, a: &[OsString]) -> Result<(Command, File, Blob)> {
     };
     let lock = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(dir.join(".kiri.lock"))?;

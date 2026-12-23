@@ -1,5 +1,6 @@
 //! Isolated measurement only. One non-product metadata discovery, then the original
 //! unchanged Cargo compiler invocation on a miss. Never synthesize Cargo's depfile.
+use super::dep;
 use super::{multiguard::Group, rust_inputs::Invocation};
 use anyhow::{ensure, Context, Result};
 use cargo_kiri::Blob;
@@ -13,12 +14,6 @@ use std::{
     process::Command,
     time::Instant,
 };
-#[path = "../../trusted_unit_dep_info.rs"]
-mod dep;
-fn absent(p: &Path) -> bool {
-    p.symlink_metadata()
-        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-}
 fn norm(p: &Path) -> Result<PathBuf> {
     Ok(p.canonicalize()?)
 }

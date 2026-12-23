@@ -1,6 +1,7 @@
 //! Per-Cargo-run producer evidence for a bounded, ordinary rlib generation.
 //! Index rows locate evidence only; read both verified CAS files and compare
 //! with the leased in-place Cargo files before constructing frontend authority.
+use super::dep;
 use super::{
     multiguard::Group,
     route::Route,
@@ -13,13 +14,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
-    ffi::OsStr,
     fs::{self, File},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
-#[path = "../../trusted_unit_dep_info.rs"]
-mod dep;
 fn key(k: &Blob) -> Result<Blob> {
     Blob::of(&("kiri/isolated-reported-dso-compiler-files/1", &k.hash))
 }
@@ -52,22 +50,6 @@ fn publish_once(path: &Path, bytes: &[u8]) -> Result<()> {
     f.as_file().sync_all()?;
     f.persist_noclobber(path)?;
     Ok(())
-}
-pub(super) fn record(
-    job: &Path,
-    db: &Backend,
-    rt: &tokio::runtime::Runtime,
-    out: &Path,
-    name: &str,
-    action: Blob,
-    ns: &[String],
-    stdout: &[u8],
-    stderr: &[u8],
-) -> Result<()> {
-    let mut held = Group::new()?;
-    record_held(
-        job, db, rt, out, name, action, ns, stdout, stderr, &mut held, None,
-    )
 }
 pub(super) fn record_held(
     job: &Path,
@@ -138,7 +120,6 @@ pub(super) struct Hint {
     pub cc_args: Vec<String>,
 }
 pub(super) struct Live {
-    ordinary: bool,
     pub held: Group,
     pub namespace: Blob,
     pub sdk_requests: BTreeSet<String>,
@@ -219,12 +200,12 @@ impl HarnessFiles {
 }
 impl Live {
     pub fn new(route: &Route, inv: &Invocation, job: &Path) -> Result<Self> {
-        Self::build(route, inv, job, false)
+        Self::build(route, inv, job)
     }
     pub fn ordinary(route: &Route, inv: &Invocation, job: &Path) -> Result<Self> {
-        Self::build(route, inv, job, true)
+        Self::build(route, inv, job)
     }
-    fn build(route: &Route, inv: &Invocation, job: &Path, ordinary: bool) -> Result<Self> {
+    fn build(route: &Route, inv: &Invocation, job: &Path) -> Result<Self> {
         let mut held = Group::new()?;
         let root_pin = held.pin(&inv.source)?;
         let namespace = Blob::of(&("kiri/observed-crate-root/1", &inv.source, root_pin))?;
@@ -272,7 +253,6 @@ impl Live {
         );
         held.check()?;
         Ok(Self {
-            ordinary,
             held,
             namespace,
             sdk_requests,
@@ -291,10 +271,6 @@ impl Live {
             "unverified compiler/assembler input closure"
         );
         Ok(reported)
-    }
-
-    pub fn explicit_slot(&self, p: &Path) -> bool {
-        self.direct.contains_key(p)
     }
 }
 impl Current for Live {

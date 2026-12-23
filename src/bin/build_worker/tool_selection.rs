@@ -1,12 +1,12 @@
 //! Build-owner discovery for native GNU cc + rustup LLD. Not an admission record.
 //! Queries run once per effective driver profile, never inside a rustc wrapper.
-use super::runtime_identity::{mutable_current, Identity, MutableSelection};
+use super::runtime_identity::MutableSelection;
 use anyhow::{bail, ensure, Context, Result};
 use cargo_kiri::Blob;
 use std::{
     collections::BTreeSet,
     ffi::OsString,
-    fs, io,
+    io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
@@ -288,7 +288,6 @@ impl Manifest {
                 let s = l
                     .split_once("=>")
                     .map_or(l, |v| v.1)
-                    .trim()
                     .split_whitespace()
                     .next()
                     .context("empty loader result")?;
@@ -366,14 +365,15 @@ impl Manifest {
         }
     }
     #[cfg(test)]
-    fn selected_component(&self) -> Result<Identity> {
-        mutable_current(self.nominations())
+    fn selected_component(&self) -> Result<super::runtime_identity::Identity> {
+        super::runtime_identity::mutable_current(self.nominations())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::{io::Write, time::Instant};
     #[test]
     #[ignore = "native installed GNU SDK profile control"]

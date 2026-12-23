@@ -17,21 +17,21 @@ pub(super) enum Layout {
     Native(PathBuf),
     Staged(Rc<TempDir>, PathBuf),
 }
-struct Plan {
+pub(super) struct Plan {
     layout: Layout,
     names: Vec<String>,
 }
-struct Flight {
+pub(super) struct Flight {
     child: Child,
     out: File,
     err: File,
     plan: Plan,
 }
-struct Slot {
+pub(super) struct Slot {
     name: String,
     file: File,
 }
-struct ResultFiles {
+pub(super) struct ResultFiles {
     result: Rc<Output>,
     slots: Vec<Slot>,
     plan: Plan,

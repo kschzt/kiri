@@ -8,7 +8,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -25,7 +24,7 @@ struct Catalog {
     roots: BTreeMap<String, Root>,
 }
 fn pin(p: &Path) -> Result<Blob> {
-    Ok(Blob::read(File::open(p)?)?)
+    Blob::read(File::open(p)?)
 }
 fn crate_name(s: &str) -> Result<&str> {
     let (n, h) = s.rsplit_once('-').context("metadata crate identity")?;

@@ -1,7 +1,7 @@
 //! Selection component for already authenticated GNU-flavor ELF LLD invocations.
 //! Caller holds every returned path/negative stable through use, and independently
 //! binds the compiler, linker/plugin, generated operands, objects and runtime.
-use super::{basename, stamp};
+use super::tool_cache::stamp;
 use anyhow::{bail, ensure, Context, Result};
 use cargo_kiri::Blob;
 use serde::Serialize;
@@ -12,6 +12,15 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
+fn basename(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 255
+        && n.bytes()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
+        && n.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-._+".contains(&c))
+}
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 struct Edge {
     operand: String,
@@ -265,10 +274,7 @@ impl Groups {
                 }
                 _ if s.starts_with("--library=") => ops.push((lib(&s[10..])?, dyn_, needed, whole)),
                 _ if s.starts_with("--dependency-file=/")
-                    || s.starts_with("-plugin-opt=-fresolution=/") =>
-                {
-                    ()
-                }
+                    || s.starts_with("-plugin-opt=-fresolution=/") => {}
                 _ if s.starts_with("-plugin-opt=/") => {
                     plugin_inputs.push(tool_file(cache, cwd, &s[12..])?)
                 }
@@ -490,9 +496,6 @@ impl Groups {
             let _t = crate::worker::clock::span("group_key");
             Blob::of(&("native/elf-lld-group-search/2", self))
         }
-    }
-    pub(crate) fn current(&self, cwd: &Path, a: &[String]) -> Result<bool> {
-        Ok(*self == Self::resolve(cwd, a)?)
     }
     /// Cross-check the positive library/script set, ignoring only unrelated object
     /// inputs (which must be checked by the owner's generated/explicit guards).
