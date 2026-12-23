@@ -1,6 +1,7 @@
 //! What outlives one command. A process that serves many commands keeps one of these;
 //! a process started for a single command makes its own.
 use super::{digest::Digests, events::Events, limit, store::Stores};
+use crate::process::Process;
 use std::{
     collections::BTreeSet,
     env,
@@ -56,18 +57,13 @@ pub fn folder() -> Option<PathBuf> {
 }
 /// The Cargo process that started this one, told apart from a later one of that number.
 fn cargo() -> Option<String> {
-    let stat = |pid: &str, field: usize| -> Option<String> {
-        let s = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        Some(s.rsplit_once(')')?.1.split_whitespace().nth(field)?.into())
-    };
-    let parent = unsafe { libc::getppid() }.to_string();
+    let parent = Process::read(unsafe { libc::getppid() } as u32)?;
     // Another wrapper may stand between Cargo and this process.
     let exe = env::var_os("CARGO").and_then(|p| fs::canonicalize(p).ok());
-    let cargo = std::iter::successors(Some(parent.clone()), |p| stat(p, 1))
-        .take_while(|p| p != "0")
-        .find(|p| exe.is_some() && fs::read_link(format!("/proc/{p}/exe")).ok() == exe)
+    let cargo = std::iter::successors(Some(parent.clone()), |p| Process::read(p.parent))
+        .find(|p| exe.is_some() && p.program() == exe)
         .unwrap_or(parent);
-    Some(format!("{cargo}-{}", stat(&cargo, 19)?))
+    Some(format!("{}-{}", cargo.pid, cargo.started))
 }
 /// Facts shared by every command of one Cargo run.
 #[derive(Clone)]

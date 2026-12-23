@@ -1,5 +1,5 @@
 //! One session per `kiri` command, from start to finish, with the installed program.
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
@@ -54,9 +54,10 @@ fn eventually(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 fn alive(pid: &str) -> bool {
+    let state = Command::new("ps").args(["-o", "stat=", "-p", pid]).output();
+    let state = String::from_utf8(state.unwrap().stdout).unwrap();
     // A zombie has ended; only its parent has not looked yet.
-    fs::read_to_string(format!("/proc/{pid}/stat"))
-        .is_ok_and(|s| !s.rsplit_once(')').unwrap().1.starts_with(" Z"))
+    !state.trim().is_empty() && !state.trim().starts_with('Z')
 }
 fn events(p: &Path) -> Vec<serde_json::Value> {
     let text = fs::read_to_string(p).unwrap_or_default();
@@ -90,9 +91,14 @@ fn one_session_serves_the_whole_build_and_then_ends() {
     script(
         &bin.join("cargo"),
         &format!(
-            "#!/bin/sh\nreadlink /proc/$PPID/exe >> {0}/parent\nexec {1} \"$@\"\n",
+            "#!/bin/sh\n{2} >> {0}/parent\nexec {1} \"$@\"\n",
             dir.display(),
-            real("cargo")
+            real("cargo"),
+            if cfg!(target_os = "macos") {
+                "ps -o comm= -p $PPID"
+            } else {
+                "readlink /proc/$PPID/exe"
+            }
         ),
     );
     script(
@@ -157,7 +163,8 @@ fn one_session_serves_the_whole_build_and_then_ends() {
         }
         let parent = fs::read_to_string(dir.join("parent")).unwrap();
         for p in parent.lines() {
-            assert_eq!(Path::new(p), Path::new(KIRI).canonicalize().unwrap());
+            let real = |p: &str| Path::new(p).canonicalize().unwrap();
+            assert_eq!(real(p), real(KIRI));
         }
     }
     // Switched off, this is plain Cargo.
@@ -204,6 +211,41 @@ fn a_signal_to_kiri_alone_ends_everything() {
     eventually("processes stay", || !ids.iter().any(|p| alive(p)));
 }
 
+/// It cannot pass that signal on.
+#[test]
+fn cargo_ends_when_kiri_is_killed() {
+    let tmp = tempfile::tempdir().unwrap();
+    package(tmp.path(), "stuck", "");
+    write(&tmp.path().join("src/lib.rs"), "");
+    let wait = "fn main() { std::fs::write(\"started\", \"\").unwrap(); std::thread::sleep(std::time::Duration::from_secs(20)); }";
+    write(&tmp.path().join("build.rs"), wait);
+    let mut child = kiri(tmp.path())
+        .arg("build")
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = tmp.path().join("started");
+    eventually("the script does not start", || started.exists());
+    let mut all = Command::new("ps");
+    all.args(["-ax", "-o", "pid=,ppid=,comm="]);
+    let all = String::from_utf8(all.output().unwrap().stdout).unwrap();
+    let kiri = child.id().to_string();
+    let mut all = all
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>());
+    let cargo = all.find(|p| p[1] == kiri && p[2].ends_with("cargo"));
+    let cargo = cargo.expect("Cargo runs")[0].to_owned();
+    assert!(alive(&cargo));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let killed = Instant::now();
+    eventually("Cargo stays", || !alive(&cargo));
+    assert!(
+        killed.elapsed() < Duration::from_secs(10),
+        "Cargo ended by itself"
+    );
+}
+
 const TALK: &str = r#"
 extern "C" { fn signal(s: i32, f: extern "C" fn(i32)) -> usize; }
 use std::sync::atomic::*;
@@ -242,7 +284,7 @@ fn a_program_keeps_the_terminal() {
     unsafe {
         cmd.pre_exec(|| {
             libc::setsid();
-            libc::ioctl(0, libc::TIOCSCTTY, 0);
+            libc::ioctl(0, libc::TIOCSCTTY as _, 0);
             Ok(())
         });
     }

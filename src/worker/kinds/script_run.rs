@@ -62,6 +62,19 @@ pub struct Script<'a> {
 const ARCHIVE: &str = "script-run";
 /// The variables it asked for. Only on the way to `Declared`.
 const ASKED: &str = "asked";
+/// Where installed packages are, which `tools` covers.
+const IMAGE: &[&str] = if cfg!(target_os = "macos") {
+    &[
+        "/usr",
+        "/bin",
+        "/opt",
+        "/Library",
+        "/Applications",
+        "/System",
+    ]
+} else {
+    &["/usr", "/lib", "/lib64", "/bin", "/etc", "/opt"]
+};
 
 impl Action for Script<'_> {
     type Reads = Declared;
@@ -98,8 +111,7 @@ impl Action for Script<'_> {
             .filter(|(k, _)| k.as_bytes().starts_with(b"DEP_"))
         {
             for p in paths(v) {
-                let image = ["/usr", "/lib", "/lib64", "/bin", "/etc", "/opt"];
-                if !image.iter().any(|d| p.starts_with(d)) && !self.fixed(&p) {
+                if !IMAGE.iter().any(|d| p.starts_with(d)) && !self.fixed(&p) {
                     self.tree(&p, DECLARED, &mut Vec::new(), &mut upstream)?;
                 }
             }
@@ -157,7 +169,7 @@ impl Action for Script<'_> {
         }
         let mut read = declared(&run.stdout);
         if self.listener.is_some() {
-            read.asked = names(&stage.source(ASKED))?;
+            read.asked = names(&stage.source(ASKED)?)?;
             read.asked
                 .retain(|k| !unrelated(k) && !read.env.contains(k));
         }
@@ -458,6 +470,9 @@ fn relevant(k: &str) -> bool {
                 | "GCC_EXEC_PREFIX"
                 | "SOURCE_DATE_EPOCH"
         )
+        // Clang goes by these for Apple's systems, also on another one.
+        || k.ends_with("_DEPLOYMENT_TARGET")
+        || matches!(k, "DEVELOPER_DIR" | "SDKROOT" | "TOOLCHAINS")
         || k.ends_with("CPATH")
         || k.ends_with("_INCLUDE_PATH")
         || c_tool(k)

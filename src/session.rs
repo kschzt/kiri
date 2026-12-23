@@ -6,18 +6,24 @@ use std::{
     process::{ExitCode, ExitStatus},
 };
 
+#[cfg(unix)]
+mod attach;
 mod cargo;
 mod help;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod server;
 #[cfg(unix)]
 mod signals;
 #[cfg(windows)]
 #[path = "session/console.rs"]
 mod signals;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod wire;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
+use attach::Attached;
+#[cfg(windows)]
+use signals::Attached;
+#[cfg(unix)]
 pub(crate) use wire::ask;
 
 fn finish(result: Result<ExitStatus>) -> ExitCode {
@@ -42,9 +48,9 @@ fn finish(result: Result<ExitStatus>) -> ExitCode {
 }
 
 /// Started by Cargo, by a launcher or as a C tool, rather than by a person.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn started_as_tool(args: &[OsString]) -> Option<ExitCode> {
-    if !cargo::is_compile(args) && !crate::worker::is_tool() {
+    if !attach::is_compile(args) && !crate::worker::is_tool() {
         return None;
     }
     Some(match crate::worker::entry() {
@@ -58,7 +64,7 @@ fn started_as_tool(args: &[OsString]) -> Option<ExitCode> {
 
 pub fn run() -> ExitCode {
     let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if let Some(code) = started_as_tool(&args) {
         return code;
     }

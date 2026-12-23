@@ -6,9 +6,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io,
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{symlink, MetadataExt},
+    },
     path::{Path, PathBuf},
-    process,
     sync::Mutex,
     thread,
     time::Duration,
@@ -46,11 +48,12 @@ impl Stage {
     pub fn join(&self, name: &str) -> PathBuf {
         self.dir().join(name)
     }
-    /// Keep the finished file `path` open under `name`.
+    /// Keep the finished file `path` under `name`, as it is now.
     pub fn hold(&mut self, name: &str, path: &Path) -> io::Result<()> {
         let f = File::open(path)?;
         let m = f.metadata()?;
         self.known.lock().unwrap().remove(name);
+        let _ = fs::remove_file(self.join(name));
         self.held.insert(name.into(), (f, m));
         Ok(())
     }
@@ -68,11 +71,21 @@ impl Stage {
         known.insert(name.into(), contents.clone());
     }
     /// Where to read `name` while this process runs. Each opening starts at the beginning.
-    pub fn source(&self, name: &str) -> PathBuf {
+    pub fn source(&self, name: &str) -> io::Result<PathBuf> {
+        let path = self.join(name);
         match self.held.get(name) {
-            Some((f, _)) => format!("/proc/{}/fd/{}", process::id(), f.as_raw_fd()).into(),
-            None => self.join(name),
+            Some((f, _)) => reopen(f, path),
+            None => Ok(path),
         }
+    }
+    /// The same, as a path that ends in `name`.
+    pub fn named(&self, name: &str) -> io::Result<PathBuf> {
+        let path = self.join(name);
+        let source = self.source(name)?;
+        if source != path {
+            symlink(source, &path)?;
+        }
+        Ok(path)
     }
     /// Tell `digests` what the held files contain, for the commands that read them next.
     /// `dir` is where the build has them. One that was replaced is left out.
@@ -87,13 +100,14 @@ impl Stage {
     }
     /// Its contents and mode.
     pub fn describe(&self, name: &str) -> Result<(Blob, u32)> {
-        let f = File::open(self.source(name)).with_context(|| name.to_owned())?;
+        let f = File::open(self.source(name)?).with_context(|| name.to_owned())?;
         let known = self.known.lock().unwrap().get(name).cloned();
         let contents = known.map_or_else(|| Blob::read(&f), Ok)?;
-        let now = f.metadata()?;
+        let held = self.held.get(name);
+        let now = held.map_or(&f, |(f, _)| f).metadata()?;
         // Some tools write into a finished file. Its change time says nothing: it also
         // moves when Cargo links the file or the launcher of a build script renames it.
-        let same = self.held.get(name).is_none_or(|(_, m)| {
+        let same = held.is_none_or(|(_, m)| {
             // Cargo sets back the time of checked metadata. Writing only moves it on.
             m.len() == now.len() && (now.mtime(), now.mtime_nsec()) <= (m.mtime(), m.mtime_nsec())
         });
@@ -103,6 +117,29 @@ impl Stage {
         }
         Ok((contents, now.mode() & 0o7777))
     }
+}
+/// A path that leads to an open file.
+#[cfg(not(target_os = "macos"))]
+fn reopen(f: &File, _: PathBuf) -> io::Result<PathBuf> {
+    Ok(format!("/proc/{}/fd/{}", std::process::id(), f.as_raw_fd()).into())
+}
+/// An open file has no path there. So make a clone at `to`, which shares the contents until
+/// one of them changes. From another volume it is a copy.
+#[cfg(target_os = "macos")]
+fn reopen(mut f: &File, to: PathBuf) -> io::Result<PathBuf> {
+    use std::{ffi::CString, io::Seek, os::unix::ffi::OsStrExt};
+    let name = CString::new(to.as_os_str().as_bytes())?;
+    let clone = || unsafe { libc::fclonefileat(f.as_raw_fd(), libc::AT_FDCWD, name.as_ptr(), 0) };
+    if to.exists() || clone() == 0 {
+        return Ok(to);
+    }
+    let mut copy = tempfile::NamedTempFile::new_in(to.parent().unwrap_or(&to))?;
+    f.rewind()?;
+    io::copy(&mut f, &mut copy)?;
+    copy.as_file()
+        .set_permissions(f.metadata()?.permissions())?;
+    copy.persist(&to)?;
+    Ok(to)
 }
 
 #[cfg(test)]

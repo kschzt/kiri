@@ -82,6 +82,8 @@ pub fn host(digests: &Digests, request: &Request, id: &Blob) -> Result<String> {
         Ok(host.context("the compiler does not name its host")?.into())
     })
 }
+/// How a compiled program begins: on Linux, and on macOS for one processor or several.
+const COMPILED: [[u8; 4]; 3] = [*b"\x7fELF", *b"\xcf\xfa\xed\xfe", *b"\xca\xfe\xba\xbe"];
 /// The toolchain that `file` is a compiled program of. That one gives the same answer
 /// until a file of the toolchain changes. What a script starts depends on more.
 fn own(file: &Path) -> Option<PathBuf> {
@@ -89,7 +91,7 @@ fn own(file: &Path) -> Option<PathBuf> {
     fs::File::open(file).ok()?.read_exact(&mut start).ok()?;
     let file = fs::canonicalize(file)
         .ok()
-        .filter(|_| start == *b"\x7fELF")?;
+        .filter(|_| COMPILED.contains(&start))?;
     Some(file.parent()?.parent()?.to_owned())
 }
 /// The compiler and the libraries of a toolchain.
@@ -211,6 +213,7 @@ pub fn tools(digests: &Digests, request: &Request) -> Result<BTreeMap<PathBuf, B
         "/lib/apk/db/installed",
         "/var/lib/rpm/rpmdb.sqlite",
         "/usr/lib/sysimage/rpm/rpmdb.sqlite",
+        "/opt/local/var/macports/registry/registry.db",
     ]
     .iter()
     .map(Into::into)
@@ -229,17 +232,99 @@ pub fn tools(digests: &Digests, request: &Request) -> Result<BTreeMap<PathBuf, B
             names.extend(v.to_string_lossy().split_whitespace().map(Into::into));
         }
     }
+    let mut found = BTreeMap::new();
+    if cfg!(target_os = "macos") {
+        files.extend(xcode(request, &names));
+        for d in ["/opt/homebrew/Cellar", "/usr/local/Cellar"] {
+            found.insert(d.into(), Blob::of(&homebrew(Path::new(d)))?);
+        }
+    }
     let dirs = request.split("PATH");
     for n in names {
         // A name with a slash ignores the directory it is joined to.
         files.extend(dirs.iter().map(|d| d.join(&n)).find(|p| p.is_file()));
     }
-    files
+    for p in files.into_iter().filter(|p| p.is_file()) {
+        let b = digests.of(&p)?;
+        found.insert(p, b);
+    }
+    Ok(found)
+}
+/// What the programs in /usr/bin start on macOS, and the version of the system libraries.
+fn xcode(request: &Request, names: &BTreeSet<OsString>) -> BTreeSet<PathBuf> {
+    let dir = developer(request);
+    let default = "Toolchains/XcodeDefault.xctoolchain/usr/bin";
+    let bins = [dir.join("usr/bin"), dir.join(default)];
+    let tools = bins.iter().flat_map(|d| names.iter().map(|n| d.join(n)));
+    let sdks = [
+        "SDKs/MacOSX.sdk",
+        "Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+    ];
+    let sdks = sdks.map(|d| dir.join(d));
+    let sdks = sdks
         .into_iter()
-        .filter(|p| p.is_file())
-        .map(|p| {
-            let b = digests.of(&p)?;
-            Ok((p, b))
-        })
+        .chain(request.var("SDKROOT").map(Into::into));
+    let version = "System/Library/CoreServices/SystemVersion.plist";
+    let about = sdks.flat_map(|d| [d.join("SDKSettings.json"), d.join(version)]);
+    // Many of the tools are links to one file.
+    tools
+        .chain(about)
+        .filter_map(|p| p.canonicalize().ok())
         .collect()
+}
+/// What `xcode-select -p` prints.
+pub fn developer(request: &Request) -> PathBuf {
+    let inside = |p: PathBuf| {
+        let inner = p.join("Contents/Developer");
+        if inner.is_dir() {
+            inner
+        } else {
+            p
+        }
+    };
+    if let Some(d) = request.var("DEVELOPER_DIR").filter(|d| !d.is_empty()) {
+        return inside(d.into());
+    }
+    let chosen = fs::read_link("/var/db/xcode_select_link");
+    chosen.map(inside).unwrap_or_else(|_| {
+        let all = [
+            "/Applications/Xcode.app/Contents/Developer",
+            "/Library/Developer/CommandLineTools",
+        ];
+        let all = all.map(PathBuf::from);
+        let first = all.iter().find(|d| d.is_dir());
+        first.unwrap_or(&all[1]).clone()
+    })
+}
+/// The installed packages with their versions.
+fn homebrew(cellar: &Path) -> BTreeSet<PathBuf> {
+    let inside = |d: &Path| {
+        let all = fs::read_dir(d).into_iter().flatten().flatten();
+        all.map(|e| e.path()).collect::<Vec<_>>()
+    };
+    inside(cellar).iter().flat_map(|p| inside(p)).collect()
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_same_developer_directory_as_xcode_select() -> Result<()> {
+        let request = Request {
+            program: "cc".into(),
+            args: vec![],
+            cwd: "/".into(),
+            env: env::vars_os().collect(),
+            script: false,
+            id: String::new(),
+            watch: None,
+            announced: false,
+        };
+        let o = std::process::Command::new("xcode-select")
+            .arg("-p")
+            .output()?;
+        let want = String::from_utf8(o.stdout)?;
+        assert_eq!(developer(&request), Path::new(want.trim()));
+        Ok(())
+    }
 }

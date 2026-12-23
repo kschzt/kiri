@@ -1,7 +1,9 @@
 //! Reading rustc's command line.
+use super::linker::ENDINGS;
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     collections::BTreeSet,
+    env::consts::DLL_EXTENSION,
     ffi::{OsStr, OsString},
     path::{Component, Path, PathBuf},
 };
@@ -44,6 +46,24 @@ pub fn without_state_folder(raw: &[OsString]) -> Vec<OsString> {
     }
     v
 }
+/// How the files end in which rustc leaves debug info that is not linked, and the file with
+/// all of it, which is a directory on macOS.
+pub const APART: &str = if cfg!(target_os = "macos") {
+    ".rcgu.o"
+} else {
+    ".dwo"
+};
+const WHOLE: &str = if cfg!(target_os = "macos") {
+    ".dSYM"
+} else {
+    ".dwp"
+};
+/// Where rustc leaves debug info if no argument says so.
+const USUAL: &str = if cfg!(target_os = "macos") {
+    "packed"
+} else {
+    "off"
+};
 pub struct Unit {
     pub name: String,
     pub source: PathBuf,
@@ -69,12 +89,13 @@ pub struct Unit {
 }
 impl Unit {
     /// True for a file with debug info that rustc writes beside its outputs, if asked for
-    /// split-debuginfo: one .dwo for each unit of code, or one .dwp for what was linked.
+    /// split-debuginfo: one .dwo for each unit of code, or one .dwp for what was linked. On
+    /// macOS the first are the object files, which the program names.
     pub fn debug_file(&self, name: &str) -> bool {
         let unit = self.slots[0].strip_suffix('d');
-        let part = unit.and_then(|p| name.strip_prefix(p)?.strip_suffix(".dwo"));
-        let whole = || name.strip_suffix(".dwp").map(str::to_owned);
-        part.is_some_and(|p| !p.contains('/')) || whole().is_some_and(|n| self.slots.contains(&n))
+        let part = unit.and_then(|p| name.strip_prefix(p)?.strip_suffix(APART));
+        let whole = name.strip_suffix(WHOLE).map(str::to_owned);
+        part.is_some_and(|p| !p.contains('/')) || whole.is_some_and(|n| self.slots.contains(&n))
     }
     /// Where dependencies are. Newer Cargo lists only indirect ones for searching.
     pub fn library_dirs(&self) -> impl Iterator<Item = &Path> {
@@ -160,7 +181,10 @@ fn json_messages(arg: &str) -> bool {
 /// if the name is given verbatim.
 fn keyed(library: &str) -> bool {
     let name = library.rsplit(['=', ':']).next().unwrap_or(library);
-    !library.contains("verbatim") || [".a", ".so", ".o"].iter().any(|e| name.ends_with(e))
+    !library.contains("verbatim")
+        || ENDINGS
+            .iter()
+            .any(|e| name.rsplit_once('.').is_some_and(|n| n.1 == *e))
 }
 struct SearchOperands {
     dependency: Vec<PathBuf>,
@@ -186,7 +210,7 @@ fn operands(args: &[String]) -> Result<SearchOperands> {
                 ident(name)
                     && names.insert((name, p.extension().map(OsStr::to_owned)))
                     && absolute(&p)
-                    && (normal(&p) || p.extension().is_some_and(|e| e == "so")),
+                    && (normal(&p) || p.extension().is_some_and(|e| e == DLL_EXTENSION)),
                 "unsupported explicit extern"
             );
             edges.push((name.to_owned(), p));
@@ -344,7 +368,7 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Result<Unit> {
         let (file, by_linker) = match *k {
             "lib" | "rlib" => (format!("lib{stem}.rlib"), 0),
             "staticlib" => (format!("lib{stem}.a"), 0),
-            "proc-macro" | "dylib" | "cdylib" => (format!("lib{stem}.so"), 1),
+            "proc-macro" | "dylib" | "cdylib" => (format!("lib{stem}.{DLL_EXTENSION}"), 1),
             "bin" | "test" => (stem.clone(), 1),
             k => bail!("crate type {k}"),
         };
@@ -367,7 +391,10 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Result<Unit> {
             .any(|(_, _, o)| o.starts_with("incremental=")),
         split: codegen(raw)
             .iter()
-            .any(|(_, _, o)| matches!(*o, "split-debuginfo=packed" | "split-debuginfo=unpacked")),
+            .rev()
+            .find_map(|(_, _, o)| o.strip_prefix("split-debuginfo="))
+            .unwrap_or(USUAL)
+            != "off",
         externs: ops.externs,
         dependency: ops.dependency.into_iter().map(|p| cwd.join(p)).collect(),
         search: ops
@@ -417,10 +444,21 @@ mod tests {
         let kind = |k| of(&link.replace("type lib", k));
         assert_eq!(kind("type bin").unwrap().slots, ["a-1.d", "a-1"]);
         let m = kind("type proc-macro --extern proc_macro");
-        assert_eq!(m.unwrap().slots, ["a-1.d", "liba-1.so"]);
+        assert_eq!(
+            m.unwrap().slots,
+            ["a-1.d", &*format!("liba-1.{DLL_EXTENSION}")]
+        );
         let several = "type lib --crate-type cdylib --crate-type staticlib";
         let u = kind(several).unwrap();
-        assert_eq!(u.slots, ["a-1.d", "liba-1.rlib", "liba-1.so", "liba-1.a"]);
+        assert_eq!(
+            u.slots,
+            [
+                "a-1.d",
+                "liba-1.rlib",
+                &*format!("liba-1.{DLL_EXTENSION}"),
+                "liba-1.a"
+            ]
+        );
         assert!(u.links && u.bundles);
         assert!(kind("type dylib --crate-type cdylib").is_err());
     }
@@ -458,13 +496,15 @@ mod tests {
             parse(&raw, Path::new("/w"))
         };
         assert!(!of("off")?.split);
+        assert!(!of("packed -Csplit-debuginfo=off")?.split);
+        assert!(of("off -C split-debuginfo=unpacked")?.split);
         let u = of("packed")?;
         assert!(u.split);
         for (name, ours) in [
-            ("a-1.x.0-cgu.0.rcgu.dwo", true),
-            ("liba-1.so.dwp", true),
-            ("a-12.x.0-cgu.0.rcgu.dwo", false),
-            ("a-1.x/../../y.dwo", false),
+            (&*format!("a-1.x.0-cgu.0{APART}"), true),
+            (&*format!("liba-1.{DLL_EXTENSION}{WHOLE}"), true),
+            (&*format!("a-12.x.0-cgu.0{APART}"), false),
+            (&*format!("a-1.x/../../y{APART}"), false),
             ("a-1.d", false),
             ("b.dwp", false),
         ] {

@@ -3,6 +3,7 @@
 //!
 //! It is a process of its own, because uploads may go on after the command has ended.
 use super::wire::{recv, send, Reply};
+use crate::process::Process;
 use crate::worker::{
     executor::{when_idle, Request, Run},
     limit, serve,
@@ -59,6 +60,11 @@ impl Session {
 
     pub(super) fn endpoint(&self) -> &Path {
         &self.endpoint
+    }
+
+    /// Cargo runs. It ends with this command, however that ends.
+    pub(super) fn started(&mut self, cargo: Option<&Process>) {
+        let _ = send(&mut self.link, &cargo);
     }
 
     /// Cargo has ended. A machine that runs CI may be gone in a moment, so wait
@@ -140,7 +146,11 @@ fn listen(services: &Services, listener: &UnixListener, mut command: UnixStream,
                 });
             }
         });
-        let asked = recv::<()>(&mut command).is_ok();
+        let cargo = recv::<Option<Process>>(&mut command);
+        let asked = cargo.is_ok() && recv::<()>(&mut command).is_ok();
+        if let (Ok(Some(cargo)), false) = (cargo, asked) {
+            cargo.signal(libc::SIGKILL);
+        }
         let mut s = state.lock().unwrap();
         if asked {
             let _ = send(&mut command, &(services.events.take_said(), s.active));

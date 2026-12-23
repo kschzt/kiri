@@ -39,7 +39,7 @@ fn help_and_version() {
             assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
             let help = text(&out.stdout);
             assert!(help.contains("Usage: kiri <command>") && help.contains("  kiri build, "));
-            let cached = cfg!(target_os = "linux");
+            let cached = cfg!(unix);
             assert_eq!(help.contains("KIRI_STORE_URL"), cached);
             assert_eq!(help.contains("Here this is plain Cargo"), !cached);
         });
