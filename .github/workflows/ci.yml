@@ -88,4 +88,8 @@ jobs:
           cargo build "${features[@]}"
           cargo test "${features[@]}"
           python3 -I tests/controls/native_cc_ar.py "$CARGO_TARGET_DIR/release/kiri-build-worker"
-          python3 -I tests/controls/combined_runner.py "$CARGO_TARGET_DIR/release/kiri-build-worker" "$RUST_BIN"
+          for control in combined_runner host_links script_runs; do
+            echo "$control started at $(date -u +%T)"
+            python3 -I "tests/controls/$control.py" "$CARGO_TARGET_DIR/release/kiri-build-worker" "$RUST_BIN"
+          done
+          date -u +%T
