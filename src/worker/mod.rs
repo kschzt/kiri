@@ -1,4 +1,5 @@
 //! The compiler wrapper. See docs/architecture.md.
+mod asked;
 mod depinfo;
 mod digest;
 mod events;
@@ -99,7 +100,7 @@ pub fn serve(services: &Services, request: &Request, host: &mut impl Host) -> io
         Kind::Compile(action) => reuse(services, &*action, host, || {
             launcher::place(services, request)
         })?,
-        Kind::Script(action) => reuse(services, &action, host, || ())?,
+        Kind::Script(action) => reuse(services, &*action, host, || ())?,
         Kind::Other => return Ok(false),
     }
     Ok(true)
