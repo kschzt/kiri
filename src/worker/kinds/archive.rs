@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, BufRead, BufReader, BufWriter, Read, Write},
+    io::{self, BufRead, BufReader, BufWriter, Write},
     os::unix::fs::{symlink, MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     time::{Duration, UNIX_EPOCH},
@@ -21,6 +21,14 @@ enum Entry {
     Same(PathBuf, PathBuf),
 }
 pub fn pack(dir: &Path, to: &Path) -> Result<()> {
+    let f = File::create(to)?;
+    f.set_permissions(fs::Permissions::from_mode(MODE))?;
+    write(dir, f)
+}
+pub fn unpack(from: &Path, dir: &Path) -> Result<()> {
+    read(BufReader::new(File::open(from)?), dir)
+}
+pub fn write(dir: &Path, to: impl Write) -> Result<()> {
     fn walk(
         root: &Path,
         at: &Path,
@@ -61,9 +69,7 @@ pub fn pack(dir: &Path, to: &Path) -> Result<()> {
     }
     let mut list = Vec::new();
     walk(dir, Path::new(""), &mut BTreeMap::new(), &mut list)?;
-    let f = File::create(to)?;
-    f.set_permissions(fs::Permissions::from_mode(MODE))?;
-    let mut w = BufWriter::new(f);
+    let mut w = BufWriter::with_capacity(256 << 10, to);
     serde_json::to_writer(&mut w, &list)?;
     w.write_all(b"\n")?;
     for e in &list {
@@ -75,8 +81,7 @@ pub fn pack(dir: &Path, to: &Path) -> Result<()> {
     w.flush()?;
     Ok(())
 }
-pub fn unpack(from: &Path, dir: &Path) -> Result<()> {
-    let mut r = BufReader::new(File::open(from)?);
+pub fn read(mut r: impl BufRead, dir: &Path) -> Result<()> {
     let mut line = Vec::new();
     r.read_until(b'\n', &mut line)?;
     let list: Vec<Entry> = serde_json::from_slice(&line)?;
@@ -95,8 +100,15 @@ pub fn unpack(from: &Path, dir: &Path) -> Result<()> {
             Entry::Same(p, first) => fs::hard_link(at(first)?, at(p)?)?,
             Entry::File(p, m, size, (s, ns)) => {
                 let mut f = File::create_new(at(p)?)?;
-                let n = io::copy(&mut (&mut r).take(*size), &mut f)?;
-                ensure!(n == *size, "damaged entry");
+                let mut left = *size;
+                while left > 0 {
+                    let data = r.fill_buf()?;
+                    let n = data.len().min(left.try_into().unwrap_or(usize::MAX));
+                    ensure!(n > 0, "damaged entry");
+                    f.write_all(&data[..n])?;
+                    r.consume(n);
+                    left -= n as u64;
+                }
                 f.set_permissions(mode(*m))?;
                 f.set_modified(UNIX_EPOCH + Duration::new(*s, *ns))?;
                 drop(f);
