@@ -7,7 +7,7 @@
 name = "ripgrep"  # a small command line program
 url = "https://github.com/BurntSushi/ripgrep"
 rev = "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f"
-restores = { kiri = 80, no-incremental = 99 }
+restores = { kiri = 100, no-incremental = 100 }
 test = "test --workspace --no-fail-fast"
 leaf = "crates/core/main.rs"
 deep = "crates/matcher/src/lib.rs"
@@ -16,7 +16,7 @@ deep = "crates/matcher/src/lib.rs"
 name = "serde"  # libraries and a macro, no lock file
 url = "https://github.com/serde-rs/serde"
 rev = "0233d417233589e5429d6235cacdb93d738d543a"
-restores = { kiri = 55, no-incremental = 99 }
+restores = { kiri = 100, no-incremental = 100 }
 select = "--workspace"
 leaf = "test_suite/tests/test_macros.rs"
 deep = "serde_core/src/lib.rs"
@@ -25,7 +25,7 @@ deep = "serde_core/src/lib.rs"
 name = "blake3"  # C and assembly from a build script
 url = "https://github.com/BLAKE3-team/BLAKE3"
 rev = "3d2992d47ca48a023da9f20dd458d1dadc3ab895"
-restores = { kiri = 90, no-incremental = 99 }
+restores = { kiri = 100, no-incremental = 100 }
 dir = "b3sum"
 # Names with a hyphen are easily lost on the way to a build script.
 env = { "CFLAGS_aarch64-unknown-linux-gnu" = "-O1", "CFLAGS_x86_64-unknown-linux-gnu" = "-O1" }
@@ -85,7 +85,7 @@ url = "https://github.com/rust-lang/rustfmt"
 rev = "79acf688f6ac68105a16cfe65d50a9db9274e460"
 leaf = "src/bin/main.rs"
 deep = "config_proc_macro/src/lib.rs"
-restores = { kiri = 90, no-incremental = 99 }
+restores = { kiri = 100, no-incremental = 100 }
 
 [[project]]
 name = "ruff"  # a large workspace with optimised development builds
