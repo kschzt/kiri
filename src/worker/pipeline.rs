@@ -31,6 +31,10 @@ pub trait Action {
 
     /// Everything known before a run. It leads to what the last run read.
     fn selector(&self) -> Result<Blob>;
+    /// Results in the same group replace each other when the store gets too large.
+    fn group(&self) -> Result<Blob> {
+        self.selector()
+    }
     /// The full key: the present contents of what the last run read.
     fn key(&self, selector: &Blob, reads: &Self::Reads) -> Result<Blob>;
 
@@ -194,6 +198,7 @@ fn lookup<A: Action>(
                     let _ = publish(action, &near, selector, &key, &stage, &streams).await;
                 }
             }
+            let _ = db.used(&key);
             action.install(dir)?;
             Ok(Some((key, streams)))
         });
@@ -218,6 +223,7 @@ async fn publish<A: Action>(
     stage: &Stage,
     streams: &Streams,
 ) -> Result<()> {
+    db.file(&action.group()?, key, selector)?;
     db.publish(key, action.names(), stage, streams).await?;
     let list = [A::LIST.into()];
     db.publish(selector, &list, stage, &Streams::default())

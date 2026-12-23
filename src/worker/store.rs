@@ -1,5 +1,9 @@
 //! The local and the shared store: which there are, and one entry in either.
-use super::{services::Marks, stage::Stage};
+use super::{
+    limit::{self, Filed},
+    services::Marks,
+    stage::Stage,
+};
 use crate::{remote::Remote, Blob};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -12,7 +16,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::{runtime::Runtime, sync::OnceCell};
 
@@ -52,6 +56,22 @@ impl Stores {
             marks,
             runtime: None,
         }
+    }
+    /// For a session: without a local store of the user's, the one that Kiri keeps.
+    pub fn with_own(&mut self) {
+        if self.tiers.iter().any(|t| t.url.starts_with("file://")) {
+            return;
+        }
+        let Some(dir) = limit::folder() else { return };
+        let url = format!("file://{}", dir.join("store").display());
+        let (name, instance) = ("local", String::new());
+        let own = Tier {
+            name,
+            url,
+            instance,
+            kept: None,
+        };
+        self.tiers.insert(0, own);
     }
     /// Connect once. Not for a process that forks: a runtime has threads.
     pub fn keep_open(&mut self) -> io::Result<()> {
@@ -112,7 +132,7 @@ pub async fn within<T>(limit: Duration, f: impl Future<Output = Result<T>>) -> R
 const FORMAT: &str = "kiri/isolated-reported-dso-compiler-files/1";
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Record {
+pub struct Record {
     format: String,
     action: Blob,
     stdout: Blob,
@@ -126,6 +146,13 @@ struct Member {
     mode: u32,
     contents: Blob,
 }
+impl Record {
+    /// Everything it names.
+    pub fn objects(&self) -> impl Iterator<Item = &Blob> {
+        let files = self.files.iter().map(|f| &f.contents);
+        files.chain([&self.stdout, &self.stderr])
+    }
+}
 /// Entries lead from a key to the digest of a `Record`; objects are named by digest.
 pub enum Store {
     Directory(PathBuf),
@@ -137,7 +164,7 @@ impl Store {
             let r = Remote::connect(url, instance, true).await?;
             return Ok(Self::Remote(Box::new(r)));
         };
-        for n in ["objects", "entries"] {
+        for n in ["objects", "entries", "results"] {
             fs::create_dir_all(dir.join(n))?;
         }
         Ok(Self::Directory(dir))
@@ -152,8 +179,8 @@ impl Store {
             Self::Remote(r) => r.lookup(entry).await,
         }
     }
-    /// Copy objects into `dir` and check their contents.
-    async fn fetch(&self, objects: BTreeSet<&Blob>, dir: &Path) -> Result<()> {
+    /// Copy objects into `dir` and check their contents. False: one is missing.
+    async fn fetch(&self, objects: BTreeSet<&Blob>, dir: &Path) -> Result<bool> {
         let files: BTreeMap<_, _> = objects
             .into_iter()
             .map(|b| Ok((b.clone(), dir.join(name(b.validate().map(|()| b)?)))))
@@ -161,7 +188,11 @@ impl Store {
         match self {
             Self::Directory(d) => {
                 for (b, f) in &files {
-                    fs::copy(d.join("objects").join(name(b)), f)?;
+                    // It may have been removed to keep the store small: a miss.
+                    match fs::copy(d.join("objects").join(name(b)), f) {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                        copied => copied?,
+                    };
                 }
             }
             Self::Remote(r) => r.fetch(&files).await?,
@@ -169,7 +200,7 @@ impl Store {
         for (b, f) in &files {
             ensure!(holds(f, b), "corrupt object");
         }
-        Ok(())
+        Ok(true)
     }
     /// Put the files stored under `key` into `dir`, all of them or, on error, some.
     pub async fn restore(
@@ -184,7 +215,9 @@ impl Store {
         };
         let objects = tempfile::tempdir_in(dir)?;
         let at = |b: &Blob| objects.path().join(name(b));
-        self.fetch([&manifest].into(), objects.path()).await?;
+        if !self.fetch([&manifest].into(), objects.path()).await? {
+            return Ok(None);
+        }
         let r: Record = serde_json::from_slice(&fs::read(at(&manifest))?)?;
         ensure!(
             r.action == entry
@@ -192,9 +225,9 @@ impl Store {
                 && r.files.iter().map(|f| &f.name).eq(names.iter()),
             "not the expected entry"
         );
-        let mut wanted: BTreeSet<_> = r.files.iter().map(|f| &f.contents).collect();
-        wanted.extend([&r.stdout, &r.stderr]);
-        self.fetch(wanted, objects.path()).await?;
+        if !self.fetch(r.objects().collect(), objects.path()).await? {
+            return Ok(None);
+        }
         for f in &r.files {
             // Separate files, also where the contents agree.
             let p = dir.join(&f.name);
@@ -263,10 +296,35 @@ impl Store {
         }
     }
 }
+impl Store {
+    /// For `limit`: a new result, and which list leads to it.
+    pub fn file(&self, group: &Blob, key: &Blob, selector: &Blob) -> Result<()> {
+        if let Self::Directory(d) = self {
+            let filed = Filed {
+                group: group.hash.clone(),
+                list: name(&entry(selector)?),
+            };
+            let mut f = tempfile::NamedTempFile::new_in(d.join("results"))?;
+            serde_json::to_writer(&mut f, &filed)?;
+            f.persist(d.join("results").join(name(&entry(key)?)))?;
+        }
+        Ok(())
+    }
+    /// For `limit`: a result was used.
+    pub fn used(&self, key: &Blob) -> Result<()> {
+        if let Self::Directory(d) = self {
+            let filed = File::options()
+                .append(true)
+                .open(d.join("results").join(name(&entry(key)?)))?;
+            filed.set_modified(SystemTime::now())?;
+        }
+        Ok(())
+    }
+}
 fn entry(key: &Blob) -> Result<Blob> {
     Ok(Blob::bytes(&sorted(&(FORMAT, &key.hash))?))
 }
-fn name(b: &Blob) -> String {
+pub fn name(b: &Blob) -> String {
     format!("{}-{}", b.hash, b.size)
 }
 fn holds(p: &Path, b: &Blob) -> bool {

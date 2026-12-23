@@ -102,7 +102,12 @@ impl Action for Compile<'_> {
         json!({"phase":format!("library_{what}"),"crate":self.unit.name})
     }
     fn selector(&self) -> Result<Blob> {
-        selector(self)
+        // Branches differ in which files they have; each gets its own input list.
+        let source = self.services.digests.of(&self.unit.source)?;
+        selector(self, Some(source))
+    }
+    fn group(&self) -> Result<Blob> {
+        selector(self, None)
     }
     fn key(&self, selector: &Blob, reads: &Inputs) -> Result<Blob> {
         product(self, selector, reads)
@@ -147,7 +152,7 @@ impl Action for Compile<'_> {
 const LINKED: &str = "linked";
 
 /// Everything known before reading the input list, which it locates.
-fn selector(c: &Compile) -> Result<Blob> {
+fn selector(c: &Compile, source: Option<Blob>) -> Result<Blob> {
     let u = &c.unit;
     // Variables rustc itself reads. Source-level env!() reads are listed in the
     // depfile and bound by value; product() adds those a proc macro commonly reads.
@@ -168,8 +173,7 @@ fn selector(c: &Compile) -> Result<Blob> {
         "kiri/runner-library/selector/3",
         &c.tools,
         args,
-        // Branches differ in which files they have; each gets its own input list.
-        c.services.digests.of(&u.source)?,
+        source,
         &u.cwd,
         vars,
     ))

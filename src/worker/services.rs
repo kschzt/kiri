@@ -1,6 +1,6 @@
 //! What outlives one command. A process that serves many commands keeps one of these;
 //! a process started for a single command makes its own.
-use super::{digest::Digests, events::Events, store::Stores};
+use super::{digest::Digests, events::Events, limit, store::Stores};
 use std::{
     collections::BTreeSet,
     env,
@@ -22,8 +22,10 @@ impl Services {
         let dir = env::temp_dir().join(format!("kiri-runner-{uid}"));
         let dir = fs::create_dir_all(&dir).ok().map(|()| dir);
         let marks = Marks::Files(dir.clone().zip(cargo()));
+        let digests = limit::folder().map(|d| d.join("digests"));
+        let digests = digests.filter(|d| fs::create_dir_all(d).is_ok());
         Self {
-            digests: Digests::new(dir),
+            digests: Digests::new(digests.or(dir)),
             stores: Stores::from_env(marks.clone()),
             events: Events::from_env(marks),
         }
@@ -34,6 +36,7 @@ impl Services {
         let marks = Marks::default();
         services.digests.keep_compilers();
         services.stores = Stores::from_env(marks.clone());
+        services.stores.with_own();
         services.stores.keep_open()?;
         services.events = Events::for_session();
         Ok(services)

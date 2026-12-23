@@ -5,7 +5,7 @@
 use super::wire::{recv, send, Reply};
 use crate::worker::{
     executor::{programs_are_closed, Request, Run},
-    serve,
+    limit, serve,
     services::Services,
     Host, Streams,
 };
@@ -154,6 +154,7 @@ fn listen(services: &Services, listener: &UnixListener, mut command: UnixStream,
         drop(s);
         let _ = send(&mut command, &services.events.take_said());
         drop(dir);
+        limit::keep();
         // The listener still waits. Whoever connects now finds no session.
         unsafe { libc::_exit(0) }
     });
