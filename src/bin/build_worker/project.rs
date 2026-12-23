@@ -2,7 +2,7 @@
 use std::{
     env,
     ffi::{OsStr, OsString},
-    fs, io,
+    io,
     os::unix::{fs::MetadataExt, process::CommandExt},
     path::Path,
     process::Command,
@@ -56,14 +56,6 @@ pub(super) fn run(args: Vec<OsString>) -> io::Result<i32> {
     .find(|n| env::var_os(n).is_some())
     {
         return stock(&format!("{n} is already set"));
-    }
-    for sub in ["objects", "entries"] {
-        let p = path.join(sub);
-        match fs::symlink_metadata(&p) {
-            Ok(_) if private_directory(&p) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            _ => return stock("a store subdirectory is not private"),
-        }
     }
     let Some(s) = path.to_str() else {
         return stock("the store path is not UTF-8");

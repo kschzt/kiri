@@ -124,6 +124,8 @@ impl Cache {
             return Ok(());
         }
         send(&mut s, &None::<Entry>)?;
+        // Discovery runs a dozen tools; a client that dies closes the socket.
+        s.set_read_timeout(Some(std::time::Duration::from_secs(60)))?;
         let e: Entry = recv(&mut s)?;
         ensure!(e.paths.len() <= 16384 && e.current());
         *slot = Some(e);

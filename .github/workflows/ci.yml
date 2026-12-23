@@ -84,3 +84,12 @@ jobs:
       - name: Check downstream package install
         if: runner.arch == 'ARM64' && matrix.toolchain == 'pinned'
         run: ./scripts/check-release-install.sh
+      - name: Publish and restore with the opt-in runner worker
+        run: |
+          sudo apt-get install -y --no-install-recommends strace
+          features=(--locked --offline --release --features isolated-depfile-experiment --bin kiri-build-worker)
+          cargo build "${features[@]}"
+          cargo test "${features[@]}" -- host:: native_tool::
+          ./scripts/check-worker-native.sh "$CARGO_TARGET_DIR/release/kiri-build-worker" "$RUST_BIN"
+          python3 -I tests/controls/native_cc_ar.py "$CARGO_TARGET_DIR/release/kiri-build-worker"
+          python3 -I tests/controls/combined_runner.py "$CARGO_TARGET_DIR/release/kiri-build-worker" "$RUST_BIN"
