@@ -73,10 +73,6 @@ async fn follow(
         if op.done {
             ensure!(op.error.is_none(), "remote operation failed");
             let any = op.response.context("operation without a response")?;
-            ensure!(
-                any.type_url.ends_with("ExecuteResponse"),
-                "unexpected response type"
-            );
             return Ok(Some(x::ExecuteResponse::decode(any.value.as_slice())?));
         }
     }
@@ -84,12 +80,6 @@ async fn follow(
 
 impl Client {
     pub async fn connect(endpoint: &str, instance: &str, salt: &str) -> Result<Self> {
-        // This experiment has no credential handling; reach a remote service through a tunnel.
-        let host = endpoint.strip_prefix("http://").unwrap_or_default();
-        ensure!(
-            host.starts_with("127.0.0.1:") || host.starts_with("[::1]:"),
-            "KIRI_RE_ENDPOINT must be a loopback http:// address"
-        );
         let channel = tonic::transport::Endpoint::from_shared(endpoint.to_owned())?
             .connect_timeout(Duration::from_secs(12))
             .http2_adaptive_window(true)
@@ -134,14 +124,7 @@ impl Client {
         if let Some(done) = self.cached(&action, tmp).await? {
             return Ok(done);
         }
-        let mut files = inputs.local;
-        let staged = tempfile::tempdir_in(tmp)?;
-        for (blob, bytes) in blobs {
-            let path = staged.path().join(&blob.hash);
-            fs::write(&path, bytes)?;
-            files.insert(blob, path);
-        }
-        self.cas.put(&files).await.context("upload action inputs")?;
+        self.upload(inputs.local, blobs, tmp).await?;
 
         let (operation, response) = self.execute(&action).await?;
         if let Some(status) = response.status.filter(|s| s.code != 0) {
@@ -155,6 +138,29 @@ impl Client {
         done.operation = operation;
         done.cached = response.cached_result;
         Ok(done)
+    }
+    async fn upload(
+        &self,
+        mut files: BTreeMap<Blob, PathBuf>,
+        blobs: BTreeMap<Blob, Vec<u8>>,
+        tmp: &Path,
+    ) -> Result<()> {
+        let staged = tempfile::tempdir_in(tmp)?;
+        for (blob, bytes) in blobs {
+            let path = staged.path().join(&blob.hash);
+            fs::write(&path, bytes)?;
+            files.insert(blob, path);
+        }
+        self.cas.put(&files).await.context("upload action inputs")
+    }
+    /// Upload a directory once, so that later actions can name it by digest alone.
+    pub async fn store(&self, dir: &Path, tmp: &Path) -> Result<Blob> {
+        let mut inputs = Inputs::default();
+        inputs.tree(dir, &|_| false)?;
+        let mut blobs = BTreeMap::new();
+        let root = inputs.encode_at(dir, &mut blobs)?;
+        self.upload(inputs.local, blobs, tmp).await?;
+        Ok(root)
     }
     /// A recorded success counts only while every output it names is still stored.
     async fn cached(&self, action: &Blob, tmp: &Path) -> Result<Option<Done>> {

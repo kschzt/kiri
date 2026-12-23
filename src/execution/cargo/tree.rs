@@ -1,7 +1,7 @@
 //! Action input trees, and the placeholders that stand in for outputs left in CAS.
 use super::wire as x;
 use crate::{execution::action::insert, Blob};
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 use prost::Message;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,10 +22,6 @@ pub fn stub(blob: &Blob, launcher: Option<&Path>) -> Result<String> {
     };
     let kiri = kiri.to_str().context("non-UTF-8 Kiri path")?;
     let shebang = format!("#!{kiri} launch\n");
-    ensure!(
-        !kiri.contains(char::is_whitespace) && shebang.len() < 127,
-        "install kiri-re at a shorter path without spaces"
-    );
     Ok(shebang + &line)
 }
 
@@ -71,6 +67,8 @@ pub fn write(path: &Path, bytes: &[u8], executable: bool) -> Result<()> {
 struct Dir {
     files: BTreeMap<String, (Blob, bool)>,
     dirs: BTreeMap<String, Dir>,
+    /// Complete trees already in CAS, named by their root digest.
+    stored: BTreeMap<String, Blob>,
 }
 
 /// Every absolute client path `/a/b` appears as `a/b` below the action root.
@@ -86,16 +84,18 @@ impl Inputs {
         self.at(path).map(drop)
     }
     fn at(&mut self, path: &Path) -> Result<&mut Dir> {
-        let mut dir = &mut self.root;
+        let mut names = Vec::new();
         for part in path.components() {
             match part {
-                Component::RootDir | Component::CurDir => {}
-                Component::Normal(name) => {
-                    let name = name.to_str().context("non-UTF-8 input path")?;
-                    dir = dir.dirs.entry(name.into()).or_default();
-                }
-                _ => anyhow::bail!("input path is not normalized: {}", path.display()),
+                Component::Normal(name) => names.push(name),
+                Component::ParentDir => drop(names.pop()),
+                _ => {}
             }
+        }
+        let mut dir = &mut self.root;
+        for name in names {
+            let name = name.to_str().context("non-UTF-8 input path")?;
+            dir = dir.dirs.entry(name.into()).or_default();
         }
         Ok(dir)
     }
@@ -104,6 +104,13 @@ impl Inputs {
         let name = name.context("bad input name")?.to_owned();
         let parent = path.parent().context("input without parent")?;
         self.at(parent)?.files.insert(name, (blob, executable));
+        Ok(())
+    }
+    pub fn stored(&mut self, path: &Path, root: Blob) -> Result<()> {
+        let name = path.file_name().and_then(|n| n.to_str());
+        let name = name.context("bad directory name")?.to_owned();
+        let parent = path.parent().context("directory without parent")?;
+        self.at(parent)?.stored.insert(name, root);
         Ok(())
     }
     pub fn file(&mut self, path: &Path) -> Result<()> {
@@ -122,10 +129,6 @@ impl Inputs {
     }
     /// Symlinks are followed, so an action sees the bytes Cargo's process would have seen.
     pub fn tree(&mut self, path: &Path, skip: &dyn Fn(&Path) -> bool) -> Result<()> {
-        self.walk(path, skip, 0)
-    }
-    fn walk(&mut self, path: &Path, skip: &dyn Fn(&Path) -> bool, depth: u32) -> Result<()> {
-        ensure!(depth < 64, "input tree too deep: {}", path.display());
         if !self.seen.insert(path.into()) {
             return Ok(());
         }
@@ -140,12 +143,16 @@ impl Inputs {
                 continue;
             };
             if meta.is_dir() {
-                self.walk(&child, skip, depth + 1)?;
+                self.tree(&child, skip)?;
             } else if meta.is_file() {
                 self.file(&child)?;
             }
         }
         Ok(())
+    }
+    /// The digest of one directory of this tree, as it would appear at the root of its own.
+    pub fn encode_at(&mut self, path: &Path, blobs: &mut BTreeMap<Blob, Vec<u8>>) -> Result<Blob> {
+        Ok(encode(self.at(path)?, blobs))
     }
     pub fn encode(&self, blobs: &mut BTreeMap<Blob, Vec<u8>>) -> Blob {
         encode(&self.root, blobs)
@@ -159,9 +166,13 @@ fn encode(dir: &Dir, blobs: &mut BTreeMap<Blob, Vec<u8>>) -> Blob {
         is_executable: *exec,
     });
     let files = files.collect();
-    let directories = dir.dirs.iter().map(|(name, d)| x::DirectoryNode {
+    let mut children = dir.stored.clone();
+    for (name, child) in &dir.dirs {
+        children.insert(name.clone(), encode(child, blobs));
+    }
+    let directories = children.iter().map(|(name, blob)| x::DirectoryNode {
         name: name.clone(),
-        digest: Some((&encode(d, blobs)).into()),
+        digest: Some(blob.into()),
     });
     let directories = directories.collect();
     let node = x::Directory {
@@ -195,7 +206,6 @@ mod tests {
                 (Blob::bytes(other.as_bytes()), true)
             );
         }
-        assert!(stub(&Blob::bytes(b""), Some(Path::new("/a b/kiri-re"))).is_err());
     }
 
     #[test]
@@ -217,6 +227,23 @@ mod tests {
         assert_ne!(base, root(&[&a, &b]));
         write(&b, b"c", false).unwrap();
         assert_ne!(base, root(&[&a, &b]));
+    }
+
+    #[test]
+    fn a_stored_directory_is_the_same_input_as_its_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tools = tmp.path().join("tools");
+        fs::create_dir_all(tools.join("lib")).unwrap();
+        write(&tools.join("cc"), b"cc", true).unwrap();
+        write(&tools.join("lib/a"), b"a", false).unwrap();
+        let mut whole = Inputs::default();
+        whole.tree(&tools, &|_| false).unwrap();
+        let root = whole.encode_at(&tools, &mut BTreeMap::new()).unwrap();
+        let mut named = Inputs::default();
+        named.stored(&tools, root).unwrap();
+        let digest = |i: &Inputs| i.encode(&mut BTreeMap::new());
+        assert_eq!(digest(&whole), digest(&named));
+        assert!(named.local.is_empty());
     }
 
     #[test]

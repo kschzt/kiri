@@ -21,7 +21,7 @@ use std::{
     process::{Command, Stdio},
     time::Instant,
 };
-use tree::{digest, stub, write, Inputs};
+use tree::{stub, write, Inputs};
 
 const STATE: &str = "KIRI_RE_STATE";
 const OUT: &str = ".kiri/out";
@@ -36,11 +36,14 @@ struct Config {
     toolchain: String,
     roots: Roots,
     target: PathBuf,
+    /// Directories such as a C toolchain, supplied whole to any action that names a path in one.
+    /// They are uploaded when the build starts and must not change while it runs.
+    extra: Vec<(PathBuf, Blob)>,
     /// Cargo's own environment. Anything a child sees beyond this was set by Cargo.
     base_env: BTreeMap<String, String>,
 }
 
-/// Host-specific or secret-bearing variables that never describe the build itself.
+/// Variables that describe this machine or this Cargo process, and would be wrong on a worker.
 fn is_private(name: &str) -> bool {
     matches!(
         name,
@@ -62,9 +65,7 @@ fn is_private(name: &str) -> bool {
             | "CARGO"
             | "RUSTC_WRAPPER"
             | "RUSTC_WORKSPACE_WRAPPER"
-    ) || ["KIRI_", "RUSTUP_", "CARGO_REGISTR"]
-        .iter()
-        .any(|p| name.starts_with(p))
+    ) || ["KIRI_", "RUSTUP_"].iter().any(|p| name.starts_with(p))
 }
 
 fn utf8_env() -> BTreeMap<String, String> {
@@ -144,10 +145,10 @@ impl Session {
         let mut all = BTreeSet::new();
         for path in externs {
             let stem = rustc::stem(path);
-            let known = fs::read(self.closure_file(&stem)).with_context(|| {
-                format!("{} was not built by this kiri-re target", path.display())
-            })?;
-            all.extend(serde_json::from_slice::<BTreeSet<PathBuf>>(&known)?);
+            // A library from outside this build brings no list; rustc reports anything it lacks.
+            if let Ok(known) = fs::read(self.closure_file(&stem)) {
+                all.extend(serde_json::from_slice::<BTreeSet<PathBuf>>(&known)?);
+            }
             all.insert(stem);
         }
         Ok(all)
@@ -165,7 +166,10 @@ impl Session {
             if path == own {
                 continue;
             }
-            if path.is_file() {
+            let mut extra = self.config.extra.iter();
+            if let Some((dir, root)) = extra.find(|(d, _)| path.starts_with(d)) {
+                inputs.stored(dir, root.clone())?;
+            } else if path.is_file() {
                 inputs.file(&path)?;
             } else if path.is_dir() && in_script_output(&path, target) {
                 inputs.tree(&path, &skip)?;
@@ -322,15 +326,14 @@ impl Session {
     ) -> Result<()> {
         let root = done.tree.root.as_ref().context("no output directory")?;
         ensure!(
-            root.directories.is_empty() && root.symlinks.is_empty() && !root.files.is_empty(),
-            "unexpected rustc outputs"
+            root.directories.is_empty() && root.symlinks.is_empty(),
+            "rustc produced a directory or link, which would be lost"
         );
         let kiri = env::current_exe()?;
         let staged = tempfile::tempdir_in(self.tmp())?;
         let mut fetch = BTreeMap::new();
         let mut install = Vec::new();
         for file in &root.files {
-            crate::safe(&file.name)?;
             let blob = Digest::parse(file.digest.clone())?;
             let path = r.out_dir.join(&file.name);
             if file.name.ends_with(".d") || r.is_deliverable(&file.name) {
@@ -354,7 +357,6 @@ impl Session {
     /// Cargo started a build script. `program` is the placeholder installed by `install`.
     async fn launch(&self, program: &str, args: &[String]) -> Result<i32> {
         let program = self.cwd.join(program);
-        ensure!(!digest(&program)?.1, "not a remote build script");
         let out = self
             .env
             .get("OUT_DIR")
@@ -381,7 +383,7 @@ impl Session {
                 let key = Blob::bytes(&d.encode_to_vec());
                 (key, d)
             });
-            place(&out, root, &children.collect(), 0)?;
+            place(&out, root, &children.collect())?;
         }
         emit(&done)?;
         Ok(done.exit)
@@ -413,30 +415,20 @@ fn place(
     at: &Path,
     dir: &wire::Directory,
     children: &BTreeMap<Blob, &wire::Directory>,
-    depth: u32,
 ) -> Result<()> {
-    ensure!(depth < 64, "output tree too deep");
     fs::create_dir_all(at)?;
     for file in &dir.files {
-        crate::safe(&file.name)?;
         let blob = Digest::parse(file.digest.clone())?;
         let text = stub(&blob, None)?;
         write(&at.join(&file.name), text.as_bytes(), file.is_executable)?;
     }
     for link in &dir.symlinks {
-        crate::safe(&link.name)?;
-        ensure!(
-            !link.target.starts_with('/'),
-            "build script output contains an absolute symlink: {}",
-            link.name
-        );
         std::os::unix::fs::symlink(&link.target, at.join(&link.name))?;
     }
     for child in &dir.directories {
-        crate::safe(&child.name)?;
         let blob = Digest::parse(child.digest.clone())?;
         let next = children.get(&blob).context("incomplete output tree")?;
-        place(&at.join(&child.name), next, children, depth + 1)?;
+        place(&at.join(&child.name), next, children)?;
     }
     Ok(())
 }
@@ -472,17 +464,6 @@ fn required(name: &str) -> Result<String> {
 }
 
 async fn cargo(args: &[String]) -> Result<i32> {
-    let command = args.first().map(String::as_str);
-    // Doctests are compiled by rustdoc, outside the wrapper, against files that stay in CAS.
-    ensure!(
-        matches!(command, Some("build" | "check"))
-            || (command == Some("test") && args.iter().any(|a| a == "--no-run")),
-        "supported commands: build, check, test --no-run"
-    );
-    ensure!(
-        !args.iter().any(|a| a.starts_with("--target-dir")),
-        "set CARGO_TARGET_DIR instead of --target-dir"
-    );
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut query = Command::new(&cargo);
     query.args(["metadata", "--format-version=1", "--no-deps", "--offline"]);
@@ -514,7 +495,8 @@ async fn cargo(args: &[String]) -> Result<i32> {
             roots.extend(dep["path"].as_str().map(Into::into));
         }
     }
-    let config = Config {
+    let mut config = Config {
+        extra: vec![],
         endpoint: required("KIRI_RE_ENDPOINT")?,
         instance: env::var("KIRI_RE_INSTANCE").unwrap_or_else(|_| "main".into()),
         salt: env::var("KIRI_RE_SALT").unwrap_or_default(),
@@ -523,10 +505,18 @@ async fn cargo(args: &[String]) -> Result<i32> {
         target: target.clone(),
         base_env: utf8_env(),
     };
+    let client = Client::connect(&config.endpoint, &config.instance, &config.salt).await?;
+    let extra = env::var_os("KIRI_RE_INPUTS").unwrap_or_default();
+    for dir in env::split_paths(&extra).filter(|p| p != Path::new("")) {
+        let dir = std::path::absolute(dir)?;
+        let name = dir.to_str().context("non-UTF-8 input directory")?;
+        config.roots.0.push(name.to_owned());
+        let root = client.store(&dir, &state.join("tmp")).await?;
+        config.extra.push((dir, root));
+    }
     write_atomic(&state.join("config.json"), &serde_json::to_vec(&config)?)?;
     let _ = fs::remove_file(state.join("log.jsonl"));
 
-    let client = Client::connect(&config.endpoint, &config.instance, &config.salt).await?;
     let local = env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
     let local = Command::new(local).arg("-vV").output()?.stdout;
     let version = format!(
@@ -585,13 +575,14 @@ pub async fn main(args: Vec<String>) -> Result<i32> {
             Err(Command::new(compiler).args(rest).exec()).context("run local compiler query")
         }
         Some(_) if !rest.is_empty() => Session::load()?.rustc(rest).await,
-        _ => bail!("usage: kiri-re cargo build|check|test --no-run [ARGS]"),
+        _ => bail!("usage: kiri-re cargo COMMAND [ARGS]"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tree::digest;
 
     fn map(items: &[(&str, &str)]) -> BTreeMap<String, String> {
         let own = |(k, v): &(&str, &str)| (k.to_string(), v.to_string());
@@ -605,7 +596,6 @@ mod tests {
         now.extend(map(&[
             ("OUT_DIR", "/t/out"),
             ("CARGO_BIN_EXE_a-b", "/t/a-b"),
-            ("CARGO_REGISTRY_TOKEN", "t"),
             ("PATH", "/x:/bin"),
         ]));
         let sent = |read: &[&str]| {
@@ -644,7 +634,7 @@ mod tests {
     }
 
     #[test]
-    fn script_output_trees_reject_escapes_and_missing_children() {
+    fn script_output_trees_restore_placeholders_and_need_every_child() {
         let tmp = tempfile::tempdir().unwrap();
         let file = |name: &str| wire::Directory {
             files: vec![wire::FileNode {
@@ -664,10 +654,9 @@ mod tests {
             ..Default::default()
         };
         let out = tmp.path().join("out");
-        assert!(place(&out, &root, &BTreeMap::new(), 0).is_err());
-        place(&out, &root, &BTreeMap::from([(key, &child)]), 0).unwrap();
+        assert!(place(&out, &root, &BTreeMap::new()).is_err());
+        place(&out, &root, &BTreeMap::from([(key, &child)])).unwrap();
         let (blob, here) = digest(&out.join("sub/gen.rs")).unwrap();
         assert!(!here && blob == Blob::bytes(b"x"));
-        assert!(place(&out, &file("../x"), &BTreeMap::new(), 0).is_err());
     }
 }

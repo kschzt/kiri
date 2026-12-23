@@ -170,6 +170,26 @@ fn macros_native_libraries_scripts_and_links_build_without_a_local_compiler() {
 
     p.cargo(&["test", "--no-run", "--workspace"], &[]);
 
+    // A linker outside the project reaches the worker with the files beside it.
+    let tools = p.dir.path().join("tools");
+    fs::create_dir(&tools).unwrap();
+    fs::write(tools.join("flags"), "-Wl,--defsym=from_custom_linker=1").unwrap();
+    let linker = tools.join("custom-gcc");
+    tool(
+        &linker,
+        "#!/bin/sh\nexec cc $(cat \"$(dirname \"$0\")/flags\") \"$@\"\n",
+    );
+    let linker = linker.to_str().unwrap();
+    let env = [
+        ("KIRI_RE_INPUTS", tools.to_str().unwrap()),
+        ("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", linker),
+        ("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER", linker),
+    ];
+    p.cargo(&["build"], &env);
+    let app = fs::read(p.target().join("debug/build_script_like")).unwrap();
+    let symbol = b"from_custom_linker";
+    assert!(app.windows(symbol.len()).any(|w| w == symbol));
+
     let local = fs::read_to_string(p.dir.path().join("local-rustc")).unwrap();
     assert!(
         local

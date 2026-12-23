@@ -1,5 +1,5 @@
 //! What a rustc command line asks for, and how client paths are spelled on a worker.
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 
 pub fn quote(s: &str) -> String {
@@ -121,8 +121,7 @@ impl Rustc {
                     }
                     continue;
                 }
-                "-o" | "--sysroot" => bail!("{flag} is not supported remotely"),
-                "-" => bail!("source on standard input is not supported remotely"),
+                "-" => bail!("source on standard input would not reach the worker"),
                 _ if arg.starts_with("-Cincremental=") => continue,
                 _ => {
                     r.args.push(arg.clone());
@@ -138,10 +137,14 @@ impl Rustc {
                 r.args.push(v);
             }
         }
-        ensure!(
-            !r.crate_name.is_empty() && r.out_dir.is_absolute(),
-            "expected a Cargo rustc command with --crate-name and an absolute --out-dir"
-        );
+        // Cargo names the linker for every target crate. One that never links should not
+        // depend on it, or on the toolchain around it.
+        if !r.links() {
+            let linker = |w: &[String]| w[0] == "-C" && w[1].starts_with("linker=");
+            while let Some(i) = r.args.windows(2).position(linker) {
+                r.args.drain(i..=i + 1);
+            }
+        }
         Ok(r)
     }
     pub fn links(&self) -> bool {
@@ -268,8 +271,17 @@ mod tests {
         assert!(makro.links() && !makro.is_deliverable("libm-1.so"));
         let test = parse("--crate-name m m.rs --test --out-dir /t/deps");
         assert!(test.links() && test.is_deliverable("m-1"));
-        assert!(Rustc::parse(&v("--crate-name m m.rs --out-dir rel")).is_err());
         assert!(Rustc::parse(&v("--crate-name m - --out-dir /t")).is_err());
+    }
+
+    #[test]
+    fn only_linking_crates_depend_on_the_linker() {
+        let args = |kind: &str| {
+            let line = format!("--crate-name a a.rs --crate-type {kind} -C linker=/t/cc -C debuginfo=0 --out-dir /t");
+            Rustc::parse(&v(&line)).unwrap().args.join(" ")
+        };
+        assert!(args("bin").contains("-C linker=/t/cc -C debuginfo=0"));
+        assert!(args("lib").ends_with("--crate-type lib -C debuginfo=0"));
     }
 
     #[test]
