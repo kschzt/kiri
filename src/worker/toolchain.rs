@@ -82,6 +82,26 @@ pub fn host(digests: &Digests, request: &Request, id: &Blob) -> Result<String> {
         Ok(host.context("the compiler does not name its host")?.into())
     })
 }
+/// The files that describe `target`, if it is not one that rustc knows by itself.
+pub fn described(
+    digests: &Digests,
+    request: &Request,
+    sys: &Path,
+    target: &str,
+) -> Result<Vec<Blob>> {
+    let mut files = vec![sys.join("lib/rustlib").join(target).join("target.json")];
+    if target.ends_with(".json") {
+        files.push(request.cwd.join(target));
+    } else {
+        let dirs = request.split("RUST_TARGET_PATH");
+        files.extend(
+            dirs.iter()
+                .map(|d| request.cwd.join(d).join(format!("{target}.json"))),
+        );
+    }
+    let there = files.iter().filter(|p| p.is_file());
+    there.map(|p| digests.of(p)).collect()
+}
 /// How a compiled program begins: on Linux, and on macOS for one processor or several.
 const COMPILED: [[u8; 4]; 3] = [*b"\x7fELF", *b"\xcf\xfa\xed\xfe", *b"\xca\xfe\xba\xbe"];
 /// The toolchain that `file` is a compiled program of. That one gives the same answer
@@ -305,21 +325,42 @@ fn homebrew(cellar: &Path) -> BTreeSet<PathBuf> {
     inside(cellar).iter().flat_map(|p| inside(p)).collect()
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn the_same_developer_directory_as_xcode_select() -> Result<()> {
-        let request = Request {
-            program: "cc".into(),
+    fn request(cwd: &Path, env: Vec<(OsString, OsString)>) -> Request {
+        Request {
+            program: "rustc".into(),
             args: vec![],
-            cwd: "/".into(),
-            env: env::vars_os().collect(),
+            cwd: cwd.into(),
+            env: env.into_iter().collect(),
             script: false,
             id: String::new(),
             watch: None,
             announced: false,
-        };
+        }
+    }
+    #[test]
+    fn a_target_is_known_by_its_description() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (digests, at) = (Digests::new(None), dir.path());
+        let vars = vec![("RUST_TARGET_PATH".into(), at.into())];
+        let (plain, named) = (request(at, vec![]), request(at, vars));
+        let ask = |r: &Request, t: &str| described(&digests, r, &at.join("sys"), t);
+        assert!(ask(&named, "own")?.is_empty());
+        fs::write(at.join("own.json"), "one")?;
+        let one = ask(&named, "own")?;
+        assert_eq!((one.len(), &one), (1, &ask(&plain, "own.json")?));
+        // Without the variable, rustc looks in the directory it runs in.
+        assert_eq!(one, ask(&plain, "own")?);
+        fs::write(at.join("own.json"), "another")?;
+        assert_ne!(one, ask(&named, "own")?);
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_same_developer_directory_as_xcode_select() -> Result<()> {
+        let request = request("/".as_ref(), env::vars_os().collect());
         let o = std::process::Command::new("xcode-select")
             .arg("-p")
             .output()?;
