@@ -153,13 +153,16 @@ def main():
         # What plain Cargo itself does not repeat says nothing about the worker.
         _, _, again = build(b, home, extra)
         unstable = {n for n in want if want[n] != again.get(n)}
+        # Some leave files with random names.
+        random = {os.path.dirname(n) for n in set(want) ^ set(again)}
         store = top / 'store'
         shutil.rmtree(store, ignore_errors=True)
         store.mkdir()
         fill, first, _ = build(a, home, extra, store)
         hit, second, got = build(b, home, extra, store)
         names = sorted(set(want) | set(got))
-        wrong = [n for n in names if want.get(n) != got.get(n) and n not in unstable]
+        wrong = [n for n in names if want.get(n) != got.get(n) and n not in unstable
+                 and not (n not in want and os.path.dirname(n) in random)]
         count = lambda events, *phases: sum(e.get('phase') in phases for e in events)
         crates = lambda events, phase: sorted({e.get('crate') or e.get('package') for e in events if e.get('phase') == phase})
         bound = {}
