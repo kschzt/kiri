@@ -285,6 +285,53 @@ fn a_project_keeps_its_own_wrapper() {
     assert_eq!(err.matches("kiri: ").count(), 1, "{err}");
 }
 
+/// Whatever leads to Kiri is Kiri, wherever the wrapper is set.
+#[test]
+fn kiri_knows_itself_as_the_wrapper() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let app = dir.join("app");
+    package(&app, "app", "");
+    write(&app.join("src/lib.rs"), "");
+    fs::create_dir(dir.join("bin")).unwrap();
+    let link = dir.join("bin/linked");
+    std::os::unix::fs::symlink(KIRI, &link).unwrap();
+    let link = link.to_str().unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let path = format!("{}:{path}", dir.join("bin").display());
+    let other = env!("CARGO_BIN_EXE_cargo-kiri");
+    let config = app.join(".cargo/config.toml");
+    let mut runs = 0;
+    let mut check = |set: &dyn Fn(&mut Command), from: &str| {
+        runs += 1;
+        let log = dir.join(format!("events{runs}"));
+        let mut c = kiri(&app);
+        c.arg("build").env("PATH", &path);
+        c.env("CARGO_TARGET_DIR", dir.join(format!("target{runs}")));
+        c.env("KIRI_NATIVE_METRICS", &log);
+        set(&mut c);
+        let out = c.output().unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            out.status.success() && !err.contains("kiri: "),
+            "{from}: {err}"
+        );
+        let session = || events(&log).into_iter().find(|e| e["phase"] == "session");
+        eventually("the session does not end", || session().is_some());
+        assert_eq!(session().unwrap()["served"], 1, "{from}");
+    };
+    for w in [KIRI, link, "linked", "../bin/linked", other] {
+        for k in ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"] {
+            check(&|c| _ = c.env(k, w), &format!("{k}={w}"));
+        }
+        let setting = format!("build.rustc-wrapper='{w}'");
+        check(&|c| _ = c.args(["--config", &setting]), &setting);
+        write(&config, &setting);
+        check(&|_| (), &format!("a file with {setting}"));
+        fs::remove_file(&config).unwrap();
+    }
+}
+
 /// Whoever reads Kiri's output to its end must not wait for uploads.
 #[test]
 fn the_session_lets_go_of_the_callers_files() {

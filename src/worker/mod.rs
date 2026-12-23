@@ -25,8 +25,9 @@ use services::Services;
 use std::{
     env,
     ffi::OsStr,
+    fs,
     io::{self, Write},
-    os::unix::process::CommandExt,
+    os::unix::{fs::MetadataExt, process::CommandExt},
     path::Path,
     process::ExitStatus,
 };
@@ -38,6 +39,19 @@ pub fn off(value: Option<&OsStr>) -> bool {
     value.is_some_and(|v| v == "off")
 }
 const WRAPPER: &str = "RUSTC_WRAPPER";
+/// Whether a process in `cwd` with this PATH starts this program as `wrapper`, by any name
+/// or link. Both installed commands are this program.
+pub fn is_this(wrapper: &OsStr, cwd: &Path, path: Option<&OsStr>) -> bool {
+    let file = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    let own = env::current_exe().and_then(fs::canonicalize);
+    let given = toolchain::find(wrapper, cwd, path).ok();
+    let (Ok(own), Some(given)) = (own, given.and_then(|p| file(&p))) else {
+        return false;
+    };
+    let either = ["kiri", "cargo-kiri"].map(|n| own.with_file_name(n));
+    let same = |p: &Path| file(p) == Some(given);
+    same(&own) || either.iter().any(|p| same(p))
+}
 
 /// Started as a C tool, or in a build script's place.
 pub fn is_tool() -> bool {
@@ -54,9 +68,9 @@ pub fn entry() -> io::Result<i32> {
     if off(request.var(SWITCH)) {
         return Err(request.command().exec());
     }
-    let own = env::current_exe().unwrap_or_default();
+    let ours = |w| is_this(w, &request.cwd, request.var("PATH"));
     // A build script keeps it, for a Cargo that the script starts.
-    if !request.script && request.var(WRAPPER).is_some_and(|p| Path::new(p) == own) {
+    if !request.script && request.var(WRAPPER).is_some_and(ours) {
         request.env.remove(OsStr::new(WRAPPER));
     }
     // Cargo's questions about the compiler are not worth a session's time.
@@ -146,7 +160,7 @@ pub fn print((out, err): &Streams) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt, process::Command, thread};
+    use std::{os::unix::fs::PermissionsExt, process::Command, thread};
 
     /// Cargo may start a program as soon as it is there, while the session starts tools
     /// for other commands. Those must not hold the program open for writing by then.

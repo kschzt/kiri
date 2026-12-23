@@ -20,12 +20,14 @@ use std::{
 
 /// The file that is executed when `request` starts `tool`.
 pub fn executable(request: &Request, tool: &OsStr) -> Result<PathBuf> {
+    find(tool, &request.cwd, request.var("PATH"))
+}
+/// The file that is executed when a process in `cwd` with this PATH starts `tool`.
+pub fn find(tool: &OsStr, cwd: &Path, path: Option<&OsStr>) -> Result<PathBuf> {
     if tool.as_bytes().contains(&b'/') {
-        return Ok(request.cwd.join(tool));
+        return Ok(cwd.join(tool));
     }
-    request
-        .split("PATH")
-        .into_iter()
+    env::split_paths(path.unwrap_or_default())
         .map(|d| d.join(tool))
         .find(|p| {
             p.metadata()
