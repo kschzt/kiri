@@ -188,7 +188,7 @@ fn checkout_recipe_pins_independent_supplies() -> Result<()> {
     );
     let info: serde_json::Value = serde_json::from_slice(&plan)?;
     ensure!(
-        info["native_review_candidates"][0] == "fake-sys"
+        info["registry_archive_sha256"]["fake-sys-1.0.0"] == "a".repeat(64)
             && info["local_build_scripts"][0] == "member"
             && info["supplies"].is_null()
     );
