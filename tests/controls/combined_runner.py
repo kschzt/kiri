@@ -428,6 +428,11 @@ def control(label, make, names, shared):
 
     # The whole workspace: every harness gets its own state.
     c.run({}, args=['--workspace'])
+    if c.many:
+        # Its own source uses .incbin: compiled with state, then again without.
+        own = [a for a in c.argv if '--test' in a and a[a.index('--crate-name') + 1] == n['asm']]
+        assert [any('incremental=' in x for x in a) for a in own] == [True, False], own
+        c.argv = [a for a in c.argv if a not in own]
     total = len([a for a in c.argv if '--test' in a])
     c.harnesses('2', total)
     used = sum(p.stat().st_blocks * 512 for p in c.state.rglob('*') if p.is_file())
