@@ -85,6 +85,7 @@ url = "https://github.com/rust-lang/rustfmt"
 rev = "79acf688f6ac68105a16cfe65d50a9db9274e460"
 leaf = "src/bin/main.rs"
 deep = "config_proc_macro/src/lib.rs"
+restores = { kiri = 90, no-incremental = 99 }
 
 [[project]]
 name = "ruff"  # a large workspace with optimised development builds
