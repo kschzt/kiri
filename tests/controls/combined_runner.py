@@ -541,6 +541,7 @@ def control(label, make, names, shared):
     q = c.run(dict(KIRI_STORE_URL=f'reapi+unix://{c.root}/absent'))
     assert notices(q) == 1, q.stderr
     assert not c.phase('library_hit') and c.phase('library_store_error')
+    assert not c.phase('library_published'), 'published without a store'
     silent = socket.socket(socket.AF_UNIX)
     silent.bind(str(c.root / 'silent'))
     silent.listen(64)

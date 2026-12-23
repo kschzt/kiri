@@ -881,7 +881,9 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
             .enable_all()
             .build()?;
         // Asked again: the lookup may have found a store that does not answer.
-        for (tier, url) in &self::stores() {
+        let stores = self::stores();
+        ensure!(!stores.is_empty(), "no store answers");
+        for (tier, url) in &stores {
             let sent = rt.block_on(async {
                 let db = open(url).await?;
                 let same = || {
