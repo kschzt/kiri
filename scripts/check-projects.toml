@@ -22,6 +22,8 @@ name = "blake3"  # C and assembly from a build script
 url = "https://github.com/BLAKE3-team/BLAKE3"
 rev = "3d2992d47ca48a023da9f20dd458d1dadc3ab895"
 dir = "b3sum"
+# Names with a hyphen are easily lost on the way to a build script.
+env = { "CFLAGS_aarch64-unknown-linux-gnu" = "-O1", "CFLAGS_x86_64-unknown-linux-gnu" = "-O1" }
 leaf = "b3sum/src/main.rs"
 deep = "src/lib.rs"
 native = "c/blake3_neon.c"
