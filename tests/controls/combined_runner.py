@@ -132,7 +132,7 @@ class Case:
             env.update(self.on, KIRI_NATIVE_METRICS=str(events), **extra)
         q = subprocess.run([sdk / 'cargo', 'test', '--offline', '--locked', *(args or ['-p', self.n['app']])],
                            cwd=self.ws, env=env, capture_output=True, text=True)
-        assert q.returncode == rc, (self.count, extra, q.returncode, q.stdout[-1500:], q.stderr[-3000:])
+        assert rc is None or q.returncode == rc, (self.count, extra, q.returncode, q.stdout[-1500:], q.stderr[-3000:])
         self.argv = [json.loads(s) for s in log.read_text().splitlines()] if log.exists() else []
         self.events = [json.loads(s) for s in events.read_text().splitlines()] if events.exists() else []
         return q
@@ -182,6 +182,52 @@ def notices(q):
 
 def objects(dirs):
     return {p.stat().st_ino for d in dirs for p in d.rglob('*.o')}
+
+
+def key_controls(shared):
+    """Inputs outside the crate graph. Each edit must not restore the old library."""
+    c = Case('key-' + shared.split(':')[0], single, dict(app='report', middle='shape', leaf='unit'), shared)
+    part, lib, real = c.leaf / 'src/part.rs', c.leaf / 'src/lib.rs', c.root / 'rustc'
+
+    def stale(what, change):
+        c.run(dict(KIRI_STORE_ROLE='writer'))
+        change()
+        want = c.run(rc=None)
+        stock = c.libraries()
+        got = c.run({}, rc=None)
+        assert (got.returncode, c.libraries()) == (want.returncode, stock), 'wrong restore: ' + what
+
+    # RUSTC is a program that starts rustc. Unchanged, it still restores.
+    source, script = part.read_text(), real.read_text()
+    part.write_text('pub const PART: i32 = if cfg!(control) {43} else {42};\n')
+    c.run(dict(KIRI_STORE_ROLE='writer'))
+    c.run({})
+    assert c.phase('library_hit') >= {'unit', 'shape'}
+    stale('changed RUSTC script', lambda: real.write_text(script.replace("a = sys.argv[1:]", "a = sys.argv[1:]\nif '--crate-name' in a and '___' not in a: a += ['--cfg', 'control']")))
+    real.write_text(script)
+    # The same script, but what it starts depends on something it reads.
+    real.write_text(script.replace("a = sys.argv[1:]", "a = sys.argv[1:]\nif '--crate-name' in a and os.path.exists(%r): a += ['--cfg', 'control']" % str(c.root / 'flag')))
+    stale('RUSTC script with outside input', lambda: (c.root / 'flag').write_text(''))
+    real.write_text(script)
+    # A workspace wrapper from a config file is not named in the environment.
+    wrap = c.root / 'wrap'
+    wrap.write_text('#!/bin/sh\nexec "$@"\n')
+    wrap.chmod(0o755)
+    config = c.root / 'home/config.toml'
+    saved = config.read_text()
+    config.write_text(saved + f'rustc-workspace-wrapper={json.dumps(str(wrap))}\n')
+    stale('changed workspace wrapper', lambda: wrap.write_text('#!/bin/sh\nexec "$@" --cfg control\n'))
+    config.write_text(saved)
+    part.write_text(source)
+
+    # Assembler directives work in any letter case.
+    text = lib.read_text()
+    for word, before, after in (('.incbin', 'A', 'B'), ('.INCBIN', 'A', 'B'), ('.include', '.byte 1', '.byte 2'), ('.INCLUDE', '.byte 1', '.byte 2')):
+        blob = c.root / 'blob'
+        blob.write_text(before)
+        lib.write_text(text + f'core::arch::global_asm!(".pushsection .rodata", "{word} \\"{blob}\\"", ".popsection");\n')
+        stale(word, lambda: blob.write_text(after))
+    print(f'{c.root.name}: passed')
 
 
 def control(label, make, names, shared):
@@ -318,6 +364,7 @@ try:
     stores = [('file', f'file://{top}/shared')] + ([('reapi', remote)] if remote else [])
     (top / 'shared').mkdir(mode=0o700)
     for kind, url in stores:
+        key_controls(url)
         control(f'{kind}-first', many, {r: r + '_a' for r in ROLES}, url)
         control(f'{kind}-renamed', many, dict(zip(ROLES, ('oak', 'elm', 'ash', 'fir', 'yew', 'bay', 'bud', 'fig'))), url)
         control(f'{kind}-unrelated', single, dict(app='report', middle='shape', leaf='unit'), url)

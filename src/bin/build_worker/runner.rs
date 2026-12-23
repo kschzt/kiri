@@ -61,7 +61,11 @@ fn say(reason: &str) {
 
 pub(super) fn run(tool: OsString, raw: Vec<OsString>) -> io::Result<i32> {
     let stock = || Command::new(&tool).args(&raw).exec();
-    if env::var_os("RUSTC_WORKSPACE_WRAPPER").is_some_and(|v| !v.is_empty()) {
+    // Cargo starts a workspace wrapper as `tool` with rustc as its first argument.
+    // It may come from a config file, so the variable alone is not enough.
+    if env::var_os("RUSTC_WORKSPACE_WRAPPER").is_some_and(|v| !v.is_empty())
+        || !raw.first().is_some_and(|a| a.as_bytes().starts_with(b"-"))
+    {
         return Err(stock());
     }
     super::editable::occurrence(&tool, &raw);
@@ -415,12 +419,33 @@ fn digest(p: &Path) -> Result<Blob> {
     remembered(&("file/1", p, stamp), settled(&m), read)
 }
 
-/// The compiler actually run, even when `tool` is a rustup proxy: contents of
-/// rustc, its libraries and the installed target libraries.
+/// The file that running `tool` executes.
+fn executable(tool: &OsStr) -> Result<PathBuf> {
+    if tool.as_bytes().contains(&b'/') {
+        return Ok(env::current_dir()?.join(tool));
+    }
+    env::split_paths(&env::var_os("PATH").context("PATH")?)
+        .map(|d| d.join(tool))
+        .find(|p| {
+            p.metadata()
+                .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
+        })
+        .context("compiler not found")
+}
+/// `tool` may be rustc or anything that starts it, such as a script or a version
+/// proxy, so the identity has three parts: the file executed, what it reports as
+/// its configuration, and the contents of the toolchain it leads to.
 fn compiler(tool: &OsStr) -> Result<(PathBuf, Blob)> {
-    let o = Command::new(tool).args(["--print", "sysroot"]).output()?;
-    ensure!(o.status.success(), "cannot locate sysroot");
-    let sys = PathBuf::from(OsString::from_vec(o.stdout.trim_ascii_end().to_vec()));
+    let front = digest(&executable(tool)?)?;
+    let o = Command::new(tool)
+        .args(["--crate-name", "___", "--print=sysroot", "--print=cfg"])
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    ensure!(o.status.success(), "cannot query the compiler");
+    let end = o.stdout.iter().position(|b| *b == b'\n');
+    let (sys, cfg) = o.stdout.split_at(end.context("sysroot")?);
+    let sys = PathBuf::from(OsString::from_vec(sys.to_vec()));
+    ensure!(sys.is_absolute(), "unexpected sysroot");
     let mut dirs = vec![sys.join("lib")];
     for e in fs::read_dir(sys.join("lib/rustlib"))? {
         let d = e?.path().join("lib");
@@ -454,6 +479,7 @@ fn compiler(tool: &OsStr) -> Result<(PathBuf, Blob)> {
             .collect::<Result<_>>()?;
         Blob::of(&("compiler/1", all, sources))
     })?;
+    let id = Blob::of(&("compiler/2", tool, front, cfg, id))?;
     Ok((sys, id))
 }
 fn umask() -> Result<u32> {
@@ -842,13 +868,15 @@ fn observed(u: &Unit, tool: &OsStr, sys: &Path, start: (i64, i64)) -> Result<Inp
     Ok(inputs)
 }
 /// Assembler includes and verbatim native library names name files that rustc
-/// does not put in the depfile.
+/// does not put in the depfile. LLVM accepts directives in any letter case.
 fn unreported(b: &[u8]) -> Result<()> {
     let has = |word: &[u8], next: &[u8]| {
         let mut rest = b;
-        while let Some(i) = rest.iter().position(|c| *c == word[0]) {
+        while let Some(i) = rest.iter().position(|c| c.eq_ignore_ascii_case(&word[0])) {
             rest = &rest[i..];
-            if rest.starts_with(word)
+            if rest
+                .get(..word.len())
+                .is_some_and(|w| w.eq_ignore_ascii_case(word))
                 && (next.is_empty() || rest.get(word.len()).is_some_and(|c| next.contains(c)))
             {
                 return true;
@@ -908,7 +936,14 @@ mod tests {
     }
     #[test]
     fn unreported_file_reads_are_found() {
-        for s in [".incbin \"x\"", " .include \"x\"", "+verbatim"] {
+        for s in [
+            ".incbin \"x\"",
+            ".INCBIN \"x\"",
+            ".IncBin \"x\"",
+            " .include \"x\"",
+            " .INCLUDE\t\"x\"",
+            "+verbatim",
+        ] {
             assert!(unreported(s.as_bytes()).is_err());
         }
         assert!(unreported(b"#include <x> a.includes(b) include_str!()").is_ok());
