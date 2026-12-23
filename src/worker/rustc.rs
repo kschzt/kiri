@@ -294,6 +294,11 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Result<Unit> {
     if emit.context("no dep-info or no linked output")? {
         slots.push(format!("lib{stem}.rmeta"));
     }
+    if kinds.is_empty() {
+        // What rustc builds then. Cargo leaves it out for `harness = false`. A source
+        // that names another type gives other files, and is not stored.
+        kinds.push("bin");
+    }
     let mut linked = 0;
     for k in &kinds {
         let (file, by_linker) = match *k {
@@ -307,7 +312,6 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Result<Unit> {
         linked += by_linker;
     }
     // The linker's list tells what one link read.
-    ensure!(!kinds.is_empty(), "no crate type");
     ensure!(linked <= 1, "links more than one file");
     Ok(Unit {
         source: source.context("no source file")?,

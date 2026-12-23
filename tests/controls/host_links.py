@@ -302,7 +302,7 @@ def control(label, make, names):
 def libraries():
     """Shared and static libraries, alone and together with a Rust one in one command."""
     names = dict(words='grain', native='seed', app='all', shared='only_shared', static='only_static')
-    kinds = {'all': '"lib", "cdylib", "staticlib"', 'only_shared': '"cdylib"', 'only_static': '"staticlib"'}
+    kinds = {'all': '"lib", "cdylib", "staticlib"', 'only_shared': '"cdylib"', 'only_static': '"staticlib"', 'only_rust': '"dylib"'}
 
     def make(ws, n):
         write(ws / 'Cargo.toml', '[workspace]\nresolver="2"\nmembers=["*"]\nexclude=["target"]\n')
@@ -325,8 +325,8 @@ def libraries():
         c.run(on, args=('build', '--workspace'))
         return made(), sum(a[a.index('--crate-name') + 1] in kinds for a in c.argv)
     stock, count = build(False)
-    assert count == 3 and {Path(p).suffix for p in stock} == {'.a', '.so', '.rlib'}, stock
-    assert build() == (stock, 3)
+    assert count == 4 and {Path(p).suffix for p in stock} == {'.a', '.so', '.rlib'}, stock
+    assert build() == (stock, 4)
     assert build() == (stock, 0), c.local()
     # The Rust library below them, then C code that only a linker or an archive reads.
     for path, a, b in ((c.ws / 'grain/src/lib.rs', '40', '41'), (c.ws / 'seed/c.c', 'return 2', 'return 3')):
@@ -340,6 +340,14 @@ def libraries():
     shared = c.target / 'debug/libonly_shared.so'
     got = subprocess.run([sys.executable, '-I', '-c', script, shared], capture_output=True, text=True, check=True)
     assert got.stdout == '44\n', got
+    # A test with its own main. Cargo passes no crate type for it.
+    top = c.ws / 'all'
+    write(top / 'Cargo.toml', (top / 'Cargo.toml').read_text() + '\n[[test]]\nname="plain"\nharness=false\n')
+    for value, rc in ((44, 0), (45, 101)):
+        write(top / 'tests/plain.rs', f'fn main() {{assert_eq!(all::all_answer(), {value})}}\n')
+        for compiled in (1, 0):
+            c.run(args=('test', '-p', 'all', '--test', 'plain'), rc=rc)
+            assert [a[a.index('--crate-name') + 1] for a in c.argv].count('plain') == compiled, c.local()
     print(f'libraries: passed; {c.count} cargo runs')
 
 
