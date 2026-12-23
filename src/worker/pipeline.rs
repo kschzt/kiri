@@ -249,14 +249,15 @@ fn lookup<'a, A: Action>(
                 return Ok(None);
             };
             let hit = db.restore(&key, action.names(), dir);
-            let Some(streams) = within(TRANSFER, hit).await? else {
+            let Some((streams, contents)) = within(TRANSFER, hit).await? else {
                 return Ok(None);
             };
             let copy = (i > 0).then(|| -> Result<_> {
                 let mut held = Stage::new()?;
                 fs::copy(dir.join(A::LIST), held.join(A::LIST))?;
-                for n in action.names() {
+                for (n, b) in action.names().iter().zip(&contents) {
                     held.hold(n, &dir.join(n))?;
+                    held.know(n, b);
                 }
                 Ok(Copied {
                     services,
@@ -268,7 +269,19 @@ fn lookup<'a, A: Action>(
                 })
             });
             let copy = copy.and_then(Result::ok);
+            let put = |n: &String| fs::metadata(dir.join(n));
+            let put = action
+                .names()
+                .iter()
+                .map(put)
+                .collect::<io::Result<Vec<_>>>()?;
             action.install(dir)?;
+            if action.read_by_compiles() {
+                // Nobody else writes to these files while Cargo waits for them.
+                for ((n, m), b) in action.names().iter().zip(&put).zip(&contents) {
+                    let _ = services.digests.learn(&action.out().join(n), m, b);
+                }
+            }
             Ok(Some((key, streams, copy)))
         });
         match found {

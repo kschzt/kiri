@@ -54,6 +54,11 @@ impl Stage {
         self.held.insert(name.into(), (f, m));
         Ok(())
     }
+    /// Its contents are known already.
+    pub fn know(&self, name: &str, contents: &Blob) {
+        let mut known = self.known.lock().unwrap();
+        known.insert(name.into(), contents.clone());
+    }
     /// Where to read `name` while this process runs. Each opening starts at the beginning.
     pub fn source(&self, name: &str) -> PathBuf {
         match self.held.get(name) {
@@ -85,10 +90,7 @@ impl Stage {
         });
         ensure!(same, "a later build replaced the outputs");
         if self.held.contains_key(name) {
-            self.known
-                .lock()
-                .unwrap()
-                .insert(name.into(), contents.clone());
+            self.know(name, &contents);
         }
         Ok((contents, now.mode() & 0o7777))
     }
