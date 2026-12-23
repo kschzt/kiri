@@ -38,7 +38,7 @@ jobs:
           cargo fetch --locked
           echo "RUST_BIN=$(rustc --print sysroot)/bin" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_DIR=$(mktemp -d)" >> "$GITHUB_ENV"
-      - name: Formatting, strict Clippy and tests in three feature modes
+      - name: Formatting, strict Clippy and tests in both feature modes
         if: runner.arch == 'ARM64' && matrix.toolchain == 'pinned'
         run: ./scripts/check-linux-arm64.sh
       - name: Compatibility tests
@@ -78,9 +78,6 @@ jobs:
           grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/workspace-oracle-result"
           cargo test --locked --offline --test checkout_oracle native_archive_edit_matches_clean_cargo -- --exact --ignored | tee "$RUNNER_TEMP/native-archive-oracle-result"
           grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/native-archive-oracle-result"
-      - name: Check native wrapper admission
-        if: runner.arch == 'ARM64' && matrix.toolchain == 'pinned'
-        run: cargo test --locked --offline --features native-wrapper --bin kiri-rustc-wrapper
       - name: Check downstream package install
         if: runner.arch == 'ARM64' && matrix.toolchain == 'pinned'
         run: ./scripts/check-release-install.sh

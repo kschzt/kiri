@@ -10,7 +10,7 @@ The default design uses Cargo’s `RUSTC_WRAPPER` mechanism: Cargo invokes Kiri 
 
 Use a private disk store for one developer, or a shared REAPI store such as NativeLink for a team. Trust only the people or jobs allowed to write results: checking a digest detects changed bytes, not a dishonest writer. The intended default does not require remote workers or a sandbox. See [compiler inputs and writer trust](docs/cache.md#the-ordinary-compiler-cache-design) for the limits.
 
-**Available today:** the experiment below restores a library from a private store on x86-64 or ARM64 Linux. The local walkthrough keeps a Cargo build directory. The configured shared-cache workflow and experimental unit mode have their own setup and miss behavior. They are not a general-purpose compiler cache that can be enabled in an arbitrary checkout by setting a store URL.
+**Available today:** the experiment below restores a library from a private store on x86-64 or ARM64 Linux. The local walkthrough keeps a Cargo build directory. They are not a general-purpose compiler cache that can be enabled in an arbitrary checkout by setting a store URL.
 
 ## Try a restore on Linux (experimental)
 
@@ -69,7 +69,7 @@ This is a trial of one private store on one machine, not a setup for shared buil
 
 ## Optional Linux runner worker
 
-Runner operators can build the separate `kiri-build-worker` binary. Developers submit their normal build to the configured runner; **do not install the worker or set cache credentials on builder seats**. This option does not change `cargo kiri`, Cargo profiles, or the shared-cache policy described below.
+Runner operators can build the separate `kiri-build-worker` binary. Developers submit their normal build to the configured runner; **do not install the worker or set cache credentials on builder seats**. This option does not change `cargo kiri` or Cargo profiles.
 
 ```sh
 cargo build --locked --release --features runner-worker --bin kiri-build-worker
@@ -89,15 +89,15 @@ The same ELF caches a build script's C objects and archives: run it as `kiri-bui
 
 In a four-core Linux app-edit fixture, the best parent-primed reader made the edited test harness runnable in **45.096 s**; unprimed stock Cargo took **234.916 s**. Both ran the named test fresh. These are different starting states, not a comparison with warm Cargo or a production rollout. See [runner measurements and limits](docs/results.md#linux-runner-first-build-after-an-app-edit) for the native reuse regression and the separate full-workspace results, and the [rollout guide](docs/runner-rollout.md) before enabling the worker on a runner.
 
-## Three setups available today
+## Setups available today
 
 | Setup | How to use it | What happens |
 |---|---|---|
 | **Local cache** | [Keep a private build directory](#using-an-existing-workspace) with `cargo kiri local --cargo-owned`. | Cargo reuses unchanged outputs across edits on your machine. No server needed. |
-| **Shared cache** | Run `cargo kiri test --workspace --tests` on a [configured writer, then a reader](#share-builds-between-runners). | The writer publishes the build. On a hit, the reader verifies the outputs and runs the tests fresh. A read-only miss stops. |
-| **Shared cache + RBE pool** *(experimental)* | On an authorized setup, run the [fixed compiler trial](docs/rustc-execution.md): `kiri-rustc-re execute`, then `kiri-rustc-re expect-cache-hit`. | The first run requests worker execution; a verified client cache hit on the second needs no dispatch. This trial does not build arbitrary workspaces. |
+| **Shared cache** *(experimental)* | Give Cargo the [combined worker](docs/runner-rollout.md#combined-worker) as `RUSTC_WRAPPER` on Linux. | Every compile is looked up first. A miss compiles as usual and is stored. |
+| **Remote compilation** *(experimental)* | [`kiri-re cargo build`](docs/remote-execution.md) on Linux. | Every compile, link and build script runs on a worker. |
 
-On an unmanaged Linux or macOS checkout, `kiri test` and `cargo kiri test` both run your workspace-selected Cargo with your arguments and return its exit status. They do not restore or save compiled code, and they do not use `KIRI_STORE_URL`; if it is set, Kiri says so on stderr. Connecting a cache does not enable workers. See the [architecture diagram](docs/architecture.md#intended-architecture-avoid-the-action-first) and [measured RE results](docs/results.md#remote-execution-which-actions-ran-on-workers).
+On Linux and macOS, `kiri test` and `cargo kiri test` both run your workspace-selected Cargo with your arguments and return its exit status. They do not restore or save compiled code, and they do not use `KIRI_STORE_URL`; if it is set, Kiri says so on stderr. See the [measured remote execution results](docs/results.md#remote-execution-which-actions-ran-on-workers).
 
 ## Try it locally on Linux or macOS
 
@@ -121,7 +121,7 @@ mkdir -m 700 ../kiri-targets
 cargo kiri local "$(cd ../kiri-targets && pwd -P)" test --verbose
 ```
 
-Run the last command again without editing the project. Look for `local retained` from Kiri and `Fresh hello-kiri` from Cargo: Kiri selected the same target directory, and Cargo reused the compiled library. The tests run both times. Editing `src/lib.rs` in this example selects a different target in default local mode; to keep one target across edits, see [Using an existing workspace](#using-an-existing-workspace). You don’t need a server or credentials, and you can go back to `cargo test` at any point. The [five-minute walkthrough](docs/learn.md) takes this a step further: make the test fail without changing a line of Rust.
+Run the last command again without editing the project. Look for `local retained` from Kiri and `Fresh hello-kiri` from Cargo: Kiri selected the same target directory, and Cargo reused the compiled library. The tests run both times. Editing `src/lib.rs` in this example selects a different target in default local mode; to keep one target across edits, see [Using an existing workspace](#using-an-existing-workspace). You don’t need a server or credentials, and you can go back to `cargo test` at any point.
 
 ### Using an existing workspace
 
@@ -136,33 +136,15 @@ cargo kiri local --cargo-owned "$HOME/kiri-private" test --workspace --verbose
 
 Choose a new private directory on first use; keep it for subsequent runs. Local mode runs your project’s code on your machine and uses Cargo offline. It’s for checkouts you trust. If you already keep a warm `target/`, plain Cargo may be faster. See [local builds](docs/checkout.md) for supported options and configuration.
 
-## Share builds between runners
-
-To use an existing [REAPI](https://github.com/bazelbuild/remote-apis) cache in CI, set up one runner as a **writer** and another as a **read-only client**. Give them the same source revision and [pinned build environment](docs/sdk.md). Once configured, run this on the writer and then on the reader:
-
-```sh
-cargo kiri test --workspace --tests
-```
-
-The writer compiles and publishes the outputs. The reader looks up the requested build, checks the downloaded files and runs the tests on its own machine. This mode uses the source snapshot selected by the runner’s policy, not whatever happens to be in the current directory. A read-only hit needs no remote worker. To see whether it helped, time the reader through verified output and report fresh test execution separately; downloaded bytes alone do not tell you how long the runner waited. See the [shared-cache setup guide](docs/native-buildbarn.md) and [restore timing guide](docs/performance.md#time-a-cold-runner-with-a-warm-cache).
-
-### Workspace mode and unit mode
-
-In the configured shared-cache workflow, the default is **workspace mode**: Cargo builds the targets you ask for, and Kiri caches their outputs together. This works well when another runner needs the same build. In the NativeLink trial, a fresh reader restored the test programs in 9.3 seconds; running the tests took another 43.9 seconds. Changing one application file, however, meant the whole build missed the cache.
-
-**Unit mode** (`--kiri-units`) caches individual compiler outputs. Suppose a test uses two libraries and you edit just one. Kiri can fetch the unchanged library and rebuild the edited one and the test. It learns the compiler commands from Cargo, so the first build does extra work. This mode is experimental and currently limited to [selected native `test --lib` builds](docs/planner.md#where-the-model-stops).
-
-Our first priority for 1.0 is reuse **after an edit**: if only the application changed, an empty runner should not have to compile its unchanged dependencies. In a [Linux ARM64 ripgrep trial](docs/results.md#first-edit-with-only-the-parent-on-private-disk), a release build of Kiri restored `regex-syntax` from the parent after an edit. That saved one additional compile in each of two suites, with the same fresh test outcomes as Cargo. The empty runner finished slightly ahead of clean Cargo in both suites, but one observation per suite does not establish a repeatable speedup. Cargo with a retained target was faster in both.
-
 ## Platform support
 
-Linux ARM64 and x86-64 run the regular client tests. The configured shared-cache trials use Linux ARM64. The packaged CLI also runs native `local` tests on Apple Silicon and Windows x64 MSVC. On Apple Silicon and Windows x64 MSVC, the packaged CLI is tested with the pinned toolchain and a retained `--cargo-owned` workspace target. The [Windows probe](docs/qualification.md#windows-local-mode-qualification) compares a dependency edit and a runtime-only edit with clean Cargo. Neither native host has qualified parent-only shared-cache reuse. Cross-compilation is outside the 1.0 scope; see the [roadmap](ROADMAP.md) for the distinction between experiments and supported workflows.
+Linux ARM64 and x86-64 run the regular client tests and the cache. On Apple Silicon and Windows x64 MSVC, only the packaged `local` command is tested; the cache does not run there yet. Cross-compilation is outside the 1.0 scope.
 
-[Remote execution](docs/remote-execution.md) is a separate experiment. In the shared-cache example above, a cache miss does not send a compiler job to a remote worker.
+[Remote execution](docs/remote-execution.md) is a separate experiment.
 
 ## Getting involved
 
-A useful bug report is a small project, the edit you made, and what happened under both Kiri and plain Cargo. See [Contributing](CONTRIBUTING.md) to get started. If you’re curious how Kiri decides which files to fetch, the [planner walkthrough](docs/planner.md) is a good place to start.
+A useful bug report is a small project, the edit you made, and what happened under both Kiri and plain Cargo. See [Contributing](CONTRIBUTING.md) to get started.
 
 In Finnish, *kiri* is the burst of speed at the end of a race.
 

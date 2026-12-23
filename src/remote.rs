@@ -160,29 +160,7 @@ fn checked_update(mut pending: BTreeSet<Blob>, reply: p::BatchUpdateResponse) ->
     Ok(bytes)
 }
 
-#[cfg(all(feature = "remote-execution", not(feature = "offline-proof")))]
-#[derive(Debug)]
-pub(crate) struct MissingRead(pub Blob);
-#[cfg(all(feature = "remote-execution", not(feature = "offline-proof")))]
-impl std::fmt::Display for MissingRead {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("CAS object not found")
-    }
-}
-#[cfg(all(feature = "remote-execution", not(feature = "offline-proof")))]
-impl std::error::Error for MissingRead {}
-
 fn checked_batch(keys: Vec<Blob>, reply: p::BatchReadResponse) -> Result<Vec<(Blob, Vec<u8>)>> {
-    #[cfg(all(feature = "remote-execution", not(feature = "offline-proof")))]
-    if let ([key], [item]) = (keys.as_slice(), reply.items.as_slice()) {
-        if item.status.as_ref().is_some_and(|s| s.code == 5)
-            && item.digest == Some(key.into())
-            && item.data.is_empty()
-            && item.compressor == 0
-        {
-            return Err(MissingRead(key.clone()).into());
-        }
-    }
     let mut pending: BTreeSet<_> = keys.into_iter().collect();
     let mut checked = Vec::new();
     for item in reply.items {
@@ -205,18 +183,6 @@ fn checked_batch(keys: Vec<Blob>, reply: p::BatchReadResponse) -> Result<Vec<(Bl
 }
 
 impl Remote {
-    pub async fn connect(
-        endpoint: &str,
-        domain: &str,
-        scope: &str,
-        writer: bool,
-        ca: Vec<u8>,
-        cert: Vec<u8>,
-        private_key: Vec<u8>,
-    ) -> Result<Self> {
-        let channel = crate::auth::channel(endpoint, domain, ca, cert, private_key).await?;
-        Ok(Self::from_channel(channel, scope, writer))
-    }
     /// A local proxy owns authentication; the socket's permissions are the boundary.
     pub async fn connect_unix(socket: &Path, scope: &str, writer: bool) -> Result<Self> {
         ensure!(socket.is_absolute(), "absolute socket path required");
@@ -334,7 +300,7 @@ impl Remote {
         Ok(reply.into_inner())
     }
     /// Execution-instance AC read keyed by the actual Command/input Action, never index(recipe).
-    #[cfg(all(feature = "remote-execution", not(feature = "offline-proof")))]
+    #[cfg(feature = "remote-execution")]
     pub(crate) async fn get_executable_action<O: Message + Default + Send + Sync + 'static>(
         &self,
         action: &Blob,
@@ -429,7 +395,7 @@ impl Remote {
             digests: keys.iter().map(Into::into).collect(),
         }
     }
-    #[cfg(all(feature = "remote-execution", not(feature = "offline-proof")))]
+    #[cfg(feature = "remote-execution")]
     pub(crate) async fn missing(&self, keys: &BTreeSet<Blob>) -> Result<BTreeSet<Blob>> {
         if keys.is_empty() {
             return Ok(BTreeSet::new());
@@ -774,42 +740,6 @@ mod tests {
             ..good
         }])
         .is_err());
-    }
-
-    #[cfg(all(feature = "remote-execution", not(feature = "offline-proof")))]
-    #[test]
-    fn graph_missing_read_is_not_a_generic_storage_or_integrity_failure() {
-        let key = Blob::bytes(b"x");
-        let item = p::ReadItem {
-            digest: Some((&key).into()),
-            status: Some(p::Status { code: 5 }),
-            ..Default::default()
-        };
-        let err = |i| {
-            checked_batch(vec![key.clone()], p::BatchReadResponse { items: vec![i] }).unwrap_err()
-        };
-        assert_eq!(err(item.clone()).downcast::<MissingRead>().unwrap().0, key);
-        // Omitted OK plus absent bytes for a nonempty digest is corruption, not eviction.
-        for bad in [
-            p::ReadItem {
-                status: None,
-                ..item.clone()
-            },
-            p::ReadItem {
-                status: Some(p::Status { code: 7 }),
-                ..item.clone()
-            },
-            p::ReadItem {
-                data: vec![1],
-                ..item.clone()
-            },
-            p::ReadItem {
-                digest: Some((&Blob::bytes(b"else")).into()),
-                ..item
-            },
-        ] {
-            assert!(!err(bad).is::<MissingRead>());
-        }
     }
 
     #[test]

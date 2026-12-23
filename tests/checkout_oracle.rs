@@ -1,5 +1,5 @@
-//! Host-trust checkout oracle: no SDK, runner policy, dependencies or server.
-#![cfg(all(target_os = "linux", not(feature = "offline-proof")))]
+//! Host-trust checkout oracle: no dependencies or server.
+#![cfg(target_os = "linux")]
 
 #[path = "common/libtest.rs"]
 mod libtest;
@@ -137,7 +137,7 @@ impl Trial<'_> {
 }
 
 #[test]
-#[ignore = "requires unprivileged Linux user, plain host Cargo and no runner policy"]
+#[ignore = "requires unprivileged Linux user, plain host Cargo"]
 fn checkout_input_mutations_match_clean_cargo() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let base = tmp.path().canonicalize()?;
@@ -235,7 +235,7 @@ fn checkout_input_mutations_match_clean_cargo() -> Result<()> {
 
 #[cfg(target_arch = "aarch64")]
 #[test]
-#[ignore = "requires pinned native ARM64 GNU Cargo and no runner policy"]
+#[ignore = "requires pinned native ARM64 GNU Cargo"]
 fn native_archive_edit_matches_clean_cargo() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let base = tmp.path().canonicalize()?;
@@ -304,7 +304,7 @@ fn main() {
 
 #[cfg(target_arch = "aarch64")]
 #[test]
-#[ignore = "requires pinned native ARM64 GNU Cargo and no runner policy"]
+#[ignore = "requires pinned native ARM64 GNU Cargo"]
 fn locked_workspace_matches_clean_cargo() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let base = tmp.path().canonicalize()?;

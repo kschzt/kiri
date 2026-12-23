@@ -15,36 +15,12 @@ default-run = "cargo-kiri"
 runner-worker = []
 isolated-depfile-experiment = ["runner-worker"]
 completion-fault-controls = ["runner-worker"]
-offline-proof = []
-# A managed runner must never become an unmanaged local session if policy is lost.
-managed-runner = []
 remote-execution = []
-native-wrapper = []
 
 [[bin]]
 name = "kiri-build-worker"
 path = "src/bin/kiri-build-worker.rs"
 required-features = ["runner-worker"]
-
-[[bin]]
-name = "kiri-rustc-wrapper"
-path = "src/bin/kiri-rustc-wrapper.rs"
-required-features = ["native-wrapper"]
-
-[[test]]
-name = "native_wrapper"
-path = "tests/native_wrapper.rs"
-required-features = ["native-wrapper"]
-
-[[test]]
-name = "native_cache"
-path = "tests/native_cache.rs"
-required-features = ["native-wrapper"]
-
-[[bin]]
-name = "kiri-rustc-re"
-path = "src/bin/kiri-rustc-re.rs"
-required-features = ["remote-execution"]
 
 [[test]]
 name = "remote_cargo"
@@ -86,5 +62,3 @@ hyper = { version = "=1.13.1", features = ["http2", "server"] }
 hyper-util = { version = "=0.1.22", features = ["tokio"] }
 tower = { version = "=0.4.13", features = ["util"] }
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-axum = { version = "=0.7.9", default-features = false }

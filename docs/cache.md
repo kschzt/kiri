@@ -1,7 +1,5 @@
 # Cache protocol and trust
 
-[Architecture](architecture.md) · [Remote client](../src/remote.rs) · [Protocol types](../src/proto.rs) · [Disk backend](../src/disk.rs)
-
 Kiri needs two kinds of storage. The **action cache (AC)** answers “which result was published for this recipe?” The **content-addressable store (CAS)** answers “give me the bytes with this digest and size.” An AC entry is a reference, not a guarantee that all its objects are still available.
 
 ## The ordinary compiler cache design
@@ -14,13 +12,7 @@ Kiri needs two kinds of storage. The **action cache (AC)** answers “which resu
 
 **Deployment.** Ordinary local rustc is the fallback on a miss or unsupported action. No sandbox or remote execution pool is required by this design. If your builders execute untrusted code, separate that code from the credentials and store namespace trusted by readers. Without that separation, anyone able to write as the builder is effectively a trusted writer.
 
-The [experimental quickstart](../README.md#try-a-restore-on-x86-64-linux-experimental) restores a library from a private disk store. It has no network backend and does not implement every input check described above. For the currently available private build-directory workflow see [local builds](checkout.md); for the configured Linux shared-cache workflow see [setup and qualification](native-buildbarn.md). The latter's read-only policy stops on a miss rather than silently rebuilding. The following sections describe that configured protocol.
-
-## What changes a configured build’s cache key?
-
-Rebuilding the Kiri client does not by itself change the recipe. Configured workspace and compiler-unit keys bind a versioned build contract and the embedded build scripts instead of the CLI executable bytes. The SDK, policy scope, source and request still matter. Result and payload verification and writer authorization are unchanged. Operators may separately pin the executable they deploy.
-
-Maintainers: bump the build contract when compiler invocation semantics, sandbox inputs, output capture or accepted manifests change incompatibly. Do not bump it for a logging or export-only change that preserves those semantics. Switching from binary-keyed recipes causes a one-time action-cache miss; Kiri does not reinterpret or rewrite old entries.
+The [experimental quickstart](../README.md#try-a-restore-on-linux-experimental) restores a library from a private disk store. The [combined worker](runner-rollout.md#combined-worker) works with a shared store.
 
 ## A remote lookup
 
@@ -36,17 +28,12 @@ The index command is a convention between Kiri clients. **It is not a command to
 
 A writer identifies missing objects with `FindMissingBlobs`. The transport supports batch operations for small objects and ByteStream for large transfers. Publish the payloads and result document before making the result discoverable with `UpdateActionResult`. A failed upload must not be presented as a successful publication.
 
-There is no atomic transaction spanning the AC and CAS. Objects may be evicted after publication. A missing referenced object is different from an ordinary AC miss; corrupt bytes are different again. The qualification path must reject an incomplete or corrupt restore, not report a hit or silently compile on a reader.
+There is no atomic transaction spanning the AC and CAS. Objects may be evicted after publication. A missing referenced object is different from an ordinary AC miss; corrupt bytes are different again.
 
 ## Who can publish code?
 
 A hash verifies the bytes match a reference. It **does not authenticate the author of that reference**. A malicious writer could publish a malicious executable and its correct hash together.
 
 - Give publication rights only to trusted producers. Enforce read-only access on the server as well as in the client. Keep untrusted projects in separate authorization domains.
-- Bind the SDK identity to a verified immutable mount. A configured digest alone is not proof of what is mounted. Include source, toolchain and execution policy changes in the identity boundary.
 - Keep client credentials outside the build and test sandbox. The client can contact storage; the compiler and test programs do not need that route.
 - Treat a cache reader as a consumer of executable code. Isolate restored tests just as you would freshly compiled ones.
-
-The `offline-proof` feature uses a private local disk store instead of the authenticated transport. It exercises lookup, publication and integrity without a service. It cannot prove network interoperability, server authorization or cross-host behavior.
-
-See [Testing Kiri](qualification.md) for policy and fixture requirements, and [remote execution](remote-execution.md) for the additional trust boundary introduced by workers.
