@@ -212,6 +212,10 @@ pub fn consumed(u: &Unit, sys: &Path, list: &str) -> Result<BTreeSet<PathBuf>> {
 pub fn candidates(dirs: &[PathBuf], linked: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
     let mut names = BTreeSet::new();
     for n in linked.iter().filter_map(|p| p.file_name()?.to_str()) {
+        // rustc names these by their whole path.
+        if n.ends_with(".rlib") {
+            continue;
+        }
         names.insert(n.to_owned());
         // `-lx` means libx.so or libx.a.
         let stem = n.split_once(".so").map(|v| v.0).or(n.strip_suffix(".a"));
