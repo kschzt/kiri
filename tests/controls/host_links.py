@@ -17,6 +17,8 @@ import tempfile
 import time
 
 worker, sdk = (Path(a).resolve(strict=True) for a in sys.argv[1:3])
+# `kiri` starts Cargo itself; any other name is only the compiler wrapper.
+front = worker if worker.name == 'kiri' else sdk / 'cargo'
 top = Path(tempfile.mkdtemp(prefix='host-links.')).resolve()
 
 LAUNCHER = worker.read_bytes()
@@ -122,7 +124,9 @@ class Case:
         env = dict(self.stock, CONTROL_LOG=str(log), KIRI_RUN_ID=str(self.count), **extra)
         if on:
             env.update(self.on, KIRI_NATIVE_METRICS=str(events), **extra)
-        q = self.q = subprocess.run([sdk / 'cargo', command, '--offline', *(args or ['--lib', '-p', self.n['app']])], cwd=self.ws, env=env, capture_output=True, text=True)
+        # Another wrapper that the case puts in front of the worker stays in charge.
+        program = front if on and 'RUSTC_WRAPPER' not in extra else sdk / 'cargo'
+        q = self.q = subprocess.run([program, command, '--offline', *(args or ['--lib', '-p', self.n['app']])], cwd=self.ws, env=env, capture_output=True, text=True)
         assert rc is None or q.returncode == rc, (self.count, q.returncode, q.stdout[-1500:], q.stderr[-3000:])
         self.settle()
         argv = self.argv = [json.loads(s) for s in log.read_text().splitlines()] if log.exists() else []
@@ -204,7 +208,7 @@ def with_runs(c, stock):
         assert c.q.stderr.count('E0308') == want and (keep or len(c.launchers) < len(before)), c.q.stderr
     script.write_text(text)
     # The worker turned off runs the same programs.
-    assert c.run() == stock and c.run(keep=True, KIRI_RUNNER_MODE='off') == stock
+    assert c.run() == stock and c.run(keep=True, KIRI='off') == stock
 
 
 def library(where, value):

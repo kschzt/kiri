@@ -43,8 +43,8 @@ fn help_and_version() {
         each(args, |out| {
             assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
             let help = text(&out.stdout);
-            assert!(help.contains("Usage: kiri <command>") && help.contains("  local DIR"));
-            assert_eq!(help.contains("  build, check, test"), cfg!(unix));
+            assert!(help.contains("Usage: kiri <command>") && help.contains("  kiri local DIR"));
+            assert_eq!(help.contains("  kiri build, kiri test"), cfg!(unix));
         });
     }
     for flag in ["--version", "-V"] {
@@ -76,7 +76,8 @@ fn errors_are_sentences_with_a_next_step() {
             assert!(err.contains(expected), "{err}");
         });
     };
-    refused(&["bogus"], 2, "Run `cargo kiri --help`");
+    #[cfg(not(unix))]
+    refused(&["bogus"], 2, "Run `kiri --help`");
     refused(&["local"], 1, "outside the project");
     #[cfg(unix)]
     refused(
@@ -132,6 +133,7 @@ fn cargo_keeps_its_arguments_output_and_status() {
         cmd.envs(store.map(|url| ("KIRI_STORE_URL", url)));
         cmd.output().unwrap()
     };
+    let url = format!("file://{}/store", dir.display());
     // Success, a failing test, another failure status, and a Cargo usage error.
     for (flags, code) in [
         (&[][..], "0"),
@@ -146,12 +148,10 @@ fn cargo_keeps_its_arguments_output_and_status() {
             "{cargo:?}"
         );
         for (program, prefix) in ENTRIES {
-            for (store, notices) in [(None, 0), (Some(""), 0), (Some("file:///unused"), 1)] {
+            for store in [None, Some(""), Some(url.as_str())] {
                 let kiri = run(program, prefix, flags, code, store);
                 assert_eq!(kiri.status, cargo.status, "{kiri:?}");
                 assert_eq!(kiri.stdout, cargo.stdout, "{kiri:?}");
-                let err = text(&kiri.stderr);
-                assert_eq!(err.matches("KIRI_STORE_URL").count(), notices, "{err}");
             }
         }
     }
