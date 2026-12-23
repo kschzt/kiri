@@ -5,7 +5,7 @@ use super::dep;
 use super::{
     completion::{self, Completion},
     editable::installed_event as note,
-    incremental_local, rust_inputs, tool_cache,
+    incremental_local, rust_inputs, script_runs, tool_cache,
     verified_store::Backend,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -32,8 +32,8 @@ use std::{
 
 const MODE: &str = "KIRI_RUNNER_MODE";
 const OPT0: &str = "KIRI_HARNESS_OPT0";
-const LOOKUP: Duration = Duration::from_secs(3);
-const TRANSFER: Duration = Duration::from_secs(300);
+pub(super) const LOOKUP: Duration = Duration::from_secs(3);
+pub(super) const TRANSFER: Duration = Duration::from_secs(300);
 
 /// None: variable absent, so the older entry points apply. Any value other than
 /// `combined` is off and must behave exactly like running rustc.
@@ -66,6 +66,10 @@ fn say(reason: &str) {
 }
 
 pub(super) fn run(tool: OsString, raw: Vec<OsString>) -> io::Result<i32> {
+    if let Some(program) = script_runs::program(&raw) {
+        super::editable::occurrence(&tool, &raw);
+        return script_runs::compile(&tool, &raw, &program);
+    }
     let stock = || Command::new(&tool).args(&raw).exec();
     // Cargo starts a workspace wrapper as `tool` with rustc as its first argument.
     if !raw.first().is_some_and(|a| a.as_bytes().starts_with(b"-")) {
@@ -82,7 +86,7 @@ pub(super) fn run(tool: OsString, raw: Vec<OsString>) -> io::Result<i32> {
 
 // ---- test harnesses ----
 
-fn operand<'a>(a: &'a [OsString], flag: &str) -> Option<&'a OsStr> {
+pub(super) fn operand<'a>(a: &'a [OsString], flag: &str) -> Option<&'a OsStr> {
     a.windows(2)
         .find(|v| v[0] == flag)
         .map(|v| v[1].as_os_str())
@@ -476,7 +480,7 @@ fn settled(m: &fs::Metadata) -> bool {
         .duration_since(UNIX_EPOCH)
         .is_ok_and(|n| n.as_secs() as i64 > m.ctime() + 1)
 }
-fn digest(p: &Path) -> Result<Blob> {
+pub(super) fn digest(p: &Path) -> Result<Blob> {
     let f = File::open(p)?;
     let m = f.metadata()?;
     ensure!(m.is_file(), "input is not a regular file");
@@ -498,7 +502,7 @@ fn digest(p: &Path) -> Result<Blob> {
 /// `tool` may be rustc or anything that starts it, such as a script or a version
 /// proxy, so the identity has three parts: the file executed, what it reports as
 /// its configuration, and the contents of the toolchain it leads to.
-fn compiler(tool: &OsStr) -> Result<(PathBuf, Blob)> {
+pub(super) fn compiler(tool: &OsStr) -> Result<(PathBuf, Blob)> {
     let front = digest(&incremental_local::executable(tool)?)?;
     let o = Command::new(tool)
         .args(["--crate-name", "___", "--print=sysroot", "--print=cfg"])
@@ -732,7 +736,7 @@ fn product(u: &Unit, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
     ))
 }
 
-fn stores() -> Vec<(&'static str, String)> {
+pub(super) fn stores() -> Vec<(&'static str, String)> {
     let mut v = Vec::new();
     if let Some(d) = env::var("KIRI_LOCAL_STORE").ok().filter(|d| !d.is_empty()) {
         v.push(("local", format!("file://{d}")));
@@ -751,16 +755,19 @@ impl std::fmt::Display for Unreachable {
         f.write_str("no answer")
     }
 }
-async fn within<T>(limit: Duration, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+pub(super) async fn within<T>(
+    limit: Duration,
+    f: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
     tokio::time::timeout(limit, f).await.context(Unreachable)?
 }
-async fn open(url: &str) -> Result<Backend> {
+pub(super) async fn open(url: &str) -> Result<Backend> {
     within(LOOKUP, Backend::new(url, true))
         .await
         .context(Unreachable)
 }
 /// Report a store failure. The rest of this Cargo run skips a store that did not answer.
-fn store_failed(tier: &str, name: &str, e: &anyhow::Error) {
+pub(super) fn store_failed(tier: &str, name: &str, e: &anyhow::Error) {
     if e.is::<Unreachable>() {
         if let Some(p) = once_per_cargo(&format!("down-{tier}")) {
             let _ = File::create(p);
@@ -871,7 +878,7 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
     // Same clock as the files it is compared with.
     let start = tempfile::tempfile()?.metadata()?;
     let start = (start.mtime(), start.mtime_nsec());
-    let (status, stdout, stderr) = compile(tool, raw)?;
+    let (status, stdout, stderr) = run_streaming(Command::new(tool).args(raw))?;
     if !status.success() {
         return completion::propagate(status).map(Some).map_err(Into::into);
     }
@@ -918,9 +925,9 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
     });
     unsafe { libc::_exit(0) }
 }
-/// Run rustc and pass its messages on as they come: Cargo starts dependents as soon
+/// Run rustc or a build script and pass its messages on as they come: Cargo starts dependents as soon
 /// as it hears that the metadata is ready. Also returns a copy of both streams.
-fn compile(tool: &OsStr, raw: &[OsString]) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+pub(super) fn run_streaming(cmd: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     fn pass(from: impl io::Read, mut to: impl Write) -> Vec<u8> {
         let (mut from, mut all) = (BufReader::new(from), Vec::new());
         loop {
@@ -931,11 +938,7 @@ fn compile(tool: &OsStr, raw: &[OsString]) -> io::Result<(ExitStatus, Vec<u8>, V
             let _ = to.write_all(&all[old..]).and_then(|()| to.flush());
         }
     }
-    let mut child = Command::new(tool)
-        .args(raw)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
     let (stdout, stderr) = std::thread::scope(|s| {
         let out = s.spawn(|| pass(out, io::stdout()));
@@ -956,7 +959,7 @@ fn outputs(u: &Unit) -> Result<Vec<(u64, u64, i64, i64)>> {
 }
 /// Continue in a child that Cargo does not wait for. True in that child. Without a
 /// child, nothing is published. Only this thread exists when it is called.
-fn background() -> bool {
+pub(super) fn background() -> bool {
     let Ok(null) = File::options().read(true).write(true).open("/dev/null") else {
         return false;
     };
