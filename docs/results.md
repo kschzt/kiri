@@ -23,6 +23,32 @@ Most of the gain comes from build scripts that compile C code:
 
 Filling the cache costs a little: 5 to 60 ms per build script before Cargo goes on, with uploads in the background. A script that takes only a few milliseconds can cost more to restore than to run.
 
+## A second worktree
+
+`cargo build` in one Git worktree fills the store, then the same build runs in another worktree with an empty target folder. ARM64, 4 jobs, Rust 1.94.0, without incremental compilation; medians of alternating rounds.
+
+| Project | Rounds | Compiles restored | Plain Cargo | Kiri | Processor time |
+|---|---:|---:|---:|---:|---:|
+| ripgrep 14.1.1 | 3 | 29 of 39 | 6.9 s | **3.3 s** | 21 s → 8 s |
+| ripgrep, release | 3 | 29 of 39 | 18.0 s | **9.1 s** | 66 s → 30 s |
+| bat 0.25.0 | 3 | 131 of 143 | 24.9 s | **13.2 s** | 74 s → 28 s |
+| bat, release | 3 | 157 of 167 | 63.2 s | **46.7 s** | 147 s → 79 s |
+| ruff 0.12.0 | 3 | 295 of 414 | 83.9 s | **60.0 s** | 377 s → 283 s |
+
+The other crates are compiled again, and all build scripts run again: [their results can depend on the folder](cache.md#another-checkout-or-build-folder). In bat's release build that is mostly C code. For ripgrep, bat (both builds) and ruff, every file was compared with a plain Cargo build in that worktree. None differed, leaving out files that also differ between two plain builds.
+
+The first build, with an empty store, takes as long as before. These are the same rounds, with the version of Kiri before this feature next to it:
+
+| Project | Plain Cargo | Kiri before | Kiri |
+|---|---:|---:|---:|
+| ripgrep | 6.9 s | 7.2 s | 7.2 s |
+| ripgrep, release | 18.1 s | 18.4 s | 18.6 s |
+| bat | 25.0 s | 26.3 s | 25.9 s |
+| bat, release | 65.0 s | 62.9 s | 65.5 s |
+| ruff | 85.2 s | 85.2 s | 85.4 s |
+
+Three rounds don't settle differences this small: bat's release build varies by 2 to 3 s between rounds, and in an earlier series of five rounds the new version was the faster one (64.6 s against 66.1 s). The ruff rows were measured with a slightly earlier version of this feature.
+
 ## Remote builds with NativeLink
 
 The `nativelink` executable, about 550 compiler and build-script actions. Every one runs on a worker; the client has one CPU and starts no compiler or linker. Client and server are on the same machine. Three runs each.
