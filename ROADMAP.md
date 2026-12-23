@@ -10,7 +10,7 @@ In this order, because reuse has to be complete before speed can follow:
 2. **Every kind of work.** Test programs, `cargo check`, Clippy, C-compatible and dynamic libraries, examples, benches and documentation, beside the libraries, macros, programs and build-script runs that are reused already.
 3. **Remote building inside the same build.** A miss can run on any standard REAPI service and is stored under the same key as a local run. The separate `kiri-re` command goes away.
 4. **The whole request first.** A build that is already known is restored at once, and Cargo runs its tests.
-5. **Faster edits.** Compiler state kept between builds for the crates being edited, where it doesn't change optimized code.
+5. **Fast first edits on a new machine.** Compiler state is stored like any other output and fills Cargo's empty state folder, so an edit deep in a project doesn't compile everything above it from nothing.
 6. **An answer to "why was this compiled?"** Which input changed, in Cargo's terms.
 7. **macOS**, with the same experience as Linux.
 

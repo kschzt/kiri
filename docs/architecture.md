@@ -73,7 +73,7 @@ There are two keys because the inputs are known only after a run. The **selector
 | `kinds/compile.rs`: library, macro, program | dep-info and what rustc made | dep-info and loaded crates; with macros, the package; when linking, the linker's own list |
 | `kinds/script_run.rs`: running a build script | `OUT_DIR` as one file | its `rerun-if-*` lines, or the package |
 
-Cargo starts build scripts itself. After one was compiled or restored, `kinds/launcher.rs` takes its place, so that the start reaches Kiri. A test harness of a package you selected is compiled by `kinds/harness.rs` with state kept on this machine.
+Cargo starts build scripts itself. After one was compiled or restored, `kinds/launcher.rs` takes its place, so that the start reaches Kiri.
 
 **An executor** is a function from a `Request` to a `Run`: the exit status and both streams, which Cargo has already seen. `executor.rs` has the local one. The key does not depend on which executor ran. One that cannot do the job says so before it has shown or left anything, and the next is tried; the local one is last. Remote workers need only the standard [Remote Execution API](https://github.com/bazelbuild/remote-apis).
 
@@ -89,13 +89,14 @@ Cargo starts build scripts itself. After one was compiled or restored, `kinds/la
 | `files.rs` | the files of a package, and noticing when they change |
 | `toolchain.rs`, `linker.rs` | the identity of compilers, C tools and linkers; what a link read |
 | `rustc.rs`, `depinfo.rs` | reading rustc's arguments and its dep-info |
-| `state.rs` | incremental state kept on this machine |
+| `state.rs` | storing incremental state, and filling an empty state folder from a store |
 
 `native_tool.rs` is a separate, optional helper for C compilers and does not use the pipeline.
 
 ## Rules
 
-- **Kiri never changes what a command builds.** It may add only what it needs to observe the command or to keep state, without changing the result. An optimization level belongs in Cargo's configuration.
+- **Kiri never changes what a command builds.** It may add only what it needs to observe the command, without changing the result. Optimization levels and incremental compilation are Cargo's to decide.
+- **Never slower than Cargo alone.** What Cargo or rustc already has in the target directory is used where it is. Kiri loads something only when that is quicker than making it.
 - **A cache problem is not a build problem.** A missing or damaged entry is a miss: build it. Exit status and messages are the command's own.
 - **Ask of every key input which wrong result it prevents.** If two builds can differ in it and still make the same bytes, leave it out.
 - **Ask of every setting whether an unknown project needs it.** If only one user's machines do, it goes. Never decide on a crate or package name.
