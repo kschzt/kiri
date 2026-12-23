@@ -16,7 +16,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     io::Write,
-    os::unix::process::CommandExt,
+    os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Instant,
@@ -237,16 +237,17 @@ impl Session {
                 inputs.file(path)?;
             }
             let script = self.script(&env, &job.words, &job.out, &job.dest);
-            let done = client.run(&script, inputs, &job.out, &self.tmp()).await?;
+            let mut done = client.run(&script, inputs, &job.out, &self.tmp()).await?;
             self.log(client, job, &done, started)?;
             if done.exit != 0 {
                 return Ok(done);
             }
             let mut declared = declared_reads(&String::from_utf8_lossy(&done.stdout));
-            for d in reads(&done) {
-                declared.extend(declared_reads(&String::from_utf8_lossy(
-                    &fetch(client, &Digest::parse(Some(d))?, &self.tmp()).await?,
-                )));
+            let files = reads(&done).into_iter().map(|d| Digest::parse(Some(d)));
+            let files = files.collect::<Result<_>>()?;
+            done.read = client.read(files, &self.tmp()).await?;
+            for bytes in done.read.values() {
+                declared.extend(declared_reads(&String::from_utf8_lossy(bytes)));
             }
             let sent = action_env(&self.env, &self.config.base_env, &declared);
             if sent.keys().all(|k| env.contains_key(k)) {
@@ -336,7 +337,9 @@ impl Session {
         for file in &root.files {
             let blob = Digest::parse(file.digest.clone())?;
             let path = r.out_dir.join(&file.name);
-            if file.name.ends_with(".d") || r.is_deliverable(&file.name) {
+            if let Some(bytes) = done.read.get(&blob) {
+                write(&path, bytes, file.is_executable)?;
+            } else if r.is_deliverable(&file.name) {
                 let from = staged.path().join(&blob.hash);
                 fetch.insert(blob, from.clone());
                 install.push((from, path, file.is_executable));
@@ -349,7 +352,11 @@ impl Session {
         }
         client.fetch(fetch).await?;
         for (from, path, executable) in install {
-            write(&path, &fs::read(from)?, executable)?;
+            // Linked, not copied: an executable can be hundreds of megabytes.
+            let mode = if executable { 0o755 } else { 0o644 };
+            fs::set_permissions(&from, fs::Permissions::from_mode(mode))?;
+            let _ = fs::remove_file(&path);
+            fs::hard_link(from, path)?;
         }
         Ok(())
     }
@@ -400,15 +407,6 @@ struct Job<'a> {
     files: BTreeSet<PathBuf>,
     out: String,
     dest: PathBuf,
-}
-
-async fn fetch(client: &Client, blob: &Blob, tmp: &Path) -> Result<Vec<u8>> {
-    let dir = tempfile::tempdir_in(tmp)?;
-    let path = dir.path().join("blob");
-    client
-        .fetch(BTreeMap::from([(blob.clone(), path.clone())]))
-        .await?;
-    Ok(fs::read(path)?)
 }
 
 fn place(

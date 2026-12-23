@@ -23,6 +23,8 @@ Products go to `target/kiri-re`. Only executables and other final products are d
 | `KIRI_RE_SALT` | Separates action-cache entries, for example to measure a cold build. |
 | `KIRI_RE_INPUTS` | Colon-separated directories, such as a C toolchain. Each is sent whole with any action that names a path inside it. Don't change them during a build. |
 
+**Repeat builds.** With NativeLink, set `tcp_nodelay: true` on the client-facing HTTP listener. It is off by default, and each small read can then wait about 40 ms for a delayed TCP acknowledgement.
+
 **What an action sees.** Its package directory without `.git`, the outputs of its dependencies, any build-script output directory it is given, and the variables Cargo sets. If rustc's dep-info or a script's `rerun-if-env-changed` says it read another variable you have set, the action runs again with that variable.
 
 **Known limits:**

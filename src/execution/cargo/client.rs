@@ -40,6 +40,8 @@ pub struct Done {
     pub stderr: Vec<u8>,
     pub tree: x::Tree,
     pub metadata: x::ExecutionMetadata,
+    /// Output files whose bytes are already here.
+    pub read: BTreeMap<Blob, Vec<u8>>,
 }
 
 async fn open<I: Message + Send + Sync + 'static>(
@@ -204,25 +206,38 @@ impl Client {
     }
     async fn complete(&self, action: Blob, result: x::ActionResult, tmp: &Path) -> Result<Done> {
         let tree = match result.directories.as_slice() {
-            [dir] => {
-                let bytes = self.bytes(vec![], dir.tree_digest.clone(), tmp).await?;
-                x::Tree::decode(bytes.as_slice())?
-            }
-            [] if result.exit_code != 0 => x::Tree::default(),
+            [dir] => dir.tree_digest.clone(),
+            [] if result.exit_code != 0 => None,
             _ => bail!("expected one output directory"),
         };
-        let stdout = self.bytes(result.stdout_raw, result.stdout_digest, tmp);
-        let stdout = stdout.await?;
-        let stderr = self.bytes(result.stderr_raw, result.stderr_digest, tmp);
+        // One request for all three: every unit does this, and round trips add up.
+        let wanted = [&tree, &result.stdout_digest, &result.stderr_digest];
+        let wanted = wanted.into_iter().flatten().filter(|d| d.size > 0);
+        let wanted = wanted.map(|d| Digest::parse(Some(d.clone())));
+        let mut wanted = wanted.collect::<Result<BTreeSet<_>>>()?;
+        for raw in [&result.stdout_raw, &result.stderr_raw] {
+            wanted.remove(&Blob::bytes(raw));
+        }
+        let read = self.read(wanted, tmp).await?;
+        let bytes = |raw: Vec<u8>, digest: Option<Digest>| -> Result<Vec<u8>> {
+            let Some(digest) = digest.filter(|d| d.size > 0) else {
+                return Ok(raw);
+            };
+            Ok(read
+                .get(&Digest::parse(Some(digest))?)
+                .cloned()
+                .unwrap_or(raw))
+        };
         Ok(Done {
             action,
             operation: String::new(),
             cached: false,
             exit: result.exit_code,
-            stdout,
-            stderr: stderr.await?,
-            tree,
+            stdout: bytes(result.stdout_raw, result.stdout_digest)?,
+            stderr: bytes(result.stderr_raw, result.stderr_digest)?,
+            tree: x::Tree::decode(bytes(vec![], tree)?.as_slice())?,
             metadata: result.metadata.unwrap_or_default(),
+            read: BTreeMap::new(),
         })
     }
     async fn execute(&self, action: &Blob) -> Result<(String, x::ExecuteResponse)> {
@@ -257,18 +272,17 @@ impl Client {
         }
         bail!("lost contact with the remote action after {ATTEMPTS} attempts")
     }
-    async fn bytes(&self, raw: Vec<u8>, digest: Option<Digest>, tmp: &Path) -> Result<Vec<u8>> {
-        let Some(digest) = digest.filter(|d| d.size > 0) else {
-            return Ok(raw);
-        };
-        let blob = Digest::parse(Some(digest))?;
-        if Blob::bytes(&raw) == blob {
-            return Ok(raw);
-        }
+    /// Small outputs, in as few requests as possible.
+    pub async fn read(&self, blobs: BTreeSet<Blob>, tmp: &Path) -> Result<BTreeMap<Blob, Vec<u8>>> {
         let dir = tempfile::tempdir_in(tmp)?;
-        let path = dir.path().join("blob");
-        self.fetch(BTreeMap::from([(blob, path.clone())])).await?;
-        Ok(fs::read(path)?)
+        let files = blobs.into_iter().map(|b| {
+            let path = dir.path().join(&b.hash);
+            (b, path)
+        });
+        let files: BTreeMap<_, _> = files.collect();
+        self.fetch(files.clone()).await?;
+        let read = files.into_iter().map(|(b, path)| Ok((b, fs::read(path)?)));
+        read.collect()
     }
     pub async fn fetch(&self, files: BTreeMap<Blob, PathBuf>) -> Result<()> {
         self.cas
