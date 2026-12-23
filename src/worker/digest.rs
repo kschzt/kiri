@@ -2,14 +2,18 @@
 //! the full stat identity of the file.
 use crate::Blob;
 use anyhow::{ensure, Result};
-use serde::Serialize;
+use serde::{de::DeserializeOwned, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Write,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
+    thread::{self, available_parallelism},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -71,34 +75,71 @@ impl Digests {
         Ok((sysroot, id))
     }
     /// A digest that is made once for each `key`. Losing the memory only costs time.
+    /// `settled` says whether a new one may be remembered.
     pub fn remembered(
         &self,
         key: &impl Serialize,
         settled: bool,
         make: impl FnOnce() -> Result<Blob>,
     ) -> Result<Blob> {
-        let slot = match &self.dir {
-            Some(d) if settled => Some((d.join(Blob::of(key)?.hash), d)),
-            _ => None,
-        };
-        if let Some(b) = slot
-            .as_ref()
-            .and_then(|(p, _)| fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice::<Blob>(&b).ok())
-            .filter(|b| b.validate().is_ok())
-        {
+        let known = self.recall::<Blob>(key);
+        if let Some(b) = known.filter(|b| b.validate().is_ok()) {
             return Ok(b);
         }
         let b = make()?;
-        if let Some((p, d)) = slot {
-            let _ = (|| -> Result<()> {
-                let mut t = tempfile::NamedTempFile::new_in(d)?;
-                t.write_all(&serde_json::to_vec(&b)?)?;
-                t.persist(p)?;
-                Ok(())
-            })();
+        if settled {
+            self.remember(key, &b);
         }
         Ok(b)
+    }
+    /// Something found out about a file whose digest or stamp is in `key`.
+    pub fn recall<T: DeserializeOwned>(&self, key: &impl Serialize) -> Option<T> {
+        let slot = self.dir.as_ref()?.join(Blob::of(key).ok()?.hash);
+        serde_json::from_slice(&fs::read(slot).ok()?).ok()
+    }
+    pub fn remember(&self, key: &impl Serialize, value: &impl Serialize) {
+        let _ = (|| -> Result<()> {
+            let Some(d) = &self.dir else { return Ok(()) };
+            let mut t = tempfile::NamedTempFile::new_in(d)?;
+            t.write_all(&serde_json::to_vec(value)?)?;
+            t.persist(d.join(Blob::of(key)?.hash))?;
+            Ok(())
+        })();
+    }
+    /// The digests of many files. Before a link, all the libraries that were just compiled
+    /// are read while Cargo waits, so this uses several processors.
+    pub fn all<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a PathBuf>,
+    ) -> Result<BTreeMap<&'a PathBuf, Blob>> {
+        let paths: Vec<_> = BTreeSet::from_iter(paths).into_iter().collect();
+        let (next, found) = (AtomicUsize::new(0), Mutex::new(BTreeMap::new()));
+        let work = || -> Result<()> {
+            while let Some(p) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let b = self.of(p)?;
+                found.lock().unwrap().insert(*p, b);
+            }
+            Ok(())
+        };
+        let most = available_parallelism().map_or(1, usize::from).min(8);
+        thread::scope(|s| {
+            let others: Vec<_> = (1..most.min(paths.len())).map(|_| s.spawn(work)).collect();
+            let mine = work();
+            others
+                .into_iter()
+                .fold(mine, |r, t| r.and(t.join().expect("no panics")))
+        })?;
+        Ok(found.into_inner().unwrap())
+    }
+    /// Remember the contents of a file that was just finished, for the commands that read
+    /// it next. Only for the process that knows it is finished, and that read `contents`
+    /// long enough after `finished` for a later change to show in the file's times.
+    pub fn learn(&self, p: &Path, finished: &fs::Metadata, contents: &Blob) -> Result<()> {
+        let m = fs::metadata(p)?;
+        let same = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+        ensure!(same(&m) == same(finished), "replaced");
+        self.remember(&("file/1", p, stamp(&m)), contents);
+        Ok(())
     }
     /// The digest of a file.
     pub fn of(&self, p: &Path) -> Result<Blob> {

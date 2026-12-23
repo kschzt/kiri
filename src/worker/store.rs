@@ -1,5 +1,6 @@
 //! The local and the shared store: which there are, and one entry in either.
 use super::{
+    executor::when_idle,
     limit::{self, Filed},
     services::{ci, Marks},
     stage::Stage,
@@ -250,7 +251,10 @@ impl Store {
         let mut objects: BTreeSet<_> = r.files.into_iter().map(|f| f.contents).collect();
         objects.extend([r.stdout, r.stderr]);
         match self {
-            Self::Directory(d) => Ok(objects.iter().all(|b| holds(&object(d, b), b))),
+            Self::Directory(d) => {
+                let all = || objects.iter().all(|b| holds(&object(d, b), b));
+                Ok(when_idle(all))
+            }
             Self::Remote(r) => Ok(r.missing(&objects).await?.is_empty()),
         }
     }
@@ -334,22 +338,7 @@ impl Store {
         };
         let manifest = add(&sorted(&record)?)?;
         match self {
-            Self::Directory(d) => {
-                // Atomic, and the last writer wins. Contents are checked when read, so
-                // an entry damaged by a crash is made again.
-                for (b, f) in objects {
-                    let place = object(d, &b);
-                    if !holds(&place, &b) {
-                        let mut made = tempfile::NamedTempFile::new_in(d.join("objects"))?;
-                        zstd::stream::copy_encode(File::open(f)?, &mut made, 1)?;
-                        made.persist(place)?;
-                    }
-                }
-                let mut made = tempfile::NamedTempFile::new_in(d.join("entries"))?;
-                made.write_all(&sorted(&manifest)?)?;
-                made.persist(d.join("entries").join(name(&entry)))?;
-                Ok(())
-            }
+            Self::Directory(d) => when_idle(|| keep(d, &entry, &manifest, &objects)),
             Self::Remote(r) => {
                 r.publish_files(&entry, &manifest, objects, copies.path())
                     .await
@@ -393,6 +382,22 @@ pub fn needs(d: &Path, name: &OsStr) -> Result<Vec<PathBuf>> {
     let files = r.files.iter().map(|f| &f.contents);
     let files = files.chain([&r.stdout, &r.stderr]).map(|b| object(d, b));
     Ok(files.chain([at]).collect())
+}
+/// Atomic, and the last writer wins. Contents are checked when read, so an entry damaged by
+/// a crash is made again.
+fn keep(d: &Path, entry: &Blob, manifest: &Blob, objects: &BTreeMap<Blob, PathBuf>) -> Result<()> {
+    for (b, f) in objects {
+        let place = object(d, b);
+        if !holds(&place, b) {
+            let mut made = tempfile::NamedTempFile::new_in(d.join("objects"))?;
+            zstd::stream::copy_encode(File::open(f)?, &mut made, 1)?;
+            made.persist(place)?;
+        }
+    }
+    let mut made = tempfile::NamedTempFile::new_in(d.join("entries"))?;
+    made.write_all(&sorted(manifest)?)?;
+    made.persist(d.join("entries").join(name(entry)))?;
+    Ok(())
 }
 fn entry(key: &Blob) -> Result<Blob> {
     Ok(Blob::bytes(&sorted(&(FORMAT, &key.hash))?))

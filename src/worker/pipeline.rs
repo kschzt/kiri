@@ -1,7 +1,7 @@
 //! The one way a result is reused: key, lookup and restore, or run and publish.
 //! See docs/architecture.md.
 use super::{
-    executor::{Request, Run},
+    executor::{when_idle, Request, Run},
     files::{self, Time},
     services::Services,
     stage::Stage,
@@ -14,13 +14,13 @@ use serde_json::{json, Value};
 use std::{fs, io, path::Path, process::ExitStatus, time::Instant};
 
 /// A command whose result can be stored, and what is particular to its kind.
-pub trait Action {
+pub trait Action: Sync {
     /// Names of what a run read. Stored under the selector; contents never are.
-    type Reads: Serialize + DeserializeOwned;
+    type Reads: Serialize + DeserializeOwned + Send;
     /// The file name under which they are stored.
     const LIST: &'static str;
     /// What has to be known before the run, to notice changes during it.
-    type Before;
+    type Before: Send;
 
     fn request(&self) -> &Request;
     /// Where the outputs go.
@@ -31,6 +31,8 @@ pub trait Action {
     fn may_add(&self, _name: &str) -> bool {
         false
     }
+    /// Whether compiles read the outputs.
+    fn read_by_compiles(&self) -> bool;
     fn event(&self, what: &str) -> Value;
 
     /// Everything known before a run. It leads to what the last run read.
@@ -191,11 +193,23 @@ impl<A: Action> Ran<'_, A> {
     }
     fn store(self) -> Result<Blob> {
         let (action, stores, stage) = (self.action, &self.services.stores, &self.stage);
-        let reads = action.reads(&self.run, stage)?;
-        // Read the inputs before looking for changes, so that none is missed.
-        let key = action.key(&self.selector, &reads)?;
-        action.unchanged(self.before, self.start, &reads)?;
-        ensure!(action.selector()? == self.selector, "an input changed");
+        let (services, out) = (self.services, action.out());
+        // At once, if a compile that starts soon needs the digests.
+        if action.read_by_compiles() {
+            stage.teach(&services.digests, out)?;
+        }
+        let (selector, before, start) = (&self.selector, self.before, self.start);
+        let (reads, key) = when_idle(|| {
+            if !action.read_by_compiles() {
+                stage.teach(&services.digests, out)?;
+            }
+            let reads = action.reads(&self.run, stage)?;
+            // Read the inputs before looking for changes, so that none is missed.
+            let key = action.key(selector, &reads)?;
+            action.unchanged(before, start, &reads)?;
+            ensure!(action.selector()? == *selector, "an input changed");
+            anyhow::Ok((reads, key))
+        })?;
         let _turn = stores.turn(&key);
         fs::write(stage.join(A::LIST), serde_json::to_vec(&reads)?)?;
         let streams = (self.run.stdout, self.run.stderr);
