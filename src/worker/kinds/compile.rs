@@ -144,7 +144,8 @@ impl Action for Compile<'_> {
     fn unchanged(&self, before: Listing, start: Time, reads: &Inputs) -> Result<()> {
         unchanged(self, reads, before, start)
     }
-    fn install(&self, stage: &Path) -> Result<()> {
+    fn install(&self, stage: &Path, reads: &Inputs) -> Result<()> {
+        note(self, reads, |n| stage.join(n));
         for n in &self.unit.slots {
             fs::rename(stage.join(n), self.unit.out.join(n))?;
         }
@@ -344,9 +345,16 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
     let shared = |p: &Path| p.extension() == Some(OsStr::new("so"));
     let mut below = BTreeSet::new();
     for (_, p) in &u.externs {
-        below.extend(comes_with(c, p)?);
         if u.bundles && !shared(p) {
             inputs.linked.insert(p.clone());
+        }
+        // The metadata may be in a file of its own, and only there.
+        let alone = p.with_extension("rmeta");
+        if *p != alone && u.externs.iter().any(|(_, p)| *p == alone) {
+            continue;
+        }
+        below.extend(comes_with(c, p)?);
+        if u.bundles && !shared(p) {
             let rlibs = loaded(c, p)?.into_iter().filter(|p| !shared(p));
             inputs
                 .linked
@@ -370,35 +378,50 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
             }
         }
     }
-    if library {
-        for n in &u.slots[1..] {
-            let p = u.out.join(n);
-            // A crate above that cannot use this library finds out why by itself.
-            let Ok(exports) = exports(&fs::read(stage.source(n))?) else {
-                continue;
-            };
-            let with: BTreeSet<_> = below.iter().chain(exports.then_some(&p)).collect();
-            digests.remember(&(WITH, &p, stage.describe(n)?.0), &with);
-        }
-    }
     inputs.macros.extend(below);
+    note(c, &inputs, |n| stage.source(n));
     Ok(inputs)
 }
 /// Change it together with the rule for what comes with a library.
 const WITH: &str = "comes with/1";
+/// Remember what comes with the library that this unit made or restored, for the units
+/// that use it. Without a note they ask rustc.
+fn note(c: &Compile, inputs: &Inputs, at: impl Fn(&str) -> PathBuf) {
+    let u = &c.unit;
+    for n in &u.slots[1..] {
+        let p = u.out.join(n);
+        let shared = p.extension() == Some(OsStr::new("so"));
+        if shared != u.macros || (u.links && !u.macros) || u.bundles {
+            continue;
+        }
+        let Ok(contents) = fs::read(at(n)) else {
+            continue;
+        };
+        let with: Vec<_> = match shared {
+            // What a macro was made from does not reach the crates that use it.
+            true => vec![&p],
+            // A unit that cannot use this library finds out why by itself.
+            false => match exports(&contents) {
+                Ok(exports) => {
+                    let below = inputs.macros.difference(&inputs.files);
+                    below.chain(exports.then_some(&p)).collect()
+                }
+                Err(_) => continue,
+            },
+        };
+        let name = (WITH, &p, Blob::bytes(&contents));
+        c.services.digests.remember(&name, &with);
+    }
+}
 /// What can read files unreported in any crate that uses the finished library `p`: the
 /// proc macros it loads and the libraries that export a macro with assembler includes.
 fn comes_with(c: &Compile, p: &Path) -> Result<BTreeSet<PathBuf>> {
     let digests = &c.services.digests;
     let shared = |p: &Path| p.extension() == Some(OsStr::new("so"));
-    if shared(p) {
-        return Ok([p.to_owned()].into());
-    }
     let name = (WITH, p, digests.of(p)?);
     if let Some(known) = digests.recall(&name) {
         return Ok(known);
     }
-    // Kiri did not see it compiled.
     let mut with = BTreeSet::new();
     for p in loaded(c, p)?.into_iter().chain([p.to_owned()]) {
         if shared(&p) || exports_unreported(digests, &p)? {
@@ -410,11 +433,6 @@ fn comes_with(c: &Compile, p: &Path) -> Result<BTreeSet<PathBuf>> {
 }
 /// Every crate that the finished library `p` loads, except those of the toolchain.
 fn loaded(c: &Compile, p: &Path) -> Result<Vec<PathBuf>> {
-    // The metadata may be in a file of its own, and only there.
-    let alone = p.with_extension("rmeta");
-    if p != alone && c.unit.externs.iter().any(|(_, p)| *p == alone) {
-        return Ok(vec![]);
-    }
     let (tools, _) = c.given.compiler();
     let mut ls = c.given.start(tools[0]);
     ls.args(&tools[1..]).env("RUSTC_BOOTSTRAP", "1");
@@ -424,6 +442,12 @@ fn loaded(c: &Compile, p: &Path) -> Result<Vec<PathBuf>> {
     let (_, list) = text
         .split_once("=External Dependencies=\n")
         .context("unknown crate listing")?;
+    // Only a macro has nothing below it: what it was made from does not matter.
+    let empty = list.trim().is_empty();
+    ensure!(
+        !empty || text.contains("\nproc_macro true\n"),
+        "unknown crate listing"
+    );
     // Newer Cargo has a directory for each crate, so look into each of them only once.
     let sdk = names(library_dirs(&c.sys)?.iter().map(PathBuf::as_path));
     let dependency = names(c.unit.library_dirs());
@@ -453,10 +477,11 @@ fn loaded(c: &Compile, p: &Path) -> Result<Vec<PathBuf>> {
     }
     Ok(found)
 }
-/// The files in `dirs` by name. The first directory that has a name counts.
+/// The files in `dirs` by name. The first of them that has a name counts.
 fn names<'a>(dirs: impl Iterator<Item = &'a Path>) -> BTreeMap<OsString, PathBuf> {
     let mut found = BTreeMap::new();
-    for d in dirs.collect::<BTreeSet<_>>() {
+    let mut seen = BTreeSet::new();
+    for d in dirs.filter(|d| seen.insert(*d)) {
         for e in fs::read_dir(d).into_iter().flatten().flatten() {
             found.entry(e.file_name()).or_insert_with(|| e.path());
         }

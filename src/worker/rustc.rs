@@ -53,6 +53,8 @@ pub struct Unit {
     /// A static library, which holds a copy of everything below it.
     pub bundles: bool,
     pub test: bool,
+    /// Proc macros, compiled rather than checked.
+    pub macros: bool,
     pub incremental: bool,
     /// `cargo check` and Clippy: whatever the crate type, only metadata is left.
     pub checked: bool,
@@ -347,6 +349,7 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Result<Unit> {
         links: linked == 1,
         bundles: !checked && kinds.contains(&"staticlib"),
         test: kinds.contains(&"test"),
+        macros: !checked && kinds == ["proc-macro"],
         incremental: codegen(raw)
             .iter()
             .any(|(_, _, o)| o.starts_with("incremental=")),

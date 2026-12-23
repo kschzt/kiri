@@ -63,8 +63,20 @@ pub fn compiler(digests: &Digests, request: &Request, tools: &[&OsStr]) -> Resul
         .iter()
         .filter(|(k, _)| k.as_bytes().starts_with(b"RUSTC_") || *k == "SYSROOT")
         .collect();
-    let name = ("compiler/4", tools, sys, &found.stamps, found.sources, vars);
-    digests.once(&name, found.settled, make)
+    let name = (
+        "compiler/4",
+        tools,
+        &sys,
+        &found.stamps,
+        found.sources,
+        vars,
+    );
+    let known = digests.once(&name, found.settled, make)?;
+    // A proxy may be a program too, and can lie next to another toolchain.
+    if fs::canonicalize(&known.0)? == sys {
+        return Ok(known);
+    }
+    make()
 }
 /// The toolchain that all of `files` are compiled programs of. They give the same answer
 /// until one of its files changes. What a proxy or a script starts depends on more.

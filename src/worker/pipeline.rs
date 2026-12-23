@@ -45,7 +45,7 @@ pub trait Action {
     fn unchanged(&self, before: Self::Before, start: Time, reads: &Self::Reads) -> Result<()>;
 
     /// Put the restored files in place. `stage` is on the same file system.
-    fn install(&self, stage: &Path) -> Result<()>;
+    fn install(&self, stage: &Path, reads: &Self::Reads) -> Result<()>;
 }
 
 /// What became of an action.
@@ -254,7 +254,7 @@ fn lookup<'a, A: Action>(
                 })
             });
             let copy = copy.and_then(Result::ok);
-            action.install(dir)?;
+            action.install(dir, &reads)?;
             Ok(Some((key, streams, copy)))
         });
         match found {

@@ -173,7 +173,7 @@ impl Action for Script<'_> {
         Ok(())
     }
     /// Replace OUT_DIR as a whole, so that a failure leaves the old one.
-    fn install(&self, stage: &Path) -> Result<()> {
+    fn install(&self, stage: &Path, _: &Self::Reads) -> Result<()> {
         let (new, old) = (stage.join("new"), stage.join("old"));
         fs::create_dir(&new)?;
         unpack(&stage.join(ARCHIVE), &new)?;
