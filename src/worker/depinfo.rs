@@ -36,6 +36,10 @@ fn path_char(c: char) -> bool {
 fn prerequisites(rhs: &str) -> Result<(Vec<PathBuf>, BTreeSet<&str>)> {
     let mut files = Vec::new();
     let mut stubs = BTreeSet::new();
+    // The source came through stdin, and it names no files.
+    if rhs.is_empty() {
+        return Ok((files, stubs));
+    }
     let mut start = 0;
     let mut chars = rhs.char_indices();
     while let Some((i, c)) = chars.next() {
@@ -129,7 +133,7 @@ pub fn parse(bytes: &[u8]) -> Result<DepInfo> {
     for line in text.split_terminator('\n').filter(|s| !s.is_empty()) {
         if let Some(record) = line.strip_prefix("# env-dep:") {
             ensure!(
-                in_stubs && pending.is_empty(),
+                expected_rhs.is_some() && pending.is_empty(),
                 "env-dep before completed rules"
             );
             env_dep(record, &mut result.env)?;
@@ -158,7 +162,7 @@ pub fn parse(bytes: &[u8]) -> Result<DepInfo> {
         }
     }
     ensure!(
-        in_stubs && pending.is_empty(),
+        expected_rhs.is_some() && pending.is_empty(),
         "missing dep-info rules or stubs"
     );
     Ok(result)
@@ -266,6 +270,12 @@ mod tests {
         assert_eq!(d.env["ANY-other"].as_deref(), Some("first=second"));
         assert!(parse(b"x: a\na:\n# env-dep:x-y\n# env-dep:x-y=\n").is_err());
         assert!(parse(b"x: a\na:\n# env-dep:x-y=\xff\n").is_err());
+    }
+
+    #[test]
+    fn a_source_from_stdin_is_not_listed() {
+        let d = parse(b"/t/x.d: \n\n/t/x: \n\n# env-dep:K=v\n").unwrap();
+        assert_eq!((d.outputs.len(), d.files.len(), d.env.len()), (2, 0, 1));
     }
 
     #[test]

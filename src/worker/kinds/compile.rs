@@ -1,8 +1,9 @@
 //! Compiling a library, a proc macro, a program or a test with rustc.
+use super::doctest;
 use crate::{
     worker::{
         depinfo::{self, exports_unreported, unreported},
-        digest::key,
+        digest::{key, settled, stamp},
         executor::{Request, Run},
         files::{
             generated, libraries, listing, macro_inputs, modified, newest, wait_for_writers,
@@ -22,6 +23,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     ffi::OsStr,
     fs,
@@ -32,13 +34,15 @@ use std::{
 pub struct Compile<'a> {
     services: &'a Services,
     /// As Cargo gave it. Keys are made from this one.
-    given: &'a Request,
+    given: Cow<'a, Request>,
     /// The same, and it makes the linker list what it reads.
     request: Request,
     unit: Unit,
     sys: PathBuf,
     /// The compiler, and the linker if this links.
     tools: Blob,
+    /// For a doctest, what stands for its arguments and its source.
+    doctest: Option<doctest::Names>,
     /// Where the linker looks for libraries.
     linker_dirs: Vec<PathBuf>,
     /// Where the linker lists what it read.
@@ -47,8 +51,8 @@ pub struct Compile<'a> {
 /// None if this command cannot be stored, or there is no store. An event tells why.
 pub fn recognise<'a>(services: &'a Services, request: &'a Request) -> Option<Compile<'a>> {
     // Not a compile: Cargo asks the compiler what it can do.
-    let name = request.operand("--crate-name")?;
-    if name == "___" || services.stores.tiers().is_empty() {
+    let name = request.operand("--crate-name");
+    if !request.doctest && name.is_none_or(|n| n == "___") || services.stores.tiers().is_empty() {
         return None;
     }
     let failed = |e: &anyhow::Error| {
@@ -56,22 +60,32 @@ pub fn recognise<'a>(services: &'a Services, request: &'a Request) -> Option<Com
         services.events.note(request, event);
     };
     let compile = || {
+        if request.doctest {
+            let d = doctest::parse(&services.digests, request)?;
+            return Compile::new(services, Cow::Owned(d.request), d.unit, Some(d.names));
+        }
         ensure!(!request.wrapped(), "a workspace wrapper");
         let unit = parse(&request.args, &request.cwd)?;
-        Compile::new(services, request, unit)
+        Compile::new(services, Cow::Borrowed(request), unit, None)
     };
     compile().inspect_err(failed).ok()
 }
 impl<'a> Compile<'a> {
-    fn new(services: &'a Services, given: &'a Request, unit: Unit) -> Result<Self> {
+    fn new(
+        services: &'a Services,
+        given: Cow<'a, Request>,
+        unit: Unit,
+        doctest: Option<doctest::Names>,
+    ) -> Result<Self> {
         let digests = &services.digests;
-        let (sys, mut tools) = compiler(digests, given, &given.program)?;
-        let (mut request, mut linked, mut linker_dirs) = (given.clone(), None, vec![]);
+        let (sys, mut tools) = compiler(digests, &given, &given.program)?;
+        let mut request = given.clone().into_owned();
+        let (mut linked, mut linker_dirs) = (None, vec![]);
         if unit.links {
-            let (programs, dirs) = linker::programs(digests, given, &sys)?;
+            let (programs, dirs) = linker::programs(digests, &given, &sys)?;
             linker_dirs = dirs.iter().map(|d| given.cwd.join(d)).collect();
             let list = tempfile::NamedTempFile::new()?.into_temp_path();
-            let report = linker::report(digests, given, &programs, &list)?;
+            let report = linker::report(digests, &given, &programs, &list)?;
             request.args.push(report);
             linked = Some(list);
             tools = key(&(tools, programs))?;
@@ -83,6 +97,7 @@ impl<'a> Compile<'a> {
             unit,
             sys,
             tools,
+            doctest,
             linker_dirs,
             linked,
         })
@@ -110,17 +125,21 @@ impl Action for Compile<'_> {
     }
     fn selector(&self) -> Result<Blob> {
         // Branches differ in which files they have; each gets its own input list.
-        let source = self.services.digests.of(&self.unit.source)?;
+        let source = match (&self.doctest, &self.unit.source) {
+            (Some(d), _) => d.key.clone(),
+            (None, Some(s)) => self.services.digests.of(s)?,
+            (None, None) => bail!("no source"),
+        };
         selector(self, Some(source))
     }
     fn group(&self) -> Result<Blob> {
-        selector(self, None)
+        selector(self, self.doctest.as_ref().map(|d| d.group.clone()))
     }
     fn key(&self, selector: &Blob, reads: &Inputs) -> Result<Blob> {
         product(self, selector, reads)
     }
     fn before(&self) -> Result<Listing> {
-        Ok(listing(self.given, &self.unit))
+        Ok(listing(&self.given, &self.unit))
     }
     /// rustc rewrites dep-info in place, so that one is copied.
     fn collect(&self, start: Time, stage: &mut Stage) -> Result<()> {
@@ -192,7 +211,8 @@ fn selector(c: &Compile, source: Option<Blob>) -> Result<Blob> {
         .filter(|(k, _)| k.as_bytes().starts_with(b"RUSTC_") && !k.as_bytes().ends_with(b"WRAPPER"))
         .collect();
     // The width of the terminal only changes how messages are wrapped.
-    let args: Vec<_> = without_state_folder(&c.given.args)
+    let args = c.doctest.is_none().then_some(&c.given.args[..]);
+    let args: Vec<_> = without_state_folder(args.unwrap_or_default())
         .into_iter()
         .filter(|a| !a.as_bytes().starts_with(b"--diagnostic-width="))
         .collect();
@@ -243,11 +263,12 @@ fn assembles(c: &Compile, inputs: &Inputs) -> Result<BTreeSet<PathBuf>> {
     if !inputs.assemble() {
         return Ok(BTreeSet::new());
     }
-    generated(c.given)
+    generated(&c.given)
 }
 fn product(c: &Compile, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
     let (u, digests) = (&c.unit, &c.services.digests);
-    ensure!(inputs.files.contains(&u.source), "wrong input list");
+    let own = u.source.iter().all(|s| inputs.files.contains(s));
+    ensure!(own, "wrong input list");
     let files = inputs
         .files
         .iter()
@@ -259,7 +280,7 @@ fn product(c: &Compile, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
     let mut names = inputs.env.clone();
     let mut extra = Vec::new();
     if !inputs.macros.is_empty() {
-        let (read, vars) = macro_inputs(c.given, u)?;
+        let (read, vars) = macro_inputs(&c.given, u)?;
         let made = assembles(c, inputs)?;
         for p in read.into_iter().chain(made).chain(inputs.macros.clone()) {
             let b = p.is_file().then(|| digests.of(&p)).transpose()?;
@@ -317,6 +338,22 @@ fn product(c: &Compile, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
         search()?,
     ))
 }
+/// The crates that a library was compiled with, as rustc lists them.
+fn loaded(c: &Compile, library: &Path) -> Result<String> {
+    let o = c
+        .given
+        .start(&c.given.program)
+        .env("RUSTC_BOOTSTRAP", "1")
+        .arg("-Zls=root")
+        .arg(library)
+        .output()?;
+    ensure!(o.status.success(), "cannot list loaded crates");
+    let text = String::from_utf8(o.stdout)?;
+    let (_, crates) = text
+        .split_once("=External Dependencies=\n")
+        .context("unknown crate listing")?;
+    Ok(crates.to_owned())
+}
 /// The inputs of the compile that just finished, or an error if they may be incomplete.
 fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
     let (u, digests) = (&c.unit, &c.services.digests);
@@ -327,7 +364,9 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
         "unexpected compiler outputs"
     );
     let mut inputs = Inputs {
-        files: d.files.into_iter().map(|p| u.cwd.join(p)).collect(),
+        files: (d.files.into_iter().map(|p| u.cwd.join(p)))
+            .filter(|p| !u.is_temporary(p))
+            .collect(),
         env: d.env.into_keys().collect(),
         macros: BTreeSet::new(),
         linked: BTreeSet::new(),
@@ -375,19 +414,15 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
         if apart {
             continue;
         }
-        let o = c
-            .given
-            .start(&c.given.program)
-            .env("RUSTC_BOOTSTRAP", "1")
-            .arg("-Zls=root")
-            .arg(p)
-            .output()?;
-        ensure!(o.status.success(), "cannot list loaded crates");
-        let text = String::from_utf8(o.stdout)?;
-        let (_, deps) = text
-            .split_once("=External Dependencies=\n")
-            .context("unknown crate listing")?;
-        list += deps;
+        list += &match last {
+            // A dependency, so many units ask for the same file.
+            true => {
+                let m = fs::metadata(p)?;
+                let name = ("crates/1", &c.tools, p, stamp(&m));
+                digests.kept(&name, settled(&m), |_| true, || loaded(c, p))?
+            }
+            false => loaded(c, p)?,
+        };
     }
     let sdk = library_dirs(&c.sys)?;
     let dependency: Vec<PathBuf> = u.library_dirs().map(Into::into).collect();
@@ -435,7 +470,7 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
 /// compiler started may not be what it read.
 fn unchanged(c: &Compile, inputs: &Inputs, mut old: Listing, start: Time) -> Result<()> {
     let (u, digests) = (&c.unit, &c.services.digests);
-    let mut now = listing(c.given, u);
+    let mut now = listing(&c.given, u);
     if inputs.macros.is_empty() {
         old.retain(|p, _| inputs.files.contains(p));
         now.retain(|p, _| inputs.files.contains(p));

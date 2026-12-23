@@ -40,7 +40,8 @@ pub fn without_state_folder(raw: &[OsString]) -> Vec<OsString> {
 }
 pub struct Unit {
     pub name: String,
-    pub source: PathBuf,
+    /// None if it is in the key already.
+    pub source: Option<PathBuf>,
     pub cwd: PathBuf,
     pub out: PathBuf,
     pub slots: Vec<String>,
@@ -56,8 +57,13 @@ pub struct Unit {
     pub incremental: bool,
     /// Debug info goes to files of its own; see debug_file().
     pub split: bool,
+    /// What is read from this folder is in the key already, and it may be gone soon.
+    pub temporary: Option<PathBuf>,
 }
 impl Unit {
+    pub fn is_temporary(&self, p: &Path) -> bool {
+        self.temporary.as_ref().is_some_and(|d| p.starts_with(d))
+    }
     /// True for a file with debug info that rustc writes beside its outputs, if asked for
     /// split-debuginfo: one .dwo for each unit of code, or one .dwp for what was linked.
     pub fn debug_file(&self, name: &str) -> bool {
@@ -341,7 +347,7 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Result<Unit> {
     // The linker's list tells what one link read.
     ensure!(linked <= 1, "links more than one file");
     Ok(Unit {
-        source: source.context("no source file")?,
+        source: Some(source.context("no source file")?),
         out: out.context("no output directory")?,
         slots,
         links: linked == 1,
@@ -353,6 +359,7 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Result<Unit> {
         split: codegen(raw)
             .iter()
             .any(|(_, _, o)| matches!(*o, "split-debuginfo=packed" | "split-debuginfo=unpacked")),
+        temporary: None,
         externs: ops.externs,
         dependency: ops.dependency.into_iter().map(|p| cwd.join(p)).collect(),
         search: ops

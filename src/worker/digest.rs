@@ -2,14 +2,14 @@
 //! the full stat identity of the file.
 use crate::Blob;
 use anyhow::{ensure, Result};
-use serde::Serialize;
+use serde::{de::DeserializeOwned, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::Write,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -40,12 +40,15 @@ pub fn settled(m: &fs::Metadata) -> bool {
 pub struct Digests {
     dir: Option<PathBuf>,
     compilers: Option<Mutex<BTreeMap<PathBuf, (PathBuf, Blob)>>>,
+    /// Held while an answer is found out.
+    asked: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>,
 }
 impl Digests {
     pub fn new(dir: Option<PathBuf>) -> Self {
         Self {
             dir,
             compilers: None,
+            asked: Mutex::default(),
         }
     }
     pub fn keep_compilers(&mut self) {
@@ -77,27 +80,50 @@ impl Digests {
         settled: bool,
         make: impl FnOnce() -> Result<Blob>,
     ) -> Result<Blob> {
+        self.kept(key, settled, |b: &Blob| b.validate().is_ok(), make)
+    }
+    /// The same for any answer that depends on `key` alone.
+    pub fn kept<T: Serialize + DeserializeOwned>(
+        &self,
+        key: &impl Serialize,
+        settled: bool,
+        valid: impl Fn(&T) -> bool,
+        make: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         let slot = match &self.dir {
             Some(d) if settled => Some((d.join(Blob::of(key)?.hash), d)),
             _ => None,
         };
-        if let Some(b) = slot
-            .as_ref()
-            .and_then(|(p, _)| fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice::<Blob>(&b).ok())
-            .filter(|b| b.validate().is_ok())
-        {
-            return Ok(b);
+        let Some((p, d)) = slot else {
+            return make();
+        };
+        let known = || {
+            let found = serde_json::from_slice(&fs::read(&p).ok()?).ok()?;
+            valid(&found).then_some(found)
+        };
+        if let Some(found) = known() {
+            return Ok(found);
+        }
+        // One finds it out, and the others wait: after an edit, everything above the
+        // edited crate asks the same questions at once.
+        let asked = self
+            .asked
+            .lock()
+            .unwrap()
+            .entry(p.clone())
+            .or_default()
+            .clone();
+        let _asked = asked.lock();
+        if let Some(found) = known() {
+            return Ok(found);
         }
         let b = make()?;
-        if let Some((p, d)) = slot {
-            let _ = (|| -> Result<()> {
-                let mut t = tempfile::NamedTempFile::new_in(d)?;
-                t.write_all(&serde_json::to_vec(&b)?)?;
-                t.persist(p)?;
-                Ok(())
-            })();
-        }
+        let _ = (|| -> Result<()> {
+            let mut t = tempfile::NamedTempFile::new_in(d)?;
+            t.write_all(&serde_json::to_vec(&b)?)?;
+            t.persist(&p)?;
+            Ok(())
+        })();
         Ok(b)
     }
     /// The digest of a file.

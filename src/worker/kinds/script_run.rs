@@ -403,6 +403,7 @@ fn relevant(k: &str) -> bool {
                 | "TARGET"
                 | "HOST"
                 | "PROFILE"
+                | "RUSTDOC"
                 | "DEBUG"
                 | "OPT_LEVEL"
                 | "PATH"

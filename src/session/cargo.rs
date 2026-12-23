@@ -49,20 +49,26 @@ fn attach(cargo: &mut Command, args: &[OsString]) -> Option<Session> {
     if crate::worker::off(env::var_os("KIRI").as_deref()) {
         return None;
     }
-    if let Some(own) = own_wrapper(args) {
+    let wrapper = ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"];
+    if let Some(own) = own_setting(args, wrapper, "rustc-wrapper") {
         eprintln!("kiri: this build already has a compiler wrapper ({own}), so Kiri leaves the compiling to it.");
         return None;
     }
     cargo.env("RUSTC_WRAPPER", env::current_exe().ok()?);
     let session = Session::start().ok()?;
     cargo.env(ENDPOINT, session.endpoint());
+    if own_setting(args, ["RUSTDOC", "CARGO_BUILD_RUSTDOC"], "rustdoc").is_none() {
+        let link = session.endpoint().with_file_name("rustdoc");
+        if std::os::unix::fs::symlink(env::current_exe().ok()?, &link).is_ok() {
+            cargo.env("CARGO_BUILD_RUSTDOC", link);
+        }
+    }
     Some(session)
 }
 
-/// A compiler wrapper that the user or the project chose.
-fn own_wrapper(args: &[OsString]) -> Option<String> {
-    const KEYS: [&str; 2] = ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"];
-    if let Some(v) = KEYS.iter().find_map(env::var_os) {
+/// A tool that the user or the project chose: with a variable, or under `build`.
+fn own_setting(args: &[OsString], variables: [&str; 2], key: &str) -> Option<String> {
+    if let Some(v) = variables.iter().find_map(env::var_os) {
         let ours = env::current_exe().is_ok_and(|p| p == *v);
         return (!v.is_empty() && !ours).then(|| v.to_string_lossy().into());
     }
@@ -89,7 +95,7 @@ fn own_wrapper(args: &[OsString]) -> Option<String> {
         .chain(files)
         .filter_map(|t| t.parse::<toml::Table>().ok())
         .find_map(|t| {
-            let v = t.get("build")?.get("rustc-wrapper")?.as_str()?;
+            let v = t.get("build")?.get(key)?.as_str()?;
             (!v.is_empty()).then(|| v.to_owned())
         })
 }
