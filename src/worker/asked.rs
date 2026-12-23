@@ -1,0 +1,156 @@
+//! The variables that a build script asks for. Few scripts declare all of them.
+//!
+//! A small library is loaded into the script, and only there: it takes itself out of the
+//! environment before the script starts. It stands in for `getenv`. A static program
+//! does not load it, and it cannot tell what a script looks at that reads the whole
+//! environment at once.
+use std::{
+    collections::BTreeSet,
+    env,
+    ffi::{OsStr, OsString},
+    fs::{self, File},
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
+use tempfile::TempDir;
+
+#[cfg(target_os = "linux")]
+const LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/listen.so"));
+#[cfg(not(target_os = "linux"))]
+const LIBRARY: &[u8] = &[];
+const PRELOAD: &str = "LD_PRELOAD";
+const LIST: &str = "KIRI_ASKED";
+/// PT_INTERP: the header that names the loader.
+const INTERPRETER: [u8; 4] = 3u32.to_ne_bytes();
+
+/// Notes what one program asks for.
+pub struct Listener(TempDir);
+impl Listener {
+    /// Keeps its files in a directory of its own in `dir`, where programs can be started.
+    /// None if `program` would not load the library.
+    pub fn new(program: &Path, dir: &Path) -> io::Result<Option<Self>> {
+        if !loads(program)? {
+            return Ok(None);
+        }
+        // The loader takes these for the end of a name.
+        let whole = |d: &Path| {
+            !d.as_os_str()
+                .as_encoded_bytes()
+                .iter()
+                .any(|b| b" :".contains(b))
+        };
+        let temporary = env::temp_dir();
+        let Some(dir) = [dir, &temporary].into_iter().find(|d| whole(d)) else {
+            return Ok(None);
+        };
+        let dir = tempfile::Builder::new().prefix(".kiri-").tempdir_in(dir)?;
+        fs::write(dir.path().join("listen.so"), LIBRARY)?;
+        let listener = Self(dir);
+        File::create(listener.list())?;
+        Ok(Some(listener))
+    }
+    /// What to add to the program's environment, given what LD_PRELOAD is without this.
+    pub fn variables(&self, preload: Option<&OsStr>) -> [(OsString, OsString); 2] {
+        let mut all = self.0.path().join("listen.so").into_os_string();
+        if let Some(others) = preload {
+            all.push(":");
+            all.push(others);
+        }
+        [(PRELOAD.into(), all), (LIST.into(), self.list().into())]
+    }
+    /// The file with the names. It goes away with this.
+    pub fn list(&self) -> PathBuf {
+        self.0.path().join("asked")
+    }
+}
+pub fn names(list: &Path) -> io::Result<BTreeSet<String>> {
+    let list = fs::read(list)?;
+    let names = list.split(|b| *b == 0).filter(|n| !n.is_empty());
+    let text = |n| String::from_utf8_lossy(n).into_owned();
+    Ok(names.map(text).collect())
+}
+/// Whether this is a program for the same processor, with a loader.
+fn loads(program: &Path) -> io::Result<bool> {
+    let mut start = Vec::new();
+    File::open(program)?.take(4096).read_to_end(&mut start)?;
+    // The kind of file, up to its version, and the processor.
+    let (kind, processor) = (0..7, 18..20);
+    if LIBRARY.is_empty()
+        || start.get(kind.clone()) != LIBRARY.get(kind)
+        || start.get(processor.clone()) != LIBRARY.get(processor)
+    {
+        return Ok(false);
+    }
+    let half = |at: usize| Some(u16::from_ne_bytes(start.get(at..at + 2)?.try_into().ok()?));
+    let headers = || {
+        let first = u64::from_ne_bytes(start.get(32..40)?.try_into().ok()?);
+        Some((first as usize, half(54)?.into(), half(56)?.into()))
+    };
+    let (first, size, count): (usize, usize, usize) = headers().unwrap_or_default();
+    let kind = |i| {
+        let at = first + i * size;
+        start.get(at..at + 4)
+    };
+    Ok((0..count).any(|i| kind(i) == Some(&INTERPRETER)))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    const PROGRAM: &str = r##"
+use std::{env, process::Command, thread};
+fn main() {
+    println!("{:?}", env::vars().collect::<Vec<_>>());
+    println!("{:?} {:?} {:?}", env::var("SET"), env::var("UNSET"), env::var("EMPTY"));
+    thread::scope(|s| for t in 0..8 {
+        s.spawn(move || for n in 0..50 { let _ = env::var(format!("T{t}_{n}")); });
+    });
+    env::set_var("LATER", "x");
+    println!("{:?}", env::var("LATER"));
+    let child = Command::new("/bin/sh").args(["-c", "env; cat /proc/self/maps | grep -c listen.so"]).output();
+    println!("{}", String::from_utf8(child.unwrap().stdout).unwrap());
+}
+"##;
+    #[test]
+    fn a_script_sees_nothing_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("program");
+        fs::write(dir.path().join("main.rs"), PROGRAM).unwrap();
+        let rustc = |more: &[&str]| {
+            let mut c = Command::new("rustc");
+            c.args(more).arg("-o").arg(&program);
+            assert!(c
+                .arg(dir.path().join("main.rs"))
+                .status()
+                .unwrap()
+                .success());
+        };
+        rustc(&[]);
+        for preload in [None, Some("libm.so.6"), Some("libm.so.6:libc.so.6")] {
+            let run = |more: Vec<(OsString, OsString)>| {
+                let mut c = Command::new(&program);
+                c.env_clear()
+                    .env("SET", "a=b")
+                    .env("EMPTY", "")
+                    .env("Z", "");
+                c.envs(preload.map(|p| (PRELOAD, p))).envs(more);
+                let o = c.output().unwrap();
+                assert!(o.status.success());
+                (String::from_utf8(o.stdout).unwrap(), o.stderr)
+            };
+            let listener = Listener::new(&program, dir.path()).unwrap().unwrap();
+            let more = listener.variables(preload.map(OsStr::new)).to_vec();
+            assert_eq!(run(more), run(vec![]));
+            let names = names(&listener.list()).unwrap();
+            for n in ["SET", "UNSET", "EMPTY", "LATER", "T0_0", "T7_49"] {
+                assert!(names.contains(n), "{n} is not in {names:?}");
+            }
+            assert!(
+                !names.contains("Z") && names.iter().filter(|n| n.starts_with('T')).count() >= 400
+            );
+        }
+        rustc(&["-Ctarget-feature=+crt-static"]);
+        assert!(Listener::new(&program, dir.path()).unwrap().is_none());
+    }
+}
