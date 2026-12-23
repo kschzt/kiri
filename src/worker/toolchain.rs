@@ -161,10 +161,10 @@ fn ask(digests: &Digests, request: &Request, tool: &OsStr, file: &Path) -> Resul
     let found = contents(&sys)?;
     let name = ("compiler/2", &found.stamps, found.sources);
     let id = digests.once(&name, found.settled, || {
-        let all: Vec<_> = found
-            .stamps
-            .keys()
-            .map(|p| Ok((p.strip_prefix(&sys)?, digests.of(p)?)))
+        let all: Vec<_> = digests
+            .all(found.stamps.keys())?
+            .into_iter()
+            .map(|(p, b)| Ok((p.strip_prefix(&sys)?, b)))
             .collect::<Result<_>>()?;
         Blob::of(&("compiler/2", all, found.sources))
     })?;
