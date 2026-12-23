@@ -574,6 +574,8 @@ fn a_wrapper_can_be_named_on_the_command_line() {
     assert!(notice(&["build", "--config", setting]));
     assert!(notice(&["build", "--config", "extra.toml"]));
     assert!(notice(&["build", "--config=extra.toml"]));
+    // An option comes first, and its value has a slash, like the path of a compiler.
+    assert!(notice(&["--config=./extra.toml", "build"]));
     // Only a test's name.
     assert!(!notice(&["test", "rustc-wrapper"]));
 }
