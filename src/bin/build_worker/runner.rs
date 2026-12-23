@@ -5,7 +5,7 @@ use super::dep;
 use super::{
     completion::{self, Completion},
     editable::installed_event as note,
-    incremental_local, rust_inputs, script_runs, tool_cache,
+    incremental_local, processor, rust_inputs, script_runs, tool_cache,
     verified_store::Backend,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -423,8 +423,9 @@ fn known_codegen(o: &str) -> bool {
         | "default-linker-libraries"
         | "linker"
         | "link-arg"
-        | "link-args" => true,
-        "target-cpu" => v != "native",
+        | "link-args"
+        // selector() adds the processor for "native".
+        | "target-cpu" => true,
         // Other values add output files.
         "split-debuginfo" => v == "off",
         // Without a path: see shared_args().
@@ -683,7 +684,7 @@ fn selector(u: &Unit, raw: &[OsString], compiler: &Blob) -> Result<Blob> {
         .iter()
         .filter(|a| !a.as_bytes().starts_with(b"--diagnostic-width="))
         .collect();
-    Blob::of(&(
+    let key = Blob::of(&(
         "kiri/runner-library/selector/3",
         compiler,
         args,
@@ -691,7 +692,8 @@ fn selector(u: &Unit, raw: &[OsString], compiler: &Blob) -> Result<Blob> {
         digest(&u.source)?,
         &u.cwd,
         vars,
-    ))
+    ))?;
+    processor::bind(key, raw.iter().filter_map(|a| a.to_str()))
 }
 /// Which inputs one successful compile read. Contents are never taken from here.
 #[derive(Serialize, Deserialize)]
@@ -1350,7 +1352,6 @@ mod tests {
             "@args",
             "-C incremental=/x",
             "-Cincremental=/x",
-            "-C target-cpu=native",
             "-C split-debuginfo=packed",
             "-C profile-use=/x",
             "-Zunstable",

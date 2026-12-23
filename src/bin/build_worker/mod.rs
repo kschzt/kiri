@@ -6,6 +6,7 @@ mod completion;
 mod dep;
 mod editable;
 mod incremental_local;
+mod processor;
 mod runner;
 mod rust_inputs;
 mod script_runs;
