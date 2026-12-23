@@ -192,7 +192,7 @@ pub fn consumed(u: &Unit, sys: &Path, list: &str) -> Result<BTreeSet<PathBuf>> {
     let mut found = BTreeSet::new();
     for p in prerequisites(list)? {
         let p = u.cwd.join(p);
-        if p.starts_with(sys) {
+        if p.starts_with(sys) || u.is_temporary(&p) {
             continue;
         }
         if p.exists() {

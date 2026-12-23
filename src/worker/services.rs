@@ -56,7 +56,7 @@ fn remembered() -> Option<PathBuf> {
         .or_else(folder)
 }
 /// What the processes of one user on this machine share.
-fn folder() -> Option<PathBuf> {
+pub fn folder() -> Option<PathBuf> {
     let uid = unsafe { libc::geteuid() };
     let dir = env::temp_dir().join(format!("kiri-runner-{uid}"));
     fs::create_dir_all(&dir).ok().map(|()| dir)

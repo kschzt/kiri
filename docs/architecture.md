@@ -79,6 +79,8 @@ Low priority isn't enough on a busy machine, because an idle thread slows down t
 
 Cargo starts build scripts itself. After one was compiled or restored, `kinds/launcher.rs` puts a copy of Kiri in its place, so that the start reaches Kiri.
 
+Cargo starts rustdoc itself too, and rustdoc starts the compiler of its own toolchain for each doctest. `kinds/doctest.rs` therefore takes rustdoc's place, and starts the real one from a folder that looks like the toolchain but has Kiri as `bin/rustc`. A doctest's compile is then rewritten into the form that `kinds/compile.rs` knows.
+
 **An executor** is a function from a `Request` to a `Run`: the exit status and both streams, which Cargo has already seen. `executor.rs` has the local one. The key does not depend on which executor ran. One that cannot do the job says so before it has shown or left anything, and the next is tried; the local one is last. Remote workers need only the standard [Remote Execution API](https://github.com/bazelbuild/remote-apis).
 
 **A `Request`** holds the program, arguments, directory and environment. **`Services`** holds what outlives a command. Nothing below `worker/mod.rs` looks at the process it runs in, because the session works on requests that came from other processes.

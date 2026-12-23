@@ -83,7 +83,7 @@ pub fn macro_inputs(
     walk(root.clone(), true, &mut files)?;
     // These only matter to tests and to a target that is in them, such as an example.
     for dir in ASIDE.map(|d| root.join(d)) {
-        if unit.test || unit.source.starts_with(&dir) {
+        if unit.test || unit.source.as_ref().is_some_and(|s| s.starts_with(&dir)) {
             walk(dir, true, &mut files)?;
         }
     }

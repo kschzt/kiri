@@ -1,6 +1,7 @@
 //! The kinds of commands Kiri knows, one file each.
 mod archive;
 pub mod compile;
+pub mod doctest;
 pub mod launcher;
 pub mod script_run;
 

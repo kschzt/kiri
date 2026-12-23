@@ -17,7 +17,7 @@ mod stage;
 mod store;
 mod toolchain;
 use executor::{background, local, propagate, Request, Run};
-use kinds::{launcher, recognise, Kind};
+use kinds::{doctest, launcher, recognise, Kind};
 use pipeline::Action;
 use services::Services;
 use std::{
@@ -37,9 +37,12 @@ pub fn off(value: Option<&OsStr>) -> bool {
 }
 const WRAPPER: &str = "RUSTC_WRAPPER";
 
-/// Started as a C tool, or in a build script's place.
+/// Started as a C tool, by rustdoc, or in a build script's or rustdoc's place.
 pub fn is_tool() -> bool {
-    native_tool::requested().is_some() || launcher::launched().is_some()
+    native_tool::requested().is_some()
+        || doctest::is_rustdoc()
+        || doctest::compiler().is_some()
+        || launcher::launched().is_some()
 }
 /// Do what Cargo or a launcher started this process for, and return its exit code.
 pub fn entry() -> io::Result<i32> {
@@ -47,22 +50,28 @@ pub fn entry() -> io::Result<i32> {
         return native_tool::run(&args);
     }
     let mut request = Request::from_process()?;
-    let services = Services::from_process();
+    doctest::hide(&mut request);
     // Exactly like running the command.
-    if off(request.var(SWITCH)) {
-        return Err(request.command().exec());
+    let off = off(request.var(SWITCH));
+    if doctest::is_rustdoc() {
+        return Err(doctest::rustdoc(&mut request, !off));
     }
+    if off {
+        return as_it_is(&request);
+    }
+    let services = Services::from_process();
     let own = env::current_exe().unwrap_or_default();
     // A build script keeps it, for a Cargo that the script starts.
     if !request.script && request.var(WRAPPER).is_some_and(|p| Path::new(p) == own) {
         request.env.remove(OsStr::new(WRAPPER));
     }
     // Cargo's questions about the compiler are not worth a session's time.
-    let asked = if request.script || request.args.iter().any(|a| a == "--out-dir") {
-        crate::session::ask(&request)
-    } else {
-        None
-    };
+    let asked =
+        if request.script || request.doctest || request.args.iter().any(|a| a == "--out-dir") {
+            crate::session::ask(&request)
+        } else {
+            None
+        };
     let answer = match asked {
         Some(answer) => answer,
         None => {
@@ -73,7 +82,7 @@ pub fn entry() -> io::Result<i32> {
     };
     match answer {
         Some(status) => propagate(status),
-        None if launcher::program(&request).is_none() => Err(request.command().exec()),
+        None if launcher::program(&request).is_none() => as_it_is(&request),
         None => {
             let status = request.command().status()?;
             if status.success() {
@@ -81,6 +90,14 @@ pub fn entry() -> io::Result<i32> {
             }
             propagate(status)
         }
+    }
+}
+
+fn as_it_is(request: &Request) -> io::Result<i32> {
+    match request.stdin {
+        // This process has read it.
+        Some(_) => propagate(local(request)?.status),
+        None => Err(request.command().exec()),
     }
 }
 
@@ -183,6 +200,8 @@ mod tests {
                 cwd: dir.clone(),
                 env,
                 script: false,
+                doctest: false,
+                stdin: None,
                 id: String::new(),
             };
             let mut host = Counting(0);

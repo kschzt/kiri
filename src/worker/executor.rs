@@ -1,5 +1,8 @@
 //! Running a command and handing its outcome to Cargo.
-use super::{kinds::launcher, rustc::operand};
+use super::{
+    kinds::{doctest, launcher},
+    rustc::operand,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -26,6 +29,10 @@ pub struct Request {
     pub env: BTreeMap<OsString, OsString>,
     /// The program is a build script.
     pub script: bool,
+    /// rustdoc asked for it, to compile a doctest.
+    pub doctest: bool,
+    /// What the program reads there, if not nothing.
+    pub stdin: Option<String>,
     /// Marks the events of one command.
     pub id: String,
 }
@@ -47,15 +54,25 @@ impl Request {
         let mut args = env::args_os().skip(1);
         let script = launcher::launched();
         let missing = || io::Error::other("expected command");
-        let program = script.clone().map(PathBuf::into_os_string);
+        let compiler = doctest::compiler();
+        let program = script.as_ref().or(compiler.as_ref());
+        let program = program.map(|p| p.clone().into_os_string());
+        // The place it was started in says which one.
+        let rustdoc = || doctest::is_rustdoc().then(|| "rustdoc".into());
+        let program = program.or_else(rustdoc);
         let program = program.or_else(|| args.next()).ok_or_else(missing)?;
+        let args: Vec<_> = args.collect();
+        let stdin = compiler.is_some() && args.iter().any(|a| a == "-");
+        let stdin = stdin.then(|| io::read_to_string(io::stdin()));
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
         Ok(Self {
             program,
-            args: args.collect(),
+            args,
             script: script.is_some(),
+            doctest: compiler.is_some(),
+            stdin: stdin.transpose()?,
             cwd: env::current_dir()?,
             env: env::vars_os().collect(),
             id: format!("{}-{}", process::id(), now.as_nanos()),
@@ -114,13 +131,18 @@ pub fn local(request: &Request) -> io::Result<Run> {
             let _ = to.write_all(&all[old..]).and_then(|()| to.flush());
         }
     }
+    let text = request.stdin.as_deref();
     let mut child = request
         .command()
+        .stdin(text.map_or_else(Stdio::inherit, |_| Stdio::piped()))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let input = child.stdin.take().zip(text);
     let (stdout, stderr) = std::thread::scope(|s| {
+        // An error means that it does not want to read everything.
+        s.spawn(|| input.map(|(mut to, text)| to.write_all(text.as_bytes())));
         let out = s.spawn(|| pass(out, io::stdout()));
         let err = pass(err, io::stderr());
         (out.join().unwrap_or_default(), err)
