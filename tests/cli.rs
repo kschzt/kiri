@@ -34,18 +34,14 @@ fn text(bytes: &[u8]) -> &str {
 
 #[test]
 fn help_and_version() {
-    for args in [
-        &["--help"][..],
-        &["-h"],
-        &["help"],
-        &["help", "local"],
-        &["local", "--help"],
-    ] {
+    for args in [&["--help"][..], &["-h"], &["help"]] {
         each(args, |out| {
             assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
             let help = text(&out.stdout);
-            assert!(help.contains("Usage: kiri <command>") && help.contains("  kiri local DIR"));
-            assert_eq!(help.contains("  kiri build, kiri test"), cfg!(unix));
+            assert!(help.contains("Usage: kiri <command>") && help.contains("  kiri build, "));
+            let cached = cfg!(target_os = "linux");
+            assert_eq!(help.contains("KIRI_STORE_URL"), cached);
+            assert_eq!(help.contains("Here this is plain Cargo"), !cached);
         });
     }
     for flag in ["--version", "-V"] {
@@ -62,40 +58,6 @@ fn help_and_version() {
 }
 
 #[test]
-fn errors_are_sentences_with_a_next_step() {
-    let refused = |args: &[&str], code, expected: &str| {
-        each(args, |out| {
-            let err = text(&out.stderr);
-            assert!(
-                out.status.code() == Some(code) && out.stdout.is_empty(),
-                "{out:?}"
-            );
-            assert!(
-                err.starts_with("kiri: ") && err.lines().count() == 1,
-                "{err}"
-            );
-            assert!(err.contains(expected), "{err}");
-        });
-    };
-    #[cfg(not(unix))]
-    refused(&["bogus"], 2, "Run `kiri --help`");
-    refused(&["local"], 1, "outside the project");
-    #[cfg(unix)]
-    refused(
-        &["local", "/dev/null/dir", "test"],
-        1,
-        "cannot create the directory",
-    );
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    refused(
-        &["local", "--cargo-owned", "/tmp", "test"],
-        1,
-        "does not support this platform",
-    );
-}
-
-#[cfg(unix)]
-#[test]
 fn missing_cargo_says_how_to_get_it() {
     let dir = tempfile::tempdir().unwrap();
     for (program, prefix) in ENTRIES {
@@ -108,7 +70,6 @@ fn missing_cargo_says_how_to_get_it() {
 }
 
 /// The test program prints its arguments and exits with the status in `CODE`.
-#[cfg(unix)]
 #[test]
 fn cargo_keeps_its_arguments_output_and_status() {
     let dir = tempfile::tempdir().unwrap();

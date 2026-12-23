@@ -49,6 +49,16 @@ def package(d, name, deps=(), extra=''):
 # host_links.py tests harnesses that are.
 TURN = '#[cfg(test)] const _: Option<&str> = option_env!("CONTROL_TURN");\n'
 PROFILE = '[profile.test]\nopt-level=2\n[profile.dev]\nopt-level=2\n'
+ARCHIVE = '''use std::process::Command;
+fn main() {
+    let out = std::env::var("OUT_DIR").unwrap();
+    assert!(Command::new("cc").args(["-O2", "-c", "c.c", "-o"]).arg(format!("{out}/c.o")).status().unwrap().success());
+    assert!(Command::new("ar").args(["crsD"]).arg(format!("{out}/libcontrolc.a")).arg(format!("{out}/c.o")).status().unwrap().success());
+    println!("cargo::rerun-if-changed=c.c");
+    println!("cargo::rustc-link-search=native={out}");
+    println!("cargo::rustc-link-lib=static=controlc");
+}
+'''
 
 
 def many(ws, n):
@@ -61,16 +71,7 @@ def many(ws, n):
     write(ws / n['middle'] / 'src/lib.rs', f'pub fn number()->i32 {{{n["leaf"]}::number()}}\n')
     package(ws / n['clib'], n['clib'], extra='build="build.rs"')
     write(ws / n['clib'] / 'c.c', 'int control_c(void) { return 7; }\n')
-    write(ws / n['clib'] / 'build.rs', '''use std::process::Command;
-fn main() {
-    let out = std::env::var("OUT_DIR").unwrap();
-    assert!(Command::new("cc").args(["-O2", "-c", "c.c", "-o"]).arg(format!("{out}/c.o")).status().unwrap().success());
-    assert!(Command::new("ar").args(["crsD"]).arg(format!("{out}/libcontrolc.a")).arg(format!("{out}/c.o")).status().unwrap().success());
-    println!("cargo::rerun-if-changed=c.c");
-    println!("cargo::rustc-link-search=native={out}");
-    println!("cargo::rustc-link-lib=static=controlc");
-}
-''')
+    write(ws / n['clib'] / 'build.rs', ARCHIVE)
     write(ws / n['clib'] / 'src/lib.rs', 'extern "C" { fn control_c()->i32; }\npub fn seven()->i32 {unsafe{control_c()}}\n')
     package(ws / n['macros'], n['macros'], extra='[lib]\nproc-macro=true')
     write(ws / n['macros'] / 'src/lib.rs', 'use proc_macro::TokenStream;\n#[proc_macro] pub fn from_file(_: TokenStream)->TokenStream {let p = std::env::var("CARGO_MANIFEST_DIR").unwrap()+"/value.txt"; let v = std::fs::read_to_string(&p).unwrap(); format!("{{{{const _: &str = include_str!({p:?}); {v}}}}}").parse().unwrap()}\n')
@@ -798,6 +799,55 @@ def incremental(shared):
     print(f'{c.root.name}: passed; {reused} objects reused after an edit, {c.count} cargo runs')
 
 
+def picks(ws, n):
+    """Every test leaves a file, so that a verdict without a run shows."""
+    package(ws, n['app'], extra='build="build.rs"\n[features]\nalternate=[]\n[workspace]')
+    write(ws / 'c.c', 'int control_c(void) { return 7; }\n')
+    write(ws / 'build.rs', ARCHIVE)
+    write(ws / 'guide.txt', 'good')
+    tests = (('default_case', '#[cfg(not(feature="alternate"))]', ''), ('alternate_case', '#[cfg(feature="alternate")]', ''),
+             ('debug_case', '#[cfg(debug_assertions)]', ''), ('release_case', '#[cfg(not(debug_assertions))]', ''),
+             ('text', '', 'assert_eq!(include_str!("../guide.txt"), "good");'), ('native', '', 'assert_eq!(unsafe{control_c()}, 7);'))
+    write(ws / 'src/lib.rs', 'extern "C" { pub fn control_c()->i32; }\n' + ''.join(
+        f'{when} #[test] fn {name}() {{std::fs::write("ran/{name}", "").unwrap(); {check}}}\n' for name, when, check in tests))
+
+
+def selections(shared):
+    """Other features, profiles and inputs on one kept target, compared with the target that plain Cargo keeps."""
+    c = Case('selections-' + shared.split(':')[0], picks, dict(app='report'), shared)
+    ran, text, native = c.ws / 'ran', c.ws / 'guide.txt', c.ws / 'c.c'
+
+    def tests(extra, args, rc, keep):
+        shutil.rmtree(ran, ignore_errors=True)
+        ran.mkdir()
+        q = c.run(extra, rc, keep, ['-p', 'report', *args])
+        said = dict(re.findall(r'^test (\S+) \.\.\. (\S+)$', q.stdout, re.M))
+        assert set(said) == {p.name for p in ran.iterdir()}, (said, 'a verdict without a run')
+        return said
+
+    def check(what, args, passed, failed=()):
+        want, rc = dict.fromkeys(passed, 'ok') | dict.fromkeys(failed, 'FAILED'), 101 if failed else 0
+        for extra, target in ((None, 'cargo'), ({}, 'kiri'), ({}, 'empty')):
+            c.use(target)
+            got = tests(extra, args, rc, target != 'empty')
+            assert got == want, (what, target, got)
+        # The last target was empty, and the kept one had stored everything.
+        assert not c.argv and c.phase('library_hit') >= {'report'}, (what, c.argv, c.events)
+    plain, both = ['debug_case', 'default_case'], ['text', 'native']
+    check('first build', [], plain + both)
+    check('features', ['--all-features'], ['alternate_case', 'debug_case'] + both)
+    check('features and release', ['--all-features', '--release'], ['alternate_case', 'release_case'] + both)
+    check('back', [], plain + both)
+    c.edit(text, 'good', 'oops')
+    check('included file', [], plain + ['native'], ['text'])
+    c.edit(text, 'oops', 'good')
+    c.edit(native, '7', '8')
+    check('native archive', [], plain + ['text'], ['native'])
+    c.edit(native, '8', '7')
+    check('reverted edits', [], plain + both)
+    print(f'{c.root.name}: passed; {c.count} cargo runs')
+
+
 def located(ws, n):
     """low -> mid -> app. The test prints where functions of `low` panic."""
     write(ws / 'Cargo.toml', '[workspace]\nresolver="2"\nmembers=["low","mid","app"]\nexclude=["target"]\n')
@@ -1038,6 +1088,7 @@ try:
         macro_controls(url)
         watched(url)
         incremental(url)
+        selections(url)
         shared_edits(url)
         control(f'{kind}-first', many, {r: r + '_a' for r in ROLES}, url)
         control(f'{kind}-renamed', many, dict(zip(ROLES, ('oak', 'elm', 'ash', 'fir', 'yew', 'bay', 'bud', 'fig'))), url)
