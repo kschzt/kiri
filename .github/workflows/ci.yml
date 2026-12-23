@@ -81,3 +81,37 @@ jobs:
           # A project may pin an older compiler, whose Cargo also lays out its files differently.
           RUSTUP_TOOLCHAIN=1.90.0 python3 -I scripts/check-projects.py "$CARGO_TARGET_DIR/release/kiri-build-worker" \
             scripts/check-projects.toml "$RUNNER_TEMP/projects-older" --quick --only blake3
+  macos:
+    if: github.event.repository.private == false
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [1.100.1, 1.94.0]
+        control: [host_links, combined_runner, script_runs]
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Prepare locked dependencies and toolchain
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+          cargo fetch --locked
+          echo "RUST_BIN=$(rustc --print sysroot)/bin" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$(mktemp -d)" >> "$GITHUB_ENV"
+      - name: Strict Clippy and tests
+        if: matrix.control == 'script_runs'
+        run: |
+          if [[ "$RUSTUP_TOOLCHAIN" == 1.100.1 ]]; then
+            cargo clippy --locked --offline --all-targets --features runner-worker -- -D warnings
+          fi
+          cargo test --locked --offline --all-targets --features runner-worker
+      - name: Compare builds through Kiri with plain Cargo
+        run: |
+          xcodebuild -version
+          cargo build --locked --offline --release --features runner-worker --bin kiri
+          python3 -I "tests/controls/${{ matrix.control }}.py" "$CARGO_TARGET_DIR/release/kiri" "$RUST_BIN"
