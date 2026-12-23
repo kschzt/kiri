@@ -69,6 +69,9 @@ impl Action for Script<'_> {
     fn names(&self) -> &[String] {
         &self.names
     }
+    fn read_by_compiles(&self) -> bool {
+        false
+    }
     fn event(&self, what: &str) -> Value {
         json!({"phase":format!("script_{what}"),"package":self.label})
     }
