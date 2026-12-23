@@ -2,7 +2,7 @@
 use crate::{
     worker::{
         depinfo::{self, exports_unreported, unreported},
-        digest::key,
+        digest::{key, Digests},
         executor::{Request, Run},
         files::{
             generated, libraries, listing, macro_inputs, modified, newest, wait_for_writers,
@@ -14,7 +14,7 @@ use crate::{
         rustc::{parse, without_state_folder, Unit},
         services::Services,
         stage::Stage,
-        toolchain::{compiler, library_dirs},
+        toolchain::{compiler, host, library_dirs, part_of},
     },
     Blob,
 };
@@ -59,8 +59,8 @@ pub fn recognise<'a>(services: &'a Services, request: &'a Request) -> Option<Com
         services.events.note(request, event);
     };
     let compile = || {
-        ensure!(!request.wrapped(), "a workspace wrapper");
-        let unit = parse(&request.args, &request.cwd)?;
+        let after = request.wrapped() as usize;
+        let unit = parse(&request.args[after..], &request.cwd)?;
         Compile::new(services, request, unit)
     };
     compile().inspect_err(failed).ok()
@@ -69,6 +69,21 @@ impl<'a> Compile<'a> {
     fn new(services: &'a Services, given: &'a Request, unit: Unit) -> Result<Self> {
         let (began, digests) = (Instant::now(), &services.digests);
         let (sys, mut tools) = compiler(digests, given, &given.program)?;
+        if given.wrapped() {
+            ensure!(part_of(&sys, given)?, "a workspace wrapper");
+            for a in given
+                .args
+                .iter()
+                .chain(given.env.get(OsStr::new("CLIPPY_ARGS")))
+            {
+                package_lints(a.as_bytes())?;
+            }
+            tools = key(&(tools, clippy(digests, given)?))?;
+        }
+        if let Some(t) = &unit.target {
+            // The host's own name changes only where Cargo puts the files.
+            ensure!(*t == host(digests, given, &tools)?, "argument --target {t}");
+        }
         let (mut request, mut linked, mut linker_dirs) = (given.clone(), None, vec![]);
         if unit.links {
             let (programs, dirs) = linker::programs(digests, given, &sys)?;
@@ -189,6 +204,42 @@ fn selector(c: &Compile) -> Result<Blob> {
         vars,
     ))?;
     processor::bind(key, c.given.args.iter().filter_map(|a| a.to_str()))
+}
+/// What Clippy reads without reporting it.
+fn clippy(digests: &Digests, request: &Request) -> Result<Blob> {
+    let own =
+        |k: &str| k.starts_with("CLIPPY_") || package_variable(k) || k == "CARGO_PRIMARY_PACKAGE";
+    let vars: Vec<_> = request
+        .env
+        .iter()
+        .filter(|(k, _)| k.to_str().is_some_and(own))
+        .collect();
+    // Clippy goes up from the real folder. The first configuration file counts, so a new
+    // one matters too.
+    let start = request
+        .var("CLIPPY_CONF_DIR")
+        .or_else(|| request.var("CARGO_MANIFEST_DIR"));
+    let start = fs::canonicalize(request.cwd.join(start.unwrap_or_default()))?;
+    let files = start
+        .ancestors()
+        .flat_map(|d| [d.join(".clippy.toml"), d.join("clippy.toml")])
+        .map(|p| p.exists().then(|| digests.of(&p)).transpose())
+        .collect::<Result<Vec<_>>>()?;
+    key(&(files, vars))
+}
+/// Clippy's lint group `cargo` reads the manifests of all packages.
+fn package_lints(b: &[u8]) -> Result<()> {
+    let b = String::from_utf8_lossy(b);
+    let names = [
+        "clippy::cargo",
+        "clippy::multiple_crate_versions",
+        "clippy::negative_feature_names",
+        "clippy::redundant_feature_names",
+        "clippy::wildcard_dependencies",
+    ];
+    let named = names.iter().any(|n| b.contains(n));
+    ensure!(!named, "a Clippy lint reads other manifests");
+    Ok(())
 }
 /// Which inputs one successful compile read. Contents are never taken from here.
 #[derive(Serialize, Deserialize)]
@@ -312,7 +363,11 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
     };
     let mut unread: Vec<_> = inputs.files.iter().cloned().collect();
     while let Some(p) = unread.pop() {
-        let Some(named) = unreported(&fs::read(&p)?)? else {
+        let source = fs::read(&p)?;
+        if c.given.wrapped() {
+            package_lints(&source)?;
+        }
+        let Some(named) = unreported(&source)? else {
             continue;
         };
         inputs.macros.insert(p);
@@ -341,7 +396,9 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
     }
     // Other directories can hold crates that no argument names.
     let other = |(k, _): &(String, PathBuf)| k != "native" && k != "framework";
-    if !u.links && !u.bundles && u.search.iter().any(other) {
+    // A checked program or test leaves empty metadata.
+    let none = stage.describe(&u.slots[1])?.0.size == 0;
+    if !u.links && !u.bundles && !none && u.search.iter().any(other) {
         // rustc goes by the name of the file.
         let metadata = stage.join(&u.slots[1]);
         symlink(stage.source(&u.slots[1]), &metadata)?;
@@ -407,7 +464,7 @@ fn comes_with(c: &Compile, p: &Path) -> Result<BTreeSet<PathBuf>> {
 fn loaded(c: &Compile, p: &Path) -> Result<Vec<PathBuf>> {
     let o = c
         .given
-        .start(&c.given.program)
+        .compiler()
         .env("RUSTC_BOOTSTRAP", "1")
         .arg("-Zls=root")
         .arg(p)

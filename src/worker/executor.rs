@@ -73,6 +73,12 @@ impl Request {
         let first = self.args.first();
         !first.is_some_and(|a| a.as_encoded_bytes().starts_with(b"-"))
     }
+    /// What starts the compiler: the program, after a wrapper with rustc's path.
+    pub fn compiler(&self) -> Command {
+        let mut c = self.start(&self.program);
+        c.args(&self.args[..self.wrapped() as usize]);
+        c
+    }
     /// The directories in a variable such as PATH.
     pub fn split(&self, name: &str) -> Vec<PathBuf> {
         env::split_paths(self.var(name).unwrap_or_default()).collect()
