@@ -2,6 +2,8 @@
 
     python3 -I two_folders.py WORKER SDK_BIN [--jobs N] [--public CHECKOUT_A CHECKOUT_B CARGO_HOME [CARGO_ARG...]]
 
+CARGO_HOME can be two folders joined by a colon, one for each checkout.
+
 Builds a project in folder A with the worker, then in folder B from the same store.
 Every file in B's target directory must be what plain Cargo makes in B. Without
 --public the project is generated: crates that hide their folder in each way we know.
@@ -144,25 +146,33 @@ def contents(target):
 
 def main():
     if args[:1] == ['--public']:
-        a, b, home = (Path(p).resolve(strict=True) for p in args[1:4])
+        a, b = (Path(p).resolve(strict=True) for p in args[1:3])
+        homes = [Path(p).resolve(strict=True) for p in args[3].split(':')]
         runs = [args[4:]]
     else:
         a, b, home, runs = generated()
+        homes = [home]
     for extra in runs:
-        plain, _, want = build(b, home, extra)
+        plain, _, want = build(b, homes[-1], extra)
         # What plain Cargo itself does not repeat says nothing about the worker.
-        _, _, again = build(b, home, extra)
+        _, _, again = build(b, homes[-1], extra)
         unstable = {n for n in want if want[n] != again.get(n)}
         # Some leave files with random names.
         random = {os.path.dirname(n) for n in set(want) ^ set(again)}
         store = top / 'store'
         shutil.rmtree(store, ignore_errors=True)
         store.mkdir()
-        fill, first, _ = build(a, home, extra, store)
-        hit, second, got = build(b, home, extra, store)
+        fill, first, _ = build(a, homes[0], extra, store)
+        hit, second, got = build(b, homes[-1], extra, store)
         names = sorted(set(want) | set(got))
         wrong = [n for n in names if want.get(n) != got.get(n) and n not in unstable
                  and not (n not in want and os.path.dirname(n) in random)]
+        # rustc opens every file in the dependency directory whose name begins like a
+        # crate it looks for, and may then order its metadata differently. So a library
+        # that rustc compiled here, from the right inputs, can depend on the timing.
+        built = {e['crate'] for e in second if e.get('phase') == 'library_miss'}
+        timing = [n for n in wrong if n.endswith(('.rlib', '.rmeta')) and Path(n).name[3:].split('.')[0].rsplit('-', 1)[0] in built]
+        wrong = [n for n in wrong if n not in timing]
         count = lambda events, *phases: sum(e.get('phase') in phases for e in events)
         crates = lambda events, phase: sorted({e.get('crate') or e.get('package') for e in events if e.get('phase') == phase})
         bound = {}
@@ -171,7 +181,7 @@ def main():
                 k = e['phase'].split('_')[0] + ' ' + ('+'.join(e['bound']) or 'nothing')
                 bound[k] = bound.get(k, 0) + 1
         print(json.dumps(dict(args=extra, plain_s=plain, fill_s=fill, other_folder_s=hit,
-              files=len(names), unstable=sorted(unstable), wrong=len(wrong), bound=bound,
+              files=len(names), unstable=sorted(unstable), wrong=len(wrong), built_here_and_other=timing, bound=bound,
               units=count(second, 'library_hit', 'library_miss'), units_restored=count(second, 'library_hit'),
               scripts=count(second, 'script_hit', 'script_miss'), scripts_restored=count(second, 'script_hit'),
               not_restored=crates(second, 'library_miss') + ['run:' + n for n in crates(second, 'script_miss')],

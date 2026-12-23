@@ -417,6 +417,7 @@ fn parse(raw: &[OsString]) -> Option<Unit> {
                 "--forbid=",
                 "--force-warn=",
                 "--remap-path-prefix=",
+                "--remap-path-scope=",
                 "--cfg=",
                 "--check-cfg=",
                 "--extern=",
@@ -901,13 +902,17 @@ fn bound(u: &Unit, dir: &Path, named: &[&[u8]], inputs: &Inputs) -> Result<Bound
         u.places.search(text, &mut bound);
     }
     // The optimizer can take a short string constant apart, so go by what was read.
-    // A macro does not say what it read; these are the variables that name a place.
+    // A macro does not say what it read; these name a place, and so does the directory
+    // it runs in.
     let macros = ["OUT_DIR", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH"];
     let macros = macros.iter().filter(|_| !inputs.macros.is_empty());
     for k in inputs.env.iter().map(String::as_str).chain(macros.copied()) {
         if let Some(v) = env::var_os(k) {
             u.places.named_in(&v, &mut bound);
         }
+    }
+    if !inputs.macros.is_empty() {
+        u.places.named_in(u.cwd.as_os_str(), &mut bound);
     }
     Ok(bound)
 }
