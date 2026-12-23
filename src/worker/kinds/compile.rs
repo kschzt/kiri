@@ -129,9 +129,7 @@ impl Compile<'_> {
             for i in memmem::find_iter(&output, &end) {
                 let path = &output[..i + APART.len()];
                 let path = &path[memrchr(0, path).map_or(0, |z| z + 1)..];
-                let name = memmem::rfind(path, self.unit.stem().as_bytes()).map(|s| &path[s..]);
-                let name = name.and_then(|n| std::str::from_utf8(n).ok());
-                named.extend(name.and_then(|n| files.get(n)).cloned());
+                named.extend(at_end(path, self.unit.stem(), files).cloned());
             }
         }
         Ok(named)
@@ -140,6 +138,12 @@ impl Compile<'_> {
     fn state(&self) -> Result<Blob> {
         command(self, "kiri/state/1", None)
     }
+}
+/// The one of `files` that `path` ends with. All their names begin with `stem`, which can
+/// be as short as `a.` and occur again in the rest of a name.
+fn at_end<'a>(path: &[u8], stem: &str, files: &'a BTreeSet<String>) -> Option<&'a String> {
+    memmem::find_iter(path, stem.as_bytes())
+        .find_map(|s| files.get(std::str::from_utf8(&path[s..]).ok()?))
 }
 impl Action for Compile<'_> {
     type Reads = Inputs;
@@ -662,4 +666,19 @@ fn unchanged(c: &Compile, inputs: &Inputs, mut old: Listing, start: Time) -> Res
         ensure!(same, "dependency changed during compilation");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn debug_files_of_a_crate_with_a_short_name() {
+        for stem in ["a.", "u.", "gu."] {
+            let name = format!("{stem}x{stem}y{stem}rcgu{APART}");
+            let files = BTreeSet::from([name.clone(), format!("{stem}other.rcgu{APART}")]);
+            let path = format!("/data.{stem}d/{name}");
+            assert_eq!(at_end(path.as_bytes(), stem, &files), Some(&name));
+            assert_eq!(at_end(b"/elsewhere", stem, &files), None);
+        }
+    }
 }
