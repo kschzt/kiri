@@ -19,6 +19,7 @@ The third row matters most for CI. The second is the easiest to win and says lit
 
 - Build Kiri with `--release --locked`. A debug build of Kiri spends its time on hashing.
 - Use the same source, `Cargo.lock`, toolchain, profile, features, command and paths.
+- Use the same environment variables. `CI` alone matters: Cargo 1.100.1 compiles your own crates without incremental state when it is set, while 1.94.0 ignores it.
 - Give both sides the same CPUs and memory. `-j 8` on a machine with 32 CPUs is not a machine with 8.
 - Count remote workers as computers. Say how many there were and what the client did itself.
 - Make a real edit in a real checkout. File times from an unpacked archive can make an edit look older than the last build.
