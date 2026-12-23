@@ -285,6 +285,7 @@ fn missing(p: &Path) -> bool {
     p.symlink_metadata()
         .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
+/// End as the compiler did: with its exit code, or by the same signal.
 pub(super) fn propagate(s: ExitStatus) -> io::Result<i32> {
     if let Some(code) = s.code() {
         return Ok(code);
@@ -300,7 +301,8 @@ pub(super) fn propagate(s: ExitStatus) -> io::Result<i32> {
         libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
         libc::raise(sig);
     }
-    Err(io::Error::other("failed to propagate child signal"))
+    // Still here: the signal is ignored for this process.
+    Ok(128 + sig)
 }
 // Deliberate errors exist only in the independently built acceptance binary.
 pub(super) fn fault(stage: &str) -> Result<()> {
