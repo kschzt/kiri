@@ -85,6 +85,18 @@ impl Stage {
         }
         Ok(())
     }
+    /// The size of the held files.
+    pub fn size(&self) -> u64 {
+        self.held.values().map(|(_, m)| m.len()).sum()
+    }
+    /// What is left on the disk where the held files are.
+    pub fn space(&self) -> Option<u64> {
+        let (f, _) = self.held.values().next()?;
+        let mut disk: libc::statvfs = unsafe { std::mem::zeroed() };
+        let known = unsafe { libc::fstatvfs(f.as_raw_fd(), &mut disk) } == 0;
+        #[allow(clippy::unnecessary_cast)] // not the same types everywhere
+        known.then(|| disk.f_bavail as u64 * disk.f_frsize as u64)
+    }
     /// Its contents and mode.
     pub fn describe(&self, name: &str) -> Result<(Blob, u32)> {
         let f = File::open(self.source(name)).with_context(|| name.to_owned())?;

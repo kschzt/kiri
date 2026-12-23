@@ -19,7 +19,7 @@ Kiri stores programs, never verdicts. A restored test program is run again every
 
 ## Storing a result
 
-The outputs are set aside before Cargo continues, so later steps can't change what gets stored. Then, in the background, Kiri checks that no input changed during the run, uploads the files, and only then writes the entries that lead to them. An interrupted upload is simply a miss next time.
+The outputs are set aside before Cargo continues, so later steps can't change what gets stored. Then, in the background, Kiri checks that no input changed during the run. It packs and uploads the files when that doesn't slow the build down, often only after Cargo has ended, and writes the entries that lead to them last. An interrupted upload is simply a miss next time.
 
 A command that fails stores nothing. A test that fails later doesn't undo the compiles before it: those succeeded.
 

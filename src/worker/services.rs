@@ -1,6 +1,6 @@
 //! What outlives one command. A process that serves many commands keeps one of these;
 //! a process started for a single command makes its own.
-use super::{digest::Digests, events::Events, limit, store::Stores};
+use super::{backlog::Backlog, digest::Digests, events::Events, limit, store::Stores};
 use std::{
     collections::BTreeSet,
     env,
@@ -14,6 +14,7 @@ pub struct Services {
     pub digests: Digests,
     pub stores: Stores,
     pub events: Events,
+    pub backlog: Backlog,
 }
 impl Services {
     /// As the environment of this process, which Cargo started, asks for them.
@@ -24,6 +25,7 @@ impl Services {
             digests: Digests::new(remembered()),
             stores: Stores::from_env(dir, marks.clone()),
             events: Events::from_env(marks),
+            backlog: Backlog::default(),
         }
     }
     /// For a session: what is slow to set up is kept, and nothing is printed.
@@ -32,6 +34,11 @@ impl Services {
             digests: Digests::new(remembered()),
             stores: Stores::from_env(folder(), Marks::default()),
             events: Events::for_session(),
+            // CI waits for the store at the end, so there it is faster to begin early.
+            backlog: match ci() {
+                true => Backlog::default(),
+                false => Backlog::while_building(),
+            },
         };
         services.stores.with_own();
         services.stores.keep_open()?;

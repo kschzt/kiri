@@ -68,6 +68,8 @@ There are two keys because the inputs are known only after a run. The **selector
 
 The build comes first. A finished library is hashed at once, because the next compiles need its digest for their keys. Making the key of the finished command, and filling a local store, then only get the processor and disk time that nobody else wants (on Linux). The exchange with a shared store has normal priority: its time limits must measure the store, not a delay of Kiri's own.
 
+Low priority isn't enough on a busy machine, because an idle thread slows down the one that shares its core. In a session, everything after the key therefore waits in the `Backlog` until Cargo has ended or most processors are idle. An edit in the meantime does no harm, since the key is made. Files that wait take up disk space even when they have been deleted, so they are stored at once when they come to a quarter of what is free. With a shared store nothing waits longer than ten seconds, because another machine may need the result. Two cases don't wait at all: with `CI` set, where the command waits for the store at its end anyway, and a wrapper without a session.
+
 **An action** is a command whose result can be stored. `trait Action` lists what is particular to its kind:
 
 | Kind | Stored files | What it read |
@@ -85,6 +87,7 @@ Cargo starts build scripts itself. After one was compiled or restored, `kinds/la
 |---|---|
 | `store.rs` | the local store, which is compressed, and the shared one; the entry format, time limits, skipping a store that does not answer |
 | `limit.rs` | the size of Kiri's own local store, and what is deleted first |
+| `backlog.rs` | when a session stores what a command made |
 | `digest.rs` | the memory of file digests, and `key`, through which every selector and key is made |
 | `events.rs` | the metrics file, and one `kiri:` line per Cargo run |
 | `services.rs` | putting these together, and facts shared by one Cargo run |
