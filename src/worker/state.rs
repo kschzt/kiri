@@ -1,20 +1,19 @@
-//! Local-only incremental units. Only rewrite the requested state directory.
+//! Incremental state kept on this machine. It is never published.
+use super::{executor::Request, toolchain::executable};
+use crate::Blob;
 use anyhow::{ensure, Context, Result};
-use cargo_kiri::Blob;
 use std::{
-    env,
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     io,
     os::{
         fd::AsRawFd,
         unix::{
             ffi::{OsStrExt, OsStringExt},
-            fs::MetadataExt,
             process::CommandExt,
         },
     },
-    path::{Path, PathBuf},
+    path::Path,
     process::Command,
 };
 fn prefix(a: &[OsString], i: usize) -> Option<&'static [u8]> {
@@ -32,25 +31,14 @@ fn prefix(a: &[OsString], i: usize) -> Option<&'static [u8]> {
 pub fn requested(a: &[OsString]) -> bool {
     (0..a.len()).any(|i| prefix(a, i).is_some())
 }
-/// The file that running `tool` executes.
-pub fn executable(tool: &OsStr) -> Result<PathBuf> {
-    if tool.as_bytes().contains(&b'/') {
-        return Ok(env::current_dir()?.join(tool));
-    }
-    env::split_paths(&env::var_os("PATH").context("PATH")?)
-        .map(|d| d.join(tool))
-        .find(|p| {
-            p.metadata()
-                .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
-        })
-        .context("compiler not found")
-}
 /// Keep the lock alive through exec. Every fallible state operation happens
 /// before any compiler launch, allowing the original argv to be used on failure.
-pub fn prepare(tool: &OsStr, a: &[OsString]) -> Result<(Command, File, Blob)> {
-    let root = env::var_os("KIRI_INCREMENTAL_ROOT").context("incremental root")?;
-    let root = Path::new(&root).canonicalize()?;
-    let mut v = a.to_vec();
+pub fn prepare(request: &Request) -> Result<(Command, File, Blob)> {
+    let root = request
+        .var("KIRI_INCREMENTAL_ROOT")
+        .context("incremental root")?;
+    let root = Path::new(root).canonicalize()?;
+    let mut v = request.args.clone();
     let mut it = (0..v.len()).filter_map(|i| prefix(&v, i).map(|p| (i, p)));
     let (i, pre) = it.next().context("incremental option")?;
     ensure!(
@@ -58,8 +46,9 @@ pub fn prepare(tool: &OsStr, a: &[OsString]) -> Result<(Command, File, Blob)> {
         "ambiguous incremental option"
     );
     v[i] = OsString::from_vec(pre.to_vec());
-    let cwd = env::current_dir()?;
-    let manifest = env::var_os("CARGO_MANIFEST_DIR").context("Cargo invocation required")?;
+    let manifest = request
+        .var("CARGO_MANIFEST_DIR")
+        .context("Cargo invocation required")?;
     let envs = [
         "CARGO_TARGET_DIR",
         "CARGO_BUILD_TARGET",
@@ -69,16 +58,16 @@ pub fn prepare(tool: &OsStr, a: &[OsString]) -> Result<(Command, File, Blob)> {
         "RUSTC_WORKSPACE_WRAPPER",
         "LD_LIBRARY_PATH",
     ]
-    .map(|k| (k, env::var_os(k)));
+    .map(|k| (k, request.var(k)));
     // The complete argv binds source *path*, role, target triple, cfg/features,
     // metadata, profile, CGUs, linker, output layout and ordered externs, but not
     // edited source or dependency bytes: rustc owns incremental invalidation.
-    let canonical = executable(tool)?.canonicalize()?;
+    let canonical = executable(request, &request.program)?.canonicalize()?;
     let key = Blob::of(&(
         "kiri/incremental-local/1",
-        &cwd,
+        &request.cwd,
         manifest,
-        tool,
+        &request.program,
         &canonical,
         Blob::read(File::open(&canonical)?)?,
         &envs,
@@ -109,7 +98,7 @@ pub fn prepare(tool: &OsStr, a: &[OsString]) -> Result<(Command, File, Blob)> {
     b.extend(dir.as_os_str().as_bytes());
     v[i] = OsString::from_vec(b);
     let fd = lock.as_raw_fd();
-    let mut cmd = Command::new(tool);
+    let mut cmd = request.start(&request.program);
     cmd.args(v);
     unsafe {
         cmd.pre_exec(move || {
@@ -120,4 +109,14 @@ pub fn prepare(tool: &OsStr, a: &[OsString]) -> Result<(Command, File, Blob)> {
         });
     }
     Ok((cmd, lock, key))
+}
+/// Remove rustc's session directories; the lock file stays.
+pub fn clear(state: &Path) -> io::Result<()> {
+    for e in fs::read_dir(state)? {
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            fs::remove_dir_all(e.path())?;
+        }
+    }
+    Ok(())
 }

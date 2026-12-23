@@ -1,21 +1,24 @@
 //! A bounded subset of rustc dep-info, not a Makefile reader. Output names are
 //! printed verbatim by rustc; prerequisites and their stubs escape spaces. Do
 //! not silently drop a rule, an unknown metadata line, or an unsupported escape.
+use super::digest::{settled, stamp, Digests};
+use crate::Blob;
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    fs,
+    path::{Path, PathBuf},
 };
 
-pub(super) const MAX_BYTES: usize = 64 << 20;
+const MAX_BYTES: usize = 64 << 20;
 const MAX_FILES: usize = 1 << 20;
 const MAX_PATH: usize = 4096;
 
 #[derive(Debug)]
-pub(super) struct DepInfo {
-    pub(super) outputs: Vec<PathBuf>,
-    pub(super) files: Vec<PathBuf>,
-    pub(super) env: BTreeMap<String, Option<String>>,
+pub struct DepInfo {
+    pub outputs: Vec<PathBuf>,
+    pub files: Vec<PathBuf>,
+    pub env: BTreeMap<String, Option<String>>,
 }
 
 fn path_char(c: char) -> bool {
@@ -101,7 +104,7 @@ fn env_dep(line: &str, env: &mut BTreeMap<String, Option<String>>) -> Result<()>
     Ok(())
 }
 
-pub(super) fn parse(bytes: &[u8]) -> Result<DepInfo> {
+pub fn parse(bytes: &[u8]) -> Result<DepInfo> {
     ensure!(
         bytes.len() <= MAX_BYTES && bytes.ends_with(b"\n"),
         "unknown or incomplete dep-info"
@@ -157,6 +160,41 @@ pub(super) fn parse(bytes: &[u8]) -> Result<DepInfo> {
         "missing dep-info rules or stubs"
     );
     Ok(result)
+}
+/// Assembler includes and verbatim native library names name files that rustc
+/// does not put in the depfile. LLVM accepts directives in any letter case.
+pub fn unreported(b: &[u8]) -> Result<()> {
+    let has = |word: &[u8], next: &[u8]| {
+        let mut rest = b;
+        while let Some(i) = rest.iter().position(|c| c.eq_ignore_ascii_case(&word[0])) {
+            rest = &rest[i..];
+            if rest
+                .get(..word.len())
+                .is_some_and(|w| w.eq_ignore_ascii_case(word))
+                && (next.is_empty() || rest.get(word.len()).is_some_and(|c| next.contains(c)))
+            {
+                return true;
+            }
+            rest = &rest[1..];
+        }
+        false
+    };
+    ensure!(
+        !has(b".incbin", b"") && !has(b".include", b" \t\"\\") && !has(b"+verbatim", b""),
+        "an input may name files the depfile omits"
+    );
+    Ok(())
+}
+/// Fails if a library can make its users read files that rustc does not report.
+pub fn reported(digests: &Digests, p: &Path) -> Result<()> {
+    let m = fs::metadata(p)?;
+    // Only a clean result is remembered. Change the name together with the rule.
+    let name = ("unreported/2", p, stamp(&m));
+    digests.remembered(&name, settled(&m), || {
+        unreported(&fs::read(p)?)?;
+        Ok(Blob::bytes(b""))
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -221,5 +259,20 @@ mod tests {
         }
         assert!(parse(b"x: a\na:\n# env-dep:K=\xff\n").is_err());
         assert!(parse(&vec![b'\n'; MAX_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn unreported_file_reads_are_found() {
+        for s in [
+            ".incbin \"x\"",
+            ".INCBIN \"x\"",
+            ".IncBin \"x\"",
+            " .include \"x\"",
+            " .INCLUDE\t\"x\"",
+            "+verbatim",
+        ] {
+            assert!(unreported(s.as_bytes()).is_err());
+        }
+        assert!(unreported(b"#include <x> a.includes(b) include_str!()").is_ok());
     }
 }

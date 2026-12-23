@@ -1,4 +1,4 @@
-//! Cargo builds with a shared cache. The compiler wrapper is in `src/bin/build_worker`.
+//! Cargo builds with a shared cache. The compiler wrapper is in `src/worker`.
 mod checkout;
 pub mod session;
 
@@ -8,6 +8,8 @@ pub mod execution;
 mod proto;
 #[cfg(target_os = "linux")]
 pub mod remote;
+#[cfg(target_os = "linux")]
+pub mod worker;
 
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};

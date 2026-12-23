@@ -3,7 +3,21 @@
 //! The programs are known before the link: the driver, and the linkers it can
 //! find. The files are known after it, from the linker's own dependency file:
 //! C runtime objects, libc, native libraries, version scripts and every rlib.
-use super::*;
+use super::{
+    digest::{key, Digests},
+    executor::Request,
+    rustc::{codegen, Unit},
+    toolchain::executable,
+};
+use crate::Blob;
+use anyhow::{ensure, Context, Result};
+use std::{
+    collections::BTreeSet,
+    env,
+    ffi::{OsStr, OsString},
+    fs,
+    path::{Path, PathBuf},
+};
 
 /// Every argument for the linker driver.
 fn link_args(raw: &[OsString]) -> Vec<&str> {
@@ -22,12 +36,12 @@ fn choosing(raw: &[OsString]) -> Vec<&str> {
     v.retain(|a| a.starts_with("-fuse-ld=") || a.starts_with("-B") || a.starts_with("--ld-path="));
     v
 }
-fn driver(raw: &[OsString]) -> Result<PathBuf> {
-    let named = codegen(raw)
+fn driver(request: &Request) -> Result<PathBuf> {
+    let named = codegen(&request.args)
         .into_iter()
         .filter_map(|(_, _, o)| o.strip_prefix("linker="))
         .next_back();
-    incremental_local::executable(OsStr::new(named.unwrap_or("cc")))
+    executable(request, OsStr::new(named.unwrap_or("cc")))
 }
 /// Directories named by `-L` arguments, for the driver or for the linker.
 fn search_args(raw: &[OsString]) -> Vec<PathBuf> {
@@ -49,8 +63,9 @@ fn search_args(raw: &[OsString]) -> Vec<PathBuf> {
 }
 /// Contents of the driver and of each linker it could start, in search order, and the
 /// directories in which they look for libraries.
-pub(super) fn programs(raw: &[OsString], sys: &Path) -> Result<(Blob, Vec<PathBuf>)> {
-    let driver = driver(raw)?;
+pub fn programs(digests: &Digests, request: &Request, sys: &Path) -> Result<(Blob, Vec<PathBuf>)> {
+    let raw = &request.args;
+    let driver = driver(request)?;
     let mut names = vec!["ld".to_owned(), "collect2".to_owned()];
     let mut dirs = vec![];
     for a in choosing(raw) {
@@ -61,7 +76,8 @@ pub(super) fn programs(raw: &[OsString], sys: &Path) -> Result<(Blob, Vec<PathBu
             names.extend([format!("ld.{n}"), n.to_owned()]);
         }
     }
-    let o = Command::new(&driver)
+    let o = request
+        .start(&driver)
         .arg("-print-search-dirs")
         .args(link_args(raw))
         .env("LC_ALL", "C")
@@ -80,7 +96,7 @@ pub(super) fn programs(raw: &[OsString], sys: &Path) -> Result<(Blob, Vec<PathBu
         }
         libraries.push(d);
     }
-    dirs.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
+    dirs.extend(request.split("PATH"));
     let mut files = vec![driver];
     // The driver expands these itself, so the linker does not report them.
     files.extend(
@@ -109,7 +125,7 @@ pub(super) fn programs(raw: &[OsString], sys: &Path) -> Result<(Blob, Vec<PathBu
     let files = files
         .iter()
         .filter(|p| p.is_file() && seen.insert(*p))
-        .map(|p| Ok((p, digest(p)?)))
+        .map(|p| Ok((p, digests.of(p)?)))
         .collect::<Result<Vec<_>>>()?;
     // GNU ld writes LD_RUN_PATH into the program.
     let vars = [
@@ -118,12 +134,18 @@ pub(super) fn programs(raw: &[OsString], sys: &Path) -> Result<(Blob, Vec<PathBu
         "LIBRARY_PATH",
         "LD_RUN_PATH",
     ]
-    .map(env::var_os);
-    Ok((Blob::of(&("kiri/linker/1", files, vars))?, libraries))
+    .map(|k| request.var(k));
+    Ok((key(&("kiri/linker/1", files, vars))?, libraries))
 }
 /// The rustc argument that makes the linker list what it read, or an error if this
 /// linker cannot. The list does not change the linked file.
-pub(super) fn report(raw: &[OsString], programs: &Blob, list: &Path) -> Result<OsString> {
+pub fn report(
+    digests: &Digests,
+    request: &Request,
+    programs: &Blob,
+    list: &Path,
+) -> Result<OsString> {
+    let raw = &request.args;
     ensure!(
         !link_args(raw).iter().any(|a| a.contains("dependency-file")),
         "the build asks for its own linker dependency file"
@@ -134,8 +156,9 @@ pub(super) fn report(raw: &[OsString], programs: &Blob, list: &Path) -> Result<O
             .is_some_and(|f| !f.contains("cc"))),
         "the linker is started without a driver"
     );
-    remembered(&("linker-reports/1", programs, choosing(raw)), true, || {
-        let o = Command::new(driver(raw)?)
+    digests.remembered(&("linker-reports/1", programs, choosing(raw)), true, || {
+        let o = request
+            .start(driver(request)?)
             .args(choosing(raw))
             .arg("-Wl,--help")
             .output()?;
@@ -148,14 +171,6 @@ pub(super) fn report(raw: &[OsString], programs: &Blob, list: &Path) -> Result<O
     let mut a = OsString::from("-Clink-arg=-Wl,--dependency-file=");
     a.push(list);
     Ok(a)
-}
-/// A directory of links to the finished files, for the upload to read and remove.
-pub(super) fn keep(u: &Unit) -> Result<PathBuf> {
-    let d = tempfile::tempdir_in(&u.out)?;
-    for n in &u.slots {
-        fs::hard_link(u.out.join(n), d.path().join(n))?;
-    }
-    Ok(d.keep())
 }
 /// The first rule of a linker dependency file.
 fn prerequisites(text: &str) -> Result<Vec<PathBuf>> {
@@ -172,7 +187,7 @@ fn prerequisites(text: &str) -> Result<Vec<PathBuf>> {
         .collect())
 }
 /// Files the link read, without the toolchain's own, which `compiler` covers.
-pub(super) fn consumed(u: &Unit, sys: &Path, list: &str) -> Result<BTreeSet<PathBuf>> {
+pub fn consumed(u: &Unit, sys: &Path, list: &str) -> Result<BTreeSet<PathBuf>> {
     let mut found = BTreeSet::new();
     for p in prerequisites(list)? {
         let p = u.cwd.join(p);
@@ -191,9 +206,9 @@ pub(super) fn consumed(u: &Unit, sys: &Path, list: &str) -> Result<BTreeSet<Path
     }
     Ok(found)
 }
-/// Every file that has the name of a linked one and is where the linker looks. It took
+/// Every file that has the name of a linked one and is in `dirs`, where the linker looks. It took
 /// the first that fits, and its own list does not say what it would have preferred.
-pub(super) fn candidates(u: &Unit, linked: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
+pub fn candidates(dirs: &[PathBuf], linked: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
     let mut names = BTreeSet::new();
     for n in linked.iter().filter_map(|p| p.file_name()?.to_str()) {
         names.insert(n.to_owned());
@@ -205,14 +220,14 @@ pub(super) fn candidates(u: &Unit, linked: &BTreeSet<PathBuf>) -> BTreeSet<PathB
         );
     }
     let mut found = BTreeSet::new();
-    for d in u.linker_dirs.iter().map(|d| u.cwd.join(d)) {
+    for d in dirs {
         found.extend(names.iter().map(|n| d.join(n)).filter(|p| p.is_file()));
     }
     found
 }
 /// Library names in a search directory. A new one can take the place of the file
 /// that was linked; the contents of that file are keyed separately.
-pub(super) fn names(dir: &Path) -> BTreeSet<OsString> {
+pub fn names(dir: &Path) -> BTreeSet<OsString> {
     fs::read_dir(dir)
         .into_iter()
         .flatten()
