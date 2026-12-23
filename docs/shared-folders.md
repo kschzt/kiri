@@ -97,7 +97,10 @@ With `"object"`, metadata keeps the real paths for compiler messages, so librari
 A remote compile keeps the same rule by running at the client's real paths, in a mount namespace on the worker. Then nothing is remapped.
 
 - **Real paths equal plain Cargo.** ripgrep: 0 of 77 files differ on 1.94.0 and 0 of 84 on 1.100.1. bat: 0 of 301. The remote worker itself, on NativeLink in dev: 0 of 776 library files, once it also sends the dependency sources that rustc reads to expand their macros.
-- **A worker that cannot mount** maps its own folder back with `--remap-path-prefix`. That is not byte for byte plain Cargo: the crate hash changes in every library, in macro libraries and in some build-script programs. On NativeLink in dev, compiler messages and a panic with its backtrace were the same, and the finished program differed only in a build time that also varies between two plain builds. **Release is not checked yet.** Such results may use the normal key only if it passes too.
+- **A worker that cannot mount** maps its own folder back with `--remap-path-prefix`. What the user sees is the same: on NativeLink, in dev and release, compiler messages and a panic with its backtrace had the same text, and the finished program differed only in an embedded build time and the build ID, which also differ between two plain builds.
+- **The files in between are not the same.** In release, 402 `.rlib`, 402 `.rmeta`, 29 macro libraries and 45 build-script programs differed from plain Cargo. We looked inside one macro library: 16 bytes of rustc metadata and the build ID. The others are not examined.
+
+**This is the one place where the rule bends.** The current plan is to let these results use the normal key, so a local build can restore them. The strict alternative is a separate key for them, which only such workers share. The owner decides.
 
 Local compiles are never remapped.
 
