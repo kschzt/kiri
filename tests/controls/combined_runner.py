@@ -269,6 +269,8 @@ def key_controls(shared):
     lib.write_text(text + '#[link(name="sub/controlc", kind="static")] extern "C" { pub fn control_c()->i32; }\n')
     c.stock['RUSTFLAGS'] = f'-L native={c.root}/native'
     stale('static library in a subdirectory', lambda: archive(8))
+    c.run({})
+    assert 'unit' in c.phase('library_hit')
     del c.stock['RUSTFLAGS']
     lib.write_text(text)
 
@@ -463,6 +465,9 @@ def macro_controls(shared):
             ('linked directory in the package', change('elsewhere/a', '1', '2'), set()),
             ('file under a directory named target', lambda: write(ws / 'uses/data/target/c', ''), set()),
             ('variable from the build script', lambda: write(ws / 'script.txt', '2'), set()),
+            ('unrelated variables', lambda: c.stock.update(RUST_BACKTRACE='1', RUST_TEST_THREADS='2', RUST_LOG='error', LANG='C.UTF-8', LC_ALL='C.UTF-8'), {'uses', 'top'}),
+            ('same compiler elsewhere', lambda: c.stock.update(RUSTC=shutil.copy(c.stock['RUSTC'], c.root / 'other')), {'uses', 'top'}),
+            ('test and text of the package', lambda: (write(ws / 'top/tests/t.rs', ''), write(ws / 'top/NOTES.md', '')), {'uses', 'top'}),
             ('file of another package', lambda: write(ws / 'app/data/b', ''), {'uses', 'top'})):
         c.run({})
         c.run({})
