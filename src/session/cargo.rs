@@ -5,7 +5,12 @@ use super::signals;
 use super::{server::Session, wire::ENDPOINT};
 use anyhow::{Context, Result};
 #[cfg(target_os = "linux")]
-use std::{env, ffi::OsStr, fs, path::PathBuf};
+use std::{
+    env,
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
+};
 use std::{
     ffi::OsString,
     process::{Command, ExitStatus},
@@ -50,40 +55,59 @@ fn attach(cargo: &mut Command, args: &[OsString]) -> Option<Session> {
     Some(session)
 }
 
-/// A compiler wrapper that the user or the project chose.
+/// A compiler wrapper that the user or the project chose, unless it is this program.
 #[cfg(target_os = "linux")]
 fn own_wrapper(args: &[OsString]) -> Option<String> {
-    const KEYS: [&str; 2] = ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"];
-    if let Some(v) = KEYS.iter().find_map(env::var_os) {
-        let ours = env::current_exe().is_ok_and(|p| p == *v);
-        return (!v.is_empty() && !ours).then(|| v.to_string_lossy().into());
-    }
-    // `--config` takes a setting or a file.
+    let cwd = env::current_dir().ok()?;
+    let (wrapper, dir) = wrapper(args, &cwd)?;
+    let ours = crate::worker::is_this(&wrapper, &dir, env::var_os("PATH").as_deref());
+    (!wrapper.is_empty() && !ours).then(|| wrapper.to_string_lossy().into())
+}
+/// The wrapper that Cargo would take, and the directory that a relative path starts from.
+/// The first source that has one counts, also if it is empty, which means none.
+#[cfg(target_os = "linux")]
+fn wrapper(args: &[OsString], cwd: &Path) -> Option<(OsString, PathBuf)> {
+    let variable = |k| Some((env::var_os(k)?, cwd.to_owned()));
+    let setting = |text: &str, dir: &Path| {
+        let t = text.parse::<toml::Table>().ok()?;
+        let v = t.get("build")?.get("rustc-wrapper")?.as_str()?;
+        Some((v.into(), dir.to_owned()))
+    };
+    // Paths in a file start from the folder that has its folder, usually `.cargo`.
+    let file = |p: PathBuf| {
+        let dir = p.parent().and_then(Path::parent).unwrap_or(cwd);
+        setting(&fs::read_to_string(&p).ok()?, dir)
+    };
+    // `--config` takes a setting or a file, and the last one counts.
     let own: Vec<_> = args
         .iter()
         .take_while(|a| *a != "--")
         .filter_map(|a| a.to_str())
         .collect();
-    let next = own.windows(2).filter(|w| w[0] == "--config").map(|w| w[1]);
-    let given = next.chain(own.iter().filter_map(|a| a.strip_prefix("--config=")));
-    let given = given.map(|v| fs::read_to_string(v).unwrap_or_else(|_| v.to_owned()));
-    let home = env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".cargo")));
-    let dirs = env::current_dir().ok()?;
-    let files = dirs
-        .ancestors()
-        .map(|d| d.join(".cargo"))
-        .chain(home)
-        .flat_map(|d| [d.join("config.toml"), d.join("config")])
-        .filter_map(|p| fs::read_to_string(p).ok());
-    given
-        .chain(files)
-        .filter_map(|t| t.parse::<toml::Table>().ok())
-        .find_map(|t| {
-            let v = t.get("build")?.get("rustc-wrapper")?.as_str()?;
-            (!v.is_empty()).then(|| v.to_owned())
+    let given = || {
+        (0..own.len()).rev().find_map(|i| {
+            let v = match own[i].strip_prefix("--config=") {
+                Some(v) => v,
+                None if i > 0 && own[i - 1] == "--config" => own[i],
+                None => return None,
+            };
+            file(cwd.join(v)).or_else(|| setting(v, cwd))
         })
+    };
+    let files = || {
+        let home = env::var_os("CARGO_HOME")
+            .map(PathBuf::from)
+            .or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".cargo")));
+        cwd.ancestors()
+            .map(|d| d.join(".cargo"))
+            .chain(home)
+            .flat_map(|d| [d.join("config"), d.join("config.toml")])
+            .find_map(file)
+    };
+    variable("RUSTC_WRAPPER")
+        .or_else(given)
+        .or_else(|| variable("CARGO_BUILD_RUSTC_WRAPPER"))
+        .or_else(files)
 }
 
 /// Cargo runs its compiler wrapper as `kiri RUSTC ARGS`, and so do build scripts, for
