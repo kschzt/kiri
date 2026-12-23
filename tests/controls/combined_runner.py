@@ -6,6 +6,7 @@ Three generated workspaces (a virtual one, a renamed copy, and an unrelated
 single-root one) run with the same worker and the same environment. An
 independent rustc shim records every compiler start.
 """
+import contextlib
 import hashlib
 import json
 import os
@@ -406,8 +407,9 @@ int main(int n, char **a) {{
             while q.poll() is None and not any(p.stat().st_size > 1 << 25 for p in c.target.rglob(f'lib{c.n["leaf"]}*.rlib')):
                 time.sleep(0.002)
             time.sleep(0.02 * turn)
-            if q.poll() is None:
-                os.killpg(q.pid, signal.SIGKILL)
+            for pid in running((f'HOME={c.root}',)):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
             q.wait()
             rows = [json.loads(s) for s in events.read_text().splitlines()]
             cut += not any(e['phase'] == 'library_published' and e['crate'] == c.n['leaf'] for e in rows)
@@ -874,11 +876,12 @@ sys.exit(subprocess.run([{str(worker)!r}, *sys.argv[1:]], close_fds=False).retur
         c.run({})
         assert c.phase('library_hit') >= libs and c.libraries() == stock, c.events
     # One unit at a time: only the first may wait for a store that does not answer.
+    # In CI there is no local store beside a shared one.
     c.stock, c.on = behind
     with socket.socket(socket.AF_UNIX) as silent:
         silent.bind(str(c.root / 'silent'))
         silent.listen(64)
-        q = c.run(dict(KIRI_STORE_URL=f'reapi+unix://{c.root}/silent', CARGO_BUILD_JOBS='1'))
+        q = c.run(dict(KIRI_STORE_URL=f'reapi+unix://{c.root}/silent', CARGO_BUILD_JOBS='1', CI='true'))
     waits = [e for e in c.events if e.get('phase') == 'library_store_error']
     assert notices(q) == 1 and len(waits) == 1, (q.stderr, waits)
     # The others are compiled as usual, and the events say that they were not stored.
@@ -1476,8 +1479,7 @@ def control(label, make, names, shared):
     q = c.run(dict(KIRI_STORE_URL=f'reapi+unix://{c.root}/absent'))
     assert notices(q) == 1, q.stderr
     assert not c.phase('library_hit') and c.phase('library_store_error')
-    # `kiri` has a store of its own; the wrapper alone has none.
-    assert bool(c.phase('library_published')) == (worker.name == 'kiri'), c.events
+    assert c.phase('library_published'), 'not kept in the local store'
     silent = socket.socket(socket.AF_UNIX)
     silent.bind(str(c.root / 'silent'))
     silent.listen(64)

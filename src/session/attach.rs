@@ -1,6 +1,5 @@
 //! The session that a Cargo run has, and which commands are for it.
-use super::{server::Session, signals, wire::ENDPOINT};
-use crate::process::Process;
+use super::{server, signals, wire::ENDPOINT};
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -9,27 +8,21 @@ use std::{
     process::Command,
 };
 
-pub(super) struct Attached(Option<Session>);
+/// Where the session of this command will listen, if it has one.
+pub(super) struct Attached(Option<PathBuf>);
 impl Attached {
     pub(super) fn new(cargo: &mut Command, args: &[OsString]) -> Self {
         signals::end_together(cargo);
         Self(attach(cargo, args))
     }
-    /// Cargo runs as this process.
-    pub(super) fn started(&mut self, cargo: u32) {
-        if let Some(session) = &mut self.0 {
-            session.started(Process::read(cargo).as_ref());
-        }
-    }
     pub(super) fn finish(self) {
         if let Some(session) = self.0 {
-            session.finish();
+            server::finish(&session);
         }
     }
 }
-/// Without a session every compile does the same work by itself, so no failure here
-/// stops the build.
-fn attach(cargo: &mut Command, args: &[OsString]) -> Option<Session> {
+/// Make this program Cargo's compiler wrapper.
+fn attach(cargo: &mut Command, args: &[OsString]) -> Option<PathBuf> {
     if crate::worker::off(env::var_os("KIRI").as_deref()) {
         return None;
     }
@@ -38,8 +31,8 @@ fn attach(cargo: &mut Command, args: &[OsString]) -> Option<Session> {
         return None;
     }
     cargo.env("RUSTC_WRAPPER", env::current_exe().ok()?);
-    let session = Session::start().ok()?;
-    cargo.env(ENDPOINT, session.endpoint());
+    let session = server::own()?;
+    cargo.env(ENDPOINT, &session);
     Some(session)
 }
 

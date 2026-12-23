@@ -6,9 +6,8 @@ use std::{
     collections::BTreeMap,
     env,
     ffi::{OsStr, OsString},
-    fs::File,
     io::{self, BufRead, BufReader, Write},
-    os::{fd::AsRawFd, unix::process::ExitStatusExt},
+    os::unix::process::ExitStatusExt,
     panic::resume_unwind,
     path::{Path, PathBuf},
     process::{self, Command, ExitStatus, Stdio},
@@ -263,23 +262,4 @@ pub fn when_idle<T: Send>(work: impl FnOnce() -> T + Send) -> T {
         work()
     };
     thread::scope(|s| s.spawn(idle).join()).unwrap_or_else(|e| resume_unwind(e))
-}
-/// Do `work` in a child that Cargo does not wait for, if there can be one. Only this
-/// thread may exist when it is called.
-pub fn background(work: impl FnOnce()) {
-    let Ok(null) = File::options().read(true).write(true).open("/dev/null") else {
-        return;
-    };
-    match unsafe { libc::fork() } {
-        -1 => {}
-        0 => {
-            for fd in 0..3 {
-                unsafe { libc::dup2(null.as_raw_fd(), fd) };
-            }
-            work();
-            unsafe { libc::_exit(0) }
-        }
-        // The child has it now, with the files it owns.
-        _ => std::mem::forget(work),
-    }
 }

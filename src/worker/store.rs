@@ -2,7 +2,7 @@
 use super::{
     executor::when_idle,
     limit::{self, Filed},
-    services::{ci, folder, Marks},
+    services::{ci, folder},
     stage::Stage,
 };
 use crate::{
@@ -29,9 +29,9 @@ use std::{
 use tokio::{runtime::Runtime, sync::OnceCell};
 
 pub const LOOKUP: Duration = Duration::from_secs(3);
+pub const TRANSFER: Duration = Duration::from_secs(300);
 /// Between two questions whether a store answers again.
 const PAUSE: Duration = Duration::from_secs(1);
-pub const TRANSFER: Duration = Duration::from_secs(300);
 /// What a command wrote to stdout and stderr.
 pub type Streams = (Vec<u8>, Vec<u8>);
 
@@ -39,22 +39,17 @@ pub type Streams = (Vec<u8>, Vec<u8>);
 pub struct Stores {
     tiers: Vec<Arc<Tier>>,
     dir: Option<PathBuf>,
-    pub marks: Marks,
-    /// In a session: the connections live on it.
-    runtime: Option<Runtime>,
+    /// The connections live on it.
+    runtime: Runtime,
 }
 pub struct Tier {
     pub name: &'static str,
     url: String,
     instance: String,
-    kept: Option<Kept>,
-}
-/// The connection of a session.
-struct Kept {
-    /// All compiles wait for the same first attempt.
+    /// The first connection, for which everybody waits.
     first: OnceCell<()>,
-    /// Or why there is none now.
-    now: Mutex<Result<Arc<Store>, String>>,
+    /// Or why there is none.
+    store: Mutex<Result<Arc<Store>, String>>,
     /// Whether somebody asks if the store answers again.
     asking: AtomicBool,
     /// How long to wait before asking the next time.
@@ -62,69 +57,44 @@ struct Kept {
 }
 impl Stores {
     /// `dir` is shared by all processes of this user.
-    pub fn from_env(dir: Option<PathBuf>, marks: Marks) -> Self {
+    pub fn from_env(dir: Option<PathBuf>) -> io::Result<Self> {
         let set = |k| env::var(k).ok().filter(|v| !v.is_empty());
-        let local = set("KIRI_LOCAL_STORE").map(|d| ("local", format!("file://{d}")));
-        let shared = set("KIRI_STORE_URL").map(|u| ("shared", u));
-        let tiers = [local, shared].into_iter().flatten();
-        Self {
-            tiers: tiers
-                .map(|(name, url)| Tier::new(name, url, set("KIRI_STORE_INSTANCE")))
-                .collect(),
+        let instance = set("KIRI_STORE_INSTANCE").unwrap_or_default();
+        let local = set("KIRI_LOCAL_STORE").map(|d| format!("file://{d}"));
+        let shared = set("KIRI_STORE_URL");
+        // Without a local store of the user's, the one that Kiri keeps. In CI a copy of what
+        // the shared store has would be thrown away.
+        let enough = |url: &String| ci() || url.starts_with("file://");
+        let own = || {
+            Some(format!(
+                "file://{}",
+                limit::folder()?.join("store").display()
+            ))
+        };
+        let local = local.or_else(|| match &shared {
+            Some(url) if enough(url) => None,
+            _ => own(),
+        });
+        let tiers = [("local", local), ("shared", shared)];
+        let tiers = tiers.into_iter().filter_map(|(n, u)| Some((n, u?)));
+        let tiers = tiers.map(|(n, url)| Tier::new(n, url, &instance)).collect();
+        Self::new(tiers, dir)
+    }
+    fn new(tiers: Vec<Arc<Tier>>, dir: Option<PathBuf>) -> io::Result<Self> {
+        let mut runtime = tokio::runtime::Builder::new_multi_thread();
+        let runtime = runtime.worker_threads(2).enable_all().build()?;
+        Ok(Self {
+            tiers,
             dir,
-            marks,
-            runtime: None,
-        }
+            runtime,
+        })
     }
     #[cfg(test)]
-    pub fn at(dir: &Path) -> Self {
-        let mut stores = Self {
-            tiers: vec![Tier::new(
-                "local",
-                format!("file://{}", dir.display()),
-                None,
-            )],
-            dir: None,
-            marks: Marks::default(),
-            runtime: None,
-        };
-        stores.keep_open().unwrap();
-        stores
-    }
-    /// For a session: without a local store of the user's, the one that Kiri keeps. In
-    /// CI a copy of what the shared store has would be thrown away.
-    pub fn with_own(&mut self) {
-        let shared = ci() && !self.tiers.is_empty();
-        if shared || self.tiers.iter().any(|t| t.url.starts_with("file://")) {
-            return;
-        }
-        let Some(dir) = limit::folder() else { return };
-        let url = format!("file://{}", dir.join("store").display());
-        self.tiers.insert(0, Tier::new("local", url, None));
-    }
-    /// Connect once. Not for a process that forks: a runtime has threads.
-    pub fn keep_open(&mut self) -> io::Result<()> {
-        let mut runtime = tokio::runtime::Builder::new_multi_thread();
-        self.runtime = Some(runtime.worker_threads(2).enable_all().build()?);
-        for tier in &mut self.tiers {
-            Arc::get_mut(tier).expect("not in use yet").kept = Some(Kept {
-                first: OnceCell::new(),
-                now: Mutex::new(Err(String::new())),
-                asking: AtomicBool::new(false),
-                pause: Mutex::default(),
-            });
-        }
-        Ok(())
+    pub fn at(url: &str) -> Self {
+        Self::new(vec![Tier::new("local", url.into(), "")], None).unwrap()
     }
     pub fn block_on<T>(&self, f: impl Future<Output = Result<T>>) -> Result<T> {
-        match &self.runtime {
-            Some(runtime) => runtime.block_on(f),
-            // For one exchange: no thread of it may be left when the process forks.
-            None => tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?
-                .block_on(f),
-        }
+        self.runtime.block_on(f)
     }
     /// Whether there is no store at all. While one only does not answer, compiles go on
     /// as usual: it may answer again when they end.
@@ -133,10 +103,7 @@ impl Stores {
     }
     /// Those that answer, the nearest first.
     pub fn tiers(&self) -> Vec<&Arc<Tier>> {
-        let up = |t: &&Arc<Tier>| match &t.kept {
-            Some(k) => !k.first.initialized() || k.now.lock().unwrap().is_ok(),
-            None => !self.marks.is_set(&format!("down-{}", t.name)),
-        };
+        let up = |t: &&Arc<Tier>| !t.first.initialized() || t.store.lock().unwrap().is_ok();
         self.tiers.iter().filter(up).collect()
     }
     /// Wait until fewer than eight uploads run. Test programs can take longer to upload
@@ -186,27 +153,23 @@ impl Stores {
         if !e.is::<Unreachable>() {
             return;
         }
-        let (Some(kept), Some(runtime)) = (&tier.kept, &self.runtime) else {
-            self.marks.set(&format!("down-{}", tier.name));
-            return;
-        };
-        *kept.now.lock().unwrap() = Err(format!("{:#}", e.root_cause()));
-        if !kept.asking.swap(true, Relaxed) {
+        *tier.store.lock().unwrap() = Err(format!("{:#}", e.root_cause()));
+        if !tier.asking.swap(true, Relaxed) {
             let tier = Arc::clone(tier);
             // One that fails again and again is asked less and less often: each time that it
             // is taken back, somebody may wait for it.
-            let mut next = kept.pause.lock().unwrap();
+            let mut next = tier.pause.lock().unwrap();
             let pause = *next;
             *next = PAUSE.max(pause * 2);
-            runtime.spawn(async move {
+            drop(next);
+            self.runtime.spawn(async move {
                 tokio::time::sleep(pause).await;
-                let kept = tier.kept.as_ref().unwrap();
                 loop {
                     let store = tier.connect(true).await;
                     if store.is_ok() {
                         // First this: another failure after it needs somebody who asks.
-                        kept.asking.store(false, Relaxed);
-                        *kept.now.lock().unwrap() = store.map_err(|_| String::new());
+                        tier.asking.store(false, Relaxed);
+                        *tier.store.lock().unwrap() = store;
                         return;
                     }
                     tokio::time::sleep(PAUSE).await;
@@ -216,36 +179,36 @@ impl Stores {
     }
 }
 impl Tier {
-    fn new(name: &'static str, url: String, instance: Option<String>) -> Arc<Self> {
+    fn new(name: &'static str, url: String, instance: &str) -> Arc<Self> {
         Arc::new(Self {
             name,
             url,
-            instance: instance.unwrap_or_default(),
-            kept: None,
+            instance: instance.into(),
+            first: OnceCell::new(),
+            store: Mutex::new(Err(String::new())),
+            asking: AtomicBool::new(false),
+            pause: Mutex::default(),
         })
     }
     pub async fn open(&self) -> Result<Arc<Store>> {
-        let Some(kept) = &self.kept else {
-            return self.connect(false).await;
-        };
         let first = || async {
             let store = self.connect(false).await;
-            *kept.now.lock().unwrap() = store.map_err(|e| format!("{:#}", e.root_cause()));
+            *self.store.lock().unwrap() = store;
         };
-        kept.first.get_or_init(first).await;
-        let now = kept.now.lock().unwrap().clone();
-        now.map_err(|e| anyhow!(e).context(Unreachable))
+        self.first.get_or_init(first).await;
+        let store = self.store.lock().unwrap().clone();
+        store.map_err(|why| anyhow!(why).context(Unreachable))
     }
     /// With `ask`, only a store that also answers a question counts.
-    async fn connect(&self, ask: bool) -> Result<Arc<Store>> {
+    async fn connect(&self, ask: bool) -> Result<Arc<Store>, String> {
         let store = within(LOOKUP, async {
             let store = Store::new(&self.url, &self.instance).await?;
             if ask {
                 store.answers().await?;
             }
-            Ok(store)
+            Ok(Arc::new(store))
         });
-        store.await.map(Arc::new).context(Unreachable)
+        store.await.map_err(|e| format!("{e:#}"))
     }
 }
 /// A store that does not answer, as opposed to one damaged entry.
@@ -575,19 +538,16 @@ fn sorted(v: &impl Serialize) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{net::TcpListener, thread, time::Instant};
-    /// Otherwise each of many compiles would wait for an attempt of its own, in turn.
-    #[test]
-    fn a_session_tries_to_connect_only_once() {
-        let there = TcpListener::bind("127.0.0.1:0").unwrap();
-        let at = there.local_addr().unwrap();
-        drop(there);
-        let mut stores = Stores::at(Path::new("/nowhere"));
-        Arc::get_mut(&mut stores.tiers[0]).unwrap().url = format!("grpc://{at}");
-        let open = || stores.block_on(stores.tiers[0].open());
-        assert!(open().err().unwrap().is::<Unreachable>());
-        let _back = TcpListener::bind(at).unwrap();
-        assert!(open().err().unwrap().is::<Unreachable>());
+    use std::{
+        net::{TcpListener, TcpStream},
+        thread::sleep,
+        time::Instant,
+    };
+
+    fn open(stores: &Stores) -> bool {
+        let tiers = stores.tiers();
+        let tier = tiers.first().expect("skipped");
+        stores.block_on(tier.open()).is_ok()
     }
     #[test]
     fn a_store_that_answers_again_is_used_again() {
@@ -595,11 +555,11 @@ mod tests {
         let place = dir.path().join("place");
         // No folder can be made below a file.
         fs::write(&place, "").unwrap();
-        let stores = Stores::at(&place.join("store"));
+        let stores = Stores::at(&format!("file://{}/store", place.display()));
         let tier = Arc::clone(stores.tiers()[0]);
         let e = stores.block_on(tier.open()).err().unwrap();
         stores.failed(&tier, &e);
-        thread::sleep(PAUSE * 2);
+        sleep(PAUSE * 2);
         assert!(stores.tiers().is_empty());
         fs::remove_file(place).unwrap();
         // Then a single answer that took too long.
@@ -607,10 +567,54 @@ mod tests {
             let start = Instant::now();
             while stores.tiers().is_empty() {
                 assert!(start.elapsed() < PAUSE * 5);
-                thread::sleep(PAUSE / 50);
+                sleep(PAUSE / 50);
             }
             stores.block_on(tier.open()).unwrap();
             stores.failed(&tier, &e);
         }
+    }
+    /// It takes connections and never answers.
+    #[test]
+    fn nobody_waits_twice_for_a_store_that_hangs() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stores = Stores::at(&format!("grpc://{}", server.local_addr().unwrap()));
+        assert!(open(&stores));
+        let _first = server.accept().unwrap();
+        stores.failed(stores.tiers()[0], &anyhow!(Unreachable));
+        let start = Instant::now();
+        while start.elapsed() < LOOKUP / 2 {
+            assert!(stores.tiers().is_empty());
+            sleep(PAUSE / 50);
+        }
+        // One attempt is still waiting for its answer.
+        server.set_nonblocking(true).unwrap();
+        let _second = server.accept().unwrap();
+        assert!(server.accept().is_err());
+    }
+    /// Every compile asks for it, 32 at a time.
+    #[test]
+    fn a_build_waits_once_for_a_store_that_cannot_be_reached() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        // With its queue full, the system leaves further connections without an answer.
+        assert_eq!(unsafe { libc::listen(server.as_raw_fd(), 0) }, 0);
+        let brief = Duration::from_millis(300);
+        let queue = || TcpStream::connect_timeout(&address, brief).ok();
+        let _queue: Vec<_> = std::iter::from_fn(queue).collect();
+        let stores = Stores::at(&format!("grpc://{address}"));
+        let start = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..32 {
+                s.spawn(|| {
+                    for _ in 0..10 {
+                        let tiers = stores.tiers();
+                        assert!(tiers.iter().all(|t| stores.block_on(t.open()).is_err()));
+                    }
+                });
+            }
+        });
+        let waited = start.elapsed();
+        assert!(waited >= LOOKUP, "it could be reached");
+        assert!(waited < LOOKUP + LOOKUP / 2, "{waited:?}");
     }
 }

@@ -25,16 +25,15 @@ def static_library(name, *objects, cwd):
 
 
 def running(variables=(), program=None):
-    """Whether a process runs that has all these variables, or that runs `program`, a file or anything in a folder."""
+    """The processes that have all these variables, or that run `program`, a file or anything in a folder."""
     is_it = lambda path: path == str(program) or path.startswith(f'{program}/')
     if MAC:
-        what = ['-o', 'stat=,comm='] if program else ['-E', '-o', 'stat=,command=']
+        what = ['-o', 'pid=,stat=,comm='] if program else ['-E', '-o', 'pid=,stat=,command=']
         rows = subprocess.run(['ps', '-xww', *what], capture_output=True, text=True, errors='replace', check=True).stdout
-        for row in rows.splitlines():
-            state, _, text = row.strip().partition(' ')
-            if not state.startswith('Z') and (is_it(text.strip()) if program else all(f' {v} ' in text + ' ' for v in variables)):
-                return True
-        return False
+        rows = [row.split(maxsplit=2) for row in rows.splitlines()]
+        return [int(pid) for pid, state, text in rows if not state.startswith('Z')
+                and (is_it(text.strip()) if program else all(f' {v} ' in text + ' ' for v in variables))]
+    pids = []
     for p in Path('/proc').glob('[0-9]*'):
         try:
             if program:
@@ -43,7 +42,7 @@ def running(variables=(), program=None):
                 env = (p / 'environ').read_bytes()
                 found = all(f'{v}\0'.encode() in env for v in variables)
             if found and b'Z' not in (p / 'stat').read_bytes().rsplit(b')', 1)[1][:3]:
-                return True
+                pids.append(int(p.name))
         except OSError:
             pass
-    return False
+    return pids

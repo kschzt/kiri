@@ -8,11 +8,11 @@ It works the same for any Rust project, on a laptop or with remote workers.
 
 ## Who owns the build
 
-`kiri test` and `cargo kiri test` are one program, and so are `kiri build` and any other Cargo command. It is the process you start, it is Cargo's parent, and it stays until Cargo ends. A second process beside it answers the requests, so that you get your prompt back while the last uploads finish. In CI, where the machine may disappear afterwards, `kiri` waits for them.
+`kiri test` and `cargo kiri test` are one program, and so are `kiri build` and any other Cargo command. It is the process you start, it is Cargo's parent, and it stays until Cargo ends. A second process beside it, the session, answers the requests, so that you get your prompt back while the last uploads finish. In CI, where the machine may disappear afterwards, `kiri` waits for them.
 
 ```text
 You
- └─ kiri test …                      the session: owns the request until the verdict
+ └─ kiri test …                      owns the request until the verdict
       │
       ├─ Is the final result stored?  yes → restore the target folder first
       │
@@ -40,7 +40,13 @@ A hit on the whole request has a price and a condition. The price: Cargo calls a
 
 Cargo owns resolution, features, profiles and scheduling. Kiri has no scheduler of its own and does not guess what Cargo would do.
 
-Kiri can also be used as `RUSTC_WRAPPER` alone. That is the small case of the same design: each command makes its own short session, and there is no lookup for the whole request.
+Kiri can also be used as `RUSTC_WRAPPER` alone, when something else starts Cargo. The compiles then have the same session. What is missing is what only a parent of Cargo can do: look up the whole request before Cargo starts, and wait at the end.
+
+### The session
+
+The first compile starts the session, and it ends with the process it belongs to: the `kiri` command or, without one, the Cargo that asked. So a build in which everything is fresh has none, a killed Cargo leaves none behind, and two Cargos never share one. It first finishes what it has begun: results are stored after Cargo has ended.
+
+Where the session listens is named after its owner, in a folder of the user's in the temporary directory. That is how every later compile finds it. Those that look at the same moment take turns, so only one starts it. If no session can start, the compile runs as Cargo's own.
 
 ### Why a compiler wrapper alone asks too late
 
@@ -64,7 +70,7 @@ selector ─ look up what the last run read ─ key ─ look up the result ─ i
 
 There are two keys because the inputs are known only after a run. The **selector** covers what is known before: command, tools, working directory. It leads to the names of what the last run **read**. The **key** covers the present contents of those names.
 
-`collect` takes hold of the outputs before Cargo continues. It keeps the finished files open rather than copying them, so it takes no time or space, and later steps, or deleting the target, cannot change what is stored. The rest is an `Upload`, a value that the session can queue; a lone wrapper publishes it from a child process.
+`collect` takes hold of the outputs before Cargo continues. It keeps the finished files open rather than copying them, so it takes no time or space, and later steps, or deleting the target, cannot change what is stored. The rest is an `Upload`, a value that the session can queue.
 
 The build comes first. A finished library is hashed at once, because the next compiles need its digest for their keys. Making the key of the finished command, and filling a local store, then only get the processor and disk time that nobody else wants (on Linux). The exchange with a shared store has normal priority: its time limits must measure the store, not a delay of Kiri's own.
 
@@ -85,13 +91,13 @@ Cargo starts build scripts itself. After one was compiled or restored, `kinds/la
 
 | File | Owns |
 |---|---|
-| `store.rs` | the local store, which is compressed, and the shared one; the entry format, time limits, skipping a store that does not answer |
+| `store.rs` | the local store, which is compressed, and the shared one; the entry format, time limits, going on without a store that does not answer |
 | `limit.rs` | the size of Kiri's own local store, and what is deleted first |
 | `digest.rs` | the memory of file digests, and `key`, which makes the hash of a key's parts |
 | `places.rs` | the folders that differ between checkouts: their symbols in keys, and which results depend on them |
 | `state.rs` | rustc's incremental state: filling an empty folder before a compile, storing it after one |
-| `events.rs` | the metrics file, and one `kiri:` line per Cargo run |
-| `services.rs` | putting these together, and facts shared by one Cargo run |
+| `events.rs` | the metrics file, and one `kiri:` line per session |
+| `services.rs` | putting these together |
 | `stage.rs` | the files of one result, on their way to or from a store |
 | `files.rs` | the files of a package, and noticing when they change |
 | `toolchain.rs`, `linker.rs` | the identity of compilers, C tools and linkers; what a link read |
@@ -104,7 +110,7 @@ Cargo starts build scripts itself. After one was compiled or restored, `kinds/la
 
 - **Kiri never changes what a command builds.** It may add only what it needs to observe the command, without changing the result. Optimization levels and incremental compilation are Cargo's to decide.
 - **Never slower than Cargo alone.** What Cargo or rustc already has in the target directory is used where it is. Kiri loads something only when that is quicker than making it.
-- **A cache problem is not a build problem.** A missing or damaged entry is a miss: build it. Exit status and messages are the command's own.
+- **A cache problem is not a build problem.** A missing or damaged entry is a miss: build it. Nobody waits a second time for a store that did not answer; the session tries again beside the build and uses the store once it answers. Exit status and messages are the command's own.
 - **Ask of every key input which wrong result it prevents.** If two builds can differ in it and still make the same bytes, leave it out.
 - **Ask of every setting whether an unknown project needs it.** If only one user's machines do, it goes. Never decide on a crate or package name.
 

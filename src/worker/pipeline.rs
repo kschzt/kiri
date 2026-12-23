@@ -454,7 +454,7 @@ fn failed<A: Action>(services: &Services, action: &A, tier: &Arc<Tier>, e: &anyh
     services.stores.failed(tier, e);
     let (tier, reason) = (tier.name, format!("{e:#}"));
     let text = format!("{tier} store problem, compiling instead: {reason}");
-    services.events.say(action.request(), &text);
+    services.events.say(text);
     let mut event = action.event("");
     event["phase"] = json!("library_store_error");
     event["tier"] = json!(tier);
