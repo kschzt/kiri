@@ -60,6 +60,13 @@ fn var(t: TokenStream)->String {std::env::var(t.to_string()).unwrap_or_default()
 #[inline(never)] pub fn text()->String {reads::text!(OUT_DIR).to_owned()}
 pub fn hash()->u64 {reads::hash!(OUT_DIR) ^ reads::hash!(CARGO_MANIFEST_DIR) ^ reads::here!()}
 ''')
+    # These depend on a folder but do not contain it.
+    package(v / 'hashes', 'hashes', 'reads="1"\n', build_rs=script, src__lib_rs='pub fn hash()->u64 {reads::hash!(OUT_DIR)}\n')
+    package(v / 'computes', 'computes', build_rs=script, src__lib_rs='''
+const fn h(b: &[u8])->u64 {let (mut i, mut a) = (0, 7u64); while i < b.len() {a = (a ^ b[i] as u64).wrapping_mul(1099511628211); i += 1;} a}
+const HASH: u64 = h(env!("OUT_DIR").as_bytes());
+pub fn hash()->u64 {HASH}
+''')
     package(v / 'native', 'native', c_c='#include <assert.h>\nint native_c(int a) {assert(a); return a;}\n', build_rs='''use std::process::Command;
 fn main() {
     let out = std::env::var("OUT_DIR").unwrap();
@@ -71,7 +78,7 @@ fn main() {
     println!("cargo:rustc-link-lib=static=nativec");
 }
 ''', src__lib_rs='extern "C" {fn native_c(a: i32)->i32;}\npub fn one()->i32 {unsafe{native_c(1)}}\n')
-    names = ['plain', 'includes', 'names', 'quiet', 'reads', 'expands', 'native']
+    names = ['plain', 'includes', 'names', 'quiet', 'reads', 'expands', 'hashes', 'computes', 'native']
     a = top / 'a'
     write(a / 'Cargo.toml', '[workspace]\nresolver="2"\nmembers=["member","app"]\n[profile.release]\ndebug=1\n[profile.fat]\ninherits="release"\nlto="fat"\n')
     package(a / 'member', 'member', 'reads="1"\n', src__lib_rs='pub fn at()->&\'static str {env!("CARGO_MANIFEST_DIR")}\npub fn hash()->u64 {reads::hash!(CARGO_MANIFEST_DIR) ^ reads::here!()}\n')
@@ -79,7 +86,7 @@ fn main() {
 fn main() {
     println!("{} {} {}", member::at(), member::hash(), plain::at());
     println!("{} {} {}", names::dir(), names::same("x"), includes::made() + quiet::two());
-    println!("{} {} {}", expands::text(), expands::hash(), native::one());
+    println!("{} {} {}", expands::text(), expands::hash() ^ hashes::hash() ^ computes::hash(), native::one());
 }
 ''')
     home = top / 'home'
@@ -128,6 +135,9 @@ def contents(target):
             if data.startswith(b'#!/bin/sh\n# Placed by kiri-build-worker'):
                 [program] = p.parent.glob('*.program')
                 data = program.read_bytes()
+            # Scripts that compile C in parallel print in another order each time.
+            if n in ('output', 'stdout', 'stderr'):
+                data = b'\n'.join(sorted(data.splitlines()))
             found[str(p.relative_to(target))] = hashlib.sha256(data).hexdigest()
     return found
 
@@ -140,7 +150,7 @@ def main():
         a, b, home, runs = generated()
     for extra in runs:
         plain, _, want = build(b, home, extra)
-        # Some scripts print in another order each time.
+        # What plain Cargo itself does not repeat says nothing about the worker.
         _, _, again = build(b, home, extra)
         unstable = {n for n in want if want[n] != again.get(n)}
         store = top / 'store'
