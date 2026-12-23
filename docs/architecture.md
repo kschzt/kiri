@@ -66,6 +66,8 @@ There are two keys because the inputs are known only after a run. The **selector
 
 `collect` takes hold of the outputs before Cargo continues. It keeps the finished files open rather than copying them, so it takes no time or space, and later steps, or deleting the target, cannot change what is stored. The rest is an `Upload`, a value that the session can queue; a lone wrapper publishes it from a child process.
 
+The build comes first. A finished library is hashed at once, because the next compiles need its digest for their keys. Making the key of the finished command, and filling a local store, then only get the processor and disk time that nobody else wants (on Linux). The exchange with a shared store has normal priority: its time limits must measure the store, not a delay of Kiri's own.
+
 **An action** is a command whose result can be stored. `trait Action` lists what is particular to its kind:
 
 | Kind | Stored files | What it read |
