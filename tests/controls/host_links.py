@@ -513,6 +513,60 @@ def libraries():
     print(f'libraries: passed; {c.count} cargo runs')
 
 
+def debug_info(way):
+    """Debug info in files of its own, which must come back with what refers to it."""
+    def make(ws, n):
+        write(ws / 'Cargo.toml', f'[workspace]\nresolver="2"\nmembers=["lower","all"]\n[profile.dev]\nsplit-debuginfo="{way}"\n')
+        package(ws / 'lower', 'lower')
+        write(ws / 'lower/src/lib.rs', 'pub fn word()->i32 {40}\n')
+        package(ws / 'all', 'all', '[lib]\ncrate-type=["lib","cdylib"]\n[dependencies]\nlower={path="../lower"}')
+        write(ws / 'all/src/lib.rs', '#[no_mangle] pub extern "C" fn answer()->i32 {lower::word()}\n')
+        write(ws / 'all/src/main.rs', 'fn main() {std::process::exit(all::answer())}\n')
+    c = Case('debug-' + way, make, dict(app='all'))
+
+    def build(on=True, **extra):
+        c.run(on, command='build', args=['--workspace'], **extra)
+        files = {str(p.relative_to(c.target)): hashlib.sha256(p.read_bytes()).hexdigest()
+                 for p in c.target.rglob('*') if p.suffix in ('.dwo', '.dwp', '.so', '.rlib') or p.name == 'all' and p.is_file()}
+        return files, sum('--out-dir' in a for a in c.argv)
+    stock, count = build(False)
+    assert any(p.endswith('.dwo' if way == 'unpacked' else '.dwp') for p in stock), stock
+    assert build() == (stock, count) and build() == (stock, 0), c.local()
+    source = c.ws / 'lower/src/lib.rs'
+    source.write_text('pub fn word()->i32 {41}\npub fn other()->i32 {1}\n')
+    want = build(False)[0]
+    assert want != stock and build() == (want, count) and build() == (want, 0), c.local()
+    # Files of an earlier build in a kept target are not taken for this one's.
+    source.write_text('pub fn word()->i32 {42}\n')
+    fresh = build(False)[0]
+    source.write_text('pub fn word()->i32 {41}\npub fn other()->i32 {1}\n')
+    build(False)
+    source.write_text('pub fn word()->i32 {42}\n')
+    build(keep=True)
+    assert build() == (fresh, 0), c.local()
+    # A shared store, then a new machine with a local one too, then that one alone.
+    near = str(c.root / 'near')
+    assert build(KIRI_LOCAL_STORE=near) == (fresh, 0), c.local()
+    assert build(KIRI_LOCAL_STORE=near, KIRI_STORE_URL='') == (fresh, 0), c.local()
+    # Kept incremental state: rustc reuses the code of the other modules. The names then
+    # have a part that differs in every build, so compare them without it.
+    units = lambda files: {re.sub(r'\.\w+\.rcgu', '', p) for p in files if '/incremental/' not in p}
+    source.write_text('pub mod a {pub fn one()->i32 {1}}\npub mod b {pub fn two()->i32 {2}}\npub fn word()->i32 {42}\n')
+    first, second = source.read_text(), source.read_text().replace('{2}', '{3}')
+    seen = []
+    for on in (False, True):
+        for keep, text in ((False, first), (True, second)):
+            source.write_text(text)
+            seen.append(units(build(on, keep=keep, CARGO_INCREMENTAL='1')[0]))
+    files, compiled = build(CARGO_INCREMENTAL='1')
+    assert not compiled and units(files) == seen[1] == seen[3], (units(files) ^ seen[1], c.local())
+    named = {Path(os.fsdecode(n)) for p in (c.target / 'debug').glob('*all*') if p.is_file()
+             for n in re.findall(rb'/[^\0]*?\.dwo(?=\0)', p.read_bytes())}
+    missing = [n for n in named if not n.exists()]
+    assert way == 'packed' or named and not missing, missing
+    print(f'debug info, {way}: passed; {c.count} cargo runs')
+
+
 ROLES = ('words', 'native', 'macro', 'generated', 'app')
 cases = dict(
     first=lambda: control('first', many, {r: r + '_a' for r in ROLES}),
@@ -521,7 +575,9 @@ cases = dict(
     harnesses=lambda: executables('harnesses', dict(leaf='leaf_a', middle='middle_a', app='app_a', alone='alone_a')),
     harnesses_renamed=lambda: executables('harnesses-renamed', dict(leaf='oak', middle='elm', app='ash', alone='fir')),
     metadata=separate_metadata,
-    libraries=libraries)
+    libraries=libraries,
+    packed=lambda: debug_info('packed'),
+    unpacked=lambda: debug_info('unpacked'))
 try:
     for case in sys.argv[3:] or cases:
         cases[case]()

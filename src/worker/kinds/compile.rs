@@ -102,6 +102,9 @@ impl Action for Compile<'_> {
     fn names(&self) -> &[String] {
         &self.unit.slots
     }
+    fn may_add(&self, name: &str) -> bool {
+        self.unit.debug_file(name)
+    }
     fn event(&self, what: &str) -> Value {
         json!({"phase":format!("library_{what}"),"crate":self.unit.name})
     }
@@ -120,13 +123,25 @@ impl Action for Compile<'_> {
         Ok(listing(self.given, &self.unit))
     }
     /// rustc rewrites dep-info in place, so that one is copied.
-    fn collect(&self, stage: &mut Stage) -> Result<()> {
+    fn collect(&self, start: Time, stage: &mut Stage) -> Result<()> {
         for (i, n) in self.unit.slots.iter().enumerate() {
             let from = self.unit.out.join(n);
             if i == 0 {
                 fs::copy(from, stage.join(n))?;
             } else {
                 stage.hold(n, &from)?;
+            }
+        }
+        let apart = self.unit.split.then(|| fs::read_dir(&self.unit.out));
+        for e in apart.transpose()?.into_iter().flatten() {
+            let e = e?;
+            let name = e.file_name();
+            let Some(name) = name.to_str().filter(|n| self.unit.debug_file(n)) else {
+                continue;
+            };
+            // Older ones are left from earlier builds.
+            if newest(&e.metadata()?) >= start {
+                stage.hold(name, &e.path())?;
             }
         }
         if let Some(list) = &self.linked {
@@ -150,6 +165,12 @@ impl Action for Compile<'_> {
         unchanged(self, reads, before, start)
     }
     fn install(&self, stage: &Path) -> Result<()> {
+        for e in fs::read_dir(stage)? {
+            let name = e?.file_name();
+            if name.to_str().is_some_and(|n| self.unit.debug_file(n)) {
+                fs::rename(stage.join(&name), self.unit.out.join(&name))?;
+            }
+        }
         for n in &self.unit.slots {
             wait_for_writers(&stage.join(n));
             fs::rename(stage.join(n), self.unit.out.join(n))?;

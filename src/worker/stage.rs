@@ -2,7 +2,7 @@
 use crate::Blob;
 use anyhow::{ensure, Context, Result};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
@@ -45,6 +45,14 @@ impl Stage {
         let m = f.metadata()?;
         self.held.insert(name.into(), (f, m));
         Ok(())
+    }
+    /// Everything handed over, sorted.
+    pub fn names(&self) -> Result<BTreeSet<String>> {
+        let mut names: BTreeSet<_> = self.held.keys().cloned().collect();
+        for e in fs::read_dir(self.dir())? {
+            names.extend(e?.file_name().into_string());
+        }
+        Ok(names)
     }
     /// Where to read `name` while this process runs. Each opening starts at the beginning.
     pub fn source(&self, name: &str) -> PathBuf {
