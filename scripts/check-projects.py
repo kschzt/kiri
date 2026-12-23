@@ -105,12 +105,20 @@ def price(found, units):
                 return "build-script" in target and "(run)" not in target and package == x.get("package", package)
             if "build-script" in target or "(run)" in target:
                 return False
-            named = same(x["name"]) in same(target).replace('"', " ").split() or (same(package) == same(x["name"]) and not re.search(r"\w", target.replace("(test)", "").replace("(check)", "").replace("lib", "")))
+            library = not re.search(r"\w", re.sub(r"\(\w+\)|\blib\b", "", target))
+            named = same(x["name"]) in same(target).replace('"', " ").split() or library and same(package) in (same(x["name"]), same(x["package"]))
             return named and x.get("test", False) == ("test" in target.replace(x["name"], "") or mode == "test")
         u = next((u for u in left if fits(u)), None)
         if u:
             left.remove(u)
-        x["seconds"] = u[3] if u else 0.0
+        x["seconds"] = u[3] if u else None
+    # A library can have another name than its package, and older Cargo does not show the package.
+    for x in found:
+        if x["seconds"] is None:
+            u = next((u for u in left if x["kind"] not in ("script run", "doctest", "rustdoc") and "build-script" not in u[1]), None)
+            x["seconds"] = u[3] if u else 0.0
+            if u:
+                left.remove(u)
     return sum(u[3] for u in left)
 
 
@@ -310,6 +318,9 @@ def report(work):
         for rows in projects:
             name = next(iter(rows.values()))["project"]
             print(f"| {name} |", " | ".join(share(rows, state, arm, name, gaps) for state in states), "|")
+        unknown = {r["project"]: r["unpriced"] for rows in projects for r in rows.values() if r.get("unpriced", 0) > 0.5}
+        if unknown:
+            print("\nSeconds of plain Cargo that belong to no action above:", unknown)
         print("\nGaps, largest cost first\n")
         print("| action | why it stayed local | projects | actions | plain seconds | example |\n|---|---|---:|---:|---:|---|")
         for (kind, why), (cost, n, where, example) in sorted(gaps.items(), key=lambda g: -g[1][0]):
