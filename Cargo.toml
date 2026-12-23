@@ -53,6 +53,7 @@ futures-util = "=0.3.31"
 hyper-util = { version = "=0.1.22", features = ["tokio"] }
 tower = { version = "=0.4.13", features = ["util"] }
 zstd = { version = "=0.13.3", default-features = false }
+memchr = "=2.8.4"
 
 # Drive the real tonic client over tokio::io::duplex, without binding a socket.
 [dev-dependencies]
