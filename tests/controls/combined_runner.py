@@ -363,8 +363,16 @@ int main(int n, char **a) {{
     lib.write_text(text)
 
     # An edit between the end of the compile and the digest of its sources.
-    hook = f"if '-Zls=root' in a and '{c.n['leaf']}' in a[-1] and os.path.exists({str(c.root / 'new')!r}): os.rename({str(c.root / 'new')!r}, {str(part)!r})"
-    real.write_text(script.replace('a = sys.argv[1:]', 'a = sys.argv[1:]\n' + hook))
+    end = 'os.execv(RUSTC, [RUSTC, *a])'.replace('RUSTC', repr(str(sdk / 'rustc')))
+    new = str(c.root / 'new')
+    hook = f"""if a[a.index('--crate-name') + 1:][:1] == [{c.n['leaf']!r}] and os.path.exists({new!r}):
+    import subprocess
+    rc = subprocess.run([{str(sdk / 'rustc')!r}, *a]).returncode
+    os.rename({new!r}, {str(part)!r})
+    sys.exit(rc)
+"""
+    assert end in script
+    real.write_text(script.replace(end, hook.replace("if a[", "if '--crate-name' in a and a[") + end))
     (c.root / 'new').write_text(source.replace('42', '43'))
     c.run({})
     assert '43' in part.read_text(), 'the edit did not happen'
@@ -629,6 +637,40 @@ def macro_controls(shared):
             write(other, '') if 'only_here' in text else other.unlink(missing_ok=True)
             c.run({})
             assert not turn or 'uses' in c.phase('library_hit'), 'branches evict each other'
+    print(f'{c.root.name}: passed')
+
+
+def dynamic(ws, n):
+    """low (exports a macro with an assembler include) -> dyn (a dynamic library) -> top -> app"""
+    write(ws / 'Cargo.toml', '[workspace]\nresolver="2"\nmembers=["*"]\nexclude=["target"]\n' + PROFILE)
+    package(ws / 'low', 'low')
+    write(ws / 'low/src/lib.rs', """#[macro_export] macro_rules! blob {() => {
+    core::arch::global_asm!(".pushsection .rodata", concat!(".incbin \\"", env!("OUT_DIR"), "/blob\\""), ".popsection");
+}}
+""")
+    package(ws / 'dy', 'dy', [('low', '../low')], '[lib]\ncrate-type=["dylib"]')
+    write(ws / 'dy/src/lib.rs', 'pub use low::blob;\n')
+    # Neither the package nor what its script declares shows which file the script makes.
+    package(ws / 'made', 'made')
+    write(ws / 'made/src/lib.rs', 'pub const MADE: &str = "A";\n')
+    package(ws / 'top', 'top', [('dy', '../dy')], 'build="build.rs"\n[build-dependencies]\nmade={path="../made"}')
+    write(ws / 'top/build.rs', 'fn main() {println!("cargo::rerun-if-changed=build.rs"); std::fs::write(std::env::var("OUT_DIR").unwrap() + "/blob", made::MADE).unwrap();}\n')
+    write(ws / 'top/src/lib.rs', 'dy::blob!();\npub fn one()->i32 {1}\n')
+    package(ws / 'app', 'app', [('top', '../top')])
+    write(ws / 'app/src/lib.rs', '#[test] fn runs() {assert_eq!(top::one(), 1);}\n' + TURN)
+
+
+def below_dynamic(shared):
+    """What a crate below a dynamic library exports counts above it."""
+    c = Case('dynamic-' + shared.split(':')[0], dynamic, dict(app='app', leaf='low'), shared)
+    c.run({})
+    c.run({})
+    assert 'top' in c.phase('library_hit')
+    c.edit(c.ws / 'made/src/lib.rs', '"A"', '"B"')
+    c.run()
+    stock = c.libraries()
+    c.run({})
+    assert c.libraries() == stock, 'wrong restore: assembler include below a dynamic library'
     print(f'{c.root.name}: passed')
 
 
@@ -1106,6 +1148,7 @@ try:
         killed(url)
         key_controls(url)
         macro_controls(url)
+        below_dynamic(url)
         watched(url)
         incremental(url)
         selections(url)

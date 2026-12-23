@@ -53,6 +53,8 @@ pub struct Unit {
     /// A static library, which holds a copy of everything below it.
     pub bundles: bool,
     pub test: bool,
+    /// A proc macro.
+    pub macros: bool,
     pub incremental: bool,
     /// Debug info goes to files of its own; see debug_file().
     pub split: bool,
@@ -347,6 +349,7 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Result<Unit> {
         links: linked == 1,
         bundles: kinds.contains(&"staticlib"),
         test: kinds.contains(&"test"),
+        macros: kinds == ["proc-macro"],
         incremental: codegen(raw)
             .iter()
             .any(|(_, _, o)| o.starts_with("incremental=")),
