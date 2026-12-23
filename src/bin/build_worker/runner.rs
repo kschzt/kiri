@@ -1,5 +1,5 @@
 //! Combined runner mode, used directly as RUSTC_WRAPPER: restore ordinary
-//! libraries, keep incremental state for the test harnesses of the packages the
+//! libraries and checked units, keep incremental state for the test harnesses of the packages the
 //! user asked for, and exec rustc with untouched arguments for everything else. See docs/runner-rollout.md.
 use super::dep;
 use super::{
@@ -10,7 +10,7 @@ use super::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use cargo_kiri::Blob;
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -49,10 +49,18 @@ fn once_per_cargo(what: &str) -> Option<PathBuf> {
     // Kept, because a background upload soon has another parent.
     static CARGO: OnceLock<Option<String>> = OnceLock::new();
     let cargo = CARGO.get_or_init(|| {
-        let parent = unsafe { libc::getppid() };
-        let stat = fs::read_to_string(format!("/proc/{parent}/stat")).ok()?;
-        let started = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?;
-        Some(format!("{parent}-{started}"))
+        let stat = |pid: &str, field: usize| -> Option<String> {
+            let s = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            Some(s.rsplit_once(')')?.1.split_whitespace().nth(field)?.into())
+        };
+        let parent = unsafe { libc::getppid() }.to_string();
+        // Another wrapper may stand between Cargo and this process.
+        let exe = env::var_os("CARGO").and_then(|p| fs::canonicalize(p).ok());
+        let cargo = std::iter::successors(Some(parent.clone()), |p| stat(p, 1))
+            .take_while(|p| p != "0")
+            .find(|p| exe.is_some() && fs::read_link(format!("/proc/{p}/exe")).ok() == exe)
+            .unwrap_or(parent);
+        Some(format!("{cargo}-{}", stat(&cargo, 19)?))
     });
     Some(memo_dir()?.join(format!("{what}-{}", cargo.as_ref()?)))
 }
@@ -67,17 +75,21 @@ fn say(reason: &str) {
 
 pub(super) fn run(tool: OsString, raw: Vec<OsString>) -> io::Result<i32> {
     let stock = || Command::new(&tool).args(&raw).exec();
-    // Cargo starts a workspace wrapper as `tool` with rustc as its first argument.
-    if !raw.first().is_some_and(|a| a.as_bytes().starts_with(b"-")) {
-        return Err(stock());
-    }
     super::editable::occurrence(&tool, &raw);
-    if let Some(depfile) = selected(&raw) {
-        return harness(&tool, &raw, &depfile);
+    if wrapped(&raw).is_none() {
+        if let Some(depfile) = selected(&raw) {
+            return harness(&tool, &raw, &depfile);
+        }
     }
     let mut outcome = Completion::Ready;
     let attempt = library(&tool, &raw, &mut outcome);
     outcome.finish(attempt, stock)
+}
+
+/// Cargo starts a workspace wrapper, such as clippy-driver, as `tool` with rustc as
+/// its first argument.
+fn wrapped(raw: &[OsString]) -> Option<&OsString> {
+    raw.first().filter(|a| !a.as_bytes().starts_with(b"-"))
 }
 
 // ---- test harnesses ----
@@ -265,6 +277,10 @@ fn harness_sources(depfile: &Path) -> Result<()> {
 // ---- ordinary libraries ----
 
 struct Unit {
+    /// The compiler command without its options.
+    command: Vec<OsString>,
+    /// Not a library. A macro in it may well read files that belong to tests.
+    other: bool,
     name: String,
     source: PathBuf,
     cwd: PathBuf,
@@ -273,6 +289,13 @@ struct Unit {
     externs: Vec<(String, PathBuf)>,
     dependency: Vec<PathBuf>,
     search: Vec<(String, PathBuf)>,
+}
+impl Unit {
+    fn start(&self) -> Command {
+        let mut c = Command::new(&self.command[0]);
+        c.args(&self.command[1..]);
+        c
+    }
 }
 /// Options that neither read files nor add outputs. The full argument list is in
 /// the key, so this only has to reject options whose effect is not bound there.
@@ -320,7 +343,12 @@ fn known_codegen(o: &str) -> bool {
         _ => false,
     }
 }
-fn parse(raw: &[OsString]) -> Option<Unit> {
+fn parse(tool: &OsStr, raw: &[OsString]) -> Option<Unit> {
+    let command: Vec<_> = [tool.to_owned()]
+        .into_iter()
+        .chain(wrapped(raw).cloned())
+        .collect();
+    let raw = &raw[command.len() - 1..];
     let a: Vec<String> = raw
         .iter()
         .map(|v| v.to_str().map(str::to_owned))
@@ -330,19 +358,22 @@ fn parse(raw: &[OsString]) -> Option<Unit> {
     }
     let cwd = env::current_dir().ok()?;
     let (mut name, mut out, mut source, mut suffix) = (None, None, None, None);
-    let (mut lib, mut emit) = (false, false);
+    let (mut kinds, mut test, mut emit) = (Vec::new(), false, None);
     let mut it = a.iter().map(String::as_str);
     while let Some(w) = it.next() {
         match w {
             "--crate-name" if name.is_none() => name = Some(it.next()?.to_owned()),
             "--out-dir" if out.is_none() => out = Some(cwd.join(it.next()?)),
-            "--crate-type" if !lib => {
-                lib = matches!(it.next()?, "lib" | "rlib");
-                if !lib {
+            "--crate-type" => kinds.push(it.next()?),
+            "--test" => test = true,
+            "--emit=dep-info,metadata,link" => emit = Some("rlib"),
+            "--emit=dep-info,metadata" => emit = Some("rmeta"),
+            // The host's own name changes only where Cargo puts the files.
+            "--target" => {
+                if it.next()?.strip_prefix(env::consts::ARCH)? != "-unknown-linux-gnu" {
                     return None;
                 }
             }
-            "--emit=dep-info,metadata,link" => emit = true,
             "-l" => {
                 if it.next()?.contains("verbatim") {
                     return None;
@@ -407,20 +438,25 @@ fn parse(raw: &[OsString]) -> Option<Unit> {
             _ => return None,
         }
     }
-    if !lib || !emit {
+    // Without link output, every kind of crate leaves just its metadata.
+    let check = emit? == "rmeta";
+    let other = test || !matches!(kinds[..], ["lib" | "rlib"]);
+    if other && !check {
         return None;
     }
     let ops = rust_inputs::every_operand(&a).ok()?;
     let (name, suffix) = (name?, suffix?);
     let stem = format!("{name}{suffix}");
+    let mut slots = vec![format!("{stem}.d"), format!("lib{stem}.rmeta")];
+    if !check {
+        slots.push(format!("lib{stem}.rlib"));
+    }
     Some(Unit {
+        command,
+        other,
         source: source?,
         out: out?,
-        slots: vec![
-            format!("{stem}.d"),
-            format!("lib{stem}.rmeta"),
-            format!("lib{stem}.rlib"),
-        ],
+        slots,
         externs: ops.externs,
         dependency: ops.dependency.into_iter().map(|p| cwd.join(p)).collect(),
         search: ops
@@ -442,11 +478,11 @@ fn memo_dir() -> Option<PathBuf> {
     fs::create_dir_all(&d).ok()?;
     Some(d)
 }
-fn remembered(
+fn remembered<T: Serialize + DeserializeOwned>(
     key: &impl Serialize,
     settled: bool,
-    make: impl FnOnce() -> Result<Blob>,
-) -> Result<Blob> {
+    make: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     let slot = match memo_dir() {
         Some(d) if settled => Some((d.join(Blob::of(key)?.hash), d)),
         _ => None,
@@ -454,8 +490,7 @@ fn remembered(
     if let Some(b) = slot
         .as_ref()
         .and_then(|(p, _)| fs::read(p).ok())
-        .and_then(|b| serde_json::from_slice::<Blob>(&b).ok())
-        .filter(|b| b.validate().is_ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
     {
         return Ok(b);
     }
@@ -495,12 +530,17 @@ fn digest(p: &Path) -> Result<Blob> {
     remembered(&("file/1", p, stamp), settled(&m), read)
 }
 
-/// `tool` may be rustc or anything that starts it, such as a script or a version
-/// proxy, so the identity has three parts: the file executed, what it reports as
-/// its configuration, and the contents of the toolchain it leads to.
-fn compiler(tool: &OsStr) -> Result<(PathBuf, Blob)> {
-    let front = digest(&incremental_local::executable(tool)?)?;
-    let o = Command::new(tool)
+/// The command may be rustc or anything that starts it, such as a script or a
+/// version proxy, so the identity has three parts: the files executed, what it
+/// reports as its configuration, and the contents of the toolchain it leads to.
+fn compiler(u: &Unit) -> Result<(PathBuf, Blob)> {
+    let front = u
+        .command
+        .iter()
+        .map(|p| digest(&incremental_local::executable(p)?))
+        .collect::<Result<Vec<_>>>()?;
+    let o = u
+        .start()
         .args(["--crate-name", "___", "--print=sysroot", "--print=cfg"])
         .stdin(Stdio::null())
         .output()?;
@@ -552,6 +592,7 @@ fn selector(u: &Unit, raw: &[OsString], compiler: &Blob) -> Result<Blob> {
         .filter(|(k, _)| k.as_bytes().starts_with(b"RUSTC_") && !k.as_bytes().ends_with(b"WRAPPER"))
         .collect();
     vars.sort();
+    let clippy = (u.command.len() > 1).then(|| clippy(u)).transpose()?;
     // The width of the terminal only changes how messages are wrapped.
     let args: Vec<_> = raw
         .iter()
@@ -559,6 +600,7 @@ fn selector(u: &Unit, raw: &[OsString], compiler: &Blob) -> Result<Blob> {
         .collect();
     Blob::of(&(
         "kiri/runner-library/selector/3",
+        clippy,
         compiler,
         args,
         // Branches differ in which files they have; each gets its own input list.
@@ -566,6 +608,26 @@ fn selector(u: &Unit, raw: &[OsString], compiler: &Blob) -> Result<Blob> {
         &u.cwd,
         vars,
     ))
+}
+/// What Clippy reads without reporting it. Any workspace wrapper may start Clippy.
+#[allow(clippy::type_complexity)]
+fn clippy(u: &Unit) -> Result<(Vec<Option<Blob>>, Vec<(OsString, OsString)>)> {
+    let own =
+        |k: &str| k.starts_with("CLIPPY_") || package_variable(k) || k == "CARGO_PRIMARY_PACKAGE";
+    let mut vars: Vec<_> = env::vars_os()
+        .filter(|(k, _)| k.to_str().is_some_and(own))
+        .collect();
+    vars.sort();
+    // The first configuration file on the way up counts, so a new one matters too.
+    let start = env::var_os("CLIPPY_CONF_DIR").or_else(|| env::var_os("CARGO_MANIFEST_DIR"));
+    let files = u
+        .cwd
+        .join(start.unwrap_or_default())
+        .ancestors()
+        .flat_map(|d| [d.join(".clippy.toml"), d.join("clippy.toml")])
+        .map(|p| p.exists().then(|| digest(&p)).transpose())
+        .collect::<Result<_>>()?;
+    Ok((files, vars))
 }
 /// Which inputs one successful compile read. Contents are never taken from here.
 #[derive(Serialize, Deserialize)]
@@ -578,7 +640,7 @@ struct Inputs {
 }
 /// What a macro may read without reporting it: the files of the package being
 /// compiled, and the files and variables its build script told Cargo to watch.
-fn macro_inputs() -> Result<(BTreeSet<PathBuf>, BTreeSet<String>)> {
+fn macro_inputs(u: &Unit) -> Result<(BTreeSet<PathBuf>, BTreeSet<String>)> {
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").context("manifest directory")?);
     let script = env::var_os("OUT_DIR").and_then(|d| {
         let dir = Path::new(&d).parent()?;
@@ -599,17 +661,17 @@ fn macro_inputs() -> Result<(BTreeSet<PathBuf>, BTreeSet<String>)> {
     };
     let mut files = BTreeSet::new();
     for p in declared("rerun-if-changed") {
-        walk(root.join(p), false, &mut files)?;
+        walk(root.join(p), false, true, &mut files)?;
     }
-    walk(root, true, &mut files)?;
+    walk(root, true, u.other, &mut files)?;
     let vars = declared("rerun-if-env-changed").into_iter().map(Into::into);
     Ok((files, vars.collect()))
 }
 type Listing = BTreeMap<PathBuf, Option<(u64, u64)>>;
 /// The same files, each with the inode it is now, so that a deleted file, a renamed
 /// directory or a retargeted link shows although no remaining file is newer.
-fn listing() -> Listing {
-    let files = macro_inputs().map(|v| v.0).unwrap_or_default();
+fn listing(u: &Unit) -> Listing {
+    let files = macro_inputs(u).map(|v| v.0).unwrap_or_default();
     files
         .into_iter()
         .map(|p| {
@@ -619,7 +681,7 @@ fn listing() -> Listing {
         .collect()
 }
 /// Missing files are listed too. Follows links; a directory met again is listed by name.
-fn walk(root: PathBuf, package: bool, found: &mut BTreeSet<PathBuf>) -> Result<()> {
+fn walk(root: PathBuf, package: bool, all: bool, found: &mut BTreeSet<PathBuf>) -> Result<()> {
     let unused = ["tests", "benches", "examples"].map(|d| root.join(d));
     let (mut seen, mut todo) = (BTreeSet::new(), vec![root]);
     while let Some(p) = todo.pop() {
@@ -637,8 +699,7 @@ fn walk(root: PathBuf, package: bool, found: &mut BTreeSet<PathBuf>) -> Result<(
                 .is_some_and(|n| n.as_bytes().starts_with(b"."));
             let other = package
                 && (hidden
-                    || unused.contains(p)
-                    || p.extension().is_some_and(|e| e == "md")
+                    || !all && (unused.contains(p) || p.extension().is_some_and(|e| e == "md"))
                     || p.join("Cargo.toml").exists());
             !other && !p.join("CACHEDIR.TAG").exists()
         }));
@@ -696,7 +757,7 @@ fn product(u: &Unit, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
     let mut names = inputs.env.clone();
     let mut extra = Vec::new();
     if !inputs.macros.is_empty() {
-        let (read, vars) = macro_inputs()?;
+        let (read, vars) = macro_inputs(u)?;
         for p in read.into_iter().chain(inputs.macros.clone()) {
             let b = p.is_file().then(|| digest(&p)).transpose()?;
             let dir = p.is_dir().then(|| p.canonicalize()).transpose()?;
@@ -792,14 +853,14 @@ async fn publish(
     Ok(())
 }
 fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<Option<i32>> {
-    let Some(u) = parse(raw) else {
+    let Some(u) = parse(tool, raw) else {
         return Ok(None);
     };
     let stores = stores();
     if stores.is_empty() {
         return Ok(None);
     }
-    let (sys, id) = compiler(tool)?;
+    let (sys, id) = compiler(&u)?;
     let sel = selector(&u, raw, &id)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -867,7 +928,7 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
             outcome.restore_missed();
         }
     }
-    let listed = listing();
+    let listed = listing(&u);
     // Same clock as the files it is compared with.
     let start = tempfile::tempfile()?.metadata()?;
     let start = (start.mtime(), start.mtime_nsec());
@@ -883,9 +944,13 @@ fn library(tool: &OsStr, raw: &[OsString], outcome: &mut Completion) -> Result<O
     }
     let published = (|| -> Result<Blob> {
         let made = made?;
-        let inputs = observed(&u, tool, &sys)?;
+        let inputs = observed(&u, raw, &sys)?;
         let key = product(&u, &sel, &inputs)?;
         unchanged(&u, &inputs, listed, start)?;
+        ensure!(
+            selector(&u, raw, &compiler(&u)?.1)? == sel,
+            "configuration changed during compilation"
+        );
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -945,12 +1010,21 @@ fn compile(tool: &OsStr, raw: &[OsString]) -> io::Result<(ExitStatus, Vec<u8>, V
     Ok((child.wait()?, stdout, stderr))
 }
 /// Identity of the files rustc just wrote. Cargo links them elsewhere, which moves ctime.
-fn outputs(u: &Unit) -> Result<Vec<(u64, u64, i64, i64)>> {
+#[allow(clippy::type_complexity)]
+fn outputs(u: &Unit) -> Result<Vec<(u64, u64, Option<(i64, i64)>, Option<Blob>)>> {
     u.slots
         .iter()
         .map(|n| {
-            let m = fs::metadata(u.out.join(n))?;
-            Ok((m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
+            let p = u.out.join(n);
+            let m = fs::metadata(&p)?;
+            // Cargo sets back the time of the metadata that a check leaves.
+            let moved = u.slots.len() == 2 && n.ends_with(".rmeta");
+            Ok((
+                m.ino(),
+                m.len(),
+                (!moved).then(|| (m.mtime(), m.mtime_nsec())),
+                moved.then(|| Blob::read(File::open(&p)?)).transpose()?,
+            ))
         })
         .collect()
 }
@@ -971,7 +1045,7 @@ fn background() -> bool {
 }
 
 /// The inputs of the compile that just finished, or an error if they may be incomplete.
-fn observed(u: &Unit, tool: &OsStr, sys: &Path) -> Result<Inputs> {
+fn observed(u: &Unit, raw: &[OsString], sys: &Path) -> Result<Inputs> {
     let d = dep::parse(&fs::read(u.out.join(&u.slots[0]))?)?;
     ensure!(
         d.outputs.iter().cloned().collect::<BTreeSet<_>>()
@@ -986,18 +1060,35 @@ fn observed(u: &Unit, tool: &OsStr, sys: &Path) -> Result<Inputs> {
     for p in &inputs.files {
         unreported(&fs::read(p)?)?;
     }
+    if u.command.len() > 1 {
+        let args = env::var_os("CLIPPY_ARGS").into_iter().chain(raw.to_vec());
+        for text in args
+            .map(|a| Ok(a.into_vec()))
+            .chain(inputs.files.iter().map(fs::read))
+        {
+            package_lints(&text?)?;
+        }
+    }
     // The new metadata lists every crate that was loaded, including proc macros
     // reached through a dependency.
-    let o = Command::new(tool)
-        .env("RUSTC_BOOTSTRAP", "1")
-        .arg("-Zls=root")
-        .arg(u.out.join(&u.slots[1]))
-        .output()?;
-    ensure!(o.status.success(), "cannot list loaded crates");
-    let text = String::from_utf8(o.stdout)?;
-    let (_, list) = text
-        .split_once("=External Dependencies=\n")
-        .context("unknown crate listing")?;
+    // A checked binary or test leaves empty metadata, but its dependencies list theirs.
+    let own = u.out.join(&u.slots[1]);
+    let lists = if fs::metadata(&own)?.len() > 0 {
+        vec![loaded(u, &own)?]
+    } else {
+        let (macros, rest): (Vec<_>, Vec<_>) = u
+            .externs
+            .iter()
+            .map(|(_, p)| p)
+            .partition(|p| p.extension() == Some(OsStr::new("so")));
+        inputs.macros.extend(macros.into_iter().cloned());
+        for p in &rest {
+            reported(p)?;
+        }
+        rest.into_iter()
+            .map(|p| loaded(u, p))
+            .collect::<Result<_>>()?
+    };
     let mut sdk = vec![sys.join("lib")];
     for e in fs::read_dir(sys.join("lib/rustlib"))? {
         sdk.push(e?.path().join("lib"));
@@ -1009,8 +1100,12 @@ fn observed(u: &Unit, tool: &OsStr, sys: &Path) -> Result<Inputs> {
             .iter()
             .filter_map(|(_, p)| Some(p.parent()?.into())),
     );
-    let mut count = 0;
-    for line in list.lines().filter(|l| !l.trim().is_empty()) {
+    let lines: BTreeSet<_> = lists
+        .iter()
+        .flat_map(|l| l.lines())
+        .filter_map(|l| Some(l.trim().split_once(' ')?.1))
+        .collect();
+    for line in lines {
         let w: Vec<_> = line.split_whitespace().collect();
         let kind = w
             .iter()
@@ -1021,10 +1116,9 @@ fn observed(u: &Unit, tool: &OsStr, sys: &Path) -> Result<Inputs> {
             Some(&"MacrosOnly") => &["so"],
             _ => bail!("unknown crate listing"),
         };
-        count += 1;
         let find = |dirs: &[PathBuf]| {
             dirs.iter()
-                .flat_map(|d| types.iter().map(|x| d.join(format!("lib{}.{x}", w[1]))))
+                .flat_map(|d| types.iter().map(|x| d.join(format!("lib{}.{x}", w[0]))))
                 .find(|p| p.is_file())
         };
         // A dependency can export a macro whose expansion reads files unreported.
@@ -1032,25 +1126,46 @@ fn observed(u: &Unit, tool: &OsStr, sys: &Path) -> Result<Inputs> {
             Some(p) if types == ["so"] => {
                 inputs.macros.insert(p);
             }
-            // Only a clean result is remembered. Change the name together with the rule.
-            Some(p) => {
-                let m = fs::metadata(&p)?;
-                let name = ("unreported/2", &p, tool_cache::stamp(&m));
-                remembered(&name, settled(&m), || {
-                    unreported(&fs::read(&p)?)?;
-                    Ok(Blob::bytes(b""))
-                })?;
-            }
-            None => ensure!(find(&sdk).is_some(), "loaded crate not found: {}", w[1]),
+            Some(p) => reported(&p)?,
+            None => ensure!(find(&sdk).is_some(), "loaded crate not found: {}", w[0]),
         }
     }
-    ensure!(count > 0, "unknown crate listing");
     Ok(inputs)
+}
+/// The crates that the crate in this file has loaded, one per line.
+fn loaded(u: &Unit, p: &Path) -> Result<String> {
+    let m = fs::metadata(p)?;
+    let name = ("loaded/1", p, tool_cache::stamp(&m));
+    remembered(&name, settled(&m), || {
+        let o = u
+            .start()
+            .env("RUSTC_BOOTSTRAP", "1")
+            .arg("-Zls=root")
+            .arg(p)
+            .output()?;
+        ensure!(o.status.success(), "cannot list loaded crates");
+        let text = String::from_utf8(o.stdout)?;
+        let (_, list) = text
+            .split_once("=External Dependencies=\n")
+            .context("unknown crate listing")?;
+        ensure!(!list.trim().is_empty(), "unknown crate listing");
+        Ok(list.to_owned())
+    })
+}
+fn reported(p: &Path) -> Result<()> {
+    let m = fs::metadata(p)?;
+    // Only a clean result is remembered. Change the name together with the rule.
+    let name = ("unreported/2", p, tool_cache::stamp(&m));
+    remembered(&name, settled(&m), || {
+        unreported(&fs::read(p)?)?;
+        Ok(Blob::bytes(b""))
+    })?;
+    Ok(())
 }
 /// Called after the inputs were digested: anything written since just before the
 /// compiler started may not be what it read.
 fn unchanged(u: &Unit, inputs: &Inputs, mut old: Listing, start: (i64, i64)) -> Result<()> {
-    let mut now = listing();
+    let mut now = listing(u);
     if inputs.macros.is_empty() {
         old.retain(|p, _| inputs.files.contains(p));
         now.retain(|p, _| inputs.files.contains(p));
@@ -1084,6 +1199,22 @@ fn unchanged(u: &Unit, inputs: &Inputs, mut old: Listing, start: (i64, i64)) -> 
             "dependency changed during compilation"
         );
     }
+    Ok(())
+}
+/// Clippy's lint group `cargo` reads the manifests of all packages.
+fn package_lints(b: &[u8]) -> Result<()> {
+    let b = String::from_utf8_lossy(b);
+    let names = [
+        "clippy::cargo",
+        "clippy::multiple_crate_versions",
+        "clippy::negative_feature_names",
+        "clippy::redundant_feature_names",
+        "clippy::wildcard_dependencies",
+    ];
+    ensure!(
+        !names.iter().any(|n| b.contains(n)),
+        "a Clippy lint reads other manifests"
+    );
     Ok(())
 }
 /// Assembler includes and verbatim native library names name files that rustc
@@ -1130,7 +1261,7 @@ mod tests {
     fn only_ordinary_libraries_are_storable() {
         let base = "--crate-name a --edition=2021 src/lib.rs --crate-type lib --emit=dep-info,metadata,link -C extra-filename=-1 --out-dir /t";
         assert_eq!(
-            parse(&words(base)).unwrap().slots,
+            parse(OsStr::new("rustc"), &words(base)).unwrap().slots,
             ["a-1.d", "liba-1.rmeta", "liba-1.rlib"]
         );
         for extra in [
@@ -1146,11 +1277,15 @@ mod tests {
             "--target x86_64-unknown-linux-musl",
         ] {
             assert!(
-                parse(&words(&format!("{base} {extra}"))).is_none(),
+                parse(OsStr::new("rustc"), &words(&format!("{base} {extra}"))).is_none(),
                 "{extra}"
             );
         }
-        assert!(parse(&words(&base.replace("lib --emit", "proc-macro --emit"))).is_none());
+        assert!(parse(
+            OsStr::new("rustc"),
+            &words(&base.replace("lib --emit", "proc-macro --emit"))
+        )
+        .is_none());
     }
     #[test]
     fn unreported_file_reads_are_found() {
