@@ -94,7 +94,7 @@ class Case:
         write(self.root / 'home/config.toml', '[build]\nincremental=false\n')
         self.stock = dict(PATH=f'{sdk}:/usr/bin:/bin', HOME=str(self.root), CARGO_HOME=str(self.root / 'home'),
                           RUSTC=str(shim), LC_ALL='C', TMPDIR=str(self.root))
-        self.on = dict(RUSTC_WRAPPER=str(worker), KIRI_RUNNER_MODE='combined', KIRI_STORE_URL=f'file://{self.root}/store')
+        self.on = dict(RUSTC_WRAPPER=str(worker), KIRI_STORE_URL=f'file://{self.root}/store')
 
     def run(self, on=True, rc=0, keep=False, **extra):
         """cargo test, normally from an empty target; return (exit code, linked files).

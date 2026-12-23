@@ -1,8 +1,5 @@
 //! Isolated trusted POSIX build-worker experiment. No persistent global daemon.
 #[cfg(target_os = "linux")]
-#[path = "build_worker/host.rs"]
-mod host;
-#[cfg(target_os = "linux")]
 #[path = "build_worker/native_tool.rs"]
 mod native_tool;
 #[cfg(target_os = "linux")]

@@ -1,4 +1,3 @@
-use anyhow::{ensure, Context, Result};
 use cargo_kiri::Blob;
 use std::{
     env,
@@ -6,10 +5,6 @@ use std::{
     fs,
     io::Write,
 };
-fn ident(s: &str) -> bool {
-    !s.is_empty() && s.len() < 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
 thread_local! {static OCC:std::cell::RefCell<serde_json::Value>=const { std::cell::RefCell::new(serde_json::Value::Null) };}
 pub(super) fn occurrence(tool: &OsStr, raw: &[OsString]) {
     if env::var_os("KIRI_NATIVE_METRICS").is_none() {
@@ -54,64 +49,4 @@ pub(super) fn installed_event(mut v: serde_json::Value) {
             let _ = f.write(l.as_bytes());
         }
     }
-}
-pub(super) fn installed(
-    tool: &OsStr,
-    raw: &[OsString],
-    outcome: &mut super::completion::Completion,
-) -> Result<Option<i32>> {
-    let Some(r) = super::route::Route::discover(tool, raw) else {
-        return Ok(None);
-    };
-    let leaf = !r.executable
-        && raw
-            .windows(2)
-            .any(|p| p[0] == "--crate-type" && (p[1] == "lib" || p[1] == "rlib"))
-        && raw.iter().any(|p| p == "--emit=dep-info,metadata,link");
-    if !leaf
-        || raw
-            .iter()
-            .any(|v| v.as_encoded_bytes().starts_with(b"link-arg="))
-    {
-        return Ok(None);
-    }
-    let a = raw
-        .iter()
-        .map(|a| a.to_str().context("unsupported argv").map(str::to_owned))
-        .collect::<Result<Vec<_>>>()?;
-    let parsed = super::rust_inputs::operands(&a)?;
-    let name = a
-        .windows(2)
-        .find(|p| p[0] == "--crate-name")
-        .context("name")?[1]
-        .clone();
-    let suffix = a
-        .iter()
-        .find_map(|s| s.strip_prefix("extra-filename="))
-        .context("suffix")?;
-    ensure!(
-        ident(&name)
-            && suffix.len() == 17
-            && suffix.starts_with('-')
-            && suffix[1..].bytes().all(|c| c.is_ascii_hexdigit())
-    );
-    let stem = format!("{name}{suffix}");
-    let names = vec![
-        format!("{stem}.d"),
-        format!("lib{stem}.rmeta"),
-        format!("lib{stem}.rlib"),
-    ];
-    let source = r.cwd.join(
-        a.iter()
-            .find(|p| p.ends_with(".rs") && !p.starts_with('-'))
-            .context("source")?,
-    );
-    let invocation = super::rust_inputs::Invocation {
-        cwd: r.cwd.clone(),
-        source,
-        outputs: names.iter().map(|n| r.out_dir.join(n)).collect(),
-        externs: parsed.externs,
-    };
-    let job = super::owner::current()?;
-    super::reported_product::run(&r, &invocation, &job, tool, raw, &a, &name, &names, outcome)
 }

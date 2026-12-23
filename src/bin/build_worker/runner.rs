@@ -37,14 +37,14 @@ const OPT0: &str = "KIRI_HARNESS_OPT0";
 pub(super) const LOOKUP: Duration = Duration::from_secs(3);
 pub(super) const TRANSFER: Duration = Duration::from_secs(300);
 
-/// None: variable absent, so the older entry points apply. Any value other than
-/// `combined` is off and must behave exactly like running rustc.
-pub(super) fn mode() -> Option<bool> {
-    let v = env::var_os(MODE)?;
+/// The kill switch: `off` must behave exactly like running rustc. So does a value we
+/// do not know, which may be a misspelt `off`.
+pub(super) fn on() -> bool {
+    let v = env::var_os(MODE).unwrap_or_else(|| "combined".into());
     if v != "combined" && v != "off" && !v.is_empty() {
         say("unknown KIRI_RUNNER_MODE; running plain rustc");
     }
-    Some(v == "combined")
+    v == "combined"
 }
 /// A marker shared by every compiler that one Cargo process starts.
 fn once_per_cargo(what: &str) -> Option<PathBuf> {

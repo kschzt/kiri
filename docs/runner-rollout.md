@@ -1,11 +1,6 @@
-# Opt-in edit runner: rollout and rollback
+# The compiler wrapper
 
-If your workspace uses `libgit2-sys`, you can separately [prebuild libgit2 into the runner image](static-libgit2.md). That step is optional and is not part of the measured configuration.
-
-1. **Keep the default unchanged.** Install a pinned release worker in a versioned runner image; the same file is the native tool helper. Verify architecture, digests and tool versions there. Route only opted-in builder edits through the image; clients continue to submit ordinary Cargo requests. Leave workspace gates and other projects untouched.
-2. **Isolate state on the host.** Give each project and trust scope its own runner-owned, private product store and stable local incremental directory. Do not mix compiler modes or promote these experimental entries to shared caches. Build a parent once. For the edit, mount its product store read-only, start with an empty ordinary target, and retain only the intended incremental state. Keep disposable outputs separate from both stores.
-3. **Check a real edit before selection.** Record the active image and worker digests, verify the reader mount is read-only, verify installed files against the parent manifests, and execute the requested test fresh. Check an input change that must rebuild, an intentional compiler failure, and an unavailable store. Cache setup or lookup failures must not hide a successful compile or mask a genuine compiler error. If a candidate does not preserve the stock result, leave it off. Report priming, time to runnable, and time through the fresh verdict separately.
-4. **Roll back new jobs** by disabling the opt-in route or selecting the previous image. Do not require cache deletion or mutate in-flight jobs. Verify an ordinary edit and its fresh verdict on the previous route, and keep the acceptance receipt separate from benchmark results.
+If your workspace uses `libgit2-sys`, you can separately [prebuild libgit2](static-libgit2.md). That is optional.
 
 ## Combined worker
 
@@ -15,8 +10,8 @@ Build `kiri-build-worker` with `--features runner-worker` and give it to Cargo a
 |---|---|
 | `RUSTC_WRAPPER` | Absolute path of the worker. |
 | `RUSTC` | Absolute path of rustc, or of a rustup proxy for it. |
-| `KIRI_RUNNER_MODE` | `combined` turns the worker on. `off` or empty runs rustc with its arguments untouched. |
-| `KIRI_STORE_URL` | Shared store, read and filled by every job that names it: `reapi+unix:///absolute/socket` or `file:///absolute/directory`. |
+| `KIRI_RUNNER_MODE` | The kill switch: `off` runs rustc with its arguments untouched. Not needed otherwise. |
+| `KIRI_STORE_URL` | Shared store, read and filled by every job that names it: `grpc://host:port`, `grpcs://host:port` (encrypted, checked against the certificates the machine trusts), `reapi+unix:///absolute/socket` or `file:///absolute/directory`. |
 | `KIRI_STORE_INSTANCE` | REAPI instance name. Default: empty. |
 | `KIRI_LOCAL_STORE` | Optional directory on the runner, asked before the shared store and filled from its hits. |
 | `KIRI_INCREMENTAL_ROOT` | Writable directory, kept between jobs. |
@@ -53,18 +48,3 @@ A run is not stored in these cases, each of which could give a wrong build later
 **Known limits.** A linker driver that is itself a script is keyed by its own text, so a change in something else it reads is not noticed. Other files that linker arguments ask for, such as a map file, are not restored. A proc macro can read a file outside the package, a hidden file or any variable, without telling rustc or a build script. Cargo misses such a change too, but a shared store can also reuse an expansion made elsewhere with other values. "The files of its own package" leaves out hidden entries, nested packages, `*.md`, the top-level `tests`, `benches` and `examples`, and directories marked with `CACHEDIR.TAG`, as Cargo marks its target directories; any other file there causes a recompile when it changes. A `RUSTC` script that changes its behaviour because of something other than its own text, without changing the `cfg` values it reports, is not noticed. The list of loaded proc macros comes from `rustc -Zls=root`, which the writer runs after each compile. Output it does not recognise means the unit is not published. The assembler check is a search for `.incbin` and `.include`, in any letter case, in the unit's own sources and in dependency metadata, so a directive assembled from pieces, for example with `concat!`, is not noticed. For a test harness only its own sources are searched.
 
 To check a build, run `python3 -I tests/controls/combined_runner.py WORKER SDK_BIN [reapi+unix:///SOCKET INSTANCE]` and `python3 -I tests/controls/host_links.py WORKER SDK_BIN` on Linux. They fail if nothing is restored. Run them for every toolchain you deploy. `tests/controls/script_runs.py` does the same for build script runs; add `--public DIRECTORY` to try crates that compile C and see the time of each script.
-
-The stable-incremental-only worker and the private product-cache candidate are separate configurations. A successful smoke test of the former does not authorize or qualify the latter. In particular, digest verification is not proof that compiler depfiles list arbitrary proc-macro or assembler inputs.
-
-## Project mode
-
-From the directory containing the project's `Cargo.toml`, with a worker built using `--features isolated-depfile-experiment`:
-
-```sh
-kiri-build-worker --project-run writer "$PWD/store" -- cargo test
-kiri-build-worker --project-run reader "$PWD/store" -- cargo test
-```
-
-The store must already exist inside the project as a canonical absolute path, owned by the build user with mode 0700. Do not set `KIRI_STORE_URL`, `KIRI_ISOLATED_DEPFILE_STORE` or a Cargo compiler wrapper; the worker sets what it needs. If any of these conditions is not met, the worker prints one `kiri:` line with the reason and runs plain Cargo. Set `RUSTC` to the absolute compiler path. Keep the environment, project path and arguments the same between runs, because they are part of the lookup.
-
-Set `KIRI_NATIVE_METRICS` to a file path and look for `descriptor_published` from the writer and `descriptor_hit` from the reader. Neither passing tests nor Cargo's `Compiling` lines show whether anything was restored. Reuse works on x86-64 and ARM64 Linux and has been checked with Rust 1.94.0 and 1.100.1. The [README example](../README.md#try-a-restore-on-linux-experimental) is a complete run.
