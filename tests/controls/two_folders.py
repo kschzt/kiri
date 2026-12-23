@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import resource
 import shutil
 import subprocess
 import sys
@@ -98,9 +99,11 @@ def build(ws, home, extra, store=None):
     env.update({k: v for k, v in os.environ.items() if k.startswith('CARGO_PROFILE_') or k == 'RUSTC_BOOTSTRAP'})
     if store:
         env.update(RUSTC_WRAPPER=str(worker), KIRI_RUNNER_MODE='combined', KIRI_STORE_URL=f'file://{store}', KIRI_NATIVE_METRICS=str(events))
-    began = time.monotonic()
+    spent = lambda: sum(resource.getrusage(resource.RUSAGE_CHILDREN)[:2])
+    began, before = time.monotonic(), spent()
     q = subprocess.run([sdk / 'cargo', 'build', '--offline', '--locked', *extra], cwd=ws, env=env, capture_output=True, text=True)
-    took = time.monotonic() - began
+    # Seconds that passed, and seconds of processor time.
+    took = round(time.monotonic() - began, 1), round(spent() - before, 1)
     assert q.returncode == 0, q.stderr[-4000:]
     # Uploads go on after Cargo ends.
     while subprocess.run(['pgrep', '-f', str(worker)], capture_output=True).returncode == 0:
@@ -137,13 +140,16 @@ def main():
         a, b, home, runs = generated()
     for extra in runs:
         plain, _, want = build(b, home, extra)
+        # Some scripts print in another order each time.
+        _, _, again = build(b, home, extra)
+        unstable = {n for n in want if want[n] != again.get(n)}
         store = top / 'store'
         shutil.rmtree(store, ignore_errors=True)
         store.mkdir()
         fill, first, _ = build(a, home, extra, store)
         hit, second, got = build(b, home, extra, store)
         names = sorted(set(want) | set(got))
-        wrong = [n for n in names if want.get(n) != got.get(n)]
+        wrong = [n for n in names if want.get(n) != got.get(n) and n not in unstable]
         count = lambda events, *phases: sum(e.get('phase') in phases for e in events)
         crates = lambda events, phase: sorted({e.get('crate') or e.get('package') for e in events if e.get('phase') == phase})
         bound = {}
@@ -151,11 +157,12 @@ def main():
             if e.get('phase') in ('library_bound', 'script_bound'):
                 k = e['phase'].split('_')[0] + ' ' + ('+'.join(e['bound']) or 'nothing')
                 bound[k] = bound.get(k, 0) + 1
-        print(json.dumps(dict(args=extra, plain_s=round(plain, 1), fill_s=round(fill, 1), other_folder_s=round(hit, 1),
-              files=len(names), wrong=len(wrong), bound=bound,
+        print(json.dumps(dict(args=extra, plain_s=plain, fill_s=fill, other_folder_s=hit,
+              files=len(names), unstable=sorted(unstable), wrong=len(wrong), bound=bound,
               units=count(second, 'library_hit', 'library_miss'), units_restored=count(second, 'library_hit'),
               scripts=count(second, 'script_hit', 'script_miss'), scripts_restored=count(second, 'script_hit'),
-              not_restored=crates(second, 'library_miss') + ['run:' + n for n in crates(second, 'script_miss')])), flush=True)
+              not_restored=crates(second, 'library_miss') + ['run:' + n for n in crates(second, 'script_miss')],
+              kept_local=crates(second, 'library_local') + crates(second, 'script_local'))), flush=True)
         for n in wrong[:20]:
             print('  WRONG', n, 'missing' if n not in got else 'extra' if n not in want else 'differs')
         assert not wrong

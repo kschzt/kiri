@@ -452,8 +452,9 @@ impl Script {
         let (out, err) = (self.places.name(&out), self.places.name(&err));
         let done = (|| {
             let mut list = list;
-            self.places
-                .search_file(&dir.join(ARCHIVE), &mut list.bound)?;
+            each_file(&fs::read(dir.join(ARCHIVE))?, |b| {
+                self.places.search(b, &mut list.bound)
+            })?;
             for text in [&out, &err] {
                 self.places.search(text, &mut list.bound);
             }
@@ -838,6 +839,20 @@ fn pack(dir: &Path, to: &Path) -> Result<()> {
         }
     }
     w.flush()?;
+    Ok(())
+}
+/// The list of an archive, which names link targets, and then the contents of each file.
+fn each_file(archive: &[u8], mut f: impl FnMut(&[u8])) -> Result<()> {
+    let end = archive.iter().position(|b| *b == b'\n').context("list")?;
+    let (list, mut rest) = archive.split_at(end + 1);
+    f(list);
+    for e in serde_json::from_slice::<Vec<Entry>>(list)? {
+        if let Entry::File(_, _, size, _) = e {
+            let (file, more) = rest.split_at_checked(size as usize).context("damaged")?;
+            f(file);
+            rest = more;
+        }
+    }
     Ok(())
 }
 fn unpack(from: &Path, dir: &Path) -> Result<()> {

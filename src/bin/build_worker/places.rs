@@ -192,27 +192,41 @@ fn shifted(text: &[u8]) -> Vec<Vec<u8>> {
     }
     all
 }
-/// Compressed sections or files, in which nothing can be found.
+/// A compressed file, or an object in `b` with a compressed section: nothing can be
+/// found in those. Looks at section headers, because any short pattern turns up in
+/// code by chance.
 fn compressed(b: &[u8]) -> bool {
-    let has = |magic: &[u8], more: &dyn Fn(&[u8]) -> bool| {
-        memmem::find_iter(b, magic).any(|i| more(&b[i + magic.len()..]))
+    let magic: [&[u8]; 4] = [
+        b"\x1f\x8b\x08",
+        b"\x28\xb5\x2f\xfd",
+        b"\xfd7zXZ\0",
+        b"PK\x03\x04",
+    ];
+    magic.iter().any(|m| b.starts_with(m))
+        || memmem::find_iter(b, b"\x7fELF\x02\x01").any(|i| sections(&b[i..]).unwrap_or(false))
+}
+/// Whether this little-endian 64-bit object has a compressed section. An older
+/// object says so by name instead.
+fn sections(o: &[u8]) -> Option<bool> {
+    let number = |at: usize, n: usize| {
+        let b = o.get(at..at.checked_add(n)?)?;
+        Some(b.iter().rev().fold(0, |v, b| v << 8 | usize::from(*b)))
     };
-    let zlib = |b: &[u8], at: usize| {
-        b.get(at..at + 2)
-            .is_some_and(|h| h[0] == 0x78 && u16::from_be_bytes([h[0], h[1]]) % 31 == 0)
+    let (table, size) = (number(40, 8)?, number(58, 2)?);
+    let row = |i: usize| table.checked_add(i.checked_mul(size)?);
+    // With very many sections, the first header holds their count.
+    let count = match number(60, 2)? {
+        0 => number(row(0)?.checked_add(32)?, 8)?,
+        n => n,
     };
-    // An ELF section header for zlib (type, reserved, size, alignment), then the
-    // older .zdebug form, zstd, gzip, xz and zip.
-    has(&[1, 0, 0, 0, 0, 0, 0, 0], &|r| {
-        zlib(r, 16) && matches!(r[8..16], [1 | 2 | 4 | 8 | 16, 0, 0, 0, 0, 0, 0, 0])
-    }) || has(b"ZLIB", &|r| zlib(r, 8))
-        || has(&[0x28, 0xb5, 0x2f, 0xfd], &|_| true)
-        || has(
-            &[0x1f, 0x8b, 8],
-            &|r| matches!(r, [f, _, _, _, _, 0 | 2 | 4, 0..=13 | 255, ..] if *f < 32),
-        )
-        || has(b"\xfd7zXZ\0", &|_| true)
-        || has(b"PK\x03\x04", &|_| true)
+    let names = number(row(number(62, 2)?)?.checked_add(24)?, 8)?;
+    for i in 0..count {
+        let name = o.get(names.checked_add(number(row(i)?, 4)?)?..)?;
+        if number(row(i)?.checked_add(8)?, 8)? & 0x800 != 0 || name.starts_with(b".zdebug_") {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 #[cfg(test)]
@@ -258,6 +272,7 @@ mod tests {
                 .map(|c| c.iter().rev().fold(0u8, |v, b| v << 1 | u8::from(*b))),
         );
         assert_eq!(found(&b), ["directory", "target"]);
-        assert_eq!(found(b"..\x1f\x8b\x08\0\0\0\0\0\0\x03..").len(), 2);
+        assert_eq!(found(b"\x1f\x8b\x08\0\0\0").len(), 2);
+        assert!(found(b"..\x1f\x8b\x08\0\0\0").is_empty());
     }
 }
