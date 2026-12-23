@@ -1,6 +1,7 @@
-//! Feature-gated, fixed rustc fixture only. No Cargo request can select this path.
+//! Feature-gated remote execution: a fixed rustc fixture, and Cargo builds through `kiri-re`.
 mod action;
 mod cache;
+pub mod cargo;
 mod graph;
 pub use graph::{run_graph, Variant};
 mod stream;
