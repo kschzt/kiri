@@ -13,6 +13,7 @@ mod processor;
 mod rustc;
 pub mod services;
 mod stage;
+mod state;
 mod store;
 mod toolchain;
 use executor::{background, local, propagate, Request, Run};
@@ -182,6 +183,8 @@ mod tests {
                 env,
                 script: false,
                 id: String::new(),
+                watch: None,
+                announced: false,
             };
             let mut host = Counting(0);
             assert!(serve(&services, &request, &mut host).unwrap());

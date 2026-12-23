@@ -32,7 +32,7 @@ For your own crates, Cargo usually asks rustc to compile incrementally: rustc ke
 On a new machine the folder is empty, and a first edit deep in the project would compile everything above it from nothing. So Kiri also stores the state, as one more output of the compile. When a crate has to be compiled and its folder is empty, Kiri loads the state that the last build of that crate with the same command and compiler stored, and rustc continues from there.
 
 - **rustc checks an old state** against the present sources and compiles again whatever changed. It misses one thing, also under plain Cargo: a file that inline assembly includes with `.incbin` or `.include`. Kiri doesn't store incremental results of crates that do this.
-- **State is large and changes with every edit.** It is stored after a compile that took long, not after each one, and loaded only when that is quicker than compiling without it.
+- **State is large and changes with every edit.** It is stored after a compile that took long, not after each one, and loaded only when that is quicker than compiling without it. The store keeps the newest state of each command, and Kiri's own store gives up state before the latest results.
 - **Incremental results have their own keys.** rustc divides the code differently when it compiles incrementally, so optimized programs can run a little slower. A build that didn't ask for that doesn't get such a result.
 
 ## Local and shared stores
