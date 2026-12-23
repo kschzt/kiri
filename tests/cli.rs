@@ -16,6 +16,7 @@ fn command(program: &str, dir: &Path) -> Command {
     for key in ["KIRI_STORE_URL", "RUSTC_WRAPPER", "CARGO_TARGET_DIR"] {
         cmd.env_remove(key);
     }
+    cmd.env("XDG_CACHE_HOME", dir.join("cache"));
     cmd
 }
 

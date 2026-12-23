@@ -1,18 +1,23 @@
 //! The local and the shared store: which there are, and one entry in either.
-use super::{services::Marks, stage::Stage};
+use super::{
+    limit::{self, Filed},
+    services::Marks,
+    stage::Stage,
+};
 use crate::{remote::Remote, Blob};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
+    ffi::OsStr,
     fs::{self, File},
     future::Future,
     io::{self, Write},
     os::{fd::AsRawFd, unix::fs::PermissionsExt},
     path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, LazyLock},
+    time::{Duration, SystemTime},
 };
 use tokio::{runtime::Runtime, sync::OnceCell};
 
@@ -71,6 +76,22 @@ impl Stores {
         };
         stores.keep_open().unwrap();
         stores
+    }
+    /// For a session: without a local store of the user's, the one that Kiri keeps.
+    pub fn with_own(&mut self) {
+        if self.tiers.iter().any(|t| t.url.starts_with("file://")) {
+            return;
+        }
+        let Some(dir) = limit::folder() else { return };
+        let url = format!("file://{}", dir.join("store").display());
+        let (name, instance) = ("local", String::new());
+        let own = Tier {
+            name,
+            url,
+            instance,
+            kept: None,
+        };
+        self.tiers.insert(0, own);
     }
     /// Connect once. Not for a process that forks: a runtime has threads.
     pub fn keep_open(&mut self) -> io::Result<()> {
@@ -164,7 +185,7 @@ impl Store {
             let r = Remote::connect(url, instance, true).await?;
             return Ok(Self::Remote(Box::new(r)));
         };
-        for n in ["objects", "entries"] {
+        for n in ["objects", "entries", "results"] {
             fs::create_dir_all(dir.join(n))?;
         }
         Ok(Self::Directory(dir))
@@ -327,6 +348,43 @@ impl Store {
             }
         }
     }
+}
+/// Every use in a session has the same time, so `limit` can tell what one build used.
+static BUILD: LazyLock<SystemTime> = LazyLock::new(SystemTime::now);
+impl Store {
+    /// For `limit`: a new result, and which list leads to it.
+    pub fn file(&self, group: &Blob, key: &Blob, selector: &Blob) -> Result<()> {
+        if let Self::Directory(d) = self {
+            let filed = Filed {
+                group: group.hash.clone(),
+                list: name(&entry(selector)?),
+            };
+            let mut f = tempfile::NamedTempFile::new_in(d.join("results"))?;
+            serde_json::to_writer(&mut f, &filed)?;
+            f.as_file().set_modified(*BUILD)?;
+            f.persist(d.join("results").join(name(&entry(key)?)))?;
+        }
+        Ok(())
+    }
+    /// For `limit`: a result was used.
+    pub fn used(&self, key: &Blob) -> Result<()> {
+        if let Self::Directory(d) = self {
+            let filed = File::options()
+                .append(true)
+                .open(d.join("results").join(name(&entry(key)?)))?;
+            filed.set_modified(*BUILD)?;
+        }
+        Ok(())
+    }
+}
+/// The files that the entry NAME of the store in `d` needs.
+pub fn needs(d: &Path, name: &OsStr) -> Result<Vec<PathBuf>> {
+    let manifest: Blob = serde_json::from_slice(&fs::read(d.join("entries").join(name))?)?;
+    let at = object(d, &manifest);
+    let r: Record = serde_json::from_reader(zstd::Decoder::new(File::open(&at)?)?)?;
+    let files = r.files.iter().map(|f| &f.contents);
+    let files = files.chain([&r.stdout, &r.stderr]).map(|b| object(d, b));
+    Ok(files.chain([at]).collect())
 }
 fn entry(key: &Blob) -> Result<Blob> {
     Ok(Blob::bytes(&sorted(&(FORMAT, &key.hash))?))

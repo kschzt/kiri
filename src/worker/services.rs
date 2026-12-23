@@ -1,6 +1,6 @@
 //! What outlives one command. A process that serves many commands keeps one of these;
 //! a process started for a single command makes its own.
-use super::{digest::Digests, events::Events, store::Stores};
+use super::{digest::Digests, events::Events, limit, store::Stores};
 use std::{
     collections::BTreeSet,
     env,
@@ -21,7 +21,7 @@ impl Services {
         let dir = folder();
         let marks = Marks::Files(dir.clone().zip(cargo()));
         Self {
-            digests: Digests::new(dir.clone()),
+            digests: Digests::new(remembered()),
             stores: Stores::from_env(dir, marks.clone()),
             events: Events::from_env(marks),
         }
@@ -29,14 +29,21 @@ impl Services {
     /// For a session: what is slow to set up is kept, and nothing is printed.
     pub fn for_session() -> io::Result<Self> {
         let mut services = Self {
-            digests: Digests::new(folder()),
+            digests: Digests::new(remembered()),
             stores: Stores::from_env(folder(), Marks::default()),
             events: Events::for_session(),
         };
         services.digests.keep_compilers();
+        services.stores.with_own();
         services.stores.keep_open()?;
         Ok(services)
     }
+}
+/// Where digests are kept between builds.
+fn remembered() -> Option<PathBuf> {
+    let dir = limit::folder().map(|d| d.join("digests"));
+    dir.filter(|d| fs::create_dir_all(d).is_ok())
+        .or_else(folder)
 }
 /// What the processes of one user on this machine share.
 fn folder() -> Option<PathBuf> {
