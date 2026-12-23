@@ -33,7 +33,6 @@ impl Services {
             stores: Stores::from_env(folder(), Marks::default()),
             events: Events::for_session(),
         };
-        services.digests.keep_compilers();
         services.stores.keep_open()?;
         Ok(services)
     }

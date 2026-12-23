@@ -251,6 +251,26 @@ def key_controls(shared):
     real.write_text(script.replace("a = sys.argv[1:]", "a = sys.argv[1:]\nif '--crate-name' in a and os.path.exists(%r): a += ['--cfg', 'control']" % str(c.root / 'flag')))
     stale('RUSTC script with outside input', lambda: (c.root / 'flag').write_text(''))
     real.write_text(script)
+    # A compiled proxy next to a toolchain that it does not start, as rustup's can be.
+    fake, flag = c.root / 'fake', c.root / 'flag'
+    flag.unlink()
+    (fake / 'lib/rustlib').mkdir(parents=True)
+    (fake / 'bin').mkdir()
+    write(c.root / 'proxy.c', f"""#include <string.h>
+#include <unistd.h>
+int main(int n, char **a) {{
+    char *b[n + 3];
+    memcpy(b, a, n * sizeof *a);
+    if (!access({json.dumps(str(flag))}, F_OK)) {{b[n++] = "--cfg"; b[n++] = "control";}}
+    b[n] = 0;
+    return execv({json.dumps(str(sdk / 'rustc'))}, b);
+}}
+""")
+    subprocess.run(['cc', '-o', fake / 'bin/rustc', c.root / 'proxy.c'], check=True)
+    c.stock['RUSTC'] = str(fake / 'bin/rustc')
+    time.sleep(2)  # Until then an answer is not remembered.
+    stale('proxy with another default', lambda: flag.write_text(''))
+    c.stock['RUSTC'] = str(real)
     # A workspace wrapper from a config file is not named in the environment.
     wrap = c.root / 'wrap'
     wrap.write_text('#!/bin/sh\nexec "$@"\n')

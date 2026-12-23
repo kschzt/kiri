@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Write,
-    os::unix::fs::MetadataExt,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -17,7 +17,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-type Stamp = (u64, u64, u64, u32, i64, i64, i64, i64);
+pub type Stamp = (u64, u64, u64, u32, i64, i64, i64, i64);
 pub fn stamp(m: &fs::Metadata) -> Stamp {
     (
         m.dev(),
@@ -43,36 +43,10 @@ pub fn settled(m: &fs::Metadata) -> bool {
 /// The memory of digests that were already made.
 pub struct Digests {
     dir: Option<PathBuf>,
-    compilers: Option<Mutex<BTreeMap<PathBuf, (PathBuf, Blob)>>>,
 }
 impl Digests {
     pub fn new(dir: Option<PathBuf>) -> Self {
-        Self {
-            dir,
-            compilers: None,
-        }
-    }
-    pub fn keep_compilers(&mut self) {
-        self.compilers = Some(Mutex::default());
-    }
-    /// What `make` finds out about a compiler. A session asks once: a toolchain does
-    /// not change while it builds. `make` says whether this file is the compiler
-    /// itself; what a proxy starts depends on more than the file.
-    pub fn compiler(
-        &self,
-        file: PathBuf,
-        make: impl FnOnce() -> Result<(PathBuf, Blob, bool)>,
-    ) -> Result<(PathBuf, Blob)> {
-        let known = |k: &Mutex<BTreeMap<_, _>>| k.lock().unwrap().get(&file).cloned();
-        if let Some(found) = self.compilers.as_ref().and_then(known) {
-            return Ok(found);
-        }
-        let (sysroot, id, itself) = make()?;
-        if let (Some(kept), true) = (&self.compilers, itself) {
-            let mut kept = kept.lock().unwrap();
-            kept.insert(file, (sysroot.clone(), id.clone()));
-        }
-        Ok((sysroot, id))
+        Self { dir }
     }
     /// A digest that is made once for each `key`. Losing the memory only costs time.
     /// `settled` says whether a new one may be remembered.
@@ -92,7 +66,33 @@ impl Digests {
         }
         Ok(b)
     }
-    /// Something found out about a file whose digest or stamp is in `key`.
+    /// What takes long to find out. Others who need it at the same time wait for it.
+    pub fn once<T: Serialize + DeserializeOwned>(
+        &self,
+        key: &impl Serialize,
+        settled: bool,
+        make: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if !settled {
+            return make();
+        }
+        if let Some(known) = self.recall(key) {
+            return Ok(known);
+        }
+        let turn = |d: &PathBuf| {
+            let f = File::create(d.join(format!("{}.turn", Blob::of(key)?.hash)))?;
+            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+            anyhow::Ok(f)
+        };
+        let _turn = self.dir.as_ref().map(turn);
+        if let Some(known) = self.recall(key) {
+            return Ok(known);
+        }
+        let made = make()?;
+        self.remember(key, &made);
+        Ok(made)
+    }
+    /// Something found out before, if `key` names all that it depends on.
     pub fn recall<T: DeserializeOwned>(&self, key: &impl Serialize) -> Option<T> {
         let slot = self.dir.as_ref()?.join(Blob::of(key).ok()?.hash);
         serde_json::from_slice(&fs::read(slot).ok()?).ok()
