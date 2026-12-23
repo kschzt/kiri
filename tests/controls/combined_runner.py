@@ -582,6 +582,38 @@ def macro_controls(shared):
     print(f'{c.root.name}: passed')
 
 
+def watched(shared):
+    """Another wrapper starts the worker for each compile, and RUSTC is not set."""
+    c = Case('watched-' + shared.split(':')[0], single, dict(app='report', middle='shape', leaf='unit'), shared)
+    libs, watcher = {'unit', 'shape'}, c.root / 'watcher'
+    watcher.write_text(f'''#!/usr/bin/python3 -I
+import subprocess, sys
+sys.exit(subprocess.run([{str(worker)!r}, *sys.argv[1:]], close_fds=False).returncode)
+''')
+    watcher.chmod(0o755)
+    direct = dict(c.stock, RUSTC=str(sdk / 'rustc')), c.on
+    behind = {k: v for k, v in c.stock.items() if k != 'RUSTC'}, dict(c.on, RUSTC_WRAPPER=str(watcher))
+    for turn, jobs in enumerate(((direct, behind), (behind, direct))):
+        (c.leaf / 'src/part.rs').write_text(f'pub const PART: i32 = 42 + {turn} * 0;\n')
+        c.stock, c.on = jobs[0]
+        c.run()
+        stock = c.libraries()
+        c.run({})
+        assert c.phase('library_published') >= libs and not c.phase('library_hit') & libs and c.libraries() == stock
+        c.stock, c.on = jobs[1]
+        c.run({})
+        assert c.phase('library_hit') >= libs and c.libraries() == stock, c.events
+    # One unit at a time: only the first may wait for a store that does not answer.
+    c.stock, c.on = behind
+    with socket.socket(socket.AF_UNIX) as silent:
+        silent.bind(str(c.root / 'silent'))
+        silent.listen(64)
+        q = c.run(dict(KIRI_STORE_URL=f'reapi+unix://{c.root}/silent', CARGO_BUILD_JOBS='1'))
+    waits = [e for e in c.events if e.get('phase') == 'library_store_error']
+    assert notices(q) == 1 and len(waits) == 1, (q.stderr, waits)
+    print(f'{c.root.name}: passed')
+
+
 def control(label, make, names, shared):
     c = Case(label, make, names, shared)
     n, size = names, 3 if make is many else 1
@@ -726,6 +758,7 @@ try:
         killed(url)
         key_controls(url)
         macro_controls(url)
+        watched(url)
         control(f'{kind}-first', many, {r: r + '_a' for r in ROLES}, url)
         control(f'{kind}-renamed', many, dict(zip(ROLES, ('oak', 'elm', 'ash', 'fir', 'yew', 'bay', 'bud', 'fig'))), url)
         control(f'{kind}-unrelated', single, dict(app='report', middle='shape', leaf='unit'), url)
