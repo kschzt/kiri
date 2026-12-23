@@ -82,7 +82,7 @@ Cargo 1.101 stabilised `profile.trim-paths`. When a project sets it, Cargo itsel
 | ripgrep | 1% | 20% | 100% |
 | bat | 0% | 5% | 96% |
 
-With `"all"`, the prototype restored 39 of 39 ripgrep units and 128 of 143 bat units into another checkout with another Cargo home. The ruff figure is still being measured.
+With `"all"`, the prototype restored 39 of 39 ripgrep units and 128 of 143 bat units into another checkout with another Cargo home. For ruff it was 299 of 409, and processor time fell from 362 to 262 seconds. Script runs are not shared then, because a script runs in its package's folder inside the Cargo home.
 
 With `"object"`, metadata keeps the real paths for compiler messages, so libraries still differ. Cargo discusses `"object"` as a later default ([cargo#17586](https://github.com/rust-lang/cargo/issues/17586)); that alone would not make libraries shareable. `"all"` also changes the paths in compiler messages, so it is the project's choice. We should document it and never set it.
 
