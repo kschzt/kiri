@@ -53,6 +53,8 @@ pub struct Unit {
     /// A static library, which holds a copy of everything below it.
     pub bundles: bool,
     pub test: bool,
+    /// What `--target` names.
+    pub target: Option<String>,
     /// A proc macro.
     pub macros: bool,
     pub incremental: bool,
@@ -233,7 +235,7 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Result<Unit> {
         .collect::<Option<_>>()
         .context("an argument is not UTF-8")?;
     let (mut name, mut out, mut source, mut suffix) = (None, None, None, None);
-    let (mut kinds, mut emit) = (vec![], None);
+    let (mut kinds, mut emit, mut checked, mut target) = (vec![], None, false, None);
     let mut it = a.iter().map(String::as_str);
     while let Some(w) = it.next() {
         let mut value = || it.next().with_context(|| format!("no value for {w}"));
@@ -242,6 +244,8 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Result<Unit> {
             "--out-dir" if out.is_none() => out = Some(cwd.join(value()?)),
             "--crate-type" => kinds.push(value()?),
             "--test" if kinds.is_empty() => kinds.push("test"),
+            "--target" if target.is_none() => target = Some(value()?.to_owned()),
+            "--emit=dep-info,metadata" => (emit, checked) = (Some(true), true),
             "--emit=dep-info,metadata,link" => emit = Some(true),
             "--emit=dep-info,link" => emit = Some(false),
             "-l" => {
@@ -329,7 +333,8 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Result<Unit> {
         kinds.push("bin");
     }
     let mut linked = 0;
-    for k in &kinds {
+    // `cargo check` and Clippy: whatever the crate type, only metadata is left.
+    for k in kinds.iter().filter(|_| !checked) {
         let (file, by_linker) = match *k {
             "lib" | "rlib" => (format!("lib{stem}.rlib"), 0),
             "staticlib" => (format!("lib{stem}.a"), 0),
@@ -347,9 +352,10 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Result<Unit> {
         out: out.context("no output directory")?,
         slots,
         links: linked == 1,
-        bundles: kinds.contains(&"staticlib"),
+        bundles: !checked && kinds.contains(&"staticlib"),
+        target,
         test: kinds.contains(&"test"),
-        macros: kinds == ["proc-macro"],
+        macros: !checked && kinds == ["proc-macro"],
         incremental: codegen(raw)
             .iter()
             .any(|(_, _, o)| o.starts_with("incremental=")),
@@ -388,11 +394,15 @@ mod tests {
             "-C profile-use=/x",
             "-Zunstable",
             "-l static:+verbatim=x.bin",
-            "--target x86_64-unknown-linux-musl",
         ] {
             assert!(of(&format!("{base} {extra}")).is_err(), "{extra}");
         }
         assert!(of(&format!("{base} -l static:+verbatim=x.a")).is_ok());
+        let elsewhere = of(&format!("{base} --target x86_64-unknown-linux-musl"));
+        assert_eq!(
+            elsewhere.unwrap().target.unwrap(),
+            "x86_64-unknown-linux-musl"
+        );
         let apart = "-Z embed-metadata=no --extern b=/t/libb.rlib --extern b=/t/libb.rmeta";
         let u = of(&format!("{base} {apart}")).unwrap();
         assert_eq!(u.externs.len(), 2);
