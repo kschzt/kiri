@@ -42,7 +42,8 @@ pub struct Tier {
     pub name: &'static str,
     url: String,
     instance: String,
-    kept: Option<OnceCell<Arc<Store>>>,
+    /// How the only attempt to connect ended.
+    kept: Option<OnceCell<Result<Arc<Store>, String>>>,
 }
 impl Stores {
     /// `dir` is shared by all processes of this user.
@@ -178,7 +179,11 @@ impl Tier {
             store.map(Arc::new).context(Unreachable)
         };
         match &self.kept {
-            Some(kept) => kept.get_or_try_init(new).await.cloned(),
+            Some(kept) => {
+                let first = || async { new().await.map_err(|e| format!("{:#}", e.root_cause())) };
+                let kept = kept.get_or_init(first).await.clone();
+                kept.map_err(|e| anyhow!(e).context(Unreachable))
+            }
             None => new().await,
         }
     }
@@ -490,4 +495,23 @@ fn sorted(v: &impl Serialize) -> Result<Vec<u8>> {
     let mut j = serde_json::to_value(v)?;
     j.sort_all_objects();
     Ok(serde_json::to_vec(&j)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    /// Otherwise each of many compiles would wait for an attempt of its own, in turn.
+    #[test]
+    fn a_session_tries_to_connect_only_once() {
+        let there = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = there.local_addr().unwrap();
+        drop(there);
+        let mut stores = Stores::at(Path::new("/nowhere"));
+        stores.tiers[0].url = format!("grpc://{at}");
+        let open = || stores.block_on(stores.tiers[0].open());
+        assert!(open().err().unwrap().is::<Unreachable>());
+        let _back = TcpListener::bind(at).unwrap();
+        assert!(open().err().unwrap().is::<Unreachable>());
+    }
 }
