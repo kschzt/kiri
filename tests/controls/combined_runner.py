@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 worker, sdk = (Path(a).resolve(strict=True) for a in sys.argv[1:3])
@@ -1148,6 +1149,74 @@ def states(shared):
     print(f'{c.root.name}: passed; {c.count} cargo runs')
 
 
+class Line:
+    """A slow line to the server at `url`: everything that comes back shares `rate` bytes per second."""
+    def __init__(self, url, rate):
+        host, port = url.removeprefix('grpc://').rsplit(':', 1)
+        self.server, self.rate, self.free, self.lock = (host, int(port)), rate, 0, threading.Lock()
+        self.door = socket.create_server(('127.0.0.1', 0))
+        self.url = f'grpc://127.0.0.1:{self.door.getsockname()[1]}'
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                near = self.door.accept()[0]
+            except OSError:
+                return
+            far = socket.create_connection(self.server)
+            for a, b, slow in (near, far, False), (far, near, True):
+                threading.Thread(target=self.copy, args=(a, b, slow), daemon=True).start()
+
+    def copy(self, a, b, slow):
+        try:
+            while data := a.recv(1 << 16):
+                if slow:
+                    with self.lock:
+                        # A thread that sleeps too long does not make the line slower.
+                        self.free = max(self.free, time.time() - 0.05) + len(data) / self.rate
+                        wait = self.free - time.time()
+                    time.sleep(max(0, wait))
+                b.sendall(data)
+            b.shutdown(socket.SHUT_WR)
+        except OSError:
+            a.close()
+            b.close()
+
+
+def crowd(ws, n):
+    """`last` uses eight others. Each has a file in its state and takes a while to compile."""
+    write(ws / 'Cargo.toml', '[workspace]\nresolver="2"\nmembers=["*"]\nexclude=["target"]\n')
+    few = [f'few{i}' for i in range(8)]
+    for name, mb in [(f, 8) for f in few] + [('wide', 4), ('last', 16)]:
+        package(ws / name, name, [(f, f'../{f}') for f in few] if name == 'last' else ())
+        write(ws / name / 'src/lib.rs', """pub static DATA: [u8; %d << 20] = *include_bytes!("data");
+#[allow(long_running_const_eval)] pub const SLOW: u64 = {let (mut x, mut i) = (1, 0); while i < 1_500_000 {x = x ^ (x << 1) ^ i; i += 1;} x};
+""" % mb)
+        (ws / name / 'src/data').write_bytes(os.urandom(mb << 20))
+
+
+def crowded(shared):
+    """Many loads share a slow line. That says nothing about the line once they are done, and
+    a load that is worth it even with its share of the line goes on."""
+    c = Case('crowded', crowd, dict(app='last', leaf='wide'), shared)
+    write(c.root / 'home/config.toml', '')
+    c.cmd, args = 'build', ['--workspace', '-j16']
+    c.run({}, args=args)
+    stored = {e['crate']: e for e in c.events if e['phase'] == 'state_stored'}
+    assert len(stored) == 10, c.events
+    for p in c.ws.glob('*/src/lib.rs'):
+        p.write_text(p.read_text().replace('(1, 0)', '(2, 0)'))
+    # Alone, `last` takes 15% of its compile to load. For the others the line is too slow
+    # while all of them use it, except for `wide`.
+    line = Line(shared, stored['last']['bytes'] / (0.15 * stored['last']['compile_ms'] / 1000))
+    c.run(dict(KIRI_STORE_URL=line.url), args=args)
+    line.door.close()
+    loads = [{k: e.get(k) for k in ('crate', 'phase', 'ms', 'reason')} for e in c.events if e['phase'] in ('state_loaded', 'state_not_loaded')]
+    assert c.phase('state_loaded') >= {'wide', 'last'}, (line.rate, loads)
+    print(f'{c.root.name}: passed; {len(c.phase("state_loaded"))} of 10 loaded')
+
+
 def located(ws, n):
     """low -> mid -> app. The test prints where functions of `low` panic."""
     write(ws / 'Cargo.toml', '[workspace]\nresolver="2"\nmembers=["low","mid","app"]\nexclude=["target"]\n')
@@ -1393,6 +1462,8 @@ try:
         incremental(url)
         selections(url)
         states(url)
+        if url.startswith('grpc:'):
+            crowded(url)
         shared_edits(url)
         control(f'{kind}-first', many, {r: r + '_a' for r in ROLES}, url)
         control(f'{kind}-renamed', many, dict(zip(ROLES, ('oak', 'elm', 'ash', 'fir', 'yew', 'bay', 'bud', 'fig'))), url)

@@ -13,12 +13,15 @@ use super::{
     store::{within, Store, Streams, LOOKUP},
 };
 use crate::{worker::digest::key, Blob};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
+    collections::VecDeque,
     fs::{self, File},
+    future::Future,
     path::{Path, PathBuf},
+    pin::pin,
     time::{Duration, Instant},
 };
 use tokio::time::timeout;
@@ -27,10 +30,11 @@ const LIST: &str = "state.json";
 /// How much state one core packs, or a machine loads, in a second. Only the order of
 /// magnitude matters.
 const RATE: u64 = 300 << 20;
-/// Storing may take this part of the processor time that the compile took, and loading
-/// this part of the time that it would take without state. After a small edit on good state a
-/// compile is quick, and the stored state is still nearly as good.
+/// Storing may take this part of the processor time that the compile took. After a small
+/// edit on good state a compile is quick, and the stored state is still nearly as good.
 const PART: u32 = 4;
+/// How often a load looks at how fast it is.
+const LOOK: Duration = Duration::from_millis(10);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -123,25 +127,12 @@ pub fn load(
                 remember(services, command, &place.folder, place.ms);
                 return Ok(Some(None));
             }
-            let most = Duration::from_millis(place.ms) / PART;
-            let speed = place.packed() / most.as_millis().max(1) as u64;
-            let marks = &services.stores.marks;
-            let mark = |speed, time| format!("state-{}-{speed}-{time}", tier.name);
-            // How fast the store has to be for this, as a power of two. In this Cargo run
-            // it may have been too slow for less already. In much less than a second that
-            // can be the time it takes to answer, so it says nothing about longer limits.
-            let speed = speed.max(1).ilog2();
-            let time = most.as_millis().clamp(1, 1024).ilog2();
-            let tried = (0..=speed).any(|s| (time..=10).any(|t| marks.is_set(&mark(s, t))));
-            ensure!(!tried, "the store is too slow for it");
             let entry = entry(command, &place)?;
             let names = names(place.pieces.len());
             let files = db.restore(&entry, &names, |_| false, dir);
-            let Ok(files) = timeout(most, files).await else {
-                marks.set(&mark(speed, time));
-                bail!("loading takes longer than a quarter of the compile");
-            };
-            if files?.is_none() {
+            let without = Duration::from_millis(place.ms);
+            let files = worthwhile(files, dir, place.packed(), without).await?;
+            if files.is_none() {
                 return Ok(None);
             }
             let made = dir.join(&place.folder);
@@ -183,6 +174,57 @@ pub fn load(
     // This compile is one without state.
     remember(services, command, "", 0);
     None
+}
+/// Wait for `files`, which put `size` bytes into `dir`, unless the rest would take longer than
+/// half of a compile `without` them. Other loads may share the store's connection and be done
+/// soon, so this goes by what arrives now, and says nothing about the next load.
+async fn worthwhile<T>(
+    files: impl Future<Output = Result<T>>,
+    dir: &Path,
+    size: u64,
+    without: Duration,
+) -> Result<T> {
+    let mut files = pin!(files);
+    let other = arrived(dir);
+    let began = Instant::now();
+    let mut seen = VecDeque::from([(began, 0)]);
+    loop {
+        if let Ok(done) = timeout(LOOK, &mut files).await {
+            return done;
+        }
+        let now = Instant::now();
+        // A file that gets its name just now can be missing from the list.
+        let have = arrived(dir)
+            .saturating_sub(other)
+            .max(seen[seen.len() - 1].1);
+        if have == 0 {
+            // How long the store takes to answer is not its speed.
+            ensure!(now - began < without / 4, "the store takes long to answer");
+            seen[0].0 = now;
+            continue;
+        }
+        // The speed of the last quarter, so that a short pause does not count for much.
+        seen.push_back((now, have));
+        while now - seen[1].0 >= without / 4 {
+            seen.pop_front();
+        }
+        let (time, came) = (now - seen[0].0, have - seen[0].1);
+        if time < without / 20 {
+            continue;
+        }
+        let rest = time.as_secs_f64() * size.saturating_sub(have) as f64 / came as f64;
+        ensure!(
+            rest.is_nan() || rest <= without.as_secs_f64() / 2.0,
+            "the rest would take {rest:.1} s, and a compile without state {:.1} s",
+            without.as_secs_f64()
+        );
+    }
+}
+/// The size of the files in `dir`, finished or not.
+fn arrived(dir: &Path) -> u64 {
+    let files = fs::read_dir(dir).into_iter().flatten().flatten();
+    let files = files.filter_map(|e| e.metadata().ok());
+    files.filter(|m| m.is_file()).map(|m| m.len()).sum()
 }
 /// What this machine remembers of rustc's folder for a command: its name and `Place::ms`,
 /// or 0 while there is no state.
