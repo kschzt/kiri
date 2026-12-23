@@ -15,12 +15,13 @@ import tempfile
 import time
 
 worker, sdk = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
-top = Path(tempfile.mkdtemp(prefix='kiri-doctests-'))
+top = Path(tempfile.mkdtemp(prefix='doctests-'))
 root = top / 'w'
 target, store = root / 'target', top / 'store'
 
 DOCS = '''//! ```
 //! assert_eq!(NAME::one(), 1);
+//! assert!(!std::env::var("LD_LIBRARY_PATH").unwrap().contains("kiri"));
 //! assert!(std::env::var_os("RUSTDOC").is_none() && std::env::var_os("CARGO_BUILD_RUSTDOC").is_none());
 //! ```
 
@@ -129,7 +130,8 @@ def run(on, *args, fresh=True, **extra):
         shutil.rmtree(target, ignore_errors=True)
     events = top / f'{count}.events'
     env = {k: v for k, v in os.environ.items() if not k.startswith(('CARGO', 'RUST', 'KIRI', 'CI'))}
-    env.update(PATH=f'{sdk}:/usr/bin:/bin', CARGO_HOME=str(top / 'home'), CARGO_TARGET_DIR=str(target), TMPDIR=str(top / 'tmp'), CARGO_TERM_COLOR='never', RUST_TEST_THREADS='4')
+    # As rustup sets it.
+    env.update(PATH=f'{sdk}:/usr/bin:/bin', CARGO_HOME=str(top / 'home'), CARGO_TARGET_DIR=str(target), TMPDIR=str(top / 'tmp'), CARGO_TERM_COLOR='never', LD_LIBRARY_PATH=str(sdk.parent / 'lib'), RUST_TEST_THREADS='4')
     if on:
         env.update(KIRI_LOCAL_STORE=str(store), KIRI_NATIVE_METRICS=str(events))
     env.update(extra)
@@ -229,7 +231,9 @@ try:
     shutil.rmtree(root / '.cargo')
     # A folder that something cleaned up is made again.
     want = run(False)
-    for p in (top / 'tmp').glob('kiri-runner-*/rustdoc-*/lib/*'):
+    links = list((top / 'tmp').glob('kiri-runner-*/rustdoc-*/lib/*'))
+    assert links
+    for p in links:
         p.unlink()
     got = run(True)
     same(got, want, 'folder')
