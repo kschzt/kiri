@@ -5,7 +5,10 @@ use super::{
     services::{ci, Marks},
     stage::Stage,
 };
-use crate::{remote::Remote, Blob};
+use crate::{
+    remote::{is_packed, Copying, Remote},
+    Blob,
+};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -14,7 +17,7 @@ use std::{
     ffi::OsStr,
     fs::{self, File},
     future::Future,
-    io::{self, Read, Write},
+    io::{self, Write},
     os::{fd::AsRawFd, unix::fs::PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
@@ -473,21 +476,6 @@ fn open(store: &Path, b: &Blob) -> io::Result<Box<dyn io::Read>> {
 fn holds(store: &Path, b: &Blob) -> bool {
     let read = || Blob::read(open(store, b)?);
     read().is_ok_and(|x| x == *b)
-}
-/// Whether a file is zstd itself. Compressing it again would only take time.
-fn is_packed(file: &Path) -> io::Result<bool> {
-    let mut start = Vec::new();
-    File::open(file)?.take(4).read_to_end(&mut start)?;
-    Ok(start == 0xFD2F_B528_u32.to_le_bytes())
-}
-/// Reads the first and writes it to the second.
-struct Copying<R>(R, File);
-impl<R: Read> Read for Copying<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.0.read(buf)?;
-        self.1.write_all(&buf[..n])?;
-        Ok(n)
-    }
 }
 /// JSON with sorted object keys, which every version writes alike.
 fn sorted(v: &impl Serialize) -> Result<Vec<u8>> {

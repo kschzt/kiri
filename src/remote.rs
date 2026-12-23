@@ -3,19 +3,21 @@ use crate::{proto as p, Blob};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use futures_util::{stream, StreamExt, TryStreamExt};
 use prost::Message;
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Read,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc,
+    },
     time::Duration,
 };
 use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{Semaphore, SemaphorePermit},
+    sync::{mpsc, OnceCell, Semaphore, SemaphorePermit},
 };
 use tonic::{
     client::Grpc, codec::ProstCodec, codegen::http::uri::PathAndQuery, transport::Channel, Code,
@@ -37,10 +39,11 @@ const BATCH_GET: &str = "/build.bazel.remote.execution.v2.ContentAddressableStor
 const BATCH_PUT: &str =
     "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs";
 
+const ASK: &str = "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities";
 const STREAM_GET: &str = "/google.bytestream.ByteStream/Read";
 const STREAM_PUT: &str = "/google.bytestream.ByteStream/Write";
-const METHODS: [&str; 7] = [
-    GET, UPDATE, FIND, BATCH_GET, BATCH_PUT, STREAM_GET, STREAM_PUT,
+const METHODS: [&str; 8] = [
+    GET, UPDATE, FIND, BATCH_GET, BATCH_PUT, STREAM_GET, STREAM_PUT, ASK,
 ];
 
 // Released on status errors, timeout and cancellation as well as normal completion.
@@ -60,6 +63,7 @@ pub struct Remote {
     put_objects: AtomicU64,
     scope: String,
     writer: bool,
+    zstd: OnceCell<bool>,
     calls: AtomicU64,
     lookups: AtomicU64,
     read_objects: AtomicU64,
@@ -215,6 +219,21 @@ impl Remote {
     pub async fn connect(url: &str, scope: &str, writer: bool) -> Result<Self> {
         Ok(Self::from_channel(channel(url).await?, scope, writer))
     }
+    /// Whether the server takes and sends large objects as zstd. Digests stay those of
+    /// the contents.
+    async fn zstd(&self, slot: &SemaphorePermit<'_>) -> bool {
+        let ask = || async {
+            let instance = self.scope.clone();
+            let q = p::Many {
+                instance,
+                digests: vec![],
+            };
+            let can: Result<p::Capabilities> = self.unary_in(slot, ASK, q).await;
+            let cache = can.ok().and_then(|c| c.cache).unwrap_or_default();
+            cache.compressors.contains(&1)
+        };
+        *self.zstd.get_or_init(ask).await
+    }
     // An empty instance name has no path segment.
     fn resource(&self, rest: String) -> String {
         if self.scope.is_empty() {
@@ -228,6 +247,7 @@ impl Remote {
             channel,
             scope: scope.to_owned(),
             writer,
+            zstd: OnceCell::new(),
             slots: Semaphore::new(WINDOW),
             by_method: Default::default(),
             peak: 0.into(),
@@ -495,44 +515,41 @@ impl Remote {
         Ok(())
     }
     async fn upload(&self, slot: &SemaphorePermit<'_>, b: &Blob, source: &Path) -> Result<()> {
-        let resource = self.resource(format!(
-            "uploads/{}/blobs/{}/{}",
-            session_id()?,
-            b.hash,
-            b.size
-        ));
-        let mut file = File::open(source).await?;
-        ensure!(file.metadata().await?.len() == b.size, "input changed");
+        let zstd = !is_packed(source)? && self.zstd(slot).await;
+        let kind = if zstd {
+            "compressed-blobs/zstd"
+        } else {
+            "blobs"
+        };
+        let id = session_id()?;
+        let name = format!("uploads/{id}/{kind}/{}/{}", b.hash, b.size);
         let mut grpc = self.grpc().await?;
         let _rpc = self.start(slot, STREAM_PUT);
-        let (tx, rx) = tokio::sync::mpsc::channel::<p::Write>(2);
-        let feed = async {
-            let mut offset = 0;
-            let mut h = Sha256::new();
-            while offset < b.size {
-                let mut data = vec![0; (b.size - offset).min(256 << 10) as usize];
-                file.read_exact(&mut data).await?;
-                h.update(&data);
-                let end = offset + data.len() as u64;
-                if end == b.size {
-                    ensure!(crate::hex(h.clone().finalize()) == b.hash, "input changed");
-                }
-                let msg = p::Write {
-                    resource: resource.clone(),
-                    offset: offset as i64,
-                    finish: end == b.size,
-                    data,
-                };
-                ensure!(msg.encoded_len() <= BODY_LIMIT, "oversize storage message");
-                // A competing uploader may have won. Channel closure is neither a failure nor an ack.
-                if tx.send(msg).await.is_err() {
-                    break;
-                }
-                offset = end;
-            }
-            drop(tx);
-            Ok::<(), anyhow::Error>(())
+        let (tx, rx) = mpsc::channel(2);
+        // What the server has to have received, known once everything was sent.
+        let whole = Arc::new(AtomicU64::new(0));
+        let mut to = Sending {
+            to: tx,
+            resource: self.resource(name),
+            offset: 0,
+            data: Vec::new(),
+            whole: whole.clone(),
         };
+        let (b, source) = (b.clone(), source.to_owned());
+        let size = b.size;
+        let feed = tokio::task::spawn_blocking(move || {
+            let from = fs::File::open(source)?.take(b.size + 1);
+            let read = if zstd {
+                let mut packed = zstd::Encoder::new(&mut to, 1)?;
+                let read = Blob::read(Copying(from, &mut packed))?;
+                packed.finish()?;
+                read
+            } else {
+                Blob::read(Copying(from, &mut to))?
+            };
+            ensure!(read == b, "input changed");
+            Ok(to.end()?)
+        });
         let send = async {
             self.write_calls.fetch_add(1, Relaxed);
             let response = grpc
@@ -544,16 +561,31 @@ impl Remote {
                 .await?;
             Ok::<_, anyhow::Error>(response.into_inner())
         };
-        // A successful early server reply with the complete size is sufficient;
-        // never wait indefinitely for a producer whose stream is no longer being read.
+        // A server that has the object already may answer early: then nobody reads the
+        // rest, and that is neither a failure nor an acknowledgement.
         tokio::pin!(send);
         let reply = tokio::select! {
             biased;
             ack = &mut send => ack?,
-            sent = feed => { sent?; send.await? },
+            sent = feed => {
+                let closed = |e: &anyhow::Error| {
+                    let e = e.downcast_ref::<io::Error>();
+                    e.is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+                };
+                match sent? {
+                    Err(e) if !closed(&e) => return Err(e),
+                    _ => send.await?,
+                }
+            }
         };
-        ensure!(reply.committed == b.size as i64, "short upload");
-        self.uploaded.fetch_add(b.size, Relaxed);
+        // Compressed, the standard has -1 for an object that is there already.
+        let whole = whole.load(Relaxed);
+        let good = match zstd {
+            true => reply.committed == -1 || whole > 0 && reply.committed == whole as i64,
+            false => reply.committed == size as i64,
+        };
+        ensure!(good, "short upload");
+        self.uploaded.fetch_add(size, Relaxed);
         Ok(())
     }
     /// Coalesce duplicate digests before dispatch. All files remain in unpublished scratch.
@@ -589,7 +621,14 @@ impl Remote {
         Ok(())
     }
     async fn download(&self, slot: &SemaphorePermit<'_>, b: &Blob, dest: &Path) -> Result<()> {
-        let resource = self.resource(format!("blobs/{}/{}", b.hash, b.size));
+        let packed = dest.extension().is_some_and(|e| e == "zst");
+        let zstd = !packed && self.zstd(slot).await;
+        let kind = if zstd {
+            "compressed-blobs/zstd"
+        } else {
+            "blobs"
+        };
+        let resource = self.resource(format!("{kind}/{}/{}", b.hash, b.size));
         let req = p::Read { resource };
         ensure!(req.encoded_len() <= BODY_LIMIT, "oversize storage message");
         let mut grpc = self.grpc().await?;
@@ -602,26 +641,101 @@ impl Remote {
             )
             .await?
             .into_inner();
-        let (mut file, path) = staging(dest)?;
-        let mut h = Sha256::new();
-        let mut size = 0;
+        let (file, path) = staging(dest)?;
+        let mut file = file.into_std().await;
+        let (tx, rx) = mpsc::channel(4);
+        let limit = b.size + 1;
+        let made = tokio::task::spawn_blocking(move || {
+            let from = Receiving(rx, io::Cursor::default());
+            if zstd {
+                Blob::read(Copying(zstd::Decoder::new(from)?.take(limit), &mut file))
+            } else {
+                Blob::read(Copying(from.take(limit), &mut file))
+            }
+        });
         while let Some(chunk) = chunks.message().await? {
-            size += chunk.data.len() as u64;
-            ensure!(size <= b.size, "oversize stream");
-            if chunk.data.is_empty() {
-                continue;
-            } // valid ByteStream progress event
-            h.update(&chunk.data);
-            file.write_all(&chunk.data).await?;
+            // Its reader has stopped at an error, or has more than it should.
+            if tx.send(chunk.data).await.is_err() {
+                break;
+            }
         }
-        ensure!(
-            size == b.size && crate::hex(h.finalize()) == b.hash,
-            "corrupt stream"
-        );
-        file.flush().await?;
+        drop(tx);
+        ensure!(made.await?? == *b, "corrupt stream");
         path.persist_noclobber(dest)?;
         self.downloaded.fetch_add(b.size, Relaxed);
         Ok(())
+    }
+}
+/// Whether a file is zstd itself. Compressing it again would only take time.
+pub(crate) fn is_packed(file: &Path) -> io::Result<bool> {
+    let mut start = Vec::new();
+    fs::File::open(file)?.take(4).read_to_end(&mut start)?;
+    Ok(start == 0xFD2F_B528_u32.to_le_bytes())
+}
+/// Reads the first and writes it to the second.
+pub(crate) struct Copying<R, W>(pub R, pub W);
+impl<R: Read, W: Write> Read for Copying<R, W> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(buf)?;
+        self.1.write_all(&buf[..n])?;
+        Ok(n)
+    }
+}
+/// The messages of one upload.
+struct Sending {
+    to: mpsc::Sender<p::Write>,
+    resource: String,
+    offset: u64,
+    data: Vec<u8>,
+    whole: Arc<AtomicU64>,
+}
+impl Sending {
+    fn send(&mut self, finish: bool) -> io::Result<()> {
+        let data = std::mem::take(&mut self.data);
+        let offset = self.offset as i64;
+        self.offset += data.len() as u64;
+        if finish {
+            self.whole.store(self.offset, Relaxed);
+        }
+        let resource = self.resource.clone();
+        let message = p::Write {
+            resource,
+            offset,
+            finish,
+            data,
+        };
+        let sent = self.to.blocking_send(message);
+        sent.map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+    fn end(mut self) -> io::Result<()> {
+        self.send(true)
+    }
+}
+impl Write for Sending {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        // The last message says so: keep it until the contents were checked.
+        if self.data.len() + buf.len() > 256 << 10 && !self.data.is_empty() {
+            self.send(false)?;
+        }
+        self.data.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+/// The contents of the messages of one download.
+struct Receiving(mpsc::Receiver<Vec<u8>>, io::Cursor<Vec<u8>>);
+impl Read for Receiving {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // An empty message only says that the server is still there.
+        while self.1.position() == self.1.get_ref().len() as u64 {
+            match self.0.blocking_recv() {
+                Some(data) => self.1 = io::Cursor::new(data),
+                None => return Ok(0),
+            }
+        }
+        Read::read(&mut self.1, buf)
     }
 }
 

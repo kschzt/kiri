@@ -19,6 +19,8 @@ struct Peer {
     lookup_error: Option<Status>,
     read: Vec<Result<p::Chunk, Status>>,
     ack: i64,
+    compressors: Vec<i32>,
+    written: Arc<Mutex<Vec<p::Write>>>,
 }
 use super::unary_fixture::Unary;
 struct ReadParts(Vec<Result<p::Chunk, Status>>, bool);
@@ -42,6 +44,20 @@ impl server::ClientStreamingService<p::Write> for Early {
     type Future = Ready<Result<Response<p::Written>, Status>>;
     fn call(&mut self, _: Request<tonic::Streaming<p::Write>>) -> Self::Future {
         ready(Ok(Response::new(p::Written { committed: self.0 })))
+    }
+}
+struct Whole(Arc<Mutex<Vec<p::Write>>>);
+impl server::ClientStreamingService<p::Write> for Whole {
+    type Response = p::Written;
+    type Future = futures_util::future::BoxFuture<'static, Result<Response<p::Written>, Status>>;
+    fn call(&mut self, q: Request<tonic::Streaming<p::Write>>) -> Self::Future {
+        let written = self.0.clone();
+        Box::pin(async move {
+            let all: Vec<_> = q.into_inner().try_collect().await?;
+            let committed = all.iter().map(|m| m.data.len() as i64).sum();
+            *written.lock().unwrap() = all;
+            Ok(Response::new(p::Written { committed }))
+        })
     }
 }
 async fn dispatch(
@@ -105,6 +121,23 @@ async fn dispatch(
         "/google.bytestream.ByteStream/Read" => {
             server::Grpc::new(ProstCodec::default())
                 .server_streaming(ReadParts(peer.read.clone(), peer.stall_read), req)
+                .await
+        }
+        ASK => {
+            server::Grpc::new(ProstCodec::default())
+                .unary(
+                    Unary(|_: p::Many| p::Capabilities {
+                        cache: Some(p::CacheCapabilities {
+                            compressors: peer.compressors.clone(),
+                        }),
+                    }),
+                    req,
+                )
+                .await
+        }
+        STREAM_PUT if !peer.compressors.is_empty() && peer.ack == 0 => {
+            server::Grpc::new(ProstCodec::default())
+                .client_streaming(Whole(peer.written.clone()), req)
                 .await
         }
         "/google.bytestream.ByteStream/Write" => {
@@ -374,6 +407,84 @@ async fn racing_bytestream_writer_needs_exact_ack() -> Result<()> {
             remote.stats()["cas_upload_bytes"],
             if ok { key.size } else { 0 }
         );
+    }
+    // Compressed: it is there already, or only a part arrived.
+    for (ack, ok) in [(-1, true), (1, false)] {
+        let peer = Peer {
+            ack,
+            compressors: vec![1],
+            ..Peer::default()
+        };
+        assert_eq!(client(peer, true).0.put(&files).await.is_ok(), ok);
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn large_objects_travel_compressed_and_are_checked_as_they_are() -> Result<()> {
+    let bytes: Vec<u8> = (0..1u32 << 20)
+        .flat_map(|i| (i / 7).to_le_bytes())
+        .collect();
+    let key = Blob::bytes(&bytes);
+    let tmp = tempfile::tempdir()?;
+    let at = |n: &str| BTreeMap::from([(key.clone(), tmp.path().join(n))]);
+    fs::write(tmp.path().join("in"), &bytes)?;
+    let peer = Peer {
+        compressors: vec![0, 1],
+        ..Peer::default()
+    };
+    let (remote, peer) = client(peer, true);
+    for _ in 0..2 {
+        remote.put(&at("in")).await?;
+    }
+    let asked = |c: &&String| *c == ASK;
+    assert_eq!(peer.calls.lock().unwrap().iter().filter(asked).count(), 1);
+    let sent = std::mem::take(&mut *peer.written.lock().unwrap());
+    let (mut packed, last) = (Vec::new(), sent.len() - 1);
+    for (i, m) in sent.into_iter().enumerate() {
+        let name = format!("/compressed-blobs/zstd/{}/{}", key.hash, key.size);
+        assert!(m.resource.starts_with("test/uploads/") && m.resource.ends_with(&name));
+        assert_eq!((m.offset, m.finish), (packed.len() as i64, i == last));
+        packed.extend(m.data);
+    }
+    assert!(packed.len() < bytes.len() / 2);
+    assert_eq!(zstd::decode_all(&*packed)?, bytes);
+
+    // What is zstd already goes as it is, both ways.
+    let magic = 0xFD2F_B528_u32.to_le_bytes();
+    let own = [&magic[..], &bytes].concat();
+    let own_key = Blob::bytes(&own);
+    let at_own = |n: &str| BTreeMap::from([(own_key.clone(), tmp.path().join(n))]);
+    fs::write(tmp.path().join("own"), &own)?;
+    let peer = Peer {
+        compressors: vec![1],
+        read: vec![Ok(p::Chunk { data: own.clone() })],
+        ..Peer::default()
+    };
+    let (remote, peer) = client(peer, true);
+    remote.put(&at_own("own")).await?;
+    let sent = std::mem::take(&mut *peer.written.lock().unwrap());
+    let sent: Vec<u8> = sent.into_iter().flat_map(|m| m.data).collect();
+    assert!(sent == own);
+    remote.fetch(&at_own("back.zst")).await?;
+    assert!(fs::read(tmp.path().join("back.zst"))? == own);
+
+    // Whole, cut short, and with other contents.
+    let other = zstd::encode_all(&*vec![7; bytes.len()], 1)?;
+    let short = packed[..packed.len() / 2].to_vec();
+    for (i, (ok, data)) in [(true, packed), (false, short), (false, other)]
+        .into_iter()
+        .enumerate()
+    {
+        let parts = data.chunks(1000).map(|c| p::Chunk { data: c.into() });
+        let peer = Peer {
+            compressors: vec![1],
+            read: parts.map(Ok).collect(),
+            ..Peer::default()
+        };
+        let out = tmp.path().join(i.to_string());
+        let (remote, _) = client(peer, false);
+        assert_eq!(remote.fetch(&at(&i.to_string())).await.is_ok(), ok);
+        assert_eq!(fs::read(out).ok(), ok.then(|| bytes.clone()));
     }
     Ok(())
 }

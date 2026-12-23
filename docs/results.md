@@ -38,6 +38,21 @@ The build from scratch can't get much faster by adding workers. Its longest chai
 
 The last three rows use NativeLink's `tcp_nodelay` setting, which the [guide](remote-execution.md) recommends.
 
+## Compressed transfer
+
+A shared store can send objects over 512 KiB compressed, if the [server offers it](cache.md). Restoring Kiri's own debug build then takes 164 MB instead of 626 MB. NativeLink 1.9.5 on the same ARM64 machine; a small proxy limits the connection, without added delay. Other tests ran on that machine at the same time, so a few tenths of a second mean little. Restored twice.
+
+| | Uncompressed | Compressed |
+|---|---:|---:|
+| The build, 1 Gbit/s | 11.9, 12.1 s | **8.5, 8.5 s** |
+| The build, 10 Gbit/s | 8.1, 7.7 s | 8.0, 8.0 s |
+| The build, no limit | **7.5, 7.5 s** | 8.1, 8.2 s |
+| One file of 1.18 GB, 1 Gbit/s | 9.5, 9.5 s | **3.9, 3.9 s** |
+| One file of 1.18 GB, 10 Gbit/s | **1.6, 1.1 s** | 6.1, 5.8 s |
+| One file of 1.18 GB, no limit | **1.7, 1.0 s** | 3.9, 4.0 s |
+
+Compression pays on slow or metered connections. On a fast one it gains nothing for an ordinary build, and a single very large file gets several times slower, because one processor core has to compress it.
+
 ## Compared with Bazel
 
 **An older Kiri, 18 December.** It ran only a few of its compiles on workers and the rest on the client. The same comparison with fully remote Kiri is being repeated and will replace this table. Don't compare these times with the ones above: the machines and network differ.
