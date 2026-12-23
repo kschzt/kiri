@@ -1,6 +1,6 @@
 # Downstream install gate
 
-Run this gate on a clean candidate commit of [kangas-ai/kiri](https://github.com/kangas-ai/kiri), before treating the default `cargo-kiri` package as installable. It does not publish anything or require a registry release.
+Run this gate on a clean candidate commit of [kschzt/kiri](https://github.com/kschzt/kiri), before treating the default `cargo-kiri` package as installable. It does not publish anything or require a registry release.
 
 ## Linux handoff
 

@@ -79,11 +79,11 @@ This default worker delegates to the original command. The **isolated depfile ex
 
 **Do not use the experiment for shared or production results.** Depfiles can omit assembler `.incbin` inputs and files, environment values or missing paths observed by proc macros. Matching digests prove which bytes were installed, not that every compiler input was captured. Never promote these experimental records into a production cache. The split compiler-discovery path requires a compatible private toolchain helper for native-library requests; without it the invocation stays local.
 
-For an already-incremental compile, the worker keeps the product local. In the isolated experiment, set `KIRI_INCREMENTAL_ROOT` to a separate, persistent, canonical, runner-owned 0700 directory on local storage. Keep this same physical directory across parent and edited builds. The worker changes only the incremental-state argument, not the compiler-visible output, linker or depfile paths. A per-unit lock survives compiler exec; incompatible argument, workspace, target and profile identities get separate state. Rustc decides what is reusable and Cargo still runs the requested tests. Do not delete the directory while any builds use it.
+For an already-incremental compile, the worker keeps the product local. Both worker builds can keep its incremental state across builds, without a product store. Set `RUSTC_WRAPPER` to the worker, `RUSTC` to the absolute path of the compiler, and `KIRI_INCREMENTAL_ROOT` to a separate, persistent, canonical, runner-owned 0700 directory on local storage. If that directory is missing or unsafe, the original compiler command runs unchanged. Keep this same physical directory across parent and edited builds. The worker changes only the incremental-state argument, not the compiler-visible output, linker or depfile paths. A per-unit lock survives compiler exec; incompatible argument, workspace, target and profile identities get separate state. Rustc decides what is reusable and Cargo still runs the requested tests. Do not delete the directory while any builds use it.
 
 To test the worker on an isolated Linux runner, run `cargo test --locked --release --features isolated-depfile-experiment --bin kiri-build-worker` with `KIRI_TEST_LLD` set to the toolchain's native `rust-lld`. The public controls `tests/controls/local_incremental.py` and `tests/controls/ordinary_edit.py` take the release worker and SDK `bin` directory as arguments. The first uses an external `strace` to count compiler invocations; the worker does not start a tracer. The second builds a dependency chain, changes an unrelated package and then a selected upstream source, and executes a fresh consumer in each arm. The optional native-library query's compiler-version-specific source is `tools/runner/native-request-query.rs`. Do not substitute an unverified helper for the pinned one.
 
-In a four-core Linux app-edit fixture, the best parent-primed reader made the edited test harness runnable in **45.096 s**; unprimed stock Cargo took **234.916 s**. Both ran the named test fresh. These are different starting states, not a comparison with warm Cargo or a production rollout. See [runner measurements and limits](docs/results.md#linux-runner-first-build-after-an-app-edit) for the native reuse regression and the separate full-workspace results.
+In a four-core Linux app-edit fixture, the best parent-primed reader made the edited test harness runnable in **45.096 s**; unprimed stock Cargo took **234.916 s**. Both ran the named test fresh. These are different starting states, not a comparison with warm Cargo or a production rollout. See [runner measurements and limits](docs/results.md#linux-runner-first-build-after-an-app-edit) for the native reuse regression and the separate full-workspace results, and the [rollout guide](docs/runner-rollout.md) before enabling the worker on a runner.
 
 ## Three setups available today
 
@@ -100,7 +100,7 @@ On an unmanaged Linux or macOS checkout, `kiri test` and `cargo kiri test` both 
 With Rust and a native linker installed, build the Cargo subcommand from this repository:
 
 ```sh
-git clone https://github.com/kangas-ai/kiri.git
+git clone https://github.com/kschzt/kiri.git
 cd kiri
 cargo install --locked --path . --bin kiri --bin cargo-kiri
 ```
