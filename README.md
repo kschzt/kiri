@@ -59,7 +59,7 @@ Already using sccache or a compiler wrapper of your own? Cargo has room for only
 
 ## Platforms
 
-Linux on x86-64 and ARM64, and macOS on Apple Silicon. On Windows, `kiri` runs plain Cargo. Cross-compilation comes [after 1.0](ROADMAP.md).
+Linux on x86-64 and ARM64, and macOS on Apple Silicon. On Windows, `kiri` runs plain Cargo. With `--target` for another platform, checks and libraries are cached and programs are not; that comes [after 1.0](ROADMAP.md).
 
 ## Results
 

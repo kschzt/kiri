@@ -21,6 +21,6 @@ The main branch has the build session, a local store that needs no configuration
 
 ## After 1.0
 
-Cross-compilation, and the cache on Windows. Until then `kiri` runs plain Cargo on Windows.
+Programs linked for another platform, and the cache on Windows. Until then `kiri` runs plain Cargo on Windows.
 
 To help, see [Contributing](CONTRIBUTING.md).
