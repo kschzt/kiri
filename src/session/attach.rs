@@ -33,16 +33,16 @@ impl Attached {
         }
     }
 }
-/// Make this program Cargo's compiler wrapper.
+/// Give Cargo a session, and this program as its compiler wrapper unless it has one.
 fn attach(cargo: &mut Command, args: &[OsString]) -> Option<PathBuf> {
     if crate::worker::off(env::var_os("KIRI").as_deref()) {
         return None;
     }
     if let Some(own) = own_wrapper(args) {
-        eprintln!("kiri: this build already has a compiler wrapper ({own}), so Kiri leaves the compiling to it.");
-        return None;
+        eprintln!("kiri: this build has a compiler wrapper of its own ({own}). Kiri caches what that hands on to it.");
+    } else {
+        cargo.env("RUSTC_WRAPPER", env::current_exe().ok()?);
     }
-    cargo.env("RUSTC_WRAPPER", env::current_exe().ok()?);
     let session = server::own()?;
     cargo.env(ENDPOINT, &session);
     Some(session)
