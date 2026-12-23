@@ -4,11 +4,11 @@ Suppose you run `cargo kiri test` on a clean machine. You need the test programs
 
 So Kiri starts from what you asked for, and separates **producing programs** from **running them**. The first step can be reused. Your tests always run afresh.
 
-This page describes how that works for any Rust project, on a laptop or with remote workers.
+It works the same for any Rust project, on a laptop or with remote workers.
 
 ## Who owns the build
 
-`kiri test` and `cargo kiri test` are one program, and so are `kiri build` and any other Cargo command. It is the process you start, it is Cargo's parent, and it stays until Cargo ends. A second process beside it answers the requests, so that you get your prompt back while the last uploads finish.
+`kiri test` and `cargo kiri test` are one program, and so are `kiri build` and any other Cargo command. It is the process you start, it is Cargo's parent, and it stays until Cargo ends. A second process beside it answers the requests, so that you get your prompt back while the last uploads finish. In CI, where the machine may disappear afterwards, `kiri` waits for them.
 
 ```text
 You
@@ -36,7 +36,7 @@ You
 4. **Every request reaches the same session.** A command that uses a library need not look for that library's output again in a target folder that keeps changing. The session also holds what is slow to set up: store connections, digests already made, the identity of the compiler.
 5. **Bytes move only where they are needed.** A local command gets a stable file. A remote one gets a digest, so nothing is downloaded only to be uploaded again.
 
-A hit on the whole request has a price and a condition. The price: Cargo calls a unit fresh only if its output files exist, so the libraries are transferred too, although nobody compiles with them. Whether it pays is measured against restoring command by command. The condition: Cargo judges by file times. The key must cover everything Cargo would check, and restored files carry the time from before the key was made, so that an edit made since then is newer and is compiled.
+A hit on the whole request has a price and a condition. The price: Cargo calls a unit fresh only if its output files exist, so the libraries are transferred too, although nobody compiles with them. That will be measured against restoring command by command. The condition: Cargo judges by file times. The key must cover everything Cargo would check, and restored files carry the time from before the key was made, so that an edit made since then is newer and is compiled.
 
 Cargo owns resolution, features, profiles and scheduling. Kiri has no scheduler of its own and does not guess what Cargo would do.
 
@@ -84,6 +84,7 @@ Cargo starts build scripts itself. After one was compiled or restored, `kinds/la
 | File | Owns |
 |---|---|
 | `store.rs` | the local store, which is compressed, and the shared one; the entry format, time limits, skipping a store that does not answer |
+| `limit.rs` | the size of Kiri's own local store, and what is deleted first |
 | `digest.rs` | the memory of file digests, and `key`, through which every selector and key is made |
 | `events.rs` | the metrics file, and one `kiri:` line per Cargo run |
 | `services.rs` | putting these together, and facts shared by one Cargo run |
@@ -92,12 +93,14 @@ Cargo starts build scripts itself. After one was compiled or restored, `kinds/la
 | `toolchain.rs`, `linker.rs` | the identity of compilers, C tools and linkers; what a link read |
 | `rustc.rs`, `depinfo.rs` | reading rustc's arguments and its dep-info |
 | `processor.rs` | this machine's processor, for commands that ask for "native" code |
+| `state.rs` | storing incremental state, and filling an empty state folder from a store |
 
 `native_tool.rs` is a separate, optional helper for C compilers and does not use the pipeline.
 
 ## Rules
 
-- **Kiri never changes what a command builds.** It may add only what it needs to observe the command, without changing the result. An optimization level belongs in Cargo's configuration.
+- **Kiri never changes what a command builds.** It may add only what it needs to observe the command, without changing the result. Optimization levels and incremental compilation are Cargo's to decide.
+- **Never slower than Cargo alone.** What Cargo or rustc already has in the target directory is used where it is. Kiri loads something only when that is quicker than making it.
 - **A cache problem is not a build problem.** A missing or damaged entry is a miss: build it. Exit status and messages are the command's own.
 - **Ask of every key input which wrong result it prevents.** If two builds can differ in it and still make the same bytes, leave it out.
 - **Ask of every setting whether an unknown project needs it.** If only one user's machines do, it goes. Never decide on a crate or package name.
