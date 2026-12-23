@@ -4,7 +4,7 @@
 
 Measure the time to the same usable result. A cache lookup, a restored binary, an exported workspace and a completed test run are four different finish lines.
 
-Build Kiri and its timed helpers with `--release --locked` before starting the clock. Record their revision, binary size and digest separately from the workload's Cargo profile, which must stay the same across arms. Preparation hashes the Kiri executable, including in `--kiri-control` runs. Debug builds can establish correctness, but do not use their timings to claim release performance or subtract a modeled hashing cost afterward.
+Build Kiri and its timed helpers with `--release --locked` before starting the clock. Record their revision, binary size and digest separately from the workload's Cargo profile, which must stay the same across arms. Preparation snapshots and hashes the source, including in `--kiri-control` runs. Debug builds can establish correctness, but do not use their timings to claim release performance or subtract a modeled hashing cost afterward.
 
 ## Read a receipt
 

@@ -1,6 +1,6 @@
 # Kiri engineering principles
 
-These principles guide design and review. They describe the standard we're aiming for. The [architecture](architecture.md) describes what works today, and the [benchmarks](results.md) show what we've verified.
+These principles guide design and review. They describe the standard we're aiming for. The [architecture](architecture.md) separates the intended design from what works today, and the [benchmarks](results.md) show what we've verified.
 
 ## Correctness comes first
 

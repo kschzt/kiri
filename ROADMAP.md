@@ -8,12 +8,13 @@ A second 1.0 release criterion is a **substantial, repeatable wall-time win over
 
 | Workflow | Public client | Limit |
 | --- | --- | --- |
-| Build Kiri and run regular tests | Linux ARM64 and x86-64, pinned Rust and minimum 1.94 | SDK qualification is separate. |
-| Local disk cache | [Local checkout](docs/checkout.md) or `offline-proof` | Only the sandbox fixture requires a manually prepared [SDK](docs/sdk.md) and sandbox. |
+| Build Kiri and run regular tests | Linux ARM64 and x86-64, pinned Rust and minimum 1.94 | CI on Apple Silicon and Windows x64 checks only the packaged `local` command. SDK qualification is separate. |
+| Local builds | [`cargo kiri local`](docs/checkout.md) | Keeps a private Cargo target directory; it is not an artifact cache. The `--cargo-owned` workspace mode does not run on x86-64 Linux. |
+| Restore from a local store | The [experimental worker](README.md), or the `offline-proof` test build | Neither is for shared or production results. `offline-proof` also requires a manually prepared [SDK](docs/sdk.md) and sandbox. |
 | Workspace `build`, `check`, `test` | Selected requests on configured runners | Uses a configured snapshot, not live checkout edits. Full workspace test parity remains open. |
 | Per-unit reuse | Experimental `--kiri-units` | Restricted native `test --lib` with selected library dependencies. |
-| Shared cache | Native REAPI storage client | Live interoperability and performance still need proof. |
-| Distributed compilation | Fixed [compiler experiment](docs/rustc-execution.md) only | Offline prototype tests don't demonstrate worker execution. |
+| Shared cache | Native REAPI storage client | The [results](docs/results.md) include trials with Buildbarn and NativeLink storage on configured Linux ARM64 runners. Repeatable performance still needs proof. |
+| Distributed compilation | Fixed [compiler experiment](docs/rustc-execution.md) only | Offline tests don't demonstrate worker execution. The workspace trials in the [results](docs/results.md#remote-execution-which-actions-ran-on-workers) used experimental clients, not the public one. |
 
 See the [benchmarks](docs/results.md) for what was measured, including unpublished prototypes and failed comparisons.
 

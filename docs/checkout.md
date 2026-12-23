@@ -38,7 +38,7 @@ The [configured Linux ARM64 runner](architecture.md) is a different workflow: it
 
 * `local cold` creates a private target directory. `local retained` selects an existing directory, **not** a successful action. Cargo still checks its fingerprints and toolchain, decides whether to recompile and executes tests. Look for Cargo's `Fresh` with `--verbose`. There is no serialized success verdict, manifest upload, CAS export or independent reader.
 * The initial partition is for one dependency-free package at the workspace root with ordinary library/binary targets under `src/`. The key hashes the canonical checkout path, Cargo and rustc version reports, current Cargo.toml, Cargo.lock and sorted names and bytes of ordinary Rust sources under `src/`. No Git index, commit, file timestamp, archive or environment dump. New and dirty Rust files count. Cargo can create/update Cargo.lock as in a normal build. A change selects a different target tree, even if its mtime was restored. This trades disk for conservative invalidation; edits don't share intermediate units. Remove unused private targets only when idle.
-* `local uncached` runs the requested offline Cargo operation with a fresh target. Examples include build scripts, proc macros, dependencies, other workspace layouts, non-Rust source assets, links, large files and possible external input markers. The marker filter is conservative, not a Rust parser or proof of hermeticity. Cargo remains authoritative even if a marker isn't recognized. Successful builds retain the reported directory for the user; uncached tests/checks and failed uncached builds discard it. Nothing selects that directory for reuse. Dependencies must already be available offline. Unsupported options, unsafe caches, discovered Cargo config files and compiler overrides are refused rather than retried under different trust settings.
+* `local uncached` runs the requested offline Cargo operation with a fresh target. A package with any dependency, or a workspace with more than one member, is uncached, so default mode compiles it from scratch every time; use [`--cargo-owned`](#opt-in-to-cargo-owned-workspace-targets) where it is supported, or plain Cargo. Other examples include build scripts, proc macros, non-Rust source assets, links, large files and possible external input markers. The marker filter is conservative, not a Rust parser or proof of hermeticity. Cargo remains authoritative even if a marker isn't recognized. Successful builds retain the reported directory for the user; uncached tests/checks and failed uncached builds discard it. Nothing selects that directory for reuse. Dependencies must already be available offline. Unsupported options, unsafe caches, discovered Cargo config files and compiler overrides are refused rather than retried under different trust settings.
 
 ## Reclaim one target or recover from a partial build
 
@@ -52,7 +52,7 @@ The [checkout test](../tests/checkout.rs) truncates a Cargo-reported library **a
 
 ## Opt in to Cargo-owned workspace targets
 
-From the trusted workspace root, with the direct pinned **1.100.1 aarch64-unknown-linux-gnu** toolchain bin first on PATH:
+This mode accepts only Rust and Cargo **1.100.1** on ARM64 GNU Linux, Apple Silicon macOS or Windows x64 MSVC. It refuses x86-64 Linux and other Rust releases. From the trusted workspace root, with that native toolchain's real `bin` directory (not rustup's proxies) first on PATH:
 
 ```sh
 cargo kiri local --cargo-owned "$HOME/kiri-private" test --workspace --verbose
@@ -73,7 +73,7 @@ On an already admitted Cargo-owned host, first establish that plain Cargo can bu
 cargo kiri local --cargo-owned "$HOME/kiri-private" build --target "$triple"
 ```
 
-Only an explicit `build` in this mode takes `--target`, once, as a separate literal name from the pinned rustc's built-in target list. No custom target files. For this invocation the optional root config may contain **only** `[target.<selected-triple>]` with `linker`, `runner`, or both. The linker must be a preinstalled driver basename: `gcc`, `clang` or a toolchain-prefixed name ending in `-gcc` or `-clang` (for example `x86_64-w64-mingw32-gcc`). The runner declaration may name one program (`name` or `./name`, as a string or singleton string array), not a command line. This table matches the selected target; it is **not inactive**. Cargo's `build` does not launch a target runner, and Kiri does not resolve or dispatch it. This does not admit `run` or `test --target`. No rustflags, host overrides or new environment passthrough. In particular, native mode's inactive rustflags exceptions do not apply here.
+Only an explicit `build` in this mode takes `--target` (not on a Windows host), once, as a separate literal name from the pinned rustc's built-in target list. No custom target files. For this invocation the optional root config may contain **only** `[target.<selected-triple>]` with `linker`, `runner`, or both. The linker must be a preinstalled driver basename: `gcc`, `clang` or a toolchain-prefixed name ending in `-gcc` or `-clang` (for example `x86_64-w64-mingw32-gcc`). The runner declaration may name one program (`name` or `./name`, as a string or singleton string array), not a command line. This table matches the selected target; it is **not inactive**. Cargo's `build` does not launch a target runner, and Kiri does not resolve or dispatch it. This does not admit `run` or `test --target`. No rustflags, host overrides or new environment passthrough. In particular, native mode's inactive rustflags exceptions do not apply here.
 
 For this trial the locked offline metadata check includes **all platforms**, so it can reject a project that plain Cargo accepts; the admission check does not omit host build dependencies or target-only packages. The selected triple partitions the private directory in addition to the normal identity. Cargo builds and runs `build.rs` on the host; the script must select target C tools and declare C inputs to Cargo. The target binary is an output, not something Kiri runs. A retained directory is not a cache-hit verdict. Discard it after changing the BYO toolchain or SDK. No shared cache, remote execution, target test execution, SDK distribution or general platform qualification is implied.
 
@@ -84,6 +84,10 @@ The two-job rehearsal is `.github/workflows/byo-cross.yml`. On hosted Ubuntu ARM
 For example, add a `build.rs` containing `fn main() {}` to an otherwise eligible dependency-free crate and run `cargo kiri local "$HOME/kiri-private" check`. Expect `KIRI local uncached reason=build-script`: Cargo discovered a build-script target, whose inputs Kiri doesn't try to predict. Even an empty build script selects a fresh target on every invocation. Keep the script if the package needs it; this message explains reuse, not a build failure.
 
 The reason is one fixed category, not an inventory of files or environment values. `nonstandard-source`, for example, can mean a non-Rust asset under `src/`; `metadata-unavailable` means Cargo's metadata probe failed, while `identity-unavailable` covers unclassified probe errors. Read the following Cargo diagnostics for the result of the requested operation.
+
+## Stop using local mode
+
+Run `cargo` directly. Local mode writes no Kiri configuration to your project and leaves its `target/` alone. Once no build is using it, you can delete the private directory. `cargo uninstall cargo-kiri` removes the installed commands.
 
 ## Boundary
 

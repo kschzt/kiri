@@ -8,7 +8,7 @@ On a public Cargo 1.94 fixture, `RUSTC_WRAPPER` supplied an unchanged dependency
 
 ## Integration status
 
-The single-Cargo mechanism has been demonstrated on native x86_64. The integration branch now includes both CLI entry points, the stock-Cargo adapter, supervised publication, and a Linux target view that binds verified outputs to the paths Cargo consumers actually open. Direct local delegation does not authorize publication. A supervised writer verifies the outputs before signalling readiness and waits for successful Cargo completion before admitting the result to the cache.
+The single-Cargo mechanism has been demonstrated on native x86_64. The repository now includes both CLI entry points, the stock-Cargo adapter, supervised publication, and a Linux target view that binds verified outputs to the paths Cargo consumers actually open. Direct local delegation does not authorize publication. A supervised writer verifies the outputs before signalling readiness and waits for successful Cargo completion before admitting the result to the cache.
 
 The remaining distinction is deployment: a host-injected development job and an independently authorized installed CLI are different qualification targets. The latter must pass the real parent-only edit, changed-input controls and full-session cancellation before rollout. See [session qualification](qualification.md#session-qualification-what-the-tests-establish).
 

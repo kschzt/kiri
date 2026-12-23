@@ -46,7 +46,7 @@ Retain the checkout commit, tool versions, exit status and test summaries (inclu
 Cargo reports `#[ignore]` tests but does not execute them by default. Don't count them as passes or enable them all on the regular runner:
 
 - The [checkout test](checkout.md#qualification) needs an unconfigured user account and no Kiri runner policy. The [Cargo invalidation test](learn.md) needs an isolated runner with `RUST_BIN` and a native linker. Neither needs a mounted SDK.
-- The `offline-proof` cache experiments and `native-wrapper` gate below use separate runner setups. Provision any privileged mounts or operator-owned policy **beforehand**; run the tests themselves unprivileged. The regular matrix does not enable `native-wrapper`.
+- The `offline-proof` cache experiments and `native-wrapper` gate below use separate runner setups. Provision any privileged mounts or operator-owned policy **beforehand**; run the tests themselves unprivileged. The regular matrix does not enable `native-wrapper`; the pinned ARM64 CI job runs that binary's unit tests as a separate step, but not the two integration suites.
 - The `remote-execution` tests exercise client behavior, not a worker. Live [execution](rustc-execution.md) and [shared storage](native-buildbarn.md) require separately authorized services, identities and server evidence.
 
 On an unconfigured, non-root Linux host with the pinned toolchain first on `PATH`, run the same checkout oracle as hosted CI:
