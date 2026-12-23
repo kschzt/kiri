@@ -2,11 +2,11 @@
 use crate::{
     worker::{
         asked::{names, Listener},
-        digest::key,
         executor::{Request, Run},
         files::{modified, newest, Time},
         kinds::archive::{pack, unpack},
         pipeline::Action,
+        places::Places,
         processor,
         services::Services,
         stage::Stage,
@@ -18,7 +18,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs, io,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
@@ -54,6 +54,7 @@ pub struct Script<'a> {
     listener: Option<Listener>,
     label: String,
     out: PathBuf,
+    places: Places,
     immutable: Vec<PathBuf>,
     /// The compiler's identity, the program and its arguments.
     parts: (String, Blob, Vec<OsString>),
@@ -83,6 +84,9 @@ impl Action for Script<'_> {
     fn event(&self, what: &str) -> Value {
         json!({"phase":format!("script_{what}"),"package":self.label})
     }
+    fn places(&self) -> &Places {
+        &self.places
+    }
     fn selector(&self) -> Result<Blob> {
         let vars: Vec<_> = self
             .given
@@ -104,8 +108,8 @@ impl Action for Script<'_> {
                 }
             }
         }
-        let key = key(&(
-            "kiri/script-run/selector/2",
+        let key = self.places.key(&(
+            "kiri/script-run/selector/3",
             &self.parts,
             &self.given.cwd,
             &vars,
@@ -136,7 +140,10 @@ impl Action for Script<'_> {
             .filter(|k| !matches!(k.as_str(), "NUM_JOBS" | "CARGO_MAKEFLAGS" | "RUSTC_WRAPPER"))
             .map(|k| (k, self.given.var(k)))
             .collect();
-        let key = key(&("kiri/script-run/2", selector, d, found, &vars))?;
+        let files: BTreeMap<_, _> = d.files.iter().map(|p| (p, ())).collect();
+        let found: BTreeMap<_, _> = found.iter().map(|f| (&f.path, f)).collect();
+        let parts = ("kiri/script-run/3", selector, files, found, &vars);
+        let key = self.places.key(&parts)?;
         processor::bind(key, vars.iter().filter_map(|(_, v)| v.as_ref()?.to_str()))
     }
     fn before(&self) -> Result<Vec<Found>> {
@@ -209,10 +216,7 @@ impl<'a> Script<'a> {
     fn new(services: &'a Services, request: &'a Request) -> Result<Self> {
         let digests = &services.digests;
         let rustc = request.var("RUSTC").context("no RUSTC")?;
-        let home = request
-            .var("CARGO_HOME")
-            .map(PathBuf::from)
-            .or_else(|| Some(PathBuf::from(request.var("HOME")?).join(".cargo")));
+        let home = request.cargo_home();
         let out = PathBuf::from(request.var("OUT_DIR").context("no OUT_DIR")?);
         let mut started = request.clone();
         // Without it the run is stored all the same, as that of a static program is.
@@ -221,8 +225,10 @@ impl<'a> Script<'a> {
         if let Some(l) = &listener {
             started.env.extend(l.variables(request.var("LD_PRELOAD")));
         }
+        let (sys, compiler) = compiler(digests, request, rustc)?;
         Ok(Self {
             services,
+            places: Places::new(request, &out, &sys),
             given: request,
             request: started,
             listener,
@@ -238,7 +244,7 @@ impl<'a> Script<'a> {
                 .flat_map(|h| [h.join("registry"), h.join("git")])
                 .collect(),
             parts: (
-                compiler(digests, request, rustc)?.1.hash,
+                compiler.hash,
                 digests.of(Path::new(&request.program))?,
                 request.args.clone(),
             ),

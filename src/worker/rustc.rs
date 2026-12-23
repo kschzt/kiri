@@ -3,6 +3,7 @@ use anyhow::{bail, ensure, Context, Result};
 use std::{
     collections::BTreeSet,
     ffi::{OsStr, OsString},
+    os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
 };
 
@@ -34,6 +35,15 @@ pub fn state_root(args: &[OsString], cwd: &Path) -> Option<PathBuf> {
     let mut named = options.filter_map(|(_, _, o)| o.strip_prefix("incremental="));
     Some(cwd.join(named.next_back()?))
 }
+/// The values of an option that is written as `--cfg x` or `--cfg=x`.
+pub fn values<'a>(a: &'a [OsString], option: &str) -> Vec<&'a OsStr> {
+    let next = a.windows(2).filter(|w| w[0] == option).map(|w| &*w[1]);
+    let same = a.iter().filter_map(|a| {
+        let value = a.as_bytes().strip_prefix(option.as_bytes())?;
+        value.strip_prefix(b"=").map(OsStr::from_bytes)
+    });
+    next.chain(same).collect()
+}
 /// Whether a compile is incremental changes its result; where the state is does not.
 pub fn without_state_folder(raw: &[OsString]) -> Vec<OsString> {
     let mut v = raw.to_vec();
@@ -47,6 +57,8 @@ pub fn without_state_folder(raw: &[OsString]) -> Vec<OsString> {
 pub struct Unit {
     pub name: String,
     pub source: PathBuf,
+    /// The source as the command names it.
+    pub given: PathBuf,
     pub cwd: PathBuf,
     pub out: PathBuf,
     pub slots: Vec<String>,
@@ -64,6 +76,8 @@ pub struct Unit {
     /// A proc macro.
     pub macros: bool,
     pub incremental: bool,
+    /// See shows_folders().
+    pub shows_folders: bool,
     /// Debug info goes to files of its own; see debug_file().
     pub split: bool,
 }
@@ -131,6 +145,52 @@ fn known_codegen(o: &str) -> bool {
         "split-debuginfo" => matches!(v, "off" | "packed" | "unpacked"),
         _ => false,
     }
+}
+/// Whether the outputs name every folder they depend on in a form that `places` finds.
+/// Only what `tests/controls/two_folders.py` compared between folders is listed. Not
+/// listed, for example: `instrument-coverage`, which compresses paths, and `rpath`, which
+/// stores how deep the output is. Those results stay where they were made.
+fn shows_folders(raw: &[OsString], kinds: &[&str], links: bool) -> bool {
+    let kind = |k: &&str| matches!(*k, "lib" | "rlib" | "proc-macro" | "bin" | "test");
+    let option = |o: &str| match o.split('=').next().unwrap_or(o) {
+        "metadata"
+        | "extra-filename"
+        | "opt-level"
+        | "codegen-units"
+        | "debuginfo"
+        | "split-debuginfo"
+        | "strip"
+        | "debug-assertions"
+        | "overflow-checks"
+        | "panic"
+        | "embed-bitcode"
+        | "lto"
+        | "linker-plugin-lto"
+        | "prefer-dynamic"
+        | "target-cpu"
+        | "target-feature"
+        | "force-frame-pointers" => true,
+        // These only concern a link.
+        "linker" | "link-arg" | "link-args" => !links,
+        _ => false,
+    };
+    let mut unstable = raw.iter().enumerate().filter_map(|(i, a)| {
+        let o = a.to_str()?.strip_prefix("-Z")?;
+        match o.is_empty() {
+            true => raw.get(i + 1)?.to_str(),
+            false => Some(o),
+        }
+    });
+    // A linker may compress it.
+    let debug = raw.iter().any(|a| a == "-g")
+        || codegen(raw).iter().any(|(_, _, o)| {
+            let level = o.strip_prefix("debuginfo=");
+            level.is_some_and(|l| !matches!(l, "0" | "none"))
+        });
+    kinds.iter().all(kind)
+        && codegen(raw).iter().all(|(_, _, o)| option(o))
+        && unstable.all(|o| o.starts_with("embed-metadata="))
+        && !(links && debug)
 }
 /// With `embed-metadata=no` the metadata is only in the file beside the library. Cargo
 /// then names both files for each dependency, so both are in the key.
@@ -302,6 +362,7 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Result<Unit> {
                 "--forbid=",
                 "--force-warn=",
                 "--remap-path-prefix=",
+                "--remap-path-scope=",
                 "--cfg=",
                 "--check-cfg=",
                 "--extern=",
@@ -314,7 +375,7 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Result<Unit> {
             .iter()
             .any(|p| w.starts_with(p)) => {}
             w if source.is_none() && !w.starts_with('-') && w.ends_with(".rs") => {
-                source = Some(cwd.join(w))
+                source = Some(PathBuf::from(w))
             }
             _ => bail!("argument {w}"),
         }
@@ -353,13 +414,16 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Result<Unit> {
     }
     // The linker's list tells what one link read.
     ensure!(linked <= 1, "links more than one file");
+    let given = source.context("no source file")?;
     Ok(Unit {
-        source: source.context("no source file")?,
+        source: cwd.join(&given),
+        given,
         out: out.context("no output directory")?,
         slots,
         links: linked == 1,
         bundles: !checked && kinds.contains(&"staticlib"),
         target,
+        shows_folders: shows_folders(raw, &kinds, linked == 1),
         test: kinds.contains(&"test"),
         macros: !checked && kinds == ["proc-macro"],
         incremental: codegen(raw)
@@ -386,6 +450,31 @@ mod tests {
     fn of(s: &str) -> Result<Unit> {
         let args: Vec<_> = s.split_whitespace().map(Into::into).collect();
         parse(&args, Path::new("/w"))
+    }
+    #[test]
+    fn only_compared_options_show_folders() -> Result<()> {
+        let base = "--crate-name a src/lib.rs --emit=dep-info,link --out-dir /t --crate-type";
+        let shows = |s: &str| of(&format!("{base} {s}")).map(|u| u.shows_folders);
+        for s in [
+            "lib",
+            "bin -C opt-level=3",
+            "lib -Clink-arg=-fuse-ld=lld -Ctarget-cpu=native",
+        ] {
+            assert!(shows(s)?, "{s}");
+        }
+        for s in [
+            "cdylib",
+            "bin -Clink-arg=-s",
+            "lib -C instrument-coverage",
+            "bin -Crpath",
+            "lib -Zthreads=2",
+            "lib -Z threads=2",
+            "proc-macro -C debuginfo=1",
+            "lib -C incremental=/i",
+        ] {
+            assert!(!shows(s)?, "{s}");
+        }
+        Ok(())
     }
     #[test]
     fn only_ordinary_libraries_are_storable() {

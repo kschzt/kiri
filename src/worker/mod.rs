@@ -11,6 +11,7 @@ mod linker;
 mod native_tool;
 mod pieces;
 mod pipeline;
+mod places;
 mod processor;
 mod rustc;
 pub mod services;

@@ -90,6 +90,10 @@ impl Request {
     pub fn split(&self, name: &str) -> Vec<PathBuf> {
         env::split_paths(self.var(name).unwrap_or_default()).collect()
     }
+    pub fn cargo_home(&self) -> Option<PathBuf> {
+        let named = self.var("CARGO_HOME").map(PathBuf::from);
+        named.or_else(|| Some(PathBuf::from(self.var("HOME")?).join(".cargo")))
+    }
     /// Another program, started the way this command is.
     pub fn start(&self, program: impl AsRef<OsStr>) -> Command {
         let mut c = Command::new(program);
@@ -176,10 +180,13 @@ pub fn local(request: &Request) -> io::Result<Run> {
         },
     })
 }
-/// Whether rustc says in this line that the metadata is ready.
+/// Whether rustc names an output in this line.
+pub fn is_artifact(line: &[u8]) -> bool {
+    line.starts_with(br#"{"$message_type":"artifact""#)
+}
+/// Whether it says that the metadata is ready.
 pub fn announces(line: &[u8]) -> bool {
-    let line = String::from_utf8_lossy(line);
-    line.contains(r#""$message_type":"artifact""#) && line.contains(r#""emit":"metadata""#)
+    is_artifact(line) && String::from_utf8_lossy(line).contains(r#""emit":"metadata""#)
 }
 /// The lock in a folder in `root` that the process `pid`, or one it started, has open.
 fn locked(pid: u32, root: &Path) -> Option<PathBuf> {

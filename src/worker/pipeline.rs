@@ -1,20 +1,26 @@
 //! The one way a result is reused: key, lookup and restore, or run and publish.
 //! See docs/architecture.md.
 use super::{
-    executor::{announces, crashed, when_idle, Cost, Request, Run},
+    executor::{announces, crashed, is_artifact, when_idle, Cost, Request, Run},
     files::{self, Time},
+    places::{Bound, Places},
     services::Services,
     stage::Stage,
     store::{within, Store, Streams, Tier, LOOKUP, TRANSFER},
 };
 use crate::Blob;
 use anyhow::{ensure, Result};
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    fs, io,
+    fs::{self, File},
+    io,
     path::{Path, PathBuf},
     process::ExitStatus,
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Mutex,
+    },
     time::Instant,
 };
 
@@ -39,6 +45,23 @@ pub trait Action: Sync {
     /// Whether compiles read the outputs.
     fn read_by_compiles(&self) -> bool;
     fn event(&self, what: &str) -> Value;
+
+    /// The folders whose place does not count, unless a result depends on it.
+    fn places(&self) -> &Places;
+    /// Those stored files that are only text about the build. They name this build's
+    /// folders wherever they are restored; nothing else is ever changed.
+    fn text(&self) -> &[String] {
+        &[]
+    }
+    /// The folders that the result depends on, as far as that is known before a run. A
+    /// program that was told its folders can do anything with them, such as store a hash.
+    fn belongs(&self) -> Bound {
+        self.places().all()
+    }
+    /// Add the folders that this run depended on although no output may show it.
+    fn used(&self, _: &Self::Reads, _: &mut Bound) -> Result<()> {
+        Ok(())
+    }
 
     /// Everything known before a run. It leads to what the last run read.
     fn selector(&self) -> Result<Blob>;
@@ -74,6 +97,12 @@ pub trait Action: Sync {
     fn install(&self, stage: &Path, reads: &Self::Reads, files: &[(String, Blob)]) -> Result<()>;
 }
 
+/// What is stored under the selector. Folders have their symbols in it.
+#[derive(Serialize, Deserialize)]
+struct List {
+    reads: Value,
+    bound: Bound,
+}
 /// What became of an action.
 pub struct Done<'a, A: Action> {
     pub status: ExitStatus,
@@ -89,7 +118,7 @@ pub fn run<'a, A: Action>(
     mut execute: impl FnMut(&Request) -> io::Result<Run>,
 ) -> io::Result<Done<'a, A>> {
     let began = Instant::now();
-    let selector = action.selector();
+    let selector = selector(action);
     if let Ok(selector) = &selector {
         if let Some((streams, copy)) = lookup(services, action, selector, began) {
             return Ok(Done {
@@ -166,6 +195,7 @@ pub struct Copied<'a, A: Action> {
     action: &'a A,
     selector: Blob,
     key: Blob,
+    group: Blob,
     streams: Streams,
     stage: Stage,
 }
@@ -177,12 +207,10 @@ impl<A: Action> Copied<'_, A> {
         if let Some(tier) = stores.tiers().first() {
             let _ = stores.block_on(async {
                 let near = tier.open().await?;
-                let (selector, key) = (&self.selector, &self.key);
                 publish(
                     self.action,
                     &near,
-                    selector,
-                    key,
+                    (&self.selector, &self.key, &self.group),
                     &self.stage,
                     &self.streams,
                 )
@@ -211,8 +239,10 @@ impl<A: Action> Ran<'_, A> {
         let stored = self.store();
         let good = stored.is_ok();
         let what = match stored {
-            Ok(key) => {
+            Ok((key, bound, read)) => {
                 times["key"] = json!(key.hash);
+                times["bound"] = json!(bound);
+                times["read_ms"] = json!(read);
                 times["upload_ms"] = json!(ms(began));
                 "published"
             }
@@ -228,34 +258,78 @@ impl<A: Action> Ran<'_, A> {
             action.keep(&cost, replace);
         }
     }
-    fn store(self) -> Result<Blob> {
+    fn store(self) -> Result<(Blob, Bound, u64)> {
         let (action, stores, stage) = (self.action, &self.services.stores, &self.stage);
-        let (services, out) = (self.services, action.out());
+        let (services, out, places) = (self.services, action.out(), action.places());
+        // The contents are read once: for the digest, and to find the folders in them.
+        let (bound, spent) = (Mutex::new(action.belongs()), AtomicU64::new(0));
+        let read = |file: &File| {
+            let began = Instant::now();
+            let blob = places.read(file, &mut bound.lock().unwrap())?;
+            spent.fetch_add(ms(began), Relaxed);
+            Ok(blob)
+        };
         // At once, if a compile that starts soon needs the digests.
         if action.read_by_compiles() {
-            stage.teach(&services.digests, out)?;
+            stage.teach(&services.digests, out, read)?;
         }
         let (selector, before, start) = (&self.selector, self.before, self.start);
-        let (reads, key) = when_idle(|| {
+        let (reads, key, streams) = when_idle(|| {
             if !action.read_by_compiles() {
-                stage.teach(&services.digests, out)?;
+                stage.teach(&services.digests, out, read)?;
             }
             let reads = action.reads(&self.run, stage)?;
             // Read the inputs before looking for changes, so that none is missed.
             let key = action.key(selector, &reads)?;
+            action.used(&reads, &mut bound.lock().unwrap())?;
             action.unchanged(before, start, &reads)?;
-            ensure!(action.selector()? == *selector, "an input changed");
-            anyhow::Ok((reads, key))
+            ensure!(self::selector(action)? == *selector, "an input changed");
+            for n in action.text() {
+                stage.rewrite(n, |text| places.name(text))?;
+            }
+            for n in stored(action, stage)?.iter().filter(|n| !stage.is_read(n)) {
+                stage.read(n, read)?;
+            }
+            let (stdout, stderr) = (&self.run.stdout, &self.run.stderr);
+            // Only the lines about outputs. In another one, a path can come from a source or a
+            // library, and then it stays what it is.
+            let name = |text: &[u8]| -> Vec<u8> {
+                let lines = text.split_inclusive(|b| *b == b'\n');
+                let named = lines.map(|l| match is_artifact(l) {
+                    true => places.name(l),
+                    false => l.to_vec(),
+                });
+                named.flatten().collect()
+            };
+            let streams = (name(stdout), name(stderr));
+            let same = places.real(&streams.0) == *stdout && places.real(&streams.1) == *stderr;
+            ensure!(same, "a message looks like a symbol");
+            let mut bound = bound.lock().unwrap();
+            for text in [&streams.0, &streams.1] {
+                places.search(text, &mut bound);
+            }
+            anyhow::Ok((reads, key, streams))
         })?;
+        let bound = bound.into_inner().unwrap();
+        let key = places.bind(&key, &bound)?;
+        let group = places.bind(&action.group()?, &bound)?;
         let _turn = stores.turn(&key);
-        fs::write(stage.join(A::LIST), serde_json::to_vec(&reads)?)?;
-        let streams = (self.run.stdout, self.run.stderr);
+        let list = List {
+            reads: places.named(&reads)?,
+            bound,
+        };
+        fs::write(stage.join(A::LIST), serde_json::to_vec(&list)?)?;
         // Asks again which there are: the lookup may have found one that does not answer.
         let send =
-            async |db: &Store| publish(action, db, &self.selector, &key, stage, &streams).await;
-        stores.everywhere(send, |tier, e| failed(self.services, action, tier, e))?;
-        Ok(key)
+            async |db: &Store| publish(action, db, (selector, &key, &group), stage, &streams).await;
+        stores.everywhere(send, |tier, e| failed(services, action, tier, e))?;
+        Ok((key, list.bound, spent.into_inner()))
     }
+}
+/// Folders that cannot share a result do not share a list of inputs either: each would
+/// replace the other's.
+fn selector<A: Action>(action: &A) -> Result<Blob> {
+    action.places().bind(&action.selector()?, &action.belongs())
 }
 fn lookup<'a, A: Action>(
     services: &'a Services,
@@ -276,13 +350,16 @@ fn lookup<'a, A: Action>(
             {
                 return Ok(None);
             }
-            let reads = serde_json::from_slice(&fs::read(dir.join(A::LIST))?)?;
+            let list: List = serde_json::from_slice(&fs::read(dir.join(A::LIST))?)?;
+            let places = action.places();
+            let reads = places.located(list.reads)?;
             // A listed file may simply be gone now.
             let Ok(key) = action.key(selector, &reads) else {
                 return Ok(None);
             };
+            let key = places.bind(&key, &list.bound)?;
             let hit = db.restore(&key, action.names(), |n| action.may_add(n), dir);
-            let Some((streams, files)) = within(TRANSFER, hit).await? else {
+            let Some((streams, mut files)) = within(TRANSFER, hit).await? else {
                 return Ok(None);
             };
             let copy = (i > 0).then(|| -> Result<_> {
@@ -297,12 +374,24 @@ fn lookup<'a, A: Action>(
                     action,
                     selector: selector.clone(),
                     key: key.clone(),
+                    group: places.bind(&action.group()?, &list.bound)?,
                     streams: streams.clone(),
                     stage: held,
                 })
             });
             let copy = copy.and_then(Result::ok);
             let _ = db.used(&key);
+            for n in action.text() {
+                // A new file: the one that was fetched may be held for another store.
+                let (from, to) = (dir.join(n), dir.join("text"));
+                let text = places.real(&fs::read(&from)?);
+                fs::copy(&from, &to)?;
+                fs::write(&to, &text)?;
+                fs::rename(to, from)?;
+                for (_, b) in files.iter_mut().filter(|(f, _)| f == n) {
+                    *b = Blob::bytes(&text);
+                }
+            }
             let put = |(n, _): &(String, _)| fs::metadata(dir.join(n));
             let put = files.iter().map(put).collect::<io::Result<Vec<_>>>()?;
             action.install(dir, &reads, &files)?;
@@ -312,6 +401,7 @@ fn lookup<'a, A: Action>(
                     let _ = services.digests.learn(&action.out().join(n), m, b);
                 }
             }
+            let streams = (places.real(&streams.0), places.real(&streams.1));
             Ok(Some((key, streams, copy)))
         });
         match found {
@@ -332,20 +422,23 @@ fn lookup<'a, A: Action>(
 async fn publish<A: Action>(
     action: &A,
     db: &Store,
-    selector: &Blob,
-    key: &Blob,
+    (selector, key, group): (&Blob, &Blob, &Blob),
     stage: &Stage,
     streams: &Streams,
 ) -> Result<()> {
-    db.file(&action.group()?, key, selector, 0)?;
+    db.file(group, key, selector, 0)?;
     if !db.whole(key).await.unwrap_or(false) {
-        let added = stage.names()?.into_iter().filter(|n| action.may_add(n));
-        let names: Vec<_> = action.names().iter().cloned().chain(added).collect();
-        db.publish(key, &names, stage, streams).await?;
+        db.publish(key, &stored(action, stage)?, stage, streams)
+            .await?;
     }
     let list = [A::LIST.into()];
     db.publish(selector, &list, stage, &Streams::default())
         .await
+}
+/// The names of all files that belong to the result.
+fn stored<A: Action>(action: &A, stage: &Stage) -> Result<Vec<String>> {
+    let added = stage.names()?.into_iter().filter(|n| action.may_add(n));
+    Ok(action.names().iter().cloned().chain(added).collect())
 }
 fn ms(since: Instant) -> u64 {
     since.elapsed().as_millis() as u64

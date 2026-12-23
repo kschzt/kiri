@@ -10,8 +10,9 @@ use crate::{
         },
         linker,
         pipeline::Action,
+        places::{Bound, Places},
         processor,
-        rustc::{parse, state_root, without_state_folder, Unit},
+        rustc::{parse, state_root, values, without_state_folder, Unit},
         services::Services,
         stage::Stage,
         state,
@@ -39,6 +40,7 @@ pub struct Compile<'a> {
     request: Request,
     unit: Unit,
     sys: PathBuf,
+    places: Places,
     /// The compiler, and the linker if this links.
     tools: Blob,
     /// Where the linker looks for libraries.
@@ -97,6 +99,7 @@ impl<'a> Compile<'a> {
             tools = key(&(tools, programs))?;
         }
         Ok(Self {
+            places: Places::new(given, &unit.out, &sys),
             services,
             given,
             request,
@@ -128,9 +131,10 @@ impl Compile<'_> {
         }
         Ok(named)
     }
-    /// What the state of this command is stored under.
+    /// What the state of this command is stored under. It belongs to its folders.
     fn state(&self) -> Result<Blob> {
-        command(self, "kiri/state/1", None)
+        let command = command(self, "kiri/state/2", None)?;
+        self.places.bind(&command, &self.places.all())
     }
 }
 impl Action for Compile<'_> {
@@ -156,6 +160,37 @@ impl Action for Compile<'_> {
     }
     fn event(&self, what: &str) -> Value {
         json!({"phase":format!("library_{what}"),"crate":self.unit.name,"identify_ms":self.identified})
+    }
+    fn places(&self) -> &Places {
+        &self.places
+    }
+    fn text(&self) -> &[String] {
+        &self.unit.slots[..1]
+    }
+    /// rustc hashes the directory it runs in, and `file!()` begins like the source.
+    fn belongs(&self) -> Bound {
+        if !self.unit.shows_folders {
+            return self.places.all();
+        }
+        let mut bound = Bound::new();
+        for path in [&self.unit.cwd, &self.unit.given] {
+            self.places.told(path, &mut bound);
+        }
+        bound
+    }
+    /// A constant can depend on a variable, and a condition on a `--cfg` value, without a
+    /// trace. A macro is a program like a build script: it was told its folders, and does
+    /// not say what it does with them.
+    fn used(&self, reads: &Inputs, bound: &mut Bound) -> Result<()> {
+        if !reads.macros.is_empty() {
+            *bound = self.places.all();
+            return Ok(());
+        }
+        let vars = reads.env.iter().filter_map(|k| self.given.var(k));
+        for value in vars.chain(values(&self.given.args, "--cfg")) {
+            self.places.search(value.as_bytes(), bound);
+        }
+        Ok(())
     }
     fn selector(&self) -> Result<Blob> {
         // Branches differ in which files they have; each gets its own input list.
@@ -247,7 +282,7 @@ impl Action for Compile<'_> {
 }
 const LINKED: &str = "linked";
 
-const SELECTOR: &str = "kiri/runner-library/selector/3";
+const SELECTOR: &str = "kiri/runner-library/selector/4";
 /// The command and its tools, whatever the sources contain now.
 fn command(c: &Compile, kind: &str, source: Option<Blob>) -> Result<Blob> {
     let u = &c.unit;
@@ -264,7 +299,9 @@ fn command(c: &Compile, kind: &str, source: Option<Blob>) -> Result<Blob> {
         .into_iter()
         .filter(|a| !a.as_bytes().starts_with(b"--diagnostic-width="))
         .collect();
-    let key = key(&(kind, &c.tools, args, source, &u.cwd, vars))?;
+    let key = c
+        .places
+        .key(&(kind, &c.tools, args, source, &u.cwd, vars))?;
     processor::bind(key, c.given.args.iter().filter_map(|a| a.to_str()))
 }
 /// What Clippy reads without reporting it.
@@ -347,23 +384,23 @@ fn product(c: &Compile, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
     ensure!(inputs.files.contains(&u.source), "wrong input list");
     let externs = u.externs.iter().map(|(_, p)| p);
     let known = digests.all(inputs.files.iter().chain(externs).chain(&inputs.linked))?;
-    let files: Vec<_> = inputs
+    let files: BTreeMap<_, _> = inputs
         .files
         .iter()
         .map(|p| {
             let other = other_module(p).is_some_and(|p| p.exists());
-            (p, &known[p], other)
+            (p, (&known[p], other))
         })
         .collect();
     let mut names = inputs.env.clone();
-    let mut extra = Vec::new();
+    let mut extra = BTreeMap::new();
     if !inputs.macros.is_empty() {
         let (read, vars) = macro_inputs(c.given, u)?;
         let made = assembles(c, inputs)?;
         for p in read.into_iter().chain(made).chain(inputs.macros.clone()) {
             let b = p.is_file().then(|| digests.of(&p)).transpose()?;
             let dir = p.is_dir().then(|| p.canonicalize()).transpose()?;
-            extra.push((p, b, dir));
+            extra.insert(p, (b, dir));
         }
         names.extend(vars);
         names.extend(
@@ -383,23 +420,28 @@ fn product(c: &Compile, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
         u.search.iter().map(|(k, d)| found((k, d))).collect()
     };
     if u.links || u.bundles {
-        let linked: Vec<_> = inputs.linked.iter().map(|p| (p, &known[p])).collect();
+        let linked: BTreeMap<_, _> = inputs.linked.iter().map(|p| (p, &known[p])).collect();
         let names: Vec<_> = u
             .search
             .iter()
             .map(|(k, d)| (k, d, linker::names(d)))
             .collect();
         let candidates = linker::candidates(&c.linker_dirs, &inputs.linked);
-        let kind = "kiri/runner-link/product/2";
+        let candidates: BTreeMap<_, _> = candidates.into_iter().map(|p| (p, ())).collect();
+        let kind = "kiri/runner-link/product/3";
         let linked = (linked, candidates, names);
-        let link = key(&(kind, selector, files, extra, vars, externs, linked))?;
+        let link = c
+            .places
+            .key(&(kind, selector, files, extra, vars, externs, linked))?;
         return match u.bundles {
-            true => key(&("kiri/runner-archive/product/1", link, search()?)),
+            true => c
+                .places
+                .key(&("kiri/runner-archive/product/2", link, search()?)),
             false => Ok(link),
         };
     }
-    key(&(
-        "kiri/runner-library/product/2",
+    c.places.key(&(
+        "kiri/runner-library/product/3",
         selector,
         files,
         extra,
