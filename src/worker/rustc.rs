@@ -156,6 +156,7 @@ fn known_codegen(o: &str) -> bool {
         | "lto"
         | "linker-plugin-lto"
         | "linker-flavor"
+        | "linker-features"
         | "link-self-contained"
         | "link-dead-code"
         | "default-linker-libraries"
@@ -525,6 +526,9 @@ mod tests {
             assert!(of(&format!("{base} {extra}")).is_err(), "{extra}");
         }
         assert!(of(&format!("{base} -l static:+verbatim=x.a")).is_ok());
+        for linker in ["-Clinker-features=-lld", "-C linker-features=-lld"] {
+            assert!(of(&format!("{base} {linker}")).is_ok(), "{linker}");
+        }
         let elsewhere = of(&format!("{base} --target x86_64-unknown-linux-musl"));
         assert_eq!(
             elsewhere.unwrap().target.unwrap(),
