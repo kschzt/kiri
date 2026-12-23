@@ -8,7 +8,7 @@ It works the same for any Rust project, on a laptop or with remote workers.
 
 ## Who owns the build
 
-`kiri test` and `cargo kiri test` are one program, and so are `kiri build` and any other Cargo command. It is the process you start, it is Cargo's parent, and it stays until Cargo ends. A second process beside it answers the requests, so that you get your prompt back while the last uploads finish.
+`kiri test` and `cargo kiri test` are one program, and so are `kiri build` and any other Cargo command. It is the process you start, it is Cargo's parent, and it stays until Cargo ends. A second process beside it answers the requests, so that you get your prompt back while the last uploads finish. In CI, where the machine may disappear afterwards, `kiri` waits for them.
 
 ```text
 You
@@ -84,6 +84,7 @@ Cargo starts build scripts itself. After one was compiled or restored, `kinds/la
 | File | Owns |
 |---|---|
 | `store.rs` | the local store, which is compressed, and the shared one; the entry format, time limits, skipping a store that does not answer |
+| `limit.rs` | the size of Kiri's own local store, and what is deleted first |
 | `digest.rs` | the memory of file digests, and `key`, through which every selector and key is made |
 | `events.rs` | the metrics file, and one `kiri:` line per Cargo run |
 | `services.rs` | putting these together, and facts shared by one Cargo run |

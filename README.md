@@ -49,11 +49,13 @@ A shared store is any REAPI service. Give Kiri its address:
 export KIRI_STORE_URL=grpc://cache.example:50051
 ```
 
+The project, its target folder and Cargo's home must have the same paths on every machine, as they usually do in CI. Sharing between different folders is [on the roadmap](ROADMAP.md).
+
 Use `grpcs://` for an encrypted connection. Share a store only among people and machines that trust each other: whoever can write to it decides what the others run.
 
 If you can't start builds with `kiri`, for example because another tool runs Cargo, set Cargo's `RUSTC_WRAPPER` to the worker instead. The [worker guide](docs/runner-rollout.md) has the details.
 
-Already using sccache or a compiler wrapper of your own? Cargo has room for only one, so Kiri steps aside: it names the setting in one line and leaves the compiling to your wrapper. Remove the setting to use Kiri's cache.
+Already using sccache or a compiler wrapper of your own? Cargo has room for only one, so Kiri steps aside: it says so in one line and leaves the compiling to your wrapper. To use Kiri's cache, remove `RUSTC_WRAPPER` from your environment or `rustc-wrapper` from Cargo's configuration.
 
 ## Platforms
 

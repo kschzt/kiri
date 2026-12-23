@@ -37,9 +37,9 @@ On a new machine the folder is empty, and a first edit deep in the project would
 
 ## Local and shared stores
 
-The local store is asked first, then the shared one. What comes from the shared store is kept locally as well.
+The local store is asked first, then the shared one. What comes from the shared store is kept locally as well. In CI, where `CI` is set, a shared store is used alone, because a machine that starts empty gains nothing from a second copy.
 
-Local files are compressed with zstd, which takes about a quarter of the space for test programs. The store stays under 10 GB: older versions of the same result go first, then what hasn't been used for longest. If a file is gone, that is an ordinary miss. If its contents are damaged, Kiri compiles and stores a good copy in its place.
+Local files are compressed with zstd, which takes about a quarter of the space for test programs. Kiri's own store stays under 10 GB: older versions of the same result go first, then what hasn't been used for longest. If a file is gone, that is an ordinary miss. If its contents are damaged, Kiri compiles and stores a good copy in its place. A folder that you name with `KIRI_LOCAL_STORE` is yours: it is used in CI too, and Kiri never deletes anything from it.
 
 A shared store is any service that speaks the [Remote Execution API](https://github.com/bazelbuild/remote-apis): its action cache holds the entries, its content-addressable store the files. The entries are Kiri's own, so other clients of the same service don't share results with Kiri. They aren't commands for a worker either.
 

@@ -25,4 +25,4 @@ Read [how Kiri builds a result](docs/architecture.md) first. It is the design ev
 
 ## Land it
 
-Use a focused PR with the required checks, and update the pages it makes wrong in the same PR. The guides describe what the merged code does, so a page lands with the code that makes it true. This repository is public: no private source, project names, hosts, paths or credentials in code, tests, commits or reports. Releases need the maintainer's explicit yes.
+Use a focused PR with the required checks, and update the pages it makes wrong in the same PR. Until 1.0 is released, the guides describe 1.0 and the [roadmap](ROADMAP.md) lists what the main branch still lacks. When you land something from that list, take it off. Anything else a page says must be true of the merged code. This repository is public: no private source, project names, hosts, paths or credentials in code, tests, commits or reports. Releases need the maintainer's explicit yes.
