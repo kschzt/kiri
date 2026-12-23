@@ -1,6 +1,6 @@
 //! Storage-only REAPI. One persistent authenticated channel; no execution client.
 use crate::{proto as p, Blob};
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use futures_util::{stream, StreamExt, TryStreamExt};
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -164,10 +164,9 @@ fn checked_batch(keys: Vec<Blob>, reply: p::BatchReadResponse) -> Result<Vec<(Bl
     let mut pending: BTreeSet<_> = keys.into_iter().collect();
     let mut checked = Vec::new();
     for item in reply.items {
-        ensure!(
-            item.status.as_ref().is_none_or(|s| s.code != 5),
-            "CAS object not found"
-        );
+        if item.status.as_ref().is_some_and(|s| s.code == 5) {
+            bail!(tonic::Status::not_found("CAS object not found"));
+        }
         let b = p::Digest::parse(item.digest)?;
         ensure!(
             pending.remove(&b)

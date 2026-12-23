@@ -851,7 +851,8 @@ def shared_edits(shared):
                     found = {}
                     for p in (here / 'a-store/entries').iterdir():
                         m = json.loads(p.read_text())
-                        files = json.loads((here / f'a-store/objects/{m["hash"]}-{m["size"]}').read_text())['files']
+                        record = here / f'a-store/objects/{m["hash"]}-{m["size"]}.zst'
+                        files = json.loads(subprocess.run(['zstd', '-dc', record], capture_output=True, check=True).stdout)['files']
                         if files[0]['name'] == 'inputs.json' or any(f'lib{crate}-' in f['name'] for f in files):
                             found[p] = p.read_bytes(), files[0]['name'] == 'inputs.json'
                     return found
@@ -984,6 +985,13 @@ def control(label, make, names, shared):
     c.run(front)
     c.run(dict(front, KIRI_STORE_URL=f'reapi+unix://{c.root}/absent'))
     assert c.phase('library_hit') >= libs and {e['tier'] for e in c.events if e.get('phase') == 'library_hit'} == {'local'}
+    # An object that is gone is a miss, and then stored again.
+    for p in (c.root / 'front/objects').iterdir():
+        p.unlink()
+    q = c.run(dict(front, KIRI_STORE_URL=''))
+    assert not notices(q) and not c.phase('library_store_error') and c.phase('library_published') >= libs
+    c.run(dict(front, KIRI_STORE_URL=''))
+    assert c.phase('library_hit') >= libs
     for p in (c.root / 'front/objects').iterdir():
         p.write_bytes(b'?' * p.stat().st_size)
     c.run(dict(front, KIRI_STORE_URL=''))

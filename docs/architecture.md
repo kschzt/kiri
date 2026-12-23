@@ -81,7 +81,7 @@ Cargo starts build scripts itself. After one was compiled or restored, `kinds/la
 
 | File | Owns |
 |---|---|
-| `store.rs` | the local and shared stores, the entry format, time limits, skipping a store that does not answer |
+| `store.rs` | the local store, which is compressed, and the shared one; the entry format, time limits, skipping a store that does not answer |
 | `digest.rs` | the memory of file digests, and `key`, through which every selector and key is made |
 | `events.rs` | the metrics file, and one `kiri:` line per Cargo run |
 | `services.rs` | putting these together, and facts shared by one Cargo run |

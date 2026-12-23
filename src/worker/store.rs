@@ -4,11 +4,11 @@ use crate::{remote::Remote, Blob};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     env,
     fs::{self, File},
     future::Future,
-    io,
+    io::{self, Write},
     os::{fd::AsRawFd, unix::fs::PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
@@ -136,26 +136,31 @@ impl Store {
             Self::Remote(r) => r.lookup(entry).await,
         }
     }
-    /// Copy objects into `dir` and check their contents.
-    async fn fetch(&self, objects: BTreeSet<&Blob>, dir: &Path) -> Result<()> {
-        let files: BTreeMap<_, _> = objects
-            .into_iter()
-            .map(|b| Ok((b.clone(), dir.join(name(b.validate().map(|()| b)?)))))
-            .collect::<Result<_>>()?;
-        match self {
-            Self::Directory(d) => {
-                for (b, f) in &files {
-                    fs::copy(d.join("objects").join(name(b)), f)?;
-                }
-            }
-            Self::Remote(r) => r.fetch(&files).await?,
+    /// Put each object at its path and check its contents. False if one is gone: a store
+    /// may drop objects that an entry still names.
+    async fn fetch(&self, objects: &BTreeMap<Blob, PathBuf>) -> Result<bool> {
+        let done = match self {
+            Self::Directory(d) => objects.iter().try_for_each(|(b, to)| {
+                b.validate()?;
+                let from = zstd::Decoder::new(File::open(object(d, b))?)?;
+                let made = Blob::read(Copying(from, File::create(to)?))?;
+                ensure!(made == *b, "corrupt object");
+                Ok(())
+            }),
+            Self::Remote(r) => r.fetch(objects).await,
+        };
+        let gone = |e: &anyhow::Error| {
+            let file = e.downcast_ref::<io::Error>();
+            let object = e.downcast_ref::<tonic::Status>();
+            file.is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+                || object.is_some_and(|s| s.code() == tonic::Code::NotFound)
+        };
+        match done {
+            Err(e) if gone(&e) => Ok(false),
+            done => done.map(|()| true),
         }
-        for (b, f) in &files {
-            ensure!(holds(f, b), "corrupt object");
-        }
-        Ok(())
     }
-    /// Put the files stored under `key` into `dir`, all of them or, on error, some.
+    /// Put the files stored under `key` into `dir`: all of them or, without a result, some.
     pub async fn restore(
         &self,
         key: &Blob,
@@ -166,9 +171,12 @@ impl Store {
         let Some(manifest) = self.lookup(&entry).await? else {
             return Ok(None);
         };
-        let objects = tempfile::tempdir_in(dir)?;
-        let at = |b: &Blob| objects.path().join(name(b));
-        self.fetch([&manifest].into(), objects.path()).await?;
+        let other = tempfile::tempdir_in(dir)?;
+        let at = |b: &Blob| other.path().join(name(b));
+        let first = [(manifest.clone(), at(&manifest))].into();
+        if !self.fetch(&first).await? {
+            return Ok(None);
+        }
         let r: Record = serde_json::from_slice(&fs::read(at(&manifest))?)?;
         ensure!(
             r.action == entry
@@ -176,16 +184,28 @@ impl Store {
                 && r.files.iter().map(|f| &f.name).eq(names.iter()),
             "not the expected entry"
         );
-        let mut wanted: BTreeSet<_> = r.files.iter().map(|f| &f.contents).collect();
-        wanted.extend([&r.stdout, &r.stderr]);
-        self.fetch(wanted, objects.path()).await?;
+        let mut objects = BTreeMap::new();
+        for f in &r.files {
+            objects
+                .entry(f.contents.clone())
+                .or_insert(dir.join(&f.name));
+        }
+        for b in [&r.stdout, &r.stderr] {
+            objects.entry(b.clone()).or_insert(at(b));
+        }
+        if !self.fetch(&objects).await? {
+            return Ok(None);
+        }
         for f in &r.files {
             // Separate files, also where the contents agree.
-            let p = dir.join(&f.name);
-            fs::copy(at(&f.contents), &p)?;
-            fs::set_permissions(&p, PermissionsExt::from_mode(f.mode))?;
+            let (from, to) = (&objects[&f.contents], dir.join(&f.name));
+            if *from != to {
+                fs::copy(from, &to)?;
+            }
+            fs::set_permissions(&to, PermissionsExt::from_mode(f.mode))?;
         }
-        Ok(Some((fs::read(at(&r.stdout))?, fs::read(at(&r.stderr))?)))
+        let read = |b| fs::read(&objects[b]);
+        Ok(Some((read(&r.stdout)?, read(&r.stderr)?)))
     }
     /// Store the files `names` of `stage` under `key`. The entry is written last.
     pub async fn publish(
@@ -225,20 +245,20 @@ impl Store {
         let manifest = add(&sorted(&record)?)?;
         match self {
             Self::Directory(d) => {
-                let place = |kind: &str, n: String, from: &mut dyn io::Read| -> Result<()> {
-                    // Atomic, and the last writer wins. Contents are checked when
-                    // read, so an entry damaged by a crash is made again.
-                    let mut f = tempfile::NamedTempFile::new_in(d.join(kind))?;
-                    io::copy(from, &mut f)?;
-                    f.persist(d.join(kind).join(n))?;
-                    Ok(())
-                };
+                // Atomic, and the last writer wins. Contents are checked when read, so
+                // an entry damaged by a crash is made again.
                 for (b, f) in objects {
-                    if !holds(&d.join("objects").join(name(&b)), &b) {
-                        place("objects", name(&b), &mut File::open(f)?)?;
+                    let place = object(d, &b);
+                    if !holds(&place, &b) {
+                        let mut made = tempfile::NamedTempFile::new_in(d.join("objects"))?;
+                        zstd::stream::copy_encode(File::open(f)?, &mut made, 1)?;
+                        made.persist(place)?;
                     }
                 }
-                place("entries", name(&entry), &mut &sorted(&manifest)?[..])
+                let mut made = tempfile::NamedTempFile::new_in(d.join("entries"))?;
+                made.write_all(&sorted(&manifest)?)?;
+                made.persist(d.join("entries").join(name(&entry)))?;
+                Ok(())
             }
             Self::Remote(r) => {
                 r.publish_files(&entry, &manifest, objects, copies.path())
@@ -253,9 +273,23 @@ fn entry(key: &Blob) -> Result<Blob> {
 fn name(b: &Blob) -> String {
     format!("{}-{}", b.hash, b.size)
 }
+/// Where a local store keeps an object, compressed. Reading that is faster than reading
+/// the object itself, unless it is in memory already.
+fn object(store: &Path, b: &Blob) -> PathBuf {
+    store.join("objects").join(name(b) + ".zst")
+}
 fn holds(p: &Path, b: &Blob) -> bool {
-    fs::metadata(p).is_ok_and(|m| m.len() == b.size)
-        && File::open(p).is_ok_and(|f| Blob::read(f).is_ok_and(|x| x == *b))
+    let read = || Blob::read(zstd::Decoder::new(File::open(p)?)?);
+    read().is_ok_and(|x| x == *b)
+}
+/// Reads the first and writes it to the second.
+struct Copying<R>(R, File);
+impl<R: io::Read> io::Read for Copying<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(buf)?;
+        self.1.write_all(&buf[..n])?;
+        Ok(n)
+    }
 }
 /// JSON with sorted object keys, which every version writes alike.
 fn sorted(v: &impl Serialize) -> Result<Vec<u8>> {
