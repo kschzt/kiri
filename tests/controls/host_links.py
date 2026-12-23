@@ -192,6 +192,30 @@ def with_runs(c, stock):
     assert c.run() == stock and c.run(keep=True, KIRI_RUNNER_MODE='off') == stock
 
 
+def library(where, value):
+    """libcontrolprobe.a in this directory; control_probe() returns the value."""
+    where.mkdir(parents=True, exist_ok=True)
+    write(where.parent / 'p.c', f'int control_probe(void) {{ return {value}; }}\n')
+    subprocess.run(['cc', '-fPIC', '-c', 'p.c', '-o', 'p.o'], cwd=where.parent, check=True)
+    subprocess.run(['ar', 'crsD', str(where / 'libcontrolprobe.a'), 'p.o'], cwd=where.parent, check=True)
+
+
+def searches(probe):
+    """Every way to have the linker search `early` before `late`. Only `late` has the library."""
+    late, early = probe / 'late', probe / 'early'
+    library(late, 1)
+    whole = '-Clink-arg=-Wl,--no-gc-sections,--whole-archive,-lcontrolprobe,--no-whole-archive'
+    forms = {'LIBRARY_PATH': '', '-L': '-Clink-arg=-L{}', '-L in two arguments': '-Clink-arg=-L -Clink-arg={}',
+             '-L for the linker': '-Clink-arg=-Wl,-L,{}', '-B': '-Clink-arg=-B{}'}
+    for form, flag in forms.items():
+        shutil.rmtree(early, ignore_errors=True)
+        early.mkdir()
+        extra = dict(RUSTFLAGS=' '.join([flag.format(early), flag.format(late), whole]))
+        if not flag:
+            extra['LIBRARY_PATH'] = f'{early}:{late}'
+        yield form, extra
+
+
 def control(label, make, names):
     c = Case(label, make, names)
     at, count = c.at, c.at['links']
@@ -261,29 +285,13 @@ def control(label, make, names):
 
     # A library of the same name appears in a directory the linker searches earlier.
     probe = c.root / 'probe'
-    late, early = probe / 'late', probe / 'early'
-
-    def library(where, value):
-        where.mkdir(parents=True, exist_ok=True)
-        write(probe / 'p.c', f'int control_probe(void) {{ return {value}; }}\n')
-        subprocess.run(['cc', '-fPIC', '-c', 'p.c', '-o', 'p.o'], cwd=probe, check=True)
-        subprocess.run(['ar', 'crsD', str(where / 'libcontrolprobe.a'), 'p.o'], cwd=probe, check=True)
 
     def linker_script():
         library(probe / 'elsewhere', 3)
-        write(early / 'libcontrolprobe.so', f'GROUP ( {probe}/elsewhere/libcontrolprobe.a )\n')
-    library(late, 1)
-    whole = '-Clink-arg=-Wl,--no-gc-sections,--whole-archive,-lcontrolprobe,--no-whole-archive'
-    forms = {'LIBRARY_PATH': '', '-L': '-Clink-arg=-L{}', '-L in two arguments': '-Clink-arg=-L -Clink-arg={}',
-             '-L for the linker': '-Clink-arg=-Wl,-L,{}', '-B': '-Clink-arg=-B{}'}
-    for form, flag in forms.items():
-        shutil.rmtree(early, ignore_errors=True)
-        early.mkdir()
-        extra = dict(RUSTFLAGS=' '.join([flag.format(early), flag.format(late), whole]))
-        if not flag:
-            extra['LIBRARY_PATH'] = f'{early}:{late}'
+        write(probe / 'early/libcontrolprobe.so', f'GROUP ( {probe}/elsewhere/libcontrolprobe.a )\n')
+    for form, extra in searches(probe):
         changed('later directory, ' + form, count, nothing, nothing, **extra)
-        changed('earlier directory, ' + form, count, lambda: library(early, 2), nothing, **extra)
+        changed('earlier directory, ' + form, count, lambda: library(probe / 'early', 2), nothing, **extra)
     changed('linker script instead of an archive', count, linker_script, nothing, **extra)
 
     # A linker that cannot list its inputs: an ordinary build, nothing stored.
@@ -371,6 +379,19 @@ def executables(label, names):
     for again, compiled in ((state, True), (elsewhere, False), (every, True)):
         c.run(rc=101, **again)
         assert bool(c.tests) == compiled and 'more ... FAILED' in c.q.stdout
+
+    # A library of the same name appears in a directory the linker searches earlier.
+    lib.write_text(old + '''#[cfg(test)] extern "C" {fn control_probe()->i32;}
+#[test] fn probe() {assert_eq!(unsafe {control_probe()}, 1);}
+''')
+    for form, extra in searches(c.root / 'probe'):
+        job = dict(every, **extra)
+        c.run(**job)
+        c.run(**job)
+        assert not c.tests and 'probe ... ok' in c.q.stdout, (form, c.tests, c.local())
+        library(c.root / 'probe/early', 2)
+        c.run(rc=101, **job)
+        assert n['app'] in c.tests and 'probe ... FAILED' in c.q.stdout, (form, 'stale harness')
     lib.write_text(old)
 
     # The opt-level switch has its own entries, and a kept target notices it.
