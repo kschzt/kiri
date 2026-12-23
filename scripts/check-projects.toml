@@ -1,10 +1,13 @@
 # Public projects that differ in kind. Commits are pinned.
 # select: packages and targets for every command. leaf/deep: files to edit.
+# restores: the least percentage of actions that a second build must restore, with Cargo's
+# own settings and without incremental compilation. Raise it when Kiri restores more.
 
 [[project]]
 name = "ripgrep"  # a small command line program
 url = "https://github.com/BurntSushi/ripgrep"
 rev = "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f"
+restores = { kiri = 80, no-incremental = 99 }
 test = "test --workspace --no-fail-fast"
 leaf = "crates/core/main.rs"
 deep = "crates/matcher/src/lib.rs"
@@ -13,6 +16,7 @@ deep = "crates/matcher/src/lib.rs"
 name = "serde"  # libraries and a macro, no lock file
 url = "https://github.com/serde-rs/serde"
 rev = "0233d417233589e5429d6235cacdb93d738d543a"
+restores = { kiri = 55, no-incremental = 99 }
 select = "--workspace"
 leaf = "test_suite/tests/test_macros.rs"
 deep = "serde_core/src/lib.rs"
@@ -21,6 +25,7 @@ deep = "serde_core/src/lib.rs"
 name = "blake3"  # C and assembly from a build script
 url = "https://github.com/BLAKE3-team/BLAKE3"
 rev = "3d2992d47ca48a023da9f20dd458d1dadc3ab895"
+restores = { kiri = 90, no-incremental = 99 }
 dir = "b3sum"
 # Names with a hyphen are easily lost on the way to a build script.
 env = { "CFLAGS_aarch64-unknown-linux-gnu" = "-O1", "CFLAGS_x86_64-unknown-linux-gnu" = "-O1" }
@@ -50,6 +55,7 @@ deep = "crates/atuin-common/src/lib.rs"
 name = "pydantic-core"  # a Python extension, cdylib and rlib in one unit
 url = "https://github.com/pydantic/pydantic"
 rev = "fb76d3a1accd9ecd7ba8782362b4844cec228d8c"
+restores = { kiri = 95, no-incremental = 98 }
 dir = "pydantic-core"
 leaf = "pydantic-core/src/lib.rs"
 deep = "pydantic-core/build.rs"
@@ -84,6 +90,7 @@ deep = "config_proc_macro/src/lib.rs"
 name = "ruff"  # a large workspace with optimised development builds
 url = "https://github.com/astral-sh/ruff"
 rev = "313b9b36c1280e8665eda0e14691c9792d6db1f1"
+restores = { kiri = 85, no-incremental = 98 }
 build = "build --bin ruff"
 test = "test -p ruff_linter -p ruff_python_parser --no-fail-fast"
 check = "check --bin ruff"
@@ -108,6 +115,7 @@ deep = "crates/bevy_platform/src/lib.rs"
 name = "nativelink"  # a server with generated protocols, TLS and storage clients
 url = "https://github.com/TraceMachina/nativelink"
 rev = "f22e642f2a416d091888955525edbabc9e8e4513"
+restores = { kiri = 95, no-incremental = 99 }
 env = { RUSTUP_TOOLCHAIN = "1.97.1" }
 test = "test -p nativelink-error -p nativelink-util -p nativelink-config --no-fail-fast"
 leaf = "src/bin/nativelink.rs"
