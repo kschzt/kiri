@@ -20,19 +20,24 @@ use std::{
     io::{self, Write},
     os::{fd::AsRawFd, unix::fs::PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock},
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc, LazyLock, Mutex,
+    },
     time::{Duration, SystemTime},
 };
 use tokio::{runtime::Runtime, sync::OnceCell};
 
 pub const LOOKUP: Duration = Duration::from_secs(3);
+/// Between two questions whether a store answers again.
+const PAUSE: Duration = Duration::from_secs(1);
 pub const TRANSFER: Duration = Duration::from_secs(300);
 /// What a command wrote to stdout and stderr.
 pub type Streams = (Vec<u8>, Vec<u8>);
 
 /// The configured stores.
 pub struct Stores {
-    tiers: Vec<Tier>,
+    tiers: Vec<Arc<Tier>>,
     dir: Option<PathBuf>,
     pub marks: Marks,
     /// In a session: the connections live on it.
@@ -42,8 +47,16 @@ pub struct Tier {
     pub name: &'static str,
     url: String,
     instance: String,
-    /// How the only attempt to connect ended.
-    kept: Option<OnceCell<Result<Arc<Store>, String>>>,
+    kept: Option<Kept>,
+}
+/// The connection of a session.
+struct Kept {
+    /// All compiles wait for the same first attempt.
+    first: OnceCell<()>,
+    /// Or why there is none now.
+    now: Mutex<Result<Arc<Store>, String>>,
+    /// Whether somebody asks if the store answers again.
+    asking: AtomicBool,
 }
 impl Stores {
     /// `dir` is shared by all processes of this user.
@@ -54,12 +67,7 @@ impl Stores {
         let tiers = [local, shared].into_iter().flatten();
         Self {
             tiers: tiers
-                .map(|(name, url)| Tier {
-                    name,
-                    url,
-                    instance: set("KIRI_STORE_INSTANCE").unwrap_or_default(),
-                    kept: None,
-                })
+                .map(|(name, url)| Tier::new(name, url, set("KIRI_STORE_INSTANCE")))
                 .collect(),
             dir,
             marks,
@@ -69,12 +77,11 @@ impl Stores {
     #[cfg(test)]
     pub fn at(dir: &Path) -> Self {
         let mut stores = Self {
-            tiers: vec![Tier {
-                name: "local",
-                url: format!("file://{}", dir.display()),
-                instance: String::new(),
-                kept: None,
-            }],
+            tiers: vec![Tier::new(
+                "local",
+                format!("file://{}", dir.display()),
+                None,
+            )],
             dir: None,
             marks: Marks::default(),
             runtime: None,
@@ -91,21 +98,18 @@ impl Stores {
         }
         let Some(dir) = limit::folder() else { return };
         let url = format!("file://{}", dir.join("store").display());
-        let (name, instance) = ("local", String::new());
-        let own = Tier {
-            name,
-            url,
-            instance,
-            kept: None,
-        };
-        self.tiers.insert(0, own);
+        self.tiers.insert(0, Tier::new("local", url, None));
     }
     /// Connect once. Not for a process that forks: a runtime has threads.
     pub fn keep_open(&mut self) -> io::Result<()> {
         let mut runtime = tokio::runtime::Builder::new_multi_thread();
         self.runtime = Some(runtime.worker_threads(2).enable_all().build()?);
         for tier in &mut self.tiers {
-            tier.kept = Some(OnceCell::new());
+            Arc::get_mut(tier).expect("not in use yet").kept = Some(Kept {
+                first: OnceCell::new(),
+                now: Mutex::new(Err(String::new())),
+                asking: AtomicBool::new(false),
+            });
         }
         Ok(())
     }
@@ -119,10 +123,13 @@ impl Stores {
                 .block_on(f),
         }
     }
-    /// Those that have not failed to answer during this Cargo run, the nearest first.
-    pub fn tiers(&self) -> Vec<&Tier> {
-        let down = |t: &&Tier| self.marks.is_set(&format!("down-{}", t.name));
-        self.tiers.iter().filter(|t| !down(t)).collect()
+    /// Those that answer, the nearest first.
+    pub fn tiers(&self) -> Vec<&Arc<Tier>> {
+        let up = |t: &&Arc<Tier>| match &t.kept {
+            Some(k) => !k.first.initialized() || k.now.lock().unwrap().is_ok(),
+            None => !self.marks.is_set(&format!("down-{}", t.name)),
+        };
+        self.tiers.iter().filter(up).collect()
     }
     /// Wait until fewer than eight uploads run. Test programs can take longer to upload
     /// than to compile, and would otherwise pile up and slow the build down.
@@ -137,7 +144,7 @@ impl Stores {
     pub fn everywhere(
         &self,
         send: impl AsyncFn(&Store) -> Result<()>,
-        failed: impl Fn(&Tier, &anyhow::Error),
+        failed: impl Fn(&Arc<Tier>, &anyhow::Error),
     ) -> Result<()> {
         let mut stored = Err(anyhow!("no store answers"));
         for tier in self.tiers() {
@@ -165,27 +172,66 @@ impl Stores {
         let there = objects.filter(|d| fs::create_dir_all(d).is_ok());
         there.unwrap_or_else(env::temp_dir)
     }
-    /// The rest of this Cargo run skips a store that did not answer.
-    pub fn failed(&self, tier: &Tier, e: &anyhow::Error) {
-        if e.is::<Unreachable>() {
+    /// Nobody waits again for a store that did not answer, until it does. One slow answer on
+    /// a busy machine is no reason to lose what the rest of the build makes.
+    pub fn failed(&self, tier: &Arc<Tier>, e: &anyhow::Error) {
+        if !e.is::<Unreachable>() {
+            return;
+        }
+        let (Some(kept), Some(runtime)) = (&tier.kept, &self.runtime) else {
             self.marks.set(&format!("down-{}", tier.name));
+            return;
+        };
+        *kept.now.lock().unwrap() = Err(format!("{:#}", e.root_cause()));
+        if !kept.asking.swap(true, Relaxed) {
+            let tier = Arc::clone(tier);
+            runtime.spawn(async move {
+                let kept = tier.kept.as_ref().unwrap();
+                loop {
+                    let store = tier.connect(true).await;
+                    if store.is_ok() {
+                        // First this: another failure after it needs somebody who asks.
+                        kept.asking.store(false, Relaxed);
+                        *kept.now.lock().unwrap() = store.map_err(|_| String::new());
+                        return;
+                    }
+                    tokio::time::sleep(PAUSE).await;
+                }
+            });
         }
     }
 }
 impl Tier {
+    fn new(name: &'static str, url: String, instance: Option<String>) -> Arc<Self> {
+        Arc::new(Self {
+            name,
+            url,
+            instance: instance.unwrap_or_default(),
+            kept: None,
+        })
+    }
     pub async fn open(&self) -> Result<Arc<Store>> {
-        let new = || async {
-            let store = within(LOOKUP, Store::new(&self.url, &self.instance)).await;
-            store.map(Arc::new).context(Unreachable)
+        let Some(kept) = &self.kept else {
+            return self.connect(false).await;
         };
-        match &self.kept {
-            Some(kept) => {
-                let first = || async { new().await.map_err(|e| format!("{:#}", e.root_cause())) };
-                let kept = kept.get_or_init(first).await.clone();
-                kept.map_err(|e| anyhow!(e).context(Unreachable))
+        let first = || async {
+            let store = self.connect(false).await;
+            *kept.now.lock().unwrap() = store.map_err(|e| format!("{:#}", e.root_cause()));
+        };
+        kept.first.get_or_init(first).await;
+        let now = kept.now.lock().unwrap().clone();
+        now.map_err(|e| anyhow!(e).context(Unreachable))
+    }
+    /// With `ask`, only a store that also answers a question counts.
+    async fn connect(&self, ask: bool) -> Result<Arc<Store>> {
+        let store = within(LOOKUP, async {
+            let store = Store::new(&self.url, &self.instance).await?;
+            if ask {
+                store.whole(&Blob::bytes(b"")).await?;
             }
-            None => new().await,
-        }
+            Ok(store)
+        });
+        store.await.map(Arc::new).context(Unreachable)
     }
 }
 /// A store that does not answer, as opposed to one damaged entry.
@@ -500,7 +546,7 @@ fn sorted(v: &impl Serialize) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::{net::TcpListener, thread, time::Instant};
     /// Otherwise each of many compiles would wait for an attempt of its own, in turn.
     #[test]
     fn a_session_tries_to_connect_only_once() {
@@ -508,10 +554,34 @@ mod tests {
         let at = there.local_addr().unwrap();
         drop(there);
         let mut stores = Stores::at(Path::new("/nowhere"));
-        stores.tiers[0].url = format!("grpc://{at}");
+        Arc::get_mut(&mut stores.tiers[0]).unwrap().url = format!("grpc://{at}");
         let open = || stores.block_on(stores.tiers[0].open());
         assert!(open().err().unwrap().is::<Unreachable>());
         let _back = TcpListener::bind(at).unwrap();
         assert!(open().err().unwrap().is::<Unreachable>());
+    }
+    #[test]
+    fn a_store_that_answers_again_is_used_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = dir.path().join("place");
+        // No folder can be made below a file.
+        fs::write(&place, "").unwrap();
+        let stores = Stores::at(&place.join("store"));
+        let tier = Arc::clone(stores.tiers()[0]);
+        let e = stores.block_on(tier.open()).err().unwrap();
+        stores.failed(&tier, &e);
+        thread::sleep(PAUSE * 2);
+        assert!(stores.tiers().is_empty());
+        fs::remove_file(place).unwrap();
+        // Then a single answer that took too long.
+        for _ in 0..2 {
+            let start = Instant::now();
+            while stores.tiers().is_empty() {
+                assert!(start.elapsed() < PAUSE * 5);
+                thread::sleep(PAUSE / 50);
+            }
+            stores.block_on(tier.open()).unwrap();
+            stores.failed(&tier, &e);
+        }
     }
 }
