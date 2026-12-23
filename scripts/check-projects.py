@@ -12,15 +12,16 @@ that action. After a one-line edit only actions that plain Cargo repeats in a ke
 may run. Exit codes, messages, products and test verdicts must be those of plain Cargo, also
 with a test that fails on purpose. Without incremental compilation every file in the target
 directory must also have the same bytes, unless two plain builds already differ in it.
---quick does only build and one edit. --times adds edits in a kept target, for a quiet
-machine. The exit code is 1 if anything differs from plain Cargo, or if build
-restores a smaller share of its actions than the list expects of that project.
+--quick does only build and one edit. --times also repeats builds in an empty target and edits
+in a kept one, plain Cargo and Kiri in turn, for a quiet machine. The exit code is 1 if
+anything differs from plain Cargo, or if build restores a smaller share of its actions than the
+list expects of that project.
 
 The arm "kiri" leaves Cargo's settings as a developer has them. The arm "no-incremental" sets
 CARGO_INCREMENTAL=0. Each has its own store. The network is used only to fetch.
 WORKDIR/results has every action and the compiler output.
 """
-import argparse, collections, hashlib, json, os, re, shlex, shutil, subprocess, sys, time, tomllib
+import argparse, collections, hashlib, json, os, re, shlex, shutil, statistics, subprocess, sys, time, tomllib
 from pathlib import Path
 
 COMMANDS = {"build": "build", "test": "test --no-fail-fast", "check": "check", "clippy": "clippy", "release": "build --release"}
@@ -199,7 +200,7 @@ class Project:
             shutil.rmtree(here / "target", ignore_errors=True)
         metrics.unlink(missing_ok=True)
         cut = args.index("--") if "--" in args else len(args)
-        args = args[:cut] + ["-v", "--timings", "-j", str(self.opt.jobs)] + args[cut:]
+        args = args[:cut] + ["-v", "--timings", *(["-j", str(self.opt.jobs)] if self.opt.jobs else [])] + args[cut:]
         began = time.monotonic()
         with open(log, "w") as f:
             code = subprocess.run(["cargo", *args], cwd=here, env=self.env(arm), stdout=f, stderr=subprocess.STDOUT).returncode
@@ -208,7 +209,7 @@ class Project:
             time.sleep(0.1)
         text = log.read_text(errors="replace")
         found = actions(text, self.tree(arm))
-        row = dict(project=self.name, state=state, arm=arm, rustc=self.rustc, exit=code, wall=round(wall, 2),
+        row = dict(project=self.name, state=state, arm=arm, rustc=self.rustc, cores=self.opt.jobs or len(os.sched_getaffinity(0)), exit=code, wall=round(wall, 2),
                    upload_tail=round(time.monotonic() - began - wall, 2), said=re.findall(r"^kiri: .*", text, re.M),
                    tests=sorted(f"{n} {v}" for n, v in re.findall(r"^test (.+?) \.\.\. (ok|FAILED|ignored)", text, re.M)),
                    messages=sorted(set(re.findall(r"^(?:warning|error).*", text.replace(str(self.tree(arm)), ""), re.M))),
@@ -363,20 +364,36 @@ def survey(p):
                 compare(p, plain, p.run("edit-" + where, arm, build))
             compare_bytes(p, "edit-" + where, command(s, "build"))
             p.revert()
-    for arm in ARMS if p.opt.times else ():
-        for side in ("plain", arm):
-            p.run("prime", side, command(s, "build"))
-        for i in range(p.opt.times):
-            for where in ("leaf", "deep"):
-                p.edit(s[where])
-                for side in ("plain", arm)[:: 1 if i % 2 else -1]:
-                    p.run(f"kept-{where}", side, command(s, "build"), empty=False)
-        p.revert()
-    for arm in ("plain", ARMS[0]):
+    # Both with Cargo's own settings.
+    sides = ("plain", ARMS[0])
+    for i in range(p.opt.times):
+        for side in sides[:: 1 if i % 2 else -1]:
+            p.run("new", side, command(s, "build"))
+    # A folder that was just restored has no compiler state, so its first edits count apart.
+    for i in range(p.opt.times + 1 if p.opt.times else 0):
+        for where in ("leaf", "deep"):
+            p.edit(s[where])
+            for side in sides[:: 1 if i % 2 else -1]:
+                p.run(f"{'kept' if i else 'first'}-{where}", side, command(s, "build"), empty=False)
+    p.revert()
+    for arm in sides:
         shutil.rmtree(p.at(arm) / "target", ignore_errors=True)
 
 
 # ---- report ----
+
+def timed(files):
+    """The repeated runs of --times, except edits that Cargo had nothing to do for."""
+    walls = collections.defaultdict(lambda: ([], []))
+    for r in (json.loads(line) for f in files for line in f):
+        if re.match("new|first-|kept-", r["state"]) and r["actions"]:
+            walls[r["project"], r["state"], r["cores"]][r["arm"] != "plain"].append(r["wall"])
+    if walls:
+        print("\n## Seconds, median and every run\n\n| project | build | cores | plain Cargo | Kiri |\n|---|---|---:|---:|---:|")
+    for (project, state, cores), sides in walls.items():
+        cells = (f"{statistics.median(v):.1f} ({', '.join(f'{x:.1f}' for x in v)})" for v in sides)
+        print(f"| {project} | {state} | {cores} |", " | ".join(cells), "|")
+
 
 def report(work):
     files = [f.read_text().splitlines() for f in sorted((work / "results").glob("*.jsonl"))]
@@ -388,6 +405,7 @@ def report(work):
         for r in rows.values():
             if r["arm"] == "bytes":
                 print(f"| {r['project']} | {r['state']} | {r['same']} | {len(r['different'])} {' '.join(r['different'][:3])} | {len(r['varies'])} {' '.join(r['varies'][:2])} |")
+    timed(files)
     for arm in ARMS:
         gaps = collections.defaultdict(lambda: [0.0, 0, set(), ""])
         print("\n##", "Cargo's own settings" if arm == ARMS[0] else "With CARGO_INCREMENTAL=0")
@@ -436,7 +454,7 @@ def main():
     ap.add_argument("--report", type=Path)
     ap.add_argument("--only", action="append")
     ap.add_argument("--quick", action="store_true")
-    ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--jobs", type=int, help="default: Cargo's own")
     ap.add_argument("--times", type=int, default=0)
     opt = ap.parse_args()
     if opt.report:
