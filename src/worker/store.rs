@@ -260,13 +260,14 @@ impl Store {
     }
     /// Put the files stored under `key` into `dir`: all of them or, without a result, some.
     /// They must be `names`, and then only those that `also` allows.
+    /// Returns every file with its digest too, which this has checked.
     pub async fn restore(
         &self,
         key: &Blob,
         names: &[String],
         also: impl Fn(&str) -> bool,
         dir: &Path,
-    ) -> Result<Option<Streams>> {
+    ) -> Result<Option<(Streams, Vec<(String, Blob)>)>> {
         let other = tempfile::tempdir_in(dir)?;
         let at = |b: &Blob| other.path().join(name(b));
         let Some(r) = self.record(&entry(key)?, other.path()).await? else {
@@ -299,7 +300,9 @@ impl Store {
             fs::set_permissions(&to, PermissionsExt::from_mode(f.mode))?;
         }
         let read = |b| fs::read(&objects[b]);
-        Ok(Some((read(&r.stdout)?, read(&r.stderr)?)))
+        let streams = (read(&r.stdout)?, read(&r.stderr)?);
+        let files = r.files.into_iter().map(|f| (f.name, f.contents)).collect();
+        Ok(Some((streams, files)))
     }
     /// Store the files `names` of `stage` under `key`. The entry is written last.
     pub async fn publish(
