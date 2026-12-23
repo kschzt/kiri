@@ -182,7 +182,7 @@ class Workspace:
                 other.write_bytes(os.urandom(100_000))
         other.unlink(missing_ok=True)
 
-    def build(self, remote=None, only=(), incremental=False, split='off'):
+    def build(self, remote=None, only=(), incremental=False, split='off', what=('build',)):
         """Build from an empty target: exit status, messages, library digests, events."""
         subprocess.run(['rm', '-rf', self.root / 'target'], check=True)
         (self.root / 'writes/made.txt').unlink(missing_ok=True)
@@ -198,7 +198,7 @@ class Workspace:
         built = threading.Event()
         writer = threading.Thread(target=self.meddle, args=(built,))
         writer.start()
-        done = subprocess.run([sdk / 'cargo', 'build', '--offline', *only], cwd=self.root, env=env,
+        done = subprocess.run([sdk / 'cargo', *what, '--offline', *only], cwd=self.root, env=env,
                               capture_output=True, text=True)
         built.set()
         writer.join()
@@ -302,6 +302,23 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
         code, messages, local, rows = ws.build(remote=False, split=split)
         assert code == 0 and local == split_remote, (messages, reasons(rows))
         assert 'plain' in crates(rows, 'library_hit'), reasons(rows)
+
+    # Clippy, with a setting that decides what it reports.
+    ws.write('clippy.toml', 'too-many-arguments-threshold = 2\n')
+    ws.write('plain/src/part.rs', f'// {uuid.uuid4()}\npub const X: i32 = 1;\n'
+             'pub fn three(a: i32, b: i32, c: i32) -> bool {\n    return a + b == c;\n}\n')
+    time.sleep(2.1)
+    lint = ('--', '-Aclippy::needless_return')
+    code, messages, _, _ = ws.build(what=('clippy',), only=lint)
+    assert code == 0 and 'too many arguments (3/2)' in '\n'.join(messages), messages
+    assert 'needless_return' not in '\n'.join(messages), messages
+    code, remote_messages, _, rows = ws.build(remote=True, what=('clippy',), only=lint)
+    assert code == 0 and remote_messages == messages, (remote_messages, messages)
+    checked = crates(rows, 'library_remote')
+    assert checked >= {'plain', 'expands', 'app'}, reasons(rows)
+    code, local_messages, _, rows = ws.build(remote=False, what=('clippy',), only=lint)
+    assert code == 0 and local_messages == messages, local_messages
+    assert crates(rows, 'library_hit') >= checked, reasons(rows)
 
     # Stored state is for compiles that run here: it does not keep one from a worker.
     code, messages, _, rows = ws.build(remote=False, incremental=True)

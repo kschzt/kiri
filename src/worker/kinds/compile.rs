@@ -299,18 +299,23 @@ fn clippy(digests: &Digests, request: &Request) -> Result<Blob> {
         .iter()
         .filter(|(k, _)| k.to_str().is_some_and(own))
         .collect();
-    // Clippy goes up from the real folder. The first configuration file counts, so a new
-    // one matters too.
+    // The first configuration file counts, so a new one matters too.
+    let files = clippy_files(request)?
+        .iter()
+        .map(|p| p.exists().then(|| digests.of(p)).transpose())
+        .collect::<Result<Vec<_>>>()?;
+    key(&(files, vars))
+}
+/// Where Clippy looks for its configuration: it goes up from the real folder.
+pub fn clippy_files(request: &Request) -> Result<Vec<PathBuf>> {
     let start = request
         .var("CLIPPY_CONF_DIR")
         .or_else(|| request.var("CARGO_MANIFEST_DIR"));
     let start = fs::canonicalize(request.cwd.join(start.unwrap_or_default()))?;
     let files = start
         .ancestors()
-        .flat_map(|d| [d.join(".clippy.toml"), d.join("clippy.toml")])
-        .map(|p| p.exists().then(|| digests.of(&p)).transpose())
-        .collect::<Result<Vec<_>>>()?;
-    key(&(files, vars))
+        .flat_map(|d| [d.join(".clippy.toml"), d.join("clippy.toml")]);
+    Ok(files.collect())
 }
 /// Clippy's lint group `cargo` reads the manifests of all packages.
 fn package_lints(b: &[u8]) -> Result<()> {

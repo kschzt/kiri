@@ -7,7 +7,7 @@ use super::{
     depinfo,
     executor::{Request, Run},
     files::{libraries, wait_for_writers},
-    kinds::compile::Link,
+    kinds::compile::{clippy_files, Link},
     linker,
     pipeline::Action,
     rustc::Unit,
@@ -120,11 +120,15 @@ async fn compile(client: &Client, services: &Services, job: &Compile<'_>) -> Res
         !u.has_state(),
         "rustc has state from an earlier compile here"
     );
-    // Any other program may add arguments of its own.
     let real = executable(request, &request.program)?.canonicalize()?;
     let rustc = sys.join("bin/rustc");
+    // Around rustc there is only a program of the same toolchain, Clippy. In rustc's place
+    // any other program may add arguments of its own.
+    let clippy = request.wrapped().then(|| real.clone());
     ensure!(
-        real == rustc.canonicalize()? || real.file_name() == Some(OsStr::new("rustup")),
+        clippy.is_some()
+            || real == rustc.canonicalize()?
+            || real.file_name() == Some(OsStr::new("rustup")),
         "RUSTC is not the toolchain's own compiler"
     );
     let package = PathBuf::from(
@@ -133,10 +137,14 @@ async fn compile(client: &Client, services: &Services, job: &Compile<'_>) -> Res
             .context("manifest directory")?,
     );
     let out_dir = request.var("OUT_DIR").map(PathBuf::from);
-    let mut tools = vec![sys.join("bin/rustc")];
+    let mut tools = vec![rustc];
+    tools.extend(clippy.clone());
     tools.extend(job.link.iter().flat_map(|l| l.programs.clone()));
     let mut files = needed(services, request, job.tools, tools)?;
     files.extend(toolchain::files(sys)?);
+    if clippy.is_some() {
+        files.extend(clippy_files(request)?.into_iter().filter(|p| p.exists()));
+    }
     let library = sys.join("lib/rustlib/src/rust/library");
     let mut trees = vec![package.clone(), library];
     trees.extend(out_dir.clone());
@@ -182,6 +190,7 @@ async fn compile(client: &Client, services: &Services, job: &Compile<'_>) -> Res
         let sets = ["CARGO_PKG_", "CARGO_MANIFEST_", "LC_"];
         known.contains(&k)
             || sets.iter().any(|p| k.starts_with(p))
+            || (clippy.is_some() && k.starts_with("CLIPPY_"))
             || (u.links && linker::VARIABLES.contains(&k))
     })?;
     // Whether variables keep the paths of this machine, for code that embeds them.
@@ -195,7 +204,15 @@ async fn compile(client: &Client, services: &Services, job: &Compile<'_>) -> Res
         let (inputs, mut facts) = inputs(services, &sent)?;
         facts["prepared_ms"] = json!(ms(began));
         let tmp = tempfile::tempdir()?;
-        let script = command(job, &roots, &vars, &sent.links, &out, as_here)?;
+        let script = command(
+            job,
+            clippy.as_deref(),
+            &roots,
+            &vars,
+            &sent.links,
+            &out,
+            as_here,
+        )?;
         let done = client.run(&script, inputs, OUT, tmp.path()).await?;
         facts["same_paths"] = json!(done.output(SAME_PATHS).is_ok());
         facts["remote_ms"] = json!(ms(began));
@@ -408,6 +425,7 @@ fn named_files(text: &str, cwd: &Path) -> Vec<PathBuf> {
 /// offer the client's own paths. Messages and dep-info come back in the client's spelling.
 fn command(
     job: &Compile,
+    clippy: Option<&Path>,
     roots: &Roots,
     vars: &BTreeMap<String, String>,
     links: &BTreeMap<PathBuf, PathBuf>,
@@ -435,7 +453,11 @@ fn command(
             roots.word(&pair)
         }
     }));
-    words.push(format!("\"$@\" \"$R\"{}", text(&sys.join("bin/rustc"))?));
+    words.push("\"$@\"".into());
+    let rustc = sys.join("bin/rustc");
+    for p in clippy.into_iter().chain([&*rustc]) {
+        words.push(format!("\"$R\"{}", text(p)?));
+    }
     words.push("${R:+\"--remap-path-prefix=$R/=/\"}".into());
     let list = job.link.map(|l| l.list.to_string_lossy());
     let list = list.unwrap_or_default();
@@ -443,6 +465,7 @@ fn command(
         .request
         .args
         .iter()
+        .skip(clippy.is_some() as usize)
         .map(|a| a.to_str().unwrap_or_default());
     while let Some(a) = args.next() {
         // The name of the temporary file differs each time.
