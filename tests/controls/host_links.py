@@ -635,13 +635,13 @@ def default_debug_info():
     print(f'debug info, default: passed; {c.count} cargo runs')
 
 
-def apple():
-    """What only Apple's linkers and clang do."""
+def edits(name):
+    """A program, and a comparison of its builds before and after an edit that Cargo does not see."""
     def make(ws, n):
         package(ws, 'prog', '[workspace]\n')
         write(ws / 'src/main.rs', '#[no_mangle] pub extern "C" fn one()->i32 {1}\n#[no_mangle] pub extern "C" fn two()->i32 {2}\n'
               '#[used] static BOTH: [extern "C" fn()->i32; 2] = [one, two];\nfn main() {}\n')
-    c = Case('apple', make, dict(app='prog'))
+    c = Case(name, make, dict(app='prog'))
     wrong = []
 
     def build(on=True, **extra):
@@ -658,6 +658,32 @@ def apple():
             wrong.append(what)
         else:
             assert build(**extra) == want and not c.links, (what, c.local())
+    return c, build, changed, wrong
+
+
+def responses():
+    """Arguments in files, which the driver or the linker puts in their place."""
+    c, _, changed, wrong = edits('responses')
+    inner, outer = c.ws / 'inner', c.ws / 'outer'
+    linker = '-stack_size {}' if MAC else '--build-id={}'
+    driver = '-Wl,' + linker.replace(' ', ',')
+
+    def form(what, argument, text, around=''):
+        outer.write_text(around)
+        changed(what, lambda: inner.write_text(text.format('0x100000') + '\n'), lambda: inner.write_text(text.format('0x200000') + '\n'),
+                RUSTFLAGS=f'-Clink-arg={argument}')
+    form('@FILE', f'@{inner}', driver)
+    form('@FILE, relative', '@inner', driver)
+    form('-Wl,@FILE', f'-Wl,@{inner}', linker)
+    form('@OUTER that names @FILE', f'@{outer}', driver, f'@{inner}\n')
+    form('@OUTER that names -Wl,@FILE', f'@{outer}', linker, f'"-Wl,@{inner}"\n')
+    assert not wrong, ('wrong restores', wrong, c.local())
+    print(f'arguments in files: passed; {c.count} cargo runs')
+
+
+def apple():
+    """What only Apple's linkers and clang do."""
+    c, build, changed, wrong = edits('apple')
 
     # The newer linkers do not list these files.
     named, response = c.ws / 'named', c.ws / 'response'
@@ -666,8 +692,13 @@ def apple():
         changed(option, lambda: named.write_text(a), lambda: named.write_text(b), RUSTFLAGS=f'-Clink-arg=-Wl,{option},{named}')
     changed('relative', lambda: named.write_text('_one\n'), lambda: named.write_text('_one\n_two\n'),
             RUSTFLAGS=' '.join('-Clink-arg=' + a for a in ('-Xlinker', '-unexported_symbols_list', '-Xlinker', 'named')))
-    response.write_text(f'-Wl,-unexported_symbols_list,{named}\n')
-    changed('in a response file', lambda: named.write_text('_one\n'), lambda: named.write_text('_one\n_two\n'), RUSTFLAGS=f'-Clink-arg=@{response}')
+    spaced = c.ws / 'a name'
+    for what, text, argument in (('in a response file', f'-Wl,-unexported_symbols_list,{named}', f'@{response}'),
+                                 ('in one for the linker', f'-unexported_symbols_list {named}', f'-Wl,@{response}'),
+                                 ('with a space', f'-Wl,-unexported_symbols_list,"{spaced}"', f'@{response}')):
+        response.write_text(text + '\n')
+        file = spaced if 'space' in what else named
+        changed(what, lambda: file.write_text('_one\n'), lambda: file.write_text('_one\n_two\n'), RUSTFLAGS=f'-Clink-arg={argument}')
 
     # clang starts ld64.NAME for -fuse-ld=NAME.
     real = subprocess.run(['xcrun', '-f', 'ld'], capture_output=True, text=True, check=True).stdout.strip()
@@ -702,7 +733,8 @@ cases = dict(
     libraries=libraries,
     packed=lambda: debug_info('packed'),
     unpacked=lambda: debug_info('unpacked'),
-    default=default_debug_info)
+    default=default_debug_info,
+    responses=responses)
 if MAC:
     cases['apple'] = apple
 try:
