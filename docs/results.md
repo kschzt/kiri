@@ -40,7 +40,7 @@ The first build fills the store. The same build then runs again with an empty ta
 | blake3 | 3.8 → **0.5** | 3.1 → **0.5** | 3.4 → **0.5** | 4.3 → **0.5** |
 | embassy, for a microcontroller | 12.6 → **7.6** | 10.7 → **6.5** | 10.8 → **6.5** | 12.6 → **8.4** |
 
-- **What is restored:** every compile and build script, with two exceptions. One small Clippy run in ruff reads files that Kiri doesn't follow. In embassy only what runs on the host is restored, because Kiri does not yet store [builds for another platform](../ROADMAP.md).
+- **What is restored:** every compile and build script, with two exceptions. One small Clippy run in ruff reads files that Kiri doesn't follow. In embassy only what runs on the host was restored: this version did not yet store checks and libraries for another `--target`, as Kiri does now.
 - **The files are the same.** We compared what `build` and `build --release` leave behind with a plain Cargo build at the same path, without incremental compilation. No file differed, leaving out the few that also differ between two plain builds. embassy's release build is not part of this: our script had given the two builds different settings.
 - **Tests gain less,** because the tests themselves still run and documentation tests are not stored yet: `cargo test` took 86.1 → 53.5 s in tokio, 96.7 → 24.7 s in bevy and 70.5 → 6.5 s in ruff.
 - **After an edit, your own target folder is still faster** than an empty one with Kiri. For `cargo test --no-run` after an edit in one of ruff's inner crates, plain Cargo with its folder took 10.9 s, and Kiri with an empty folder 49.0 s. This version of Kiri did not store [compiler state](cache.md#incremental-builds) yet; the edits will be measured again.
