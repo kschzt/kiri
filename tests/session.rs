@@ -43,6 +43,7 @@ fn kiri(dir: &Path) -> Command {
         }
     }
     c.env("CARGO_TARGET_DIR", dir.join("target"));
+    c.env("XDG_CACHE_HOME", dir.join("cache"));
     c
 }
 fn eventually(what: &str, mut done: impl FnMut() -> bool) {
@@ -400,6 +401,113 @@ fn a_build_script_can_ask_for_the_compilers_version() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
+}
+
+/// With nothing set, results are kept in the user's cache folder, up to a size.
+#[test]
+fn edits_do_not_push_out_the_dependencies() {
+    use cargo_kiri::worker::limit::trim;
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().canonicalize().unwrap().join("app");
+    package(&app, "app", "[dependencies]\nleaf={path='../leaf'}\n");
+    package(&app.with_file_name("leaf"), "leaf", "");
+    // Poorly compressible, and larger than what an edit adds.
+    let table: Vec<_> = (0..60_000u32)
+        .map(|i| i.wrapping_mul(2654435761).to_string())
+        .collect();
+    let table = format!(
+        "pub static T: [u32; {}] = [{}];",
+        table.len(),
+        table.join(",")
+    );
+    write(&app.with_file_name("leaf").join("src/lib.rs"), &table);
+    let source = |n: u32| {
+        format!(
+            "pub fn f() -> u32 {{ leaf::T[{n}] }}\npub static OWN: [u8; 100_000] = [{}; 100_000];",
+            n % 250
+        )
+    };
+    let store = app.join("cache/kiri/store");
+    // Which of the two crates are restored.
+    let build = |n: u32, empty: bool| {
+        // The root file changes, so every edit also has its own input list.
+        write(&app.join("src/lib.rs"), &source(n));
+        if empty {
+            let _ = fs::remove_dir_all(app.join("target"));
+        }
+        let log = app.join("events");
+        let _ = fs::remove_file(&log);
+        let out = kiri(&app)
+            .arg("build")
+            .env("CARGO_INCREMENTAL", "0")
+            .env("CI", "true")
+            .env("KIRI_NATIVE_METRICS", &log)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let hits = events(&log)
+            .into_iter()
+            .filter(|e| e["phase"] == "library_hit");
+        let mut hits: Vec<_> = hits
+            .map(|e| e["crate"].as_str().unwrap().to_owned())
+            .collect();
+        hits.sort();
+        hits
+    };
+    let size = || -> u64 {
+        let files = fs::read_dir(store.join("objects")).unwrap();
+        files.map(|f| f.unwrap().metadata().unwrap().len()).sum()
+    };
+    assert!(build(0, true).is_empty());
+    let first = size();
+    for n in 1..=8 {
+        sleep(Duration::from_millis(1100)); // Cargo compares times.
+        assert!(build(n, false).is_empty(), "edit {n}");
+    }
+    // Room for the first build and two edits.
+    let edit = (size() - first) / 8;
+    let limit = first + 2 * edit + edit / 2;
+    trim(&store, size(), 0).unwrap();
+    assert!(size() > limit, "small enough already");
+    trim(&store, limit, limit).unwrap();
+    assert!(size() <= limit, "{} > {limit}", size());
+    // The last edit, and the branch before it.
+    assert_eq!(build(8, true), ["app", "leaf"]);
+    assert_eq!(build(7, true), ["app", "leaf"]);
+    // An old one is compiled again; its dependency is not.
+    assert_eq!(build(1, true), ["leaf"]);
+    assert_eq!(build(1, true), ["app", "leaf"]);
+    // An object that is gone is a miss, and is stored again.
+    for f in fs::read_dir(store.join("objects")).unwrap() {
+        fs::remove_file(f.unwrap().path()).unwrap();
+    }
+    assert!(build(1, true).is_empty());
+    assert_eq!(build(1, true), ["app", "leaf"]);
+}
+
+#[test]
+fn ci_with_a_shared_store_keeps_no_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().canonicalize().unwrap().join("app");
+    package(&app, "app", "");
+    write(&app.join("src/lib.rs"), "");
+    let kept = |ci: &str| {
+        let _ = fs::remove_dir_all(app.join("target"));
+        // Nothing answers there. What is kept here does not depend on it.
+        let mut build = kiri(&app);
+        build.arg("build").env("CI", ci);
+        build.env("KIRI_STORE_URL", "grpc://127.0.0.1:1");
+        let out = build.env("KIRI_STORE_INSTANCE", "main").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        app.join("cache/kiri/store").exists()
+    };
+    assert!(!kept("true"));
+    kept("false");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !app.join("cache/kiri/store").exists() {
+        assert!(Instant::now() < deadline, "no local store");
+        sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]

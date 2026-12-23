@@ -5,8 +5,8 @@
 use super::wire::{recv, send, Reply};
 use crate::worker::{
     executor::{Request, Run},
-    serve,
-    services::Services,
+    limit, serve,
+    services::{ci, Services},
     Host, Streams,
 };
 use anyhow::Result;
@@ -64,12 +64,11 @@ impl Session {
     /// Cargo has ended. A machine that runs CI may be gone in a moment, so wait
     /// there until the store has everything; elsewhere the session goes on alone.
     pub(super) fn finish(mut self) {
-        let ci = env::var_os("CI").is_some_and(|v| !v.is_empty() && v != "false");
         let _ = (|| -> Result<()> {
             send(&mut self.link, &())?;
             let (said, left): (String, usize) = recv(&mut self.link)?;
             tell(&said);
-            if ci && left > 0 {
+            if ci() && left > 0 {
                 let s = if left == 1 { "" } else { "s" };
                 tell(&format!("saving {left} result{s} to the store"));
                 tell(&recv::<String>(&mut self.link)?);
@@ -154,6 +153,7 @@ fn listen(services: &Services, listener: &UnixListener, mut command: UnixStream,
         drop(s);
         let _ = send(&mut command, &services.events.take_said());
         drop(dir);
+        limit::keep();
         // The listener still waits. Whoever connects now finds no session.
         unsafe { libc::_exit(0) }
     });
