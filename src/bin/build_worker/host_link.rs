@@ -27,7 +27,7 @@ fn driver(raw: &[OsString]) -> Result<PathBuf> {
         .into_iter()
         .filter_map(|(_, _, o)| o.strip_prefix("linker="))
         .next_back();
-    incremental_local::executable(OsStr::new(named.unwrap_or("cc")))
+    executable(OsStr::new(named.unwrap_or("cc")))
 }
 /// Directories named by `-L` arguments, for the driver or for the linker.
 fn search_args(raw: &[OsString]) -> Vec<PathBuf> {
@@ -149,17 +149,11 @@ pub(super) fn report(raw: &[OsString], programs: &Blob, list: &Path) -> Result<O
     a.push(list);
     Ok(a)
 }
-/// The finished files as they are now, for the upload to read and remove.
+/// A directory of links to the finished files, for the upload to read and remove.
 pub(super) fn keep(u: &Unit) -> Result<PathBuf> {
     let d = tempfile::tempdir_in(&u.out)?;
-    for (i, n) in u.slots.iter().enumerate() {
-        let (from, to) = (u.out.join(n), d.path().join(n));
-        if i == 0 {
-            // The depfile is edited in place.
-            fs::copy(from, to)?;
-        } else {
-            fs::hard_link(from, to)?;
-        }
+    for n in &u.slots {
+        fs::hard_link(u.out.join(n), d.path().join(n))?;
     }
     Ok(d.keep())
 }

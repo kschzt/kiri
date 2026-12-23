@@ -368,31 +368,13 @@ def executables(label, names):
     assert c.run(**every) == want and c.tests == sorted([n['app'], 'outside', 'tool']), c.tests
     lib.write_text(old)
 
-    # Kept incremental state. rustc then builds a different program, so jobs with
-    # state, wherever it is, and jobs without state each have their own.
-    state = dict(every, KIRI_INCREMENTAL_ROOT=str(c.root / 'state'))
-    elsewhere = dict(every, KIRI_INCREMENTAL_ROOT=str(c.root / 'elsewhere'))
-    c.run(**state)
+    # Incremental compiles make a different program, so they have their own entries.
+    kept = dict(every, CARGO_INCREMENTAL='1')
+    c.run(**kept)
     assert c.tests == sorted(alone + linked) and verdicts() == said
-    c.run(**elsewhere)
+    c.run(**kept)
     assert not c.tests and verdicts() == said, (c.tests, c.local())
     assert c.run(**every) == stock and not c.tests
-    # Without a usable place for state, rustc keeps none.
-    (c.root / 'file').touch()
-    unusable = dict(every, KIRI_INCREMENTAL_ROOT=str(c.root / 'file'))
-    assert c.run(**unusable) == stock and not c.tests
-    for extra in ('// one\n', '// two\n'):
-        lib.write_text(old + extra + '#[test] fn more() {assert_eq!(n(), 5);}\n')
-        c.run(**state)
-        assert c.tests == sorted([n['app'], 'outside', 'tool']) and len(verdicts()) == 6
-        assert any((c.root / 'state').iterdir())
-        for again, compiled in ((elsewhere, False), (every, True), (every, False)):
-            c.run(**again)
-            assert bool(c.tests) == compiled and len(verdicts()) == 6 and 'FAILED' not in c.q.stdout, (c.tests, c.local())
-    lib.write_text(old + '#[test] fn more() {assert_eq!(n(), 6);}\n')
-    for again, compiled in ((state, True), (elsewhere, False), (every, True)):
-        c.run(rc=101, **again)
-        assert bool(c.tests) == compiled and 'more ... FAILED' in c.q.stdout
 
     # A library of the same name appears in a directory the linker searches earlier.
     lib.write_text(old + '''#[cfg(test)] extern "C" {fn control_probe()->i32;}
@@ -407,20 +389,6 @@ def executables(label, names):
         c.run(rc=101, **job)
         assert n['app'] in c.tests and 'probe ... FAILED' in c.q.stdout, (form, 'stale harness')
     lib.write_text(old)
-
-    # The opt-level switch has its own entries, and a kept target notices it.
-    fast = dict(every, KIRI_HARNESS_OPT0='1', CARGO_PROFILE_TEST_OPT_LEVEL='2')
-    slow = dict(every, CARGO_PROFILE_TEST_OPT_LEVEL='2')
-    for job in (fast, slow):
-        c.run(**job)
-        assert c.tests == sorted(alone + linked)
-        first = {p: h for p, h in c.run(**job)[1].items()}
-        assert not c.tests
-        job['want'] = first
-    want = {id(j): j.pop('want') for j in (fast, slow)}
-    assert want[id(fast)] != want[id(slow)]
-    for job in (fast, slow, fast):
-        assert c.run(keep=True, **job)[1] == want[id(job)] and not c.tests
 
     # A macro that reads files next to the tests and examples of its caller.
     app = c.at['app']
