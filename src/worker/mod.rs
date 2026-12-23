@@ -47,7 +47,8 @@ pub fn entry() -> io::Result<i32> {
         return Err(request.command().exec());
     }
     let own = env::current_exe().unwrap_or_default();
-    if request.var(WRAPPER).is_some_and(|p| Path::new(p) == own) {
+    // A build script keeps it, for a Cargo that the script starts.
+    if !request.script && request.var(WRAPPER).is_some_and(|p| Path::new(p) == own) {
         request.env.remove(OsStr::new(WRAPPER));
     }
     // After a compile or a restore alike.

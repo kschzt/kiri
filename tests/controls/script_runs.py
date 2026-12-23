@@ -40,6 +40,8 @@ fn main() {
     fs::OpenOptions::new().append(true).create(true).open("LOGFILE").unwrap()
         .write_all(format!("{}\\n", env::var("CARGO_PKG_NAME").unwrap()).as_bytes()).unwrap();
     let _ = (&out, Command::new("cc"));
+    // A Cargo that a script starts also uses the worker.
+    assert_eq!(env::var_os("RUSTC_WRAPPER").is_some(), env::var_os("KIRI_STORE_URL").is_some());
 '''
 NUMBER = 'include!(concat!(env!("OUT_DIR"), "/number.rs"));\n'
 # name: (extra manifest lines, script, library)
