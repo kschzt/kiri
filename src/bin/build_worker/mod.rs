@@ -16,8 +16,8 @@ use std::{env, io, os::unix::process::CommandExt, process::Command};
 /// Run `tool args...`, as Cargo asks a wrapper to.
 pub fn entry() -> io::Result<i32> {
     let _unit = clock::Unit::begin();
-    if env::args_os().nth(1).is_some_and(|a| a == script_runs::RUN) {
-        return script_runs::run(env::args_os().skip(2).collect());
+    if let Some(program) = script_runs::launched() {
+        return script_runs::run(&program, env::args_os().skip(1).collect());
     }
     let mut a = env::args_os().skip(1);
     let tool = a

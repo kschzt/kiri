@@ -19,7 +19,7 @@ import time
 worker, sdk = (Path(a).resolve(strict=True) for a in sys.argv[1:3])
 top = Path(tempfile.mkdtemp(prefix='host-links.')).resolve()
 
-LAUNCHER = b'#!/bin/sh\n# Placed by kiri-build-worker'
+LAUNCHER = worker.read_bytes()
 SHIM = '''#!/usr/bin/python3 -I
 import json, os, sys
 a = sys.argv[1:]
@@ -120,9 +120,10 @@ class Case:
         for p in self.target.rglob('*'):
             if p.is_file() and p.stat().st_mode & 0o100 and not p.name.startswith(self.n['app']) and p.suffix != '.program':
                 data = p.read_bytes()
-                if data.startswith(LAUNCHER):
+                if data == LAUNCHER:
                     self.launchers.add(str(p))
-                    data = Path(re.search(rb"\|\| kiri_program='(.*)'", data)[1].decode()).read_bytes()
+                    program, = p.parent.glob('*.program')
+                    data = program.read_bytes()
                 files[str(p.relative_to(self.target))] = (hashlib.sha256(data).hexdigest(), p.stat().st_mode)
         return q.returncode, files
 
@@ -173,7 +174,7 @@ def with_runs(c, stock):
     assert not c.links and c.launchers
     assert c.run(rc=101) == got == c.run(on=False, rc=101)
     assert c.run(rc=101) == got and not c.links and c.runs('script_hit') == stored
-    assert not any(p.read_bytes().startswith(LAUNCHER) for p in (c.root / 'store/objects').iterdir())
+    assert not any(p.read_bytes() == LAUNCHER for p in (c.root / 'store/objects').iterdir())
     # A script that does not compile: one report, no launcher in its place.
     script.write_text(text + 'fn broken()->i32 {"text"}\n')
     c.run(on=False, rc=101)

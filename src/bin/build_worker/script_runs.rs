@@ -1,16 +1,16 @@
 //! Reuse the result of running a build script: what it printed and its OUT_DIR.
 //!
 //! Cargo starts the program itself, so nothing sees the run. After the worker has
-//! compiled a build script it therefore leaves a small shell launcher in the
-//! program's place and the program beside it. The launcher starts the worker, which
-//! asks the stores and runs the program when they have no answer. With the worker
-//! off or removed, the launcher just runs the program. See docs/runner-rollout.md.
+//! compiled a build script it therefore leaves a copy of itself, the launcher, in the
+//! program's place and the program beside it. The launcher asks the stores and runs
+//! the program when they have no answer. With the worker off, it just runs the
+//! program. See docs/runner-rollout.md.
 use super::{
     completion::propagate,
     editable::installed_event as note,
     runner::{
-        background, compiler, digest, open, operand, run_streaming, store_failed, stores, within,
-        LOOKUP, TRANSFER,
+        background, compiler, digest, on, open, operand, run_streaming, store_failed, stores,
+        within, LOOKUP, TRANSFER,
     },
     verified_store::Backend,
 };
@@ -35,8 +35,6 @@ use std::{
 };
 
 // ---- after the compile: put the launcher in place ----
-
-pub(super) const RUN: &str = "--script-run";
 
 /// Where rustc writes the program, if this command compiles a build script. Cargo
 /// names every other executable it compiles in CARGO_BIN_NAME.
@@ -69,51 +67,29 @@ pub(super) fn program(raw: &[OsString]) -> Option<PathBuf> {
 pub(super) fn compile(tool: &OsStr, raw: &[OsString], program: &Path) -> io::Result<i32> {
     let status = Command::new(tool).args(raw).status()?;
     if status.success() {
-        place(tool, raw, program);
+        place(raw, program);
     }
     propagate(status)
 }
 /// Never fails: without a launcher, Cargo runs the program directly.
-pub(super) fn place(tool: &OsStr, raw: &[OsString], program: &Path) {
-    // Under a workspace wrapper such as clippy-driver, rustc is the first argument.
-    let rustc = raw
-        .first()
-        .filter(|a| !a.as_bytes().starts_with(b"-"))
-        .map_or(tool, |a| a.as_os_str());
-    if let Err(e) = launcher(rustc, program) {
+pub(super) fn place(raw: &[OsString], program: &Path) {
+    if let Err(e) = launcher(raw, program) {
         note(json!({"phase":"script_launcher_skipped","reason":format!("{e:#}")}));
     }
 }
-fn quoted(s: &Path) -> Result<String> {
-    let s = s.to_str().context("path is not UTF-8")?;
-    Ok(format!("'{}'", s.replace('\'', r"'\''")))
-}
-fn launcher(rustc: &OsStr, program: &Path) -> Result<()> {
-    ensure!(Path::new("/bin/sh").exists(), "no shell for the launcher");
-    let name = program.file_name().context("program name")?;
-    let mut beside = name.to_owned();
-    beside.push(".program");
-    let real = program.with_file_name(&beside);
-    let text = format!(
-        "#!/bin/sh\n\
-         # Placed by kiri-build-worker; the program Cargo compiled is beside this file.\n\
-         kiri_program=\"${{0%/*}}\"/{}\n\
-         [ -x \"$kiri_program\" ] || kiri_program={}\n\
-         if [ \"${{KIRI_RUNNER_MODE-combined}}\" = combined ] && [ -x {worker} ]; then\n  \
-         exec {worker} {RUN} {} \"$kiri_program\" \"$@\"\n\
-         fi\n\
-         exec \"$kiri_program\" \"$@\"\n",
-        quoted(Path::new(&beside))?,
-        quoted(&real)?,
-        compiler(rustc)?.1.hash,
-        worker = quoted(&env::current_exe()?)?,
-    );
+/// A copy, because Cargo compares the file's time with those of the script's
+/// dependencies, and a linker may write over it. A shell script would not do: dash
+/// drops variables such as CFLAGS_x86_64-unknown-linux-gnu.
+fn launcher(raw: &[OsString], program: &Path) -> Result<()> {
+    let mut real = operand(raw, "--crate-name").context("name")?.to_owned();
+    real.push(".program");
+    let real = program.with_file_name(real);
     let mode = fs::metadata(program)?.permissions();
-    let mut t = tempfile::NamedTempFile::new_in(program.parent().context("program directory")?)?;
-    t.write_all(text.as_bytes())?;
-    t.as_file().set_permissions(mode)?;
-    // Close it before anything can start it.
+    let t = tempfile::NamedTempFile::new_in(program.parent().context("program directory")?)?;
+    // Closed before anything can start it.
     let t = t.into_temp_path();
+    fs::copy(env::current_exe()?, &t)?;
+    fs::set_permissions(&t, mode)?;
     fs::rename(program, &real)?;
     if let Err(e) = t.persist(program) {
         fs::rename(&real, program)?;
@@ -121,19 +97,29 @@ fn launcher(rustc: &OsStr, program: &Path) -> Result<()> {
     }
     Ok(())
 }
+/// The program to run, if this process is a launcher. Cargo starts it as
+/// `build-script-build`, a link to `build_script_build-HASH`.
+pub(super) fn launched() -> Option<PathBuf> {
+    let me = env::current_exe().ok()?;
+    let name = me.file_name()?.to_str()?;
+    let short = name.rsplit_once('-').map_or(name, |n| n.0);
+    [name, short]
+        .map(|n| me.with_file_name(n.replace('-', "_") + ".program"))
+        .into_iter()
+        .find(|p| p.is_file())
+}
 
 // ---- the run ----
 
-/// `worker --script-run COMPILER PROGRAM [ARG...]`, started by the launcher.
-pub(super) fn run(args: Vec<OsString>) -> io::Result<i32> {
-    let [compiler, program, rest @ ..] = &args[..] else {
-        return Err(io::Error::other("expected a build script"));
-    };
+/// Run a build script, or do as it did before.
+pub(super) fn run(program: &Path, args: Vec<OsString>) -> io::Result<i32> {
     let mut stock = Command::new(program);
-    stock.args(rest);
-    let script = match Script::new(compiler, Path::new(program), rest) {
-        Ok(s) if !stores().is_empty() => s,
-        Ok(_) => return Err(stock.exec()),
+    stock.args(&args);
+    if !on() || stores().is_empty() {
+        return Err(stock.exec());
+    }
+    let script = match Script::new(program, &args) {
+        Ok(s) => s,
         Err(e) => {
             note(json!({"phase":"script_local","reason":format!("{e:#}")}));
             return Err(stock.exec());
@@ -167,8 +153,9 @@ const LIST: &str = "declared.json";
 const MODE: u32 = 0o600;
 
 impl Script {
-    fn new(compiler: &OsStr, program: &Path, args: &[OsString]) -> Result<Self> {
+    fn new(program: &Path, args: &[OsString]) -> Result<Self> {
         let began = Instant::now();
+        let rustc = env::var_os("RUSTC").context("no RUSTC")?;
         let home = env::var_os("CARGO_HOME")
             .map(PathBuf::from)
             .or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".cargo")));
@@ -181,11 +168,7 @@ impl Script {
                 .iter()
                 .flat_map(|h| [h.join("registry"), h.join("git")])
                 .collect(),
-            parts: (
-                compiler.to_string_lossy().into_owned(),
-                digest(program)?,
-                args.to_vec(),
-            ),
+            parts: (compiler(&rustc)?.1.hash, digest(program)?, args.to_vec()),
             selector: Blob::bytes(b""),
             began,
         };

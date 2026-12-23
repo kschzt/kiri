@@ -90,7 +90,11 @@ PACKAGES = {
     println!("cargo:rustc-check-cfg=cfg(seen)");
     let v = Command::new(env::var("RUSTC").unwrap()).arg("-V").output().unwrap();
     if v.stdout.starts_with(b"rustc") { println!("cargo:rustc-cfg=seen"); }
-''', 'pub fn number() -> i32 { if cfg!(seen) { 1 } else { 0 } }\n'),
+    // A name with hyphens, as the cc crate reads it. A shell may drop it.
+    let own = format!("CFLAGS_{}", env::var("TARGET").unwrap());
+    println!("cargo:rerun-if-env-changed={own}");
+    println!("cargo:rustc-env=OWN={}", env::var(own).unwrap_or_default());
+''', 'pub fn number() -> i32 { env!("OWN").len() as i32 + if cfg!(seen) { 1 } else { 0 } }\n'),
     'silent': ('', '''
     fs::write(out.join("number.rs"), format!("pub fn number() -> i32 {{ {} }}", fs::read_to_string("data.txt").unwrap())).unwrap();
 ''', NUMBER),
@@ -240,11 +244,14 @@ def generated():
     edited(ws / 'silent/data.txt', '6', {'silent'})
     # The other script's metadata text stays the same; the header it points at changes.
     edited(ws / 'native/number.h', '#define NUMBER 41\n', {'native', 'above'})
-    for extra, ran in ((dict(FLAVOR='1'), {'native', 'above'}), (dict(CARGO_PROFILE_DEV_OPT_LEVEL='1', CARGO_PROFILE_TEST_OPT_LEVEL='1'), every)):
-        rc = 101 if 'FLAVOR' in extra else 0
+    own = f'CFLAGS_{host}'
+    for extra, ran in ((dict(FLAVOR='1'), {'native', 'above'}), ({own: '-O1'}, every), ({own: '-O1 -g'}, every), (dict(CARGO_PROFILE_DEV_OPT_LEVEL='1', CARGO_PROFILE_TEST_OPT_LEVEL='1'), every)):
+        rc = 101 if 'FLAVOR' in extra or own in extra else 0
         assert j.run(extra, rc) == ran | NEVER, j.events
         got = j.results()
         assert j.run(extra, rc) == NEVER and j.results() == got
+        j.run(dict(extra, KIRI_RUNNER_MODE='off'), rc)
+        assert j.results() == got, extra
     assert 'native' in j.run({}, command=('test', '--workspace', '--features', 'native/more'))
     # The library fails without that target's std; the scripts have run by then.
     q = j.run({}, 101, command=('build', '-p', 'flags', '--target', other))
@@ -299,6 +306,11 @@ def generated():
     os.utime(ws / 'generated/input/one')
     assert 'generated' not in j.run({}, keep=True) and j.results() == stock
     assert j.run({}, keep=True) == {'always'}
+    # Everything restored into an empty target is up to date for the next command.
+    j.run({})
+    j.run({}, keep=True)
+    built = set(re.findall('Compiling (\\w+)', j.q.stderr))
+    assert built == {'always', 'app'}, j.q.stderr
 
     # The same target with the worker off, absent, and deleted: scripts still run.
     script = ws / 'generated/build.rs'

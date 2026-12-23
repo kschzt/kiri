@@ -80,7 +80,7 @@ pub(super) fn run(tool: OsString, raw: Vec<OsString>) -> io::Result<i32> {
             return done;
         }
         if matches!(done, Ok(0)) {
-            script_runs::place(&tool, &raw, &program);
+            script_runs::place(&raw, &program);
         }
         return done;
     }
