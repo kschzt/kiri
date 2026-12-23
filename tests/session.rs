@@ -530,3 +530,52 @@ fn a_wrapper_can_be_named_on_the_command_line() {
     // Only a test's name.
     assert!(!notice(&["test", "rustc-wrapper"]));
 }
+
+/// An edit moves the lines of all doctests below it, and rustdoc tells only the line.
+#[test]
+fn doctests_of_the_last_build_stay_in_a_small_store() {
+    use cargo_kiri::worker::limit::trim;
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().canonicalize().unwrap().join("app");
+    package(&app, "app", "");
+    let store = app.join("cache/kiri/store");
+    let doctests = "/// ```\n/// assert_eq!(1, 1);\n/// ```\npub fn a() {}\n\
+                    /// ```\n/// assert_eq!(2, 2);\n/// ```\npub fn b() {}\n";
+    // How many doctests are restored if they begin on line `n`.
+    let test = |n: usize| {
+        write(
+            &app.join("src/lib.rs"),
+            &format!("{}{doctests}", "\n".repeat(n)),
+        );
+        let log = app.join("events");
+        let _ = fs::remove_file(&log);
+        let out = kiri(&app)
+            .args(["test", "--doc"])
+            .env("CI", "true")
+            .env("KIRI_NATIVE_METRICS", &log)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("2 passed"), "{out:?}");
+        let doctest = |e: &serde_json::Value| e["crate"] == "rust_out";
+        let hit = |e: &serde_json::Value| e["phase"] == "library_hit";
+        let all = events(&log);
+        all.iter().filter(|e| doctest(e) && hit(e)).count()
+    };
+    let size = || -> u64 {
+        let files = fs::read_dir(store.join("objects")).unwrap();
+        files.map(|f| f.unwrap().metadata().unwrap().len()).sum()
+    };
+    assert_eq!(test(0), 0);
+    let first = size();
+    for n in 1..=3 {
+        sleep(Duration::from_millis(1100)); // Cargo compares times.
+        assert_eq!(test(n), 0, "line {n}");
+    }
+    let limit = first + first / 2;
+    assert!(size() > limit, "{} is small enough already", size());
+    trim(&store, limit, limit).unwrap();
+    sleep(Duration::from_millis(1100));
+    assert_eq!(test(3), 2);
+    assert_eq!(test(0), 0, "an old one is still there");
+}

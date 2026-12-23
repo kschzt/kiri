@@ -22,9 +22,15 @@ use std::{
     collections::BTreeSet,
     env,
     ffi::{OsStr, OsString},
-    fs, io,
-    os::unix::{ffi::OsStringExt, fs::symlink, process::CommandExt},
+    fs,
+    io::{self, Read},
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::symlink,
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
+    process::Command,
 };
 
 /// The real compiler, beside the link to Kiri.
@@ -73,13 +79,46 @@ pub fn rustdoc(request: &mut Request, on: bool) -> io::Error {
     let target = |a: &OsString| a.as_encoded_bytes().starts_with(b"--target");
     // Doctests for another target are left to rustdoc.
     if on && request.args.iter().any(|a| a == "--test") && !request.args.iter().any(target) {
-        if let Ok(rustdoc) = toolchain(request) {
-            let _ = request.start(rustdoc).args(&request.args).exec();
+        if let Ok(mut rustdoc) = toolchain(request).and_then(|dir| start(request, &dir)) {
+            let _ = rustdoc.args(&request.args).exec();
         }
     }
     request.command().exec()
 }
-/// The rustdoc in a folder that looks like the toolchain. The folder is kept.
+/// Start the rustdoc in `dir`. Behind rustup, LD_LIBRARY_PATH leads to the toolchain, and
+/// rustdoc would find its library there. The variable must stay, as doctests see it, so
+/// the loader is told directly.
+fn start(request: &Request, dir: &Path) -> Result<Command> {
+    let rustdoc = dir.join("bin/rustdoc");
+    let mut paths = vec![dir.join("lib")];
+    paths.extend(request.split("LD_LIBRARY_PATH"));
+    let mut c = request.start(loader(&rustdoc)?);
+    c.arg("--library-path").arg(env::join_paths(paths)?);
+    c.arg(rustdoc);
+    Ok(c)
+}
+/// The loader that a 64-bit program names.
+fn loader(program: &Path) -> Result<PathBuf> {
+    let mut head = vec![];
+    fs::File::open(program)?
+        .take(1 << 16)
+        .read_to_end(&mut head)?;
+    let number = |at: usize, len: usize| -> Option<usize> {
+        let bytes = head.get(at..at + len)?.iter().rev();
+        Some(bytes.fold(0, |n, b| n << 8 | *b as usize))
+    };
+    let find = || {
+        let (table, size, count) = (number(0x20, 8)?, number(0x36, 2)?, number(0x38, 2)?);
+        let mut entries = (0..count).map(|i| table + i * size);
+        let named = entries.find(|at| number(*at, 4) == Some(3))?;
+        let (from, len) = (number(named + 8, 8)?, number(named + 32, 8)?);
+        let name = head.get(from..from + len)?.strip_suffix(&[0])?;
+        Some(PathBuf::from(OsStr::from_bytes(name)))
+    };
+    ensure!(head.starts_with(b"\x7fELF\x02\x01"), "not a 64-bit program");
+    find().context("no loader")
+}
+/// A folder that looks like the toolchain. It is kept.
 fn toolchain(request: &Request) -> Result<PathBuf> {
     let o = request
         .start(by_default(request, "rustc"))
@@ -140,7 +179,7 @@ fn toolchain(request: &Request) -> Result<PathBuf> {
             let _ = made.keep();
         }
     }
-    Ok(dir.join("bin/rustdoc"))
+    Ok(dir)
 }
 
 /// One compile that rustdoc asked for, in the form of one that Cargo asks for.
