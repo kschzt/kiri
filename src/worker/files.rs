@@ -65,6 +65,14 @@ pub fn macro_inputs(
     let vars = declared("rerun-if-env-changed").into_iter().map(Into::into);
     Ok((files, vars.collect()))
 }
+/// Files a build script made. The code can name them through `OUT_DIR`.
+pub fn generated(request: &Request) -> Result<BTreeSet<PathBuf>> {
+    let mut files = BTreeSet::new();
+    if let Some(dir) = request.var("OUT_DIR") {
+        walk(dir.into(), false, &mut files)?;
+    }
+    Ok(files)
+}
 const ASIDE: [&str; 3] = ["tests", "benches", "examples"];
 pub type Listing = BTreeMap<PathBuf, Option<(u64, u64)>>;
 /// The same files, each with the inode it is now, so that a deleted file, a renamed
