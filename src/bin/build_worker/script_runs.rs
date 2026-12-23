@@ -452,6 +452,9 @@ impl Script {
         let (out, err) = (self.places.name(&out), self.places.name(&err));
         let done = (|| {
             let mut list = list;
+            // A compiler that the script started hashes the directory it runs in into
+            // crate metadata, where no search finds it.
+            self.places.named_in(self.cwd.as_os_str(), &mut list.bound);
             each_file(&fs::read(dir.join(ARCHIVE))?, |b| {
                 self.places.search(b, &mut list.bound)
             })?;

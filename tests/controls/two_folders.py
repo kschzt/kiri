@@ -83,7 +83,17 @@ fn main() {
     names = ['plain', 'includes', 'names', 'quiet', 'reads', 'expands', 'hashes', 'computes', 'native']
     a = top / 'a'
     write(a / 'Cargo.toml', '[workspace]\nresolver="2"\nmembers=["member","app"]\n[profile.release]\ndebug=1\n[profile.fat]\ninherits="release"\nlto="fat"\n')
-    package(a / 'member', 'member', 'reads="1"\n', src__lib_rs='pub fn at()->&\'static str {env!("CARGO_MANIFEST_DIR")}\npub fn hash()->u64 {reads::hash!(CARGO_MANIFEST_DIR) ^ reads::here!()}\n')
+    # The probe's metadata holds a hash of the directory the script runs in.
+    probe = '''use std::{io::Write, process::{Command, Stdio}};
+fn main() {
+    let mut c = Command::new(std::env::var("RUSTC").unwrap()).args(["--crate-name", "probe", "--crate-type", "lib", "--emit=metadata", "--out-dir"])
+        .arg(std::env::var("OUT_DIR").unwrap()).arg("-").stdin(Stdio::piped()).spawn().unwrap();
+    c.stdin.take().unwrap().write_all(b"pub fn f() {}").unwrap();
+    assert!(c.wait().unwrap().success());
+    println!("cargo:rerun-if-changed=build.rs");
+}
+'''
+    package(a / 'member', 'member', 'reads="1"\n', build_rs=probe, src__lib_rs='pub fn at()->&\'static str {env!("CARGO_MANIFEST_DIR")}\npub fn hash()->u64 {reads::hash!(CARGO_MANIFEST_DIR) ^ reads::here!()}\n')
     package(a / 'app', 'app', 'member={path="../member"}\n' + ''.join(f'{n}="1"\n' for n in names), src__main_rs='''
 fn main() {
     println!("{} {} {}", member::at(), member::hash(), plain::at());
@@ -189,7 +199,8 @@ def main():
         for n in wrong[:20]:
             print('  WRONG', n, 'missing' if n not in got else 'extra' if n not in want else 'differs')
         assert not wrong
-        assert count(second, 'library_hit') and count(second, 'script_hit')
+        # A script's result belongs to the folder of its package, which is in the Cargo home.
+        assert count(second, 'library_hit') and (count(second, 'script_hit') or len(set(homes)) > 1)
         if args[:1] != ['--public']:
             made = subprocess.run([b / 'target' / ({'--release': 'release', '--profile': 'fat'}.get(extra[0]) if extra else 'debug') / 'app'], capture_output=True, text=True).stdout
             assert str(a) + '/' not in made and str(b / 'target') in made, made
