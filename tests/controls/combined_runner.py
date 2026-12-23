@@ -996,6 +996,11 @@ def control(label, make, names, shared):
     c.run()
     assert notices(q) == 1 and got == sorted(c.argv)
 
+    # A command that cannot be stored says why.
+    c.run({}, args=['--release', '--config', 'profile.release.debug=1', '--config', 'profile.release.split-debuginfo="unpacked"'])
+    reasons = {e['reason'] for e in c.events if e.get('phase') == 'library_local'}
+    assert reasons == {'argument -C split-debuginfo=unpacked'}, reasons
+
     c.run({}, args=['--workspace'])
     print(f'{label}: passed; {len(libs)} libraries restored, {c.count} cargo runs')
 

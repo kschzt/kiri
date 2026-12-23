@@ -52,6 +52,11 @@ impl Request {
     pub fn operand(&self, flag: &str) -> Option<&OsStr> {
         operand(&self.args, flag)
     }
+    /// Cargo starts a workspace wrapper such as Clippy with rustc as its first argument.
+    pub fn wrapped(&self) -> bool {
+        let first = self.args.first();
+        !first.is_some_and(|a| a.as_encoded_bytes().starts_with(b"-"))
+    }
     /// The directories in a variable such as PATH.
     pub fn split(&self, name: &str) -> Vec<PathBuf> {
         env::split_paths(self.var(name).unwrap_or_default()).collect()
