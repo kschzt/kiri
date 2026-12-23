@@ -15,7 +15,10 @@ impl Cancelled {
         );
         Ok(Self)
     }
-    pub(super) fn finish(self) {}
+    /// Whether Kiri should end at once.
+    pub(super) fn finish(self) -> bool {
+        false
+    }
 }
 
 /// There are no sessions on Windows yet.

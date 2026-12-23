@@ -414,6 +414,25 @@ fn cargo_ends_with_kiri_when_everything_is_fresh() {
     eventually("the session stays", || !alive(&session));
     kill(&ids, libc::SIGKILL);
 }
+/// The session hangs, as it can when a store does.
+#[test]
+fn a_signal_ends_kiri_while_it_waits_for_the_store() {
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut child, ids) = long_test(tmp.path());
+        let cargo = child_of(&child, true);
+        let session = [child_of(&child, false).parse().unwrap()];
+        kill(&session, libc::SIGSTOP);
+        kill(&ids, libc::SIGKILL);
+        eventually("Cargo stays", || !alive(&cargo));
+        sleep(Duration::from_millis(300));
+        assert!(child.try_wait().unwrap().is_none(), "it did not wait");
+        kill(&[child.id() as i32], sig);
+        eventually("kiri stays", || child.try_wait().unwrap().is_some());
+        assert_eq!(child.wait().unwrap().signal(), Some(sig));
+        kill(&session, libc::SIGKILL);
+    }
+}
 /// Someone cleans up temporary files during a build.
 #[test]
 fn a_session_without_a_name_is_replaced() {
