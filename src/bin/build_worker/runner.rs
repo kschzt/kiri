@@ -375,6 +375,7 @@ fn parse(raw: &[OsString]) -> Option<Unit> {
                 }
             }
             "-g" | "-O" => {}
+            w if w.starts_with("-Zthreads=") => {}
             w if w.starts_with("-l") && !w.contains("verbatim") => {}
             w if rust_inputs::json_messages(w) => {}
             w if w.starts_with("-C") && known_codegen(&w[2..]) => {}
@@ -540,7 +541,7 @@ fn compiler(tool: &OsStr) -> Result<(PathBuf, Blob)> {
             .collect::<Result<_>>()?;
         Blob::of(&("compiler/1", all, sources))
     })?;
-    let id = Blob::of(&("compiler/2", tool, front, cfg, id))?;
+    let id = Blob::of(&("compiler/3", front, cfg, id))?;
     Ok((sys, id))
 }
 /// Everything known before reading the input list, which it locates.
@@ -548,27 +549,18 @@ fn selector(u: &Unit, raw: &[OsString], compiler: &Blob) -> Result<Blob> {
     // Variables rustc itself reads. Source-level env!() reads are listed in the
     // depfile and bound by value; product() adds those a proc macro commonly reads.
     let mut vars: Vec<_> = env::vars_os()
-        .filter(|(k, _)| {
-            let k = k.as_bytes();
-            (k.starts_with(b"RUST")
-                && !k.starts_with(b"RUSTUP_")
-                && !matches!(
-                    k,
-                    b"RUSTC"
-                        | b"RUSTC_WRAPPER"
-                        | b"RUSTC_WORKSPACE_WRAPPER"
-                        | b"RUST_RECURSION_COUNT"
-                ))
-                || k.starts_with(b"LD_")
-                || k.starts_with(b"LC_")
-                || matches!(k, b"LANG" | b"SOURCE_DATE_EPOCH")
-        })
+        .filter(|(k, _)| k.as_bytes().starts_with(b"RUSTC_") && !k.as_bytes().ends_with(b"WRAPPER"))
         .collect();
     vars.sort();
+    // The width of the terminal only changes how messages are wrapped.
+    let args: Vec<_> = raw
+        .iter()
+        .filter(|a| !a.as_bytes().starts_with(b"--diagnostic-width="))
+        .collect();
     Blob::of(&(
-        "kiri/runner-library/selector/2",
+        "kiri/runner-library/selector/3",
         compiler,
-        raw,
+        args,
         // Branches differ in which files they have; each gets its own input list.
         digest(&u.source)?,
         &u.cwd,
@@ -628,6 +620,7 @@ fn listing() -> Listing {
 }
 /// Missing files are listed too. Follows links; a directory met again is listed by name.
 fn walk(root: PathBuf, package: bool, found: &mut BTreeSet<PathBuf>) -> Result<()> {
+    let unused = ["tests", "benches", "examples"].map(|d| root.join(d));
     let (mut seen, mut todo) = (BTreeSet::new(), vec![root]);
     while let Some(p) = todo.pop() {
         if !p.is_dir() || !seen.insert(p.canonicalize()?) {
@@ -642,7 +635,11 @@ fn walk(root: PathBuf, package: bool, found: &mut BTreeSet<PathBuf>) -> Result<(
             let hidden = p
                 .file_name()
                 .is_some_and(|n| n.as_bytes().starts_with(b"."));
-            let other = package && (hidden || p.join("Cargo.toml").exists());
+            let other = package
+                && (hidden
+                    || unused.contains(p)
+                    || p.extension().is_some_and(|e| e == "md")
+                    || p.join("Cargo.toml").exists());
             !other && !p.join("CACHEDIR.TAG").exists()
         }));
     }
@@ -658,10 +655,9 @@ fn libraries(kind: &str, dir: &Path) -> Result<Option<BTreeMap<PathBuf, Blob>>> 
     for e in entries {
         let p = e?.path();
         // The library named `sub/x` is DIR/libsub/x.a.
-        ensure!(
-            !(p.is_dir() && p.file_name().unwrap().as_bytes().starts_with(b"lib")),
-            "library search directory has a lib* subdirectory"
-        );
+        if p.is_dir() && p.file_name().unwrap().as_bytes().starts_with(b"lib") {
+            found.extend(libraries(kind, &p)?.unwrap_or_default());
+        }
         let ext = p.extension().and_then(OsStr::to_str).unwrap_or("");
         if !(matches!(ext, "a" | "o" | "lib")
             || (kind != "native" && matches!(ext, "rlib" | "rmeta" | "so")))
@@ -1039,7 +1035,7 @@ fn observed(u: &Unit, tool: &OsStr, sys: &Path) -> Result<Inputs> {
             // Only a clean result is remembered. Change the name together with the rule.
             Some(p) => {
                 let m = fs::metadata(&p)?;
-                let name = ("unreported/1", &p, tool_cache::stamp(&m));
+                let name = ("unreported/2", &p, tool_cache::stamp(&m));
                 remembered(&name, settled(&m), || {
                     unreported(&fs::read(&p)?)?;
                     Ok(Blob::bytes(b""))
@@ -1109,7 +1105,7 @@ fn unreported(b: &[u8]) -> Result<()> {
         false
     };
     ensure!(
-        !has(b"incbin", b"") && !has(b".include", b" \t\"\\") && !has(b"+verbatim", b""),
+        !has(b".incbin", b"") && !has(b".include", b" \t\"\\") && !has(b"+verbatim", b""),
         "an input may name files the depfile omits"
     );
     Ok(())
