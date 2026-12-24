@@ -115,7 +115,10 @@ impl Compile {
             linked = Some(list);
             tools = key(&(tools, programs))?;
         }
-        note_own(digests, &unit);
+        if let (Some(root), 2..) = (&request.watch, unit.slots.len()) {
+            // Without it only state is not stored.
+            let _ = Own::write(root, &unit);
+        }
         Ok(Self {
             command: command(given, &unit, &places, &tools)?,
             places,
@@ -249,10 +252,9 @@ impl Action for Compile {
         match after {
             Some(after) => {
                 if self.request.watch.is_some() {
-                    let digest = |p: &PathBuf| Ok(self.services.digests.of(p).ok());
                     let files = sources(self, reads).and_then(|files| {
-                        let read = each(&files, digest)?.into_iter();
-                        Ok(read.filter_map(|(p, b)| Some((p.clone(), b?))).collect())
+                        let read = each(&files, |p| self.services.digests.of(p))?;
+                        Ok(read.into_iter().map(|(p, b)| (p.clone(), b)).collect())
                     });
                     let _ = self.read.set(files);
                 }
@@ -737,27 +739,47 @@ fn note(c: &Compile, inputs: &Inputs, name: &str, contents: &Blob) {
 /// What leads to the sources of a library that Cargo compiles incrementally, so one of the
 /// user's own. Noted before its compile: a crate that uses it can be done first, since Cargo
 /// only waits for the metadata. When that is there, so is the dep-info.
+/// It is in the folder with the incremental state, so it comes along when a target is copied to
+/// a machine where Cargo finds the library fresh and never asks for it.
 #[derive(Serialize, Deserialize)]
 struct Own {
+    /// Another one is meant if the target has moved.
+    library: PathBuf,
     dep_info: PathBuf,
     cwd: PathBuf,
     externs: Vec<PathBuf>,
 }
-const OWN: &str = "kiri/own/1";
-fn note_own(digests: &Digests, u: &Unit) {
-    if let (true, Some(n)) = (u.incremental, u.slots.get(1)) {
-        let own = Own {
+impl Own {
+    /// The note for `library`, whose path is without extension.
+    fn at(root: &Path, library: &Path) -> Result<PathBuf> {
+        let name = library.file_name().context("a library without a name")?;
+        Ok(root.join(name).with_added_extension("json"))
+    }
+    fn write(root: &Path, u: &Unit) -> Result<()> {
+        let library = u.out.join(&u.slots[1]).with_extension("");
+        let to = Self::at(root, &library)?;
+        let own = Self {
+            library,
             dep_info: u.out.join(&u.slots[0]),
             cwd: u.cwd.clone(),
             externs: u.externs.iter().map(|(_, p)| p.clone()).collect(),
         };
-        digests.remember(&(OWN, u.out.join(n).with_extension("")), &own);
+        fs::create_dir_all(root)?;
+        let mut f = tempfile::NamedTempFile::new_in(root)?;
+        serde_json::to_writer(&mut f, &own)?;
+        f.persist(to)?;
+        Ok(())
+    }
+    fn read(root: &Path, library: &Path) -> Option<Self> {
+        let note = fs::read(Self::at(root, library).ok()?).ok()?;
+        let own: Self = serde_json::from_slice(&note).ok()?;
+        (own.library == library).then_some(own)
     }
 }
 /// The sources of the crate and of the user's own libraries below it. A new type in one of them
 /// makes rustc check as much again as one in the crate itself. An error if one was compiled
-/// incrementally and nobody noted it: with a part of the list, state would look nearer than
-/// it is.
+/// incrementally and has no note, as after plain Cargo: with a part of the list, state would
+/// look nearer than it is.
 fn sources(c: &Compile, inputs: &Inputs) -> Result<BTreeSet<PathBuf>> {
     let (mut files, mut seen) = (inputs.files.clone(), BTreeSet::new());
     let mut todo: Vec<_> = c.unit.externs.iter().map(|(_, p)| p.clone()).collect();
@@ -770,8 +792,7 @@ fn sources(c: &Compile, inputs: &Inputs) -> Result<BTreeSet<PathBuf>> {
         if !seen.insert(library.clone()) {
             continue;
         }
-        let own = c.services.digests.recall::<Own>(&(OWN, &library));
-        let Some(own) = own else {
+        let Some(own) = Own::read(root, &library) else {
             // `libNAME-HASH`, and its state is in `NAME-HASH`.
             let name = library.file_name().and_then(|n| n.to_str());
             let name = name.and_then(|n| Some(n.strip_prefix("lib")?.rsplit_once('-')?.0));

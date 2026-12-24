@@ -1500,24 +1500,35 @@ fn state_counts_the_sources_of_a_library_that_is_not_done() {
         write(&ws.join(n).join("src/lib.rs"), "pub fn f() {}\n");
     }
     let log = ws.join("events");
-    let out = kiri(&ws.join("high"))
-        .arg("build")
-        .env("CARGO_INCREMENTAL", "1")
-        .env("CI", "true")
-        .env("KIRI_NATIVE_METRICS", &log)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let events = events(&log);
-    let first = |n: &str, phase: &str| {
+    let build = || {
+        let _ = fs::remove_file(&log);
+        let out = kiri(&ws.join("high"))
+            .arg("build")
+            .env("CARGO_INCREMENTAL", "1")
+            .env("CI", "true")
+            .env("KIRI_NATIVE_METRICS", &log)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        events(&log)
+    };
+    let first = |events: &[serde_json::Value], n: &str, phase: &str| {
         let is = |e: &serde_json::Value| {
             e["crate"] == n && e["phase"].as_str().unwrap().starts_with(phase)
         };
         events.iter().position(is).unwrap()
     };
-    assert!(first("high", "library_published") < first("low", "library_published"));
-    let files = |n| &events[first(n, "state_")]["files"];
-    assert_eq!([files("mid"), files("high")], [3, 4], "{events:?}");
+    let files = |all: &[serde_json::Value], n| all[first(all, n, "state_not_st")]["files"].clone();
+    let all = build();
+    let done = |n| first(&all, n, "library_published");
+    assert!(done("high") < done("low"));
+    assert_eq!([files(&all, "mid"), files(&all, "high")], [3, 4], "{all:?}");
+    // The target came from another machine, and Cargo finds the libraries fresh.
+    fs::remove_dir_all(ws.join("high/cache")).unwrap();
+    write(&ws.join("high/src/lib.rs"), "pub fn g() {}\n");
+    let all = build();
+    assert!(!all.iter().any(|e| e["crate"] == "low"));
+    assert_eq!(files(&all, "high"), 4, "{all:?}");
 }
 
 /// The macro writes a file into OUT_DIR for rustc, during the compile.
