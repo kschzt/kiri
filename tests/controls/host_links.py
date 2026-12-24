@@ -253,8 +253,6 @@ def system_linux(c):
 def system_mac(c):
     """The same: the version for which programs are built, and the system libraries."""
     yield 'deployment target', lambda: None, dict(MACOSX_DEPLOYMENT_TARGET='13.0')
-    # The toolchain's strip program needs this, and rustup sets it.
-    yield 'libraries of the tools', lambda: None, dict(DYLD_FALLBACK_LIBRARY_PATH=str(sdk.parent / 'lib'))
     real = Path(subprocess.run(['xcrun', '--show-sdk-path'], capture_output=True, text=True, check=True).stdout.strip())
     copy = c.root / 'sdk/MacOSX.sdk'
     copy.mkdir(parents=True)
@@ -722,6 +720,105 @@ def apple():
     print(f'only Apple: passed; {c.count} cargo runs')
 
 
+def started():
+    """The same tests, started in each usual way. rustup's Cargo sets DYLD_FALLBACK_LIBRARY_PATH, the toolchain's own does not."""
+    def make(ws, n):
+        write(ws / 'Cargo.toml', '[workspace]\nresolver="2"\nmembers=["*"]\nexclude=["target"]\n')
+        package(ws / 'sign', 'sign', '[lib]\nproc-macro=true')
+        write(ws / 'sign/src/lib.rs', 'use proc_macro::TokenStream;\n#[proc_macro] pub fn one(_: TokenStream)->TokenStream {"1".parse().unwrap()}\n')
+        package(ws / 'app', 'app', '[dependencies]\nsign={path="../sign"}')
+        write(ws / 'app/src/lib.rs', 'pub fn n()->i32 {sign::one!()}\n#[test] fn inside() {assert_eq!(n(), 1);}\n')
+        write(ws / 'app/tests/outside.rs', '#[test] fn outside() {assert_eq!(app::n(), 1);}\n')
+    c = Case('started', make, dict(app='app'))
+    rustup = shutil.which('rustup')
+    assert rustup, 'this case needs rustup'
+    # Each Cargo finds its own compiler. A script in between would lose the variable.
+    base = {k: v for k, v in c.stock.items() if k != 'RUSTC'}
+    managed = dict(PATH=f'{Path(rustup).parent}:/usr/bin:/bin', RUSTUP_TOOLCHAIN=sdk.parent.name,
+                   RUSTUP_HOME=os.environ.get('RUSTUP_HOME', str(Path.home() / '.rustup')))
+    cargos = {"rustup's Cargo": managed, "the toolchain's Cargo": dict(PATH=c.stock['PATH'])}
+    commands = {'cargo test': (['cargo'], dict(RUSTC_WRAPPER=str(worker)))}
+    if worker.name == 'kiri':
+        (c.root / 'bin').mkdir()
+        (c.root / 'bin/cargo-kiri').symlink_to(worker)
+        commands |= {'kiri test': ([worker], {}), 'cargo kiri test': (['cargo', 'kiri'], {})}
+
+    def run(command, cargo, on=True, rc=0, args=(), **extra):
+        """From an empty target: the crates that were compiled."""
+        shutil.rmtree(c.target, ignore_errors=True)
+        empty_own_store(c.root)
+        c.count += 1
+        events = c.root / f'{c.count}.events'
+        (program, *words), more = commands[command]
+        env = dict(base, **cargos[cargo], **more, **extra, KIRI='on' if on else 'off', KIRI_RUN_ID=str(c.count),
+                   KIRI_STORE_URL=c.on['KIRI_STORE_URL'], KIRI_NATIVE_METRICS=str(events))
+        env['PATH'] += f':{c.root}/bin'
+        q = c.q = subprocess.run([shutil.which(program, path=env['PATH']), *words, 'test', '--offline', *args], cwd=c.ws, env=env, capture_output=True, text=True)
+        assert q.returncode == rc, (command, cargo, q.returncode, q.stdout[-1500:], q.stderr[-3000:])
+        c.settle()
+        c.events = [json.loads(s) for s in events.read_text().splitlines()] if events.exists() else []
+        return sorted(e['crate'] for e in c.events if e.get('phase') == 'library_miss')
+
+    def tests_of(command, cargo, incremental):
+        compiled = run(command, cargo, CARGO_INCREMENTAL=incremental)
+        assert all(f'test {t} ... ok' in c.q.stdout for t in ('inside', 'outside')), c.q.stdout
+        return compiled
+    (first, *others), again = [(command, cargo) for command in commands for cargo in cargos], []
+    store, filled = c.root / 'store', c.root / 'filled'
+    for incremental in '01':
+        shutil.rmtree(store, ignore_errors=True)
+        assert tests_of(*first, incremental) == ['app', 'app', 'outside', 'sign', 'sign'], c.events
+        shutil.copytree(store, filled)
+        for way in others:
+            # Only what the first way stored.
+            shutil.rmtree(store)
+            shutil.copytree(filled, store)
+            compiled = tests_of(*way, incremental)
+            if compiled:
+                again.append((*way, f'CARGO_INCREMENTAL={incremental}', compiled))
+        shutil.rmtree(filled)
+    assert not again, ('compiled again', again)
+
+    # A program of the toolchain strips these, and may not start without the variable. Then
+    # rustc only warns. Neither result is the other's.
+    stripped = lambda: ('warning: strip' in c.q.stderr, {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in c.target.rglob('*')
+                        if p.is_file() and p.stat().st_mode & 0o100 and p.suffix in ('', '.dylib')})
+    for cargo in [*cargos] * 2:
+        run('cargo test', cargo, on=False, args=['--release'])
+        want = stripped()
+        for _ in range(2):
+            compiled = run('cargo test', cargo, args=['--release'])
+            assert stripped() == want, ('wrong restore', cargo, stripped(), want)
+        assert not compiled, (cargo, compiled)
+
+    # A linker that finds a library of its own through the variable.
+    probe = c.root / 'probe'
+    for value in '12':
+        library(probe / value, value)
+        write(probe / 'choice.c', f'const char *choice(void) {{ return "-L{probe}/{value}"; }}\n')
+        subprocess.run(['cc', '-dynamiclib', 'choice.c', '-install_name', 'libchoice.dylib', '-o', f'{value}/libchoice.dylib'], cwd=probe, check=True)
+    write(probe / 'linker.c', """#include <unistd.h>
+const char *choice(void);
+int main(int n, char **given) {
+    char *all[n + 2];
+    for (int i = 0; i < n; i++) all[i] = given[i];
+    all[n] = (char *)choice();
+    all[n + 1] = 0;
+    return execv("/usr/bin/cc", all);
+}
+""")
+    subprocess.run(['cc', 'linker.c', '-L1', '-lchoice', '-o', 'linker'], cwd=probe, check=True)
+    source = c.ws / 'app/src/lib.rs'
+    source.write_text(source.read_text() + '#[link(name="controlprobe")] extern "C" {fn control_probe()->i32;}\n'
+                      '#[test] fn probe() {assert_eq!(unsafe {control_probe()}, 1);}\n')
+    for value, rc, verdict in ('1', 0, 'ok'), ('2', 101, 'FAILED'):
+        job = dict(RUSTFLAGS=f'-Clinker={probe}/linker', DYLD_FALLBACK_LIBRARY_PATH=str(probe / value), args=['--lib', '-p', 'app'], rc=rc)
+        for compiled in True, False:
+            assert bool(run('cargo test', "the toolchain's Cargo", **job)) == compiled, (value, c.events)
+            assert f'probe ... {verdict}' in c.q.stdout, ('wrong restore', value, c.q.stdout)
+    print(f'ways to start: passed; {c.count} cargo runs')
+
+
 ROLES = ('words', 'native', 'macro', 'generated', 'app')
 cases = dict(
     first=lambda: control('first', many, {r: r + '_a' for r in ROLES}),
@@ -736,7 +833,7 @@ cases = dict(
     default=default_debug_info,
     responses=responses)
 if MAC:
-    cases['apple'] = apple
+    cases |= dict(apple=apple, started=started)
 try:
     for case in sys.argv[3:] or cases:
         cases[case]()

@@ -16,6 +16,10 @@ pub const VARIABLES: &[&str] = &[
     "LIBRARY_PATH",
     "LD_RUN_PATH",
 ];
+/// Whether a program that takes part sees this variable.
+pub fn seen(_: &str, _: &Request, _: &Path) -> bool {
+    true
+}
 pub const LIST: &str = "-Wl,--dependency-file=";
 /// Whether the list names files that the linker looked for and did not find.
 pub const LISTS_ABSENT: bool = false;
