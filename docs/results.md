@@ -65,7 +65,20 @@ Your daily build. Both sides keep their folder, and Cargo compiles the same crat
 
 ### An edit, empty target folder
 
-These rows are being measured with the newest version, which chooses compiler state better. They will be added here.
+As on a new machine, or in a new checkout at the same path, but with a change nobody has built yet. The store holds the build before the edit, with rustc's [incremental state](cache.md#incremental-builds). Three rounds, version [`87fd573`](https://github.com/kschzt/kiri/commit/87fd573), which chooses that state better.
+
+| Project and edit | Plain Cargo | Kiri |
+|---|---:|---:|
+| ripgrep, leaf | 4.09 s (4.05–4.14) | **0.70 s** (0.70–0.71) |
+| ripgrep, deep | 4.08 s (4.07–4.15) | **1.17 s** (1.15–1.17) |
+| helix, leaf | 24.3 s (24.3–24.3) | **3.10 s** (3.07–3.69) |
+| helix, deep | 24.4 s (24.4–24.4) | **5.79 s** (5.65–5.84) |
+| ruff, leaf | 59.1 s (47.7–90.2) | **6.27 s** (6.27–8.31) |
+| ruff, deep | 46.9 s (46.9–47.3) | **7.97 s** (7.96–8.94) |
+| bevy, leaf | 77.5 s (73.3–81.9) | **13.2 s** (12.5–15.8) |
+| bevy, deep | 82.2 s (80.5–107.7) | **63.4 s** (54.7–69.5) |
+
+**bevy's deep edit gains least.** Kiri used 74 s of processor time there, against 776 s with plain Cargo, yet the build took 63 s. We don't know yet what it waited for. In ruff's leaf edit plain Cargo varied so much that only the size of the gain can be trusted.
 
 ## In production
 

@@ -95,6 +95,8 @@ When something is built again and you don't see why, look at [troubleshooting](d
 | helix, the same | 24.5 s | **2.07 s** |
 | ruff, the same | 49.7 s | **2.20 s** |
 | bevy, the same | 80.1 s | **20.9 s** |
+| helix, deep edit, empty target folder | 24.4 s | **5.79 s** |
+| bevy, the same | 82.2 s | **63.4 s** |
 | helix, first build, nothing stored | 24.5 s | 25.0 s |
 | helix, deep edit, target folder kept | 4.04 s | 4.36 s |
 
