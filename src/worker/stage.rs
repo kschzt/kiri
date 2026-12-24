@@ -1,7 +1,8 @@
 //! The files of one result, on their way between a build's folders and a store.
 use super::{
     digest::{stamp, Digests, Stamp},
-    files::{at, identity, same},
+    files::{identity, same},
+    held::Held,
     space::{free, Space, Taken},
 };
 use crate::Blob;
@@ -26,7 +27,7 @@ use tempfile::TempDir;
 pub struct Stage {
     dir: TempDir,
     /// As they were when they were finished.
-    held: BTreeMap<String, (File, fs::Metadata)>,
+    held: BTreeMap<String, Arc<Held>>,
     /// Digests that were already made, and of held files what the file looked like then.
     known: Mutex<BTreeMap<String, (Blob, Option<Stamp>)>>,
     space: Option<Arc<Space>>,
@@ -83,12 +84,15 @@ impl Stage {
     }
     /// Keep the finished file `path` under `name`, as it is now.
     pub fn hold(&mut self, name: &str, path: &Path) -> Result<()> {
-        let f = at(path, File::open(path))?;
-        let m = f.metadata()?;
+        let held = Held::new(path)?;
         self.known.lock().unwrap().remove(name);
         let _ = fs::remove_file(self.join(name));
-        self.held.insert(name.into(), (f, m));
+        self.held.insert(name.into(), held);
         Ok(())
+    }
+    /// The length of a held file.
+    pub fn size(&self, name: &str) -> u64 {
+        self.held.get(name).map_or(0, |h| h.finished.len())
     }
     /// Everything handed over, sorted.
     pub fn names(&self) -> Result<BTreeSet<String>> {
@@ -100,7 +104,7 @@ impl Stage {
     }
     /// Its contents are known already.
     pub fn know(&self, name: &str, contents: &Blob) {
-        let now = self.held.get(name).and_then(|(f, _)| f.metadata().ok());
+        let now = self.held.get(name).and_then(|h| h.file.metadata().ok());
         self.note(name, contents, now.as_ref());
     }
     fn note(&self, name: &str, contents: &Blob, seen: Option<&fs::Metadata>) {
@@ -111,7 +115,7 @@ impl Stage {
     pub fn source(&self, name: &str) -> Result<PathBuf> {
         let path = self.join(name);
         match self.held.get(name) {
-            Some((f, _)) => self.reopen(f, path),
+            Some(h) => self.reopen(&h.file, path),
             None => Ok(path),
         }
     }
@@ -157,12 +161,12 @@ impl Stage {
     /// Make the digest of `name` with `read`, which can look at the contents meanwhile.
     pub fn read(&self, name: &str, read: impl FnOnce(&File) -> Result<Blob>) -> Result<()> {
         let f = File::open(self.source(name)?)?;
-        let Some((held, finished)) = self.held.get(name) else {
+        let Some(Held { file, finished, .. }) = self.held.get(name).map(|h| &**h) else {
             self.note(name, &read(&f)?, None);
             return Ok(());
         };
         let blob = read(&f)?;
-        let now = held.metadata()?;
+        let now = file.metadata()?;
         // Some tools write into a finished file.
         let same = same(Path::new(name), &identity(finished), &identity(&now));
         ensure!(same, "a later build replaced the outputs");
@@ -182,10 +186,10 @@ impl Stage {
     ) -> Result<()> {
         // File times move in steps of a few milliseconds. A change from now on shows in them.
         thread::sleep(Duration::from_millis(20));
-        for (name, (_, finished)) in &self.held {
+        for (name, held) in &self.held {
             self.read(name, &read)?;
             let contents = self.describe(name)?.0;
-            let _ = digests.learn(&dir.join(name), finished, &contents);
+            let _ = digests.learn(&dir.join(name), &held.finished, &contents);
         }
         Ok(())
     }
@@ -196,11 +200,11 @@ impl Stage {
             self.read(name, |f| Blob::read(f))?;
         }
         let (contents, seen) = self.known.lock().unwrap()[name].clone();
-        let Some((held, finished)) = self.held.get(name) else {
+        let Some(Held { file, finished, .. }) = self.held.get(name).map(|h| &**h) else {
             let m = fs::metadata(self.join(name)).with_context(|| name.to_owned())?;
             return Ok((contents, m.mode() & 0o7777));
         };
-        let now = held.metadata()?;
+        let now = file.metadata()?;
         if seen != Some(stamp(&now)) {
             // Usually only linked or renamed.
             let again = Blob::read(File::open(self.source(name)?)?)?;
@@ -227,13 +231,13 @@ impl Stage {
         let files = || self.held.values();
         Weight {
             files: files().count() as u64,
-            bytes: files().map(|(_, m)| m.len()).sum(),
-            free: files().next().map_or(0, |(f, _)| free(f)),
+            bytes: files().map(|h| h.finished.len()).sum(),
+            free: files().next().map_or(0, |h| free(&h.file)),
         }
     }
     /// How much space would be free without them: nobody else has these files any more.
     pub fn only_here(&self) -> u64 {
-        let last = |(f, _): &(File, fs::Metadata)| f.metadata().ok().filter(|m| m.nlink() == 0);
+        let last = |h: &Arc<Held>| h.file.metadata().ok().filter(|m| m.nlink() == 0);
         self.held.values().filter_map(last).map(|m| m.len()).sum()
     }
 }

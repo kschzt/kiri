@@ -1,6 +1,5 @@
 //! The files a compile may read, and noticing when one of them changes.
-use super::{digest::Digests, executor::Request, rustc::Unit};
-use crate::Blob;
+use super::{executor::Request, rustc::Unit};
 use anyhow::{ensure, Context, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -30,24 +29,25 @@ pub fn newest(m: &fs::Metadata) -> Time {
 pub fn now() -> io::Result<Time> {
     Ok(modified(&tempfile::tempfile()?.metadata()?))
 }
+/// What the build script of a package printed.
+pub fn printed(request: &Request) -> Option<String> {
+    let dir = Path::new(request.var("OUT_DIR")?).parent()?;
+    fs::read_to_string(dir.join("output"))
+        .or_else(|_| fs::read_to_string(dir.join("run/stdout")))
+        .ok()
+}
 /// What a macro may read without reporting it: the files of the package being
-/// compiled, and the files and variables its build script told Cargo to watch.
+/// compiled, and the files and variables its build script told Cargo to watch in `script`.
 pub fn macro_inputs(
     request: &Request,
     unit: &Unit,
+    script: &str,
 ) -> Result<(BTreeSet<PathBuf>, BTreeSet<String>)> {
     let root = PathBuf::from(
         request
             .var("CARGO_MANIFEST_DIR")
             .context("manifest directory")?,
     );
-    let script = request.var("OUT_DIR").and_then(|d| {
-        let dir = Path::new(d).parent()?;
-        fs::read_to_string(dir.join("output"))
-            .or_else(|_| fs::read_to_string(dir.join("run/stdout")))
-            .ok()
-    });
-    let script = script.unwrap_or_default();
     let declared = |key: &str| {
         script
             .lines()
@@ -119,8 +119,12 @@ pub fn same(p: &Path, then: &Identity, now: &Identity) -> bool {
 pub type Listing = BTreeMap<PathBuf, Option<Identity>>;
 /// The files of a package as they are now, so that a deleted file, a renamed directory or a
 /// retargeted link shows although no remaining file is newer.
-pub fn listing(request: &Request, unit: &Unit) -> Listing {
-    identities(macro_inputs(request, unit).map(|v| v.0).unwrap_or_default())
+pub fn listing(request: &Request, unit: &Unit, script: &str) -> Listing {
+    identities(
+        macro_inputs(request, unit, script)
+            .map(|v| v.0)
+            .unwrap_or_default(),
+    )
 }
 /// What these names lead to now. None: nothing.
 pub fn identities(names: impl IntoIterator<Item = PathBuf>) -> Listing {
@@ -173,21 +177,6 @@ fn walk(root: PathBuf, package: bool, found: &mut BTreeSet<PathBuf>) -> Result<(
     Ok(())
 }
 /// Files in non-dependency `-L` directories, where rustc may find a static library to bundle.
-pub fn libraries(
-    digests: &Digests,
-    kind: &str,
-    dir: &Path,
-) -> Result<Option<BTreeMap<PathBuf, Blob>>> {
-    let Some(files) = library_files(kind, dir)? else {
-        return Ok(None);
-    };
-    let digest = |p: PathBuf| digests.of(&p).map(|b| (p, b));
-    files
-        .into_iter()
-        .map(digest)
-        .collect::<Result<_>>()
-        .map(Some)
-}
 pub fn library_files(kind: &str, dir: &Path) -> Result<Option<Vec<PathBuf>>> {
     let entries = match fs::read_dir(dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),

@@ -70,7 +70,7 @@ selector ─ look up what the last run read ─ key ─ look up the result ─ i
 
 There are two keys because the inputs are known only after a run. The **selector** covers what is known before: command, tools, working directory. It leads to the names of what the last run **read**. The **key** covers the present contents of those names.
 
-`collect` takes hold of the outputs before Cargo continues. It keeps the finished files open rather than copying them, and notes the identity of each output and of everything the command read: device, inode, length and time. Then, still at once, the key is made, and the identities are compared again. If an input is another one by then, the result is not stored. After that an edit, another build in the same target or a deleted target changes neither the key nor what is stored under it. An output that is written to in place is not stored.
+`collect` takes hold of the outputs before Cargo continues. It keeps the finished files open rather than copying them, and also the libraries that the command read (`held.rs`): the next build can replace them, and a test can delete them, before anyone has looked into them. Of the other inputs it notes the identity: device, inode, length and time. Then, still at once, the key is made, and the identities are compared again. If a source is another one by then, the result is not stored. A library needs no name any more: the held file is asked for its digest, which is usually known since it was compiled. If nobody knows the digest and the name is gone too, the result is not stored, because someone could have written into the file before deleting it. The outputs are read right after the key. After that an edit, another build in the same target or a deleted target changes neither the key nor what is stored under it. An output that is written to in place is not stored.
 
 Some outputs cannot be kept open, so they are copied: `OUT_DIR` is packed into one file, and macOS copies a file that is on another disk than the store. `space.rs` keeps these copies on the store's disk, never in `TMPDIR`. The next session deletes what a killed one left there.
 
@@ -117,6 +117,7 @@ Cargo starts build scripts itself. After one was compiled or restored, `kinds/la
 | `space.rs` | the files that Kiri makes itself before it stores them, and the space they may take |
 | `services.rs` | putting these together |
 | `stage.rs` | the files of one result, on their way to or from a store |
+| `held.rs` | finished files that stay readable when their names are deleted or replaced |
 | `files.rs` | the files of a package, and noticing when they change |
 | `toolchain.rs`, `linker.rs` | the identity of compilers, C tools and linkers; what a link read |
 | `rustc.rs`, `depinfo.rs` | reading rustc's arguments and its dep-info |

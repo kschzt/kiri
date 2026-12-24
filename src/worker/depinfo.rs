@@ -1,15 +1,14 @@
 //! A bounded subset of rustc dep-info, not a Makefile reader. Output names are
 //! printed verbatim by rustc; prerequisites and their stubs escape spaces. Do
 //! not silently drop a rule, an unknown metadata line, or an unsupported escape.
-use super::digest::{settled, stamp, Digests};
+use super::{digest::Digests, held::Held};
 use crate::Blob;
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
-    fs,
     os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 const MAX_BYTES: usize = 64 << 20;
@@ -222,13 +221,12 @@ fn mentions(b: &[u8], field: impl Fn(&[u8]) -> bool) -> Result<Vec<usize>> {
 }
 /// The same for a finished library, which can export a macro. In its metadata the byte
 /// before a string is the string's length, which can look like a letter.
-pub fn exports_unreported(digests: &Digests, p: &Path) -> Result<bool> {
-    let m = fs::metadata(p)?;
+pub fn exports_unreported(digests: &Digests, library: &Held) -> Result<bool> {
     // Change the name together with the rule.
-    let name = ("unreported/3", p, stamp(&m));
+    let name = ("unreported/4", library.digest(digests)?);
     let answer = |found: bool| Blob::bytes(&[found as u8]);
-    let found = digests.remembered(&name, settled(&m), || {
-        let none = mentions(&fs::read(p)?, |_| false)?.is_empty();
+    let found = digests.remembered(&name, || {
+        let none = mentions(&library.bytes()?, |_| false)?.is_empty();
         Ok(answer(!none))
     })?;
     Ok(found == answer(true))
