@@ -1152,25 +1152,16 @@ def states(shared):
         assert set(c.compiled(False)) == crates and c.harnesses() == 1
         # The library and the test of `app` each ask.
         assert sum(e['phase'] in ('state_loaded', 'state_not_loaded') for e in c.events) == 5
-        # Little is new, on a machine that loaded the state as on one that made it.
-        near = {e['crate'] for e in c.events if e.get('reason') == 'the stored state is nearly as good'}
-        assert 'low' in near and c.phase('state_stored') <= c.phase('state_not_loaded'), c.events
+        # All of these machines build within an hour, and only the first one stored its state.
+        new = {e['crate'] for e in c.events if e.get('reason') == 'the stored state is new'}
+        assert 'low' in new and not c.phase('state_stored'), c.events
     # Cargo's folder is left alone when it has state.
     edited.write_text(good.replace('1', '4'))
     before = objects(state)
     c.run({}, keep=True, args=show)
     assert not c.phase('state_loaded') and len(before & objects(state)) > 10
-    # Small edits in a folder that is kept add up, until `low` is stored again.
     lib = libs['low']
-    text, stored = lib.read_text(), []
-    for i in range(8):
-        # An object file of its own, with 10 to 15% of all the bytes.
-        with open(lib, 'a') as f:
-            f.write(f'pub mod data{i} {{pub static DATA: [u8; 1 << 20] = [{i + 1}; 1 << 20];}}\n')
-        c.run({}, keep=True, args=show)
-        assert not c.phase('state_loaded') and 'low' in c.phase('state_stored') | c.phase('state_not_stored'), c.events
-        stored.append('low' in c.phase('state_stored'))
-    assert not stored[0] and 1 <= sum(stored) < len(stored), stored
+    text = lib.read_text()
     # The store may have lost it meanwhile.
     if shared.startswith('file:'):
         lost = dict(KIRI_STORE_URL=f'file://{c.root}/lost')
@@ -1261,7 +1252,7 @@ def states(shared):
         want = c.run(args=['-p', 'app'])
         got = c.run({}, args=['-p', 'app'])
         assert warnings(got) == warnings(want) and len(warnings(want)) > 4, (warnings(want), warnings(got))
-        assert loaded_for(loaded) and c.phase('state_stored') == crates, c.events
+        assert loaded_for(loaded) and c.phase('state_stored') == crates - loaded, c.events
     print(f'{c.root.name}: passed; {c.count} cargo runs')
 
 

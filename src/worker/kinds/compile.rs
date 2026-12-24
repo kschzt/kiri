@@ -145,7 +145,7 @@ impl Compile {
     }
     /// What the state of this command is stored under. It belongs to its folders.
     fn state(&self) -> Result<Blob> {
-        let command = command(self, "kiri/state/2", None)?;
+        let command = command(self, "kiri/state/3", None)?;
         self.places.bind(&command, &self.places.all())
     }
 }
