@@ -25,7 +25,7 @@ This goes on in the background after `kiri` has ended, for some seconds after a 
 
 Ctrl-C loses nothing that was compiled: it is stored afterwards. But if Kiri's background process is killed as well, or the machine is switched off, everything that still waited is lost. After a long build without a pause that can be nearly all of it, and the next build compiles it again.
 
-If the disk is nearly full, Kiri gives up storing results rather than take the space that the build needs, and says so once.
+If the disk is nearly full, Kiri gives up storing some results to leave space for the build, and says so once. On a disk that only just fits the build this may not be enough, and the build can fail for lack of space.
 
 A container that ends with its command, and in which `CI=true` is not set, can end before anything is stored. Set it there.
 
