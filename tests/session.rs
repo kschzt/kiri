@@ -1425,11 +1425,13 @@ fn state_goes_before_results() {
     package(&app, "app", "");
     let store = app.join("cache/kiri/store");
     let build = |edit: u32| {
-        // All of it changes: the state of a compile that is done in a moment is not stored.
+        // All of it changes, or the state is not stored again.
         let functions: String = (0..3000)
             .map(|n| format!("pub fn f{n}(x: u32) -> u32 {{ x + {n} + {edit} }}\n"))
             .collect();
-        write(&app.join("src/lib.rs"), &functions);
+        // Seconds on any machine: that of a compile that is done in a moment is not stored.
+        let slow = format!("#[allow(long_running_const_eval)] pub const SLOW: u64 = {{ let (mut x, mut i) = ({edit}, 0); while i < 1_500_000 {{ x = x ^ (x << 1) ^ i; i += 1; }} x }};\n");
+        write(&app.join("src/lib.rs"), &(functions + &slow));
         let _ = fs::remove_dir_all(app.join("target"));
         let log = app.join("events");
         let _ = fs::remove_file(&log);
