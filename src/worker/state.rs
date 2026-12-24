@@ -17,7 +17,7 @@ use super::{
 use crate::{remote::Unreachable, worker::digest::key, Blob};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File},
@@ -187,7 +187,7 @@ pub fn load(
             Ok(Some(Some((folder, place)))) => {
                 let age = seconds().saturating_sub(place.time);
                 let event = json!({"phase":"state_loaded","tier":tier.name,"ms":passed(),"bytes":place.size,"packed_bytes":place.packed(),"age_s":age});
-                services.events.note(request, event);
+                note(services, request, command, event);
                 return Some(folder);
             }
             Err(e) => {
@@ -199,7 +199,7 @@ pub fn load(
     // One event, about the last store that has it or did not answer.
     missing["phase"] = json!("state_not_loaded");
     missing["ms"] = json!(passed());
-    services.events.note(request, missing);
+    note(services, request, command, missing);
     // This compile is one without state.
     remember(services, command, &Known::default());
     None
@@ -494,6 +494,11 @@ pub fn store(services: &Services, request: &Request, command: &Blob, cost: &Cost
     event["ms"] = json!(began.elapsed().as_millis() as u64);
     event["compile_cpu_ms"] = json!(cost.cpu.as_millis() as u64);
     event["compile_ms"] = json!(cost.elapsed.as_millis() as u64);
+    note(services, request, command, event);
+}
+/// With what tells whether two builds mean the same state.
+fn note(services: &Services, request: &Request, command: &Blob, mut event: Value) {
+    event["key"] = json!(&command.hash[..12]);
     services.events.note(request, event);
 }
 fn name(p: &Path) -> Result<String> {

@@ -1155,6 +1155,8 @@ def states(shared):
         # All of these machines build within an hour, and only the first one stored its state.
         new = {e['crate'] for e in c.events if e.get('reason') == 'the stored state is new'}
         assert 'low' in new and not c.phase('state_stored'), c.events
+        keys = {e['crate']: e['key'] for e in stored}
+        assert all(e['key'] == keys['low'] for e in c.events if e.get('crate') == 'low' and e['phase'].startswith('state')), c.events
     # Cargo's folder is left alone when it has state.
     edited.write_text(good.replace('1', '4'))
     before = objects(state)
