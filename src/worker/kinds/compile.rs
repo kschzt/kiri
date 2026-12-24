@@ -367,8 +367,13 @@ fn command(c: &Compile, kind: &str, source: Option<Blob>) -> Result<Blob> {
 }
 /// What Clippy reads without reporting it.
 fn clippy(digests: &Digests, request: &Request) -> Result<Blob> {
-    let own =
-        |k: &str| k.starts_with("CLIPPY_") || package_variable(k) || k == "CARGO_PRIMARY_PACKAGE";
+    // Whether the package is one that the build names. Only with this option Clippy asks,
+    // and then it leaves out the others.
+    let args = request.env.get(OsStr::new("CLIPPY_ARGS"));
+    let asks = args.is_some_and(|a| memmem::find(a.as_bytes(), b"--no-deps").is_some());
+    let own = |k: &str| {
+        k.starts_with("CLIPPY_") || package_variable(k) || asks && k == "CARGO_PRIMARY_PACKAGE"
+    };
     let vars: Vec<_> = request
         .env
         .iter()
