@@ -1,13 +1,14 @@
 //! What the session and the processes that Cargo starts say to each other.
 use super::server::{named, reach, tell};
 use crate::worker::{
-    executor::{local, Request},
+    executor::{local, Cost, Request},
     print, Streams,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     io::{self, Read, Write},
     os::unix::{net::UnixStream, process::ExitStatusExt},
+    path::PathBuf,
     process::ExitStatus,
 };
 
@@ -29,13 +30,21 @@ pub enum Ask {
 }
 #[derive(Serialize, Deserialize)]
 pub enum Reply {
-    /// There is no result: run this and send its exit status, both streams and what it took.
+    /// There is no result: run this and tell how it goes.
     Run(Request),
     /// The raw exit status. What a restored command printed is not printed yet, nor is
     /// Kiri's own line for the user.
     Done(i32, Option<Streams>, String),
     /// Its results are not reused: Cargo's process runs it.
     NotReused,
+}
+/// About a command that runs.
+#[derive(Serialize, Deserialize)]
+pub enum Told {
+    /// The metadata is there, and Cargo starts what waited for it.
+    Metadata(PathBuf),
+    /// The raw exit status, both streams and what it took.
+    Ended(i32, Vec<u8>, Vec<u8>, Cost),
 }
 pub fn send(to: &mut UnixStream, message: &impl Serialize) -> io::Result<()> {
     let body = serde_json::to_vec(message)?;
@@ -65,9 +74,19 @@ pub fn ask(request: &Request) -> Option<ExitStatus> {
     loop {
         match recv(&mut session) {
             Ok(Reply::Run(request)) => {
-                let run = local(&request).ok()?;
+                #[derive(Deserialize)]
+                struct Artifact {
+                    artifact: PathBuf,
+                }
+                let ready = |line: &[u8]| {
+                    if let Ok(a) = serde_json::from_slice::<Artifact>(line) {
+                        let _ = send(&mut session, &Told::Metadata(a.artifact));
+                    }
+                };
+                let run = local(&request, ready).ok()?;
                 ran = Some(run.status);
-                let run = (run.status.into_raw(), run.stdout, run.stderr, run.cost);
+                let status = run.status.into_raw();
+                let run = Told::Ended(status, run.stdout, run.stderr, run.cost);
                 // If the session is gone, the result is only not stored.
                 let _ = send(&mut session, &run);
             }

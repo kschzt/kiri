@@ -182,7 +182,7 @@ mod tests {
     impl<F: FnMut()> Host for Counting<F> {
         fn run(&mut self, request: &Request) -> io::Result<Run> {
             self.0 += 1;
-            local(request)
+            local(request, |_| ())
         }
         /// Cargo may go on, and so may whoever started it.
         fn done(&mut self, status: ExitStatus, _: Option<Streams>) -> io::Result<()> {
@@ -276,7 +276,7 @@ mod tests {
         fs::write(dir.join("low.rs"), "pub const N: u32 = 2;").unwrap();
         let replace = &mut || {
             fs::remove_file(&library).unwrap();
-            assert!(local(&request(Path::new("rustc"), &low, &dir))
+            assert!(local(&request(Path::new("rustc"), &low, &dir), |_| ())
                 .unwrap()
                 .status
                 .success());

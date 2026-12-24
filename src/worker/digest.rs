@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Mutex,
+        Arc, Mutex, OnceLock,
     },
     thread::{self, available_parallelism},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -162,6 +162,24 @@ impl Digests {
             Some(known) => Ok(known),
             None => Held::alone(p)?.digest(self),
         }
+    }
+}
+/// The metadata of the libraries that this session compiled and did not restore.
+#[derive(Default)]
+pub struct Made(Mutex<HashMap<PathBuf, Arc<OnceLock<Option<Blob>>>>>);
+impl Made {
+    /// Before it is compiled.
+    pub fn add(&self, metadata: PathBuf) {
+        self.0.lock().unwrap().insert(metadata, Arc::default());
+    }
+    pub fn remove(&self, metadata: &Path) {
+        self.0.lock().unwrap().remove(metadata);
+    }
+    /// The digest, if it was compiled here. It is read once for all who ask.
+    pub fn digest(&self, metadata: &Path) -> Option<Blob> {
+        let once = self.0.lock().unwrap().get(metadata)?.clone();
+        let read = || Blob::read(File::open(metadata).ok()?).ok();
+        once.get_or_init(read).clone()
     }
 }
 /// What `make` finds out about each of many things, with several processors: before a link,

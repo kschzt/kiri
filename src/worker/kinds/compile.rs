@@ -274,26 +274,20 @@ impl Action for Compile {
     }
     /// The metadata is much smaller than the library, and there before it.
     fn new_inputs(&self) -> Result<BTreeSet<Blob>> {
-        let made = self.services.made.lock().unwrap().clone();
         let externs = self
             .unit
             .externs
             .iter()
             .map(|(_, p)| p.with_extension("rmeta"));
-        let new: Vec<_> = externs.filter(|p| made.contains(p)).collect();
-        let new = each(&new, |p| self.services.digests.of(p))?;
-        Ok(new.into_values().collect())
+        let externs: Vec<_> = externs.collect();
+        let new = each(&externs, |p| Ok(self.services.made.digest(p)))?;
+        Ok(new.into_values().flatten().collect())
     }
     fn unknown(&self) {
-        let mut made = self.services.made.lock().unwrap();
-        for p in self.metadata() {
-            made.remove(&p);
-        }
+        self.metadata().for_each(|p| self.services.made.remove(&p));
     }
     fn before(&self) -> Result<Listing> {
-        let mut made = self.services.made.lock().unwrap();
-        made.extend(self.metadata());
-        drop(made);
+        self.metadata().for_each(|p| self.services.made.add(p));
         let known = self.package.lock().unwrap().take();
         Ok(known.map_or_else(|| self.package(), identities))
     }
