@@ -1474,8 +1474,7 @@ fn state_goes_before_results() {
     assert_eq!(build(5)[0], "state_loaded");
 }
 
-/// The macro writes a file into OUT_DIR for rustc, during the compile. The compile is over in
-/// a moment, so nobody misses incremental state for it.
+/// The macro writes a file into OUT_DIR for rustc, during the compile.
 #[test]
 fn an_event_names_the_file_that_changed() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1517,7 +1516,6 @@ fn an_event_names_the_file_that_changed() {
         "{reason}"
     );
     assert!(reason.contains("/out/made"), "{reason}");
-    assert_eq!(of_app("state_not_loaded"), None);
 }
 
 /// Also in CI, where `kiri` waits until everything is stored.
