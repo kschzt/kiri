@@ -1155,6 +1155,8 @@ def states(shared):
         # Little is new, on a machine that loaded the state as on one that made it.
         near = {e['crate'] for e in c.events if e.get('reason') == 'the stored state is nearly as good'}
         assert 'low' in near and c.phase('state_stored') <= c.phase('state_not_loaded'), c.events
+        keys = {e['crate']: e['key'] for e in stored}
+        assert all(e['key'] == keys['low'] for e in c.events if e.get('crate') == 'low' and e['phase'].startswith('state')), c.events
     # Cargo's folder is left alone when it has state.
     edited.write_text(good.replace('1', '4'))
     before = objects(state)
