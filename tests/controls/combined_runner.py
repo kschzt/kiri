@@ -1176,18 +1176,20 @@ def states(shared):
     # The store may have lost it meanwhile.
     if shared.startswith('file:'):
         lost = dict(KIRI_STORE_URL=f'file://{c.root}/lost')
+        # Seconds on any machine, so that Kiri never finds the state not worth storing.
+        long = SLOW.replace('300_000', '2_000_000')
         (c.root / 'lost').mkdir(mode=0o700)
-        edited.write_text(good.replace('1', '14') + SLOW % ('EDIT', '14'))
+        edited.write_text(good.replace('1', '14') + long % ('EDIT', '14'))
         c.run(lost, keep=True, args=show)
         assert 'low' in c.phase('state_stored'), c.events
-        edited.write_text(good.replace('1', '15') + SLOW % ('EDIT', '15'))
+        edited.write_text(good.replace('1', '15') + long % ('EDIT', '15'))
         c.run(lost, keep=True, args=show)
         assert 'low' not in c.phase('state_stored'), c.events
         # The list alone, without the packed pieces, is of no use.
         for p in (c.root / 'lost/objects').iterdir():
             if p.suffix != '.zst':
                 p.unlink()
-        edited.write_text(good.replace('1', '17') + SLOW % ('EDIT', '17'))
+        edited.write_text(good.replace('1', '17') + long % ('EDIT', '17'))
         c.run(lost, keep=True, args=show)
         assert 'low' in c.phase('state_stored'), c.events
     lib.write_text(text)
