@@ -1277,7 +1277,8 @@ def states(shared):
     parts[1].write_text(part[1])
     build('two states', crates)
     assert low('state_stored') == (2, 7), c.events
-    session, = state.glob('low-*/s-*-*-*')
+    # The newest: rustc 1.94 keeps the one before it too. The names begin with the time.
+    session = max(state.glob('low-*/s-*-*-*'), key=lambda p: p.name)
     crash.write_text('early ' + session.name)
     parts[1].write_text('')
     build('between them', crates)
@@ -1300,12 +1301,13 @@ def states(shared):
     assert not any(e['phase'].startswith('state') for e in c.events)
     # Checking has state of its own. A warning in code that did not change comes from it.
     c.cmd, warnings = 'check', lambda q: sorted(re.findall('^warning.*', q.stderr, re.M))
-    for value, loaded in ('12', set()), ('13', crates):
+    # Then one file of each crate changes, which is a small change only for the lowest.
+    for value, loaded, stored in ('12', set(), crates), ('13', crates, crates - {'low'}):
         slow(int(value))
         want = c.run(args=['-p', 'app'])
         got = c.run({}, args=['-p', 'app'])
         assert warnings(got) == warnings(want) and len(warnings(want)) > 4, (warnings(want), warnings(got))
-        assert loaded_for(loaded) and c.phase('state_stored') == crates - loaded, c.events
+        assert loaded_for(loaded) and c.phase('state_stored') == stored, c.events
     print(f'{c.root.name}: passed; {c.count} cargo runs')
 
 
