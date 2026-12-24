@@ -1,5 +1,7 @@
 //! What outlives one command.
-use super::{digest::Digests, events::Events, limit, queue::Queue, space::Space, store::Stores};
+use super::{
+    digest::Digests, events::Events, limit, queue::Queue, space::Space, state, store::Stores,
+};
 use std::{env, fs, io, path::PathBuf, sync::Arc};
 
 pub struct Services {
@@ -8,6 +10,7 @@ pub struct Services {
     pub events: Events,
     pub queue: Queue,
     pub space: Arc<Space>,
+    pub used: state::Used,
 }
 impl Services {
     /// As the environment of this process asks for them.
@@ -22,6 +25,7 @@ impl Services {
             stores,
             events: Events::from_env(),
             queue: Queue::default(),
+            used: Default::default(),
         })
     }
 }

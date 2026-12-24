@@ -7,10 +7,11 @@ use super::{
     stage::Item,
 };
 use crate::{
-    remote::{is_packed, Copying, Remote, Unreachable, SILENT},
+    remote::{is_packed, Copying, Remote, Unreachable, MOST, SILENT, WINDOW},
     Blob,
 };
 use anyhow::{anyhow, ensure, Context, Result};
+use futures_util::{stream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -133,6 +134,10 @@ impl Stores {
         let mut folders = self.tiers.iter().map(|t| t.url.strip_prefix("file://"));
         folders.find_map(|d| d.map(Into::into))
     }
+    /// The server among those that answer.
+    pub fn server(&self) -> Option<&Arc<Tier>> {
+        self.tiers().into_iter().find(|t| t.is_server())
+    }
     /// Nobody waits again for a store that did not answer, until it does. One slow answer on
     /// a busy machine is no reason to lose what the rest of the build makes.
     pub fn failed(&self, tier: &Arc<Tier>, e: &anyhow::Error) {
@@ -176,6 +181,10 @@ impl Tier {
             pause: Mutex::default(),
         })
     }
+    /// A server that other machines use too. Kiri's own store has rules for what goes first.
+    pub fn is_server(&self) -> bool {
+        !self.url.starts_with("file://")
+    }
     pub async fn open(&self) -> Result<Arc<Store>> {
         let first = || async {
             let store = self.connect(false).await;
@@ -218,6 +227,13 @@ struct Member {
     name: String,
     mode: u32,
     contents: Blob,
+}
+impl Record {
+    /// All that a restore needs.
+    fn objects(&self) -> impl Iterator<Item = &Blob> {
+        let files = self.files.iter().map(|f| &f.contents);
+        files.chain([&self.stdout, &self.stderr])
+    }
 }
 /// Why nothing is found under a key.
 pub enum Missing {
@@ -282,19 +298,58 @@ impl Store {
             done => done.map(|()| true),
         }
     }
-    /// What is stored under `entry`. `dir` is for its document.
-    async fn record(&self, entry: &Blob, dir: &Path) -> Result<Result<Record, Missing>> {
-        let Some(manifest) = self.lookup(entry).await? else {
-            return Ok(Err(Missing::All));
-        };
-        let at = dir.join(name(&manifest));
-        if !self.fetch(&[(manifest, at.clone())].into()).await? {
-            return Ok(Err(Missing::Part));
+    /// Which of these are not there. Asking counts as using them: a server that is full drops
+    /// what nobody has used for the longest time.
+    async fn gone(&self, objects: &BTreeSet<Blob>) -> Result<BTreeSet<Blob>> {
+        match self {
+            Self::Directory(d) => {
+                let gone = || objects.iter().filter(|b| !holds(d, b)).cloned().collect();
+                Ok(when_idle(gone))
+            }
+            Self::Remote(r) => {
+                let objects: Vec<_> = objects.iter().cloned().collect();
+                let some = objects.chunks(MOST).map(|c| c.iter().cloned().collect());
+                let some: Vec<BTreeSet<_>> = some.collect();
+                let gone = stream::iter(&some).map(|c| r.missing(c));
+                let gone: Vec<_> = gone.buffer_unordered(WINDOW).try_collect().await?;
+                Ok(gone.into_iter().flatten().collect())
+            }
         }
-        let r: Record = serde_json::from_slice(&fs::read(at)?)?;
-        let same = r.action == *entry && r.format == FORMAT;
-        ensure!(same, "not the expected entry");
-        Ok(Ok(r))
+    }
+    /// The contents of those that are there, by way of files in `dir`.
+    async fn read(&self, objects: &BTreeSet<Blob>, dir: &Path) -> Result<BTreeMap<Blob, Vec<u8>>> {
+        let at = |b: &Blob| (b.clone(), dir.join(name(b)));
+        let mut there: BTreeMap<_, _> = objects.iter().map(at).collect();
+        if !self.fetch(&there).await? {
+            let gone = self.gone(objects).await?;
+            there.retain(|b, _| !gone.contains(b));
+            if gone.is_empty() || !self.fetch(&there).await? {
+                there.clear();
+            }
+        }
+        let read = |(b, at)| Ok((b, fs::read(at)?));
+        there.into_iter().map(read).collect()
+    }
+    /// What is stored under each of `keys`. `dir` is for the documents.
+    async fn records(&self, keys: &[Blob], dir: &Path) -> Result<Vec<Result<Record, Missing>>> {
+        let entries: Vec<_> = keys.iter().map(entry).collect::<Result<_>>()?;
+        let asked = stream::iter(&entries).map(|e| self.lookup(e));
+        let found: Vec<_> = asked.buffered(MOST).try_collect().await?;
+        let manifests = found.iter().flatten().cloned().collect();
+        let read = self.read(&manifests, dir).await?;
+        let record = |(entry, manifest): (&Blob, &Option<Blob>)| {
+            let Some(manifest) = manifest else {
+                return Ok(Err(Missing::All));
+            };
+            let Some(text) = read.get(manifest) else {
+                return Ok(Err(Missing::Part));
+            };
+            let r: Record = serde_json::from_slice(text)?;
+            let same = r.action == *entry && r.format == FORMAT;
+            ensure!(same, "not the expected entry");
+            Ok(Ok(r))
+        };
+        entries.iter().zip(&found).map(record).collect()
     }
     /// Stores something and reads it back: a server can keep entries, contents and the list
     /// of what it has in different places, and each of them can hang. One that refuses has
@@ -311,22 +366,33 @@ impl Store {
         }
         Ok(())
     }
-    /// Whether everything stored under `key` is there. A server answers for the contents
-    /// of what it has.
-    pub async fn whole(&self, key: &Blob, dir: &Path) -> Result<bool> {
+    /// For each of `keys`, whether everything stored under it is there. A server answers for
+    /// the contents of what it has.
+    pub async fn whole(&self, keys: &[Blob], dir: &Path) -> Result<Vec<bool>> {
         let dir = tempfile::tempdir_in(dir)?;
-        let Ok(r) = self.record(&entry(key)?, dir.path()).await? else {
-            return Ok(false);
+        let records = self.records(keys, dir.path()).await?;
+        let all = records.iter().flatten().flat_map(Record::objects);
+        let gone = self.gone(&all.cloned().collect()).await?;
+        let whole = |r: &Result<Record, _>| {
+            let r = r.as_ref().ok();
+            r.is_some_and(|r| r.objects().all(|b| !gone.contains(b)))
         };
-        let mut objects: BTreeSet<_> = r.files.into_iter().map(|f| f.contents).collect();
-        objects.extend([r.stdout, r.stderr]);
-        match self {
-            Self::Directory(d) => {
-                let all = || objects.iter().all(|b| holds(d, b));
-                Ok(when_idle(all))
-            }
-            Self::Remote(r) => Ok(r.missing(&objects).await?.is_empty()),
-        }
+        Ok(records.iter().map(whole).collect())
+    }
+    /// For each of `keys`, the first file stored under it, if all of them are there. They
+    /// are small.
+    pub async fn texts(&self, keys: &[Blob], dir: &Path) -> Result<Vec<Option<Vec<u8>>>> {
+        let dir = tempfile::tempdir_in(dir)?;
+        let records = self.records(keys, dir.path()).await?;
+        let all = records.iter().flatten().flat_map(Record::objects);
+        let read = self.read(&all.cloned().collect(), dir.path()).await?;
+        let text = |r: Result<Record, _>| {
+            let r = r
+                .ok()
+                .filter(|r| r.objects().all(|b| read.contains_key(b)))?;
+            read.get(&r.files.first()?.contents).cloned()
+        };
+        Ok(records.into_iter().map(text).collect())
     }
     /// Put the files stored under `key` into `dir`: all of them or, without a result, some.
     /// They must be `names`, and then only those that `also` allows.
@@ -340,9 +406,14 @@ impl Store {
     ) -> Result<Result<(Streams, Vec<(String, Blob)>), Missing>> {
         let other = tempfile::tempdir_in(dir)?;
         let at = |b: &Blob| other.path().join(name(b));
-        let r = match self.record(&entry(key)?, other.path()).await? {
-            Ok(r) => r,
-            Err(missing) => return Ok(Err(missing)),
+        let r = match self
+            .records(std::slice::from_ref(key), other.path())
+            .await?
+            .pop()
+        {
+            Some(Ok(r)) => r,
+            Some(Err(missing)) => return Ok(Err(missing)),
+            None => return Ok(Err(Missing::All)),
         };
         let (first, rest) = r.files.split_at(names.len().min(r.files.len()));
         let same = first.iter().map(|f| &f.name).eq(names.iter());
@@ -566,6 +637,43 @@ mod tests {
             stores.block_on(tier.open()).unwrap();
             stores.failed(&tier, &e);
         }
+    }
+    /// Many entries are asked for at once, and each has its own answer.
+    #[tokio::test]
+    async fn what_is_gone_spoils_only_its_own_entry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (dir, objects) = (dir.path(), dir.path().join("store/objects"));
+        let store = Store::new(&format!("file://{}/store", dir.display()), "").await?;
+        let key = |n: &str| Blob::bytes(n.as_bytes());
+        let keys = ["whole", "list", "file", "none"].map(key);
+        for (key, text) in keys.iter().zip(["a", "b", "c"]) {
+            let before: BTreeSet<_> = fs::read_dir(&objects)?
+                .flatten()
+                .map(|e| e.path())
+                .collect();
+            let path = dir.join(text);
+            fs::write(&path, text)?;
+            let item = Item {
+                name: "file".into(),
+                mode: 0o644,
+                contents: Blob::bytes(text.as_bytes()),
+                path,
+            };
+            store
+                .publish(key, &[item], &Streams::default(), dir)
+                .await?;
+            let file = object(&objects.join(".."), &Blob::bytes(text.as_bytes()));
+            for e in fs::read_dir(&objects)?.flatten().map(|e| e.path()) {
+                let is_file = e.file_name() == file.file_name();
+                if !before.contains(&e) && (is_file && text == "c" || !is_file && text == "b") {
+                    fs::remove_file(e)?;
+                }
+            }
+        }
+        assert_eq!(store.whole(&keys, dir).await?, [true, false, false, false]);
+        let texts = store.texts(&keys, dir).await?;
+        assert_eq!(texts, [Some(b"a".to_vec()), None, None, None]);
+        Ok(())
     }
     /// It takes connections and never answers.
     #[test]

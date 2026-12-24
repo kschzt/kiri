@@ -39,7 +39,9 @@ const MAX_BATCH: u64 = 3 << 20;
 const SMALL: u64 = 512 << 10;
 // Tonic limits the protobuf body, not the five-byte gRPC message prefix.
 const BODY_LIMIT: usize = (16 << 20) - 5;
-const WINDOW: usize = 8;
+pub(crate) const WINDOW: usize = 8;
+/// How many objects one question is about.
+pub(crate) const MOST: usize = 128;
 /// A build waits for what it fetches, and nobody for what is published. So each object of a
 /// publication waits until nothing is fetched, but at most this long.
 const GIVE_WAY: Duration = Duration::from_secs(10);
@@ -598,7 +600,7 @@ impl Remote {
         if keys.is_empty() {
             return Ok(BTreeSet::new());
         }
-        ensure!(keys.len() <= 128, "too many graph inputs");
+        ensure!(keys.len() <= MOST, "too many graph inputs");
         let requested: Vec<_> = keys.iter().cloned().collect();
         let reply: p::Missing = self.unary(FIND, self.many(&requested)).await?;
         let mut missing = BTreeSet::new();

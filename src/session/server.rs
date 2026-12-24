@@ -14,6 +14,7 @@ use crate::{
         queue::{self, Pace},
         serve,
         services::{ci, folder, Services},
+        state::ask_for_states,
         Host, Streams,
     },
 };
@@ -143,11 +144,15 @@ fn named<T>(path: &Path, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T
 pub(super) fn finish(path: &Path, started: Option<UnixStream>) {
     let end = |mut session: UnixStream| -> Result<()> {
         send(&mut session, &Ask::End)?;
-        let (said, left): (String, usize) = recv(&mut session)?;
+        let (said, left, asking): (String, usize, usize) = recv(&mut session)?;
         tell(&said);
         if ci() && left > 0 {
+            // Questions about what is there already save nothing.
+            let left = left - asking;
             let s = if left == 1 { "" } else { "s" };
-            tell(&format!("saving {left} result{s} to the store"));
+            if left > 0 {
+                tell(&format!("saving {left} result{s} to the store"));
+            }
             tell(&recv::<String>(&mut session)?);
         }
         Ok(())
@@ -272,8 +277,11 @@ fn listen(
             cargo.signal(libc::SIGKILL);
         }
         if let Some(command) = &mut command {
-            let left = s.active + queue.left();
-            let _ = send(command, &(services.events.take_said(), left));
+            ask_for_states(services);
+            // In this order: a round may end meanwhile.
+            let asking = services.used.asking();
+            let left = (s.active + queue.left()).max(asking);
+            let _ = send(command, &(services.events.take_said(), left, asking));
         }
         // It keeps its name meanwhile: somebody may ask it to finish.
         loop {
@@ -283,6 +291,7 @@ fn listen(
                 continue;
             }
             drop(s);
+            ask_for_states(services);
             let done = queue.wait(LOOK);
             s = state.lock().unwrap();
             if done && s.active == 0 {
@@ -293,7 +302,8 @@ fn listen(
             // Everything was fresh.
             unsafe { libc::_exit(0) }
         }
-        let event = serde_json::json!({"phase":"session","pid":id(),"served":s.served,"restored":s.restored});
+        let (used, whole) = services.used.count();
+        let event = serde_json::json!({"phase":"session","pid":id(),"served":s.served,"restored":s.restored,"states_asked":used,"states_whole":whole});
         services.events.note_session(event);
         drop(s);
         if let Some(command) = &mut command {

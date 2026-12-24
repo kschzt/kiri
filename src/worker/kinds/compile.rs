@@ -302,6 +302,11 @@ impl Action for Compile {
             state::store(self.services, &self.given, &command, cost, replace);
         }
     }
+    fn renew(&self) {
+        if let (Some(_), Ok(command)) = (&self.request.watch, self.state()) {
+            state::used(self.services, command);
+        }
+    }
     fn install(&self, stage: &Path, reads: &Inputs, files: &[(String, Blob)]) -> Result<()> {
         let (slots, apart) = files.split_at(self.unit.slots.len());
         for (n, _) in apart {

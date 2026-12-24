@@ -1141,6 +1141,10 @@ def states(shared):
     assert len(stored) == 5 and all(e['bytes'] and e['compile_cpu_ms'] for e in stored), stored
     build('nothing changed', set())
     assert not c.argv
+    if not shared.startswith('file:'):
+        # The server's results are used, so their state counts as used too.
+        asked, = [(e['states_asked'], e['states_whole']) for e in c.events if e['phase'] == 'session']
+        assert asked == (5, 5), c.events
     for value in '23':
         # The constant takes `low` a moment. Kiri may not see the state of a compile without that.
         edited.write_text(good.replace('1', value) + SLOW % ('EDIT', value))
