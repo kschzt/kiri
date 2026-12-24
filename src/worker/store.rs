@@ -455,7 +455,8 @@ pub fn needs(d: &Path, name: &OsStr) -> Result<Vec<PathBuf>> {
     Ok(files.chain([at]).collect())
 }
 /// Atomic, and the last writer wins. Contents are checked when read, so an entry damaged by
-/// a crash is made again.
+/// a crash is made again, and so is an object that something wrote into while it was packed.
+/// Making its digest here too would take a quarter more time.
 fn keep(d: &Path, entry: &Blob, manifest: &Blob, objects: &BTreeMap<Blob, PathBuf>) -> Result<()> {
     for (b, f) in objects {
         if holds(d, b) {
@@ -606,6 +607,31 @@ mod tests {
         let waited = start.elapsed();
         assert!(waited >= LOOKUP, "it could be reached");
         assert!(waited < LOOKUP + LOOKUP / 2, "{waited:?}");
+    }
+    #[test]
+    fn a_damaged_object_is_replaced() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = dir.path().join("store");
+        let stores = Stores::at(&format!("file://{}", store.display()));
+        let packed = zstd::encode_all(&b"packed"[..], 1)?;
+        for good in [b"good".to_vec(), packed] {
+            let (path, contents) = (dir.path().join("out"), Blob::bytes(&good));
+            fs::write(&path, &good)?;
+            let items = [Item {
+                name: "0".into(),
+                mode: 0o600,
+                contents: contents.clone(),
+                path,
+            }];
+            let none = Streams::default();
+            let send = async |db: &Store| db.publish(&contents, &items, &none, dir.path()).await;
+            stores.everywhere(send, |_, e| panic!("{e:#}"))?;
+            fs::write(object(&store, &contents), "damaged")?;
+            assert!(!holds(&store, &contents));
+            stores.everywhere(send, |_, e| panic!("{e:#}"))?;
+            assert!(holds(&store, &contents));
+        }
+        Ok(())
     }
     /// Compiler state can be gigabytes, and Kiri packs it on the disk of the store.
     #[test]
