@@ -18,7 +18,7 @@ mod rustc;
 pub mod services;
 mod space;
 mod stage;
-mod state;
+pub mod state;
 mod store;
 mod toolchain;
 use executor::{propagate, Request, Run};
@@ -161,6 +161,7 @@ mod tests {
             stores: store::Stores::at(&format!("file://{}/store", dir.display())),
             events: events::Events::from_env(),
             queue: Default::default(),
+            used: Default::default(),
             space: space::Space::new(&dir).unwrap(),
         }));
         services.queue.start();

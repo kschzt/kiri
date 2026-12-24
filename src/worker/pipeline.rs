@@ -90,6 +90,8 @@ pub trait Action: Send + Sync + 'static {
     /// Only after the result was stored: keep what makes a later run quicker. `replace`:
     /// what is stored now made the command crash.
     fn keep(&self, _: &Cost, _replace: bool) {}
+    /// The server's result was used instead of a run: so was what `keep` stored there.
+    fn renew(&self) {}
 
     /// Put the restored files in place, which are listed with their digests. `stage` is on the
     /// same file system.
@@ -119,11 +121,11 @@ pub fn run<A: Action>(
     let began = Instant::now();
     let selector = selector(&*action);
     if let Ok(selector) = &selector {
-        if let Some((streams, copy)) = lookup(services, &action, selector, began) {
+        if let Some((streams, after)) = lookup(services, &action, selector, began) {
             return Ok(Done {
                 status: ExitStatus::default(),
                 restored: Some(streams),
-                upload: copy.map(Upload::Copied),
+                upload: Some(after),
             });
         }
     }
@@ -172,18 +174,29 @@ pub fn run<A: Action>(
         upload,
     })
 }
-/// A result that is not stored yet, or not in the nearest store. Its files are out of the
-/// build's way.
+/// A result that is not stored yet, or was found in a store. Its files are out of the build's
+/// way.
 pub enum Upload<A: Action> {
     Ran(Ran<A>),
-    Copied(Copied<A>),
+    Found(Found<A>),
+}
+pub struct Found<A: Action> {
+    action: Arc<A>,
+    /// Whether a server had it.
+    far: bool,
+    /// If the nearest store does not have it.
+    copy: Option<Copied<A>>,
 }
 impl<A: Action> Upload<A> {
     /// All that takes time after a command. If this never happens, the next job misses.
     pub fn publish(self) {
         match self {
             Self::Ran(u) => u.publish(),
-            Self::Copied(u) => {
+            Self::Found(f) => {
+                if f.far {
+                    f.action.renew();
+                }
+                let Some(u) = f.copy else { return };
                 let (queue, stage) = (&u.services.queue, u.stage.clone());
                 queue.add(Step::Store, Some(stage), |room| {
                     if room {
@@ -362,7 +375,7 @@ fn lookup<A: Action>(
     owned: &Arc<A>,
     selector: &Blob,
     began: Instant,
-) -> Option<(Streams, Option<Copied<A>>)> {
+) -> Option<(Streams, Upload<A>)> {
     let action = &**owned;
     let tiers = services.stores.tiers();
     for (i, tier) in tiers.iter().enumerate() {
@@ -436,7 +449,8 @@ fn lookup<A: Action>(
             Ok(Some((key, streams, copy))) => {
                 let more = json!({"tier":tier.name,"key":key.hash,"ms":ms(began)});
                 tell(services, action, "hit", more);
-                return Some((streams, copy));
+                let (action, far) = (Arc::clone(owned), tier.is_server());
+                return Some((streams, Upload::Found(Found { action, far, copy })));
             }
             Ok(None) => tell(services, action, "miss", json!({"tier":tier.name})),
             Err(e) => failed(services, action, tier, &e),
@@ -477,7 +491,8 @@ impl<'a> Parcel<'a> {
     async fn publish(&self, services: &Services, db: &Store) -> Result<()> {
         let (selector, key, group) = self.keys;
         db.file(group, key, selector, 0)?;
-        if !db.whole(key, self.dir).await.unwrap_or(false) {
+        let there = db.whole(std::slice::from_ref(key), self.dir).await;
+        if !there.is_ok_and(|w| w == [true]) {
             db.publish(key, &self.files, self.streams, self.dir).await?;
         }
         // Two builds can have stored results of the same command at the same time. The list of

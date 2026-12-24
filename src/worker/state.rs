@@ -8,22 +8,23 @@ use super::{
     executor::{when_idle, Cost, Request},
     kinds::archive,
     pieces,
+    queue::Step,
     services::Services,
     stage::Stage,
     store::{within, Missing, Store, Streams, Tier, LOOKUP},
 };
-use crate::{worker::digest::key, Blob};
+use crate::{remote::Unreachable, worker::digest::key, Blob};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File},
     future::Future,
     os::unix::fs::{symlink, MetadataExt},
     path::{Path, PathBuf},
     pin::pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::time::timeout;
@@ -306,30 +307,111 @@ fn recall(services: &Services, command: &Blob) -> Option<Known> {
 fn remember(services: &Services, command: &Blob, now: &Known) {
     services.digests.remember(&known(command), now);
 }
-/// Whether the farthest store, which other machines share, still has state for `command`, with
-/// all its pieces. If a nearer one has it, this build has used it.
+/// For each of `commands`, whether `db` has all that a load needs, list and pieces. After
+/// this all of it counts as used.
+async fn whole(services: &Services, db: &Store, commands: &[Blob]) -> Result<Vec<bool>> {
+    let space = services.space.dir();
+    let mut entries = Vec::new();
+    let mut whole = Vec::new();
+    for (command, list) in commands.iter().zip(db.texts(commands, space).await?) {
+        // One that cannot be read is of no use to a load either.
+        let place = list.and_then(|l| serde_json::from_slice(&l).ok());
+        whole.push(place.is_some());
+        if let Some(place) = place {
+            entries.push(entry(command, &place)?);
+        }
+    }
+    let pieces = db.whole(&entries, space).await?;
+    let listed = whole.iter_mut().filter(|w| **w);
+    listed.zip(pieces).for_each(|(w, p)| *w = p);
+    Ok(whole)
+}
+/// Whether the farthest store, which other machines share, still has state for `command`.
+/// If a nearer one has it, this build has used it.
 fn kept(services: &Services, command: &Blob) -> bool {
     let has = |tier: &Arc<Tier>| {
         let there = services.stores.block_on(async {
             let db = tier.open().await?;
             let _ = db.used(command);
-            let space = services.space.dir();
-            let dir = tempfile::tempdir_in(space)?;
-            let whole = async {
-                let list = [LIST.into()];
-                let found = db.restore(command, &list, |_| false, dir.path()).await?;
-                if found.is_err() {
-                    return Ok(false);
-                }
-                let place = serde_json::from_slice(&fs::read(dir.path().join(LIST))?)?;
-                db.whole(&entry(command, &place)?, space).await
-            };
-            within(LOOKUP, whole).await
+            within(LOOKUP, whole(services, &db, std::slice::from_ref(command))).await
         });
-        // One that does not answer would not take it either.
-        there.unwrap_or(true)
+        // One that does not answer would not take it either. What is damaged is stored again.
+        there.map_or_else(|e| e.is::<Unreachable>(), |w| w == [true])
     };
     services.stores.tiers().into_iter().map(has).last() == Some(true)
+}
+/// The commands whose stored results this build has used.
+#[derive(Default)]
+pub struct Used(Mutex<Commands>);
+#[derive(Default)]
+struct Commands {
+    all: BTreeSet<Blob>,
+    /// Not enough yet for a round of questions.
+    waiting: Vec<Blob>,
+    /// How many rounds have no answer yet.
+    asking: usize,
+    /// Of how many the server has all state.
+    whole: usize,
+}
+impl Used {
+    /// How many rounds of questions have no answer yet.
+    pub fn asking(&self) -> usize {
+        self.0.lock().unwrap().asking
+    }
+    /// How many commands, and of how many of them the server has state.
+    pub fn count(&self) -> (usize, usize) {
+        let c = self.0.lock().unwrap();
+        (c.all.len(), c.whole)
+    }
+}
+/// How many commands one round of questions is about.
+const ROUND: usize = 64;
+/// The server's result was used, so the state for the same `command` counts as used too.
+/// Otherwise a server that is full would drop it while nobody edits the crate, and the next
+/// edit would be compiled without. Nobody waits for this, except the end of a build in CI.
+pub fn used(services: &'static Services, command: Blob) {
+    let full = {
+        let mut c = services.used.0.lock().unwrap();
+        if c.all.insert(command.clone()) {
+            c.waiting.push(command);
+        }
+        c.waiting.len() == ROUND
+    };
+    if full {
+        ask_for_states(services);
+    }
+}
+/// Ask for those that wait. When the build has ended, no more will come.
+pub fn ask_for_states(services: &'static Services) {
+    let mut c = services.used.0.lock().unwrap();
+    let round = std::mem::take(&mut c.waiting);
+    if !round.is_empty() {
+        c.asking += 1;
+        let renew = move |_| {
+            let whole = renew(services, &round);
+            let mut c = services.used.0.lock().unwrap();
+            c.asking -= 1;
+            c.whole += whole;
+        };
+        services.queue.add(Step::State, None, renew);
+    }
+}
+/// For how many of these commands the server has all state.
+fn renew(services: &Services, commands: &[Blob]) -> usize {
+    let Some(tier) = services.stores.server() else {
+        return 0;
+    };
+    let ask = |some: &[Blob]| {
+        let found = services.stores.block_on(async {
+            let db = tier.open().await?;
+            within(LOOKUP, whole(services, &db, some)).await
+        });
+        let found = found.inspect_err(|e| services.stores.failed(tier, e));
+        found.ok().map(|w| w.into_iter().filter(|w| *w).count())
+    };
+    // A damaged entry spoils only its own answer.
+    let alone = || commands.chunks(1).filter_map(ask).sum();
+    ask(commands).unwrap_or_else(alone)
 }
 fn entry(command: &Blob, place: &Place) -> Result<Blob> {
     key(&("kiri/state/files/1", command, place))
@@ -415,6 +497,9 @@ fn name(p: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker::{
+        digest::Digests, events::Events, space::Space, stage::Item, store::Stores,
+    };
     use std::future::pending;
     use tokio::time::sleep;
 
@@ -442,6 +527,51 @@ mod tests {
         assert!(!known.near(&objects(0, 0)));
         known.since = 999;
         assert!(known.near(&objects(0, 0)));
+    }
+    #[test]
+    fn damaged_state_is_not_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let services = Services {
+            digests: Digests::new(Some(dir.clone())),
+            stores: Stores::at(&format!("file://{}/store", dir.display())),
+            events: Events::from_env(),
+            queue: Default::default(),
+            used: Default::default(),
+            space: Space::new(&dir).unwrap(),
+        };
+        let [good, bad] = ["good", "bad"].map(|n| Blob::bytes(n.as_bytes()));
+        let place = Place {
+            folder: "folder".into(),
+            session: "s".into(),
+            pieces: Vec::new(),
+            size: 0,
+            ms: 0,
+        };
+        let text = serde_json::to_vec(&place).unwrap();
+        let pieces = super::entry(&good, &place).unwrap();
+        let tiers = services.stores.tiers();
+        let found = services.stores.block_on(async {
+            let db = tiers[0].open().await?;
+            for (key, text) in [(&good, &text[..]), (&bad, b"{"), (&pieces, b"")] {
+                let item = Item {
+                    name: LIST.into(),
+                    mode: 0o644,
+                    contents: Blob::bytes(text),
+                    path: dir.join(&key.hash),
+                };
+                fs::write(&item.path, text)?;
+                db.publish(key, &[item], &Streams::default(), &dir).await?;
+            }
+            whole(&services, &db, &[bad.clone(), good.clone()]).await
+        });
+        assert_eq!(found.unwrap(), [false, true]);
+        assert!(kept(&services, &good) && !kept(&services, &bad));
+        // Now the entry itself.
+        for e in fs::read_dir(dir.join("store/entries")).unwrap() {
+            fs::write(e.unwrap().path(), "{").unwrap();
+        }
+        assert!(!kept(&services, &good));
     }
     #[test]
     fn state_of_a_quick_compile_is_not_worth_a_load() {
