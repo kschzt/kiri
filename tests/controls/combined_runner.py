@@ -407,9 +407,12 @@ int main(int n, char **a) {{
             while q.poll() is None and not any(p.stat().st_size > 1 << 25 for p in c.target.rglob(f'lib{c.n["leaf"]}*.rlib')):
                 time.sleep(0.002)
             time.sleep(0.02 * turn)
-            for pid in running((f'HOME={c.root}',)):
-                with contextlib.suppress(ProcessLookupError):
-                    os.kill(pid, signal.SIGKILL)
+            # Until none is left: one that has just started or is still ending can write.
+            while left := running((f'HOME={c.root}',)):
+                for pid in left:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(pid, signal.SIGKILL)
+                q.poll()
             q.wait()
             rows = [json.loads(s) for s in events.read_text().splitlines()]
             cut += not any(e['phase'] == 'library_published' and e['crate'] == c.n['leaf'] for e in rows)
