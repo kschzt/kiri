@@ -63,13 +63,7 @@ impl Held {
         let (p, then) = (self.path.display(), &self.finished);
         ensure!(then.is_file(), "input is not a regular file");
         let touched = stamp(&self.file.metadata()?) != stamp(then);
-        // A shorter file is read faster than looked up.
-        if !touched && then.len() < 64 << 10 {
-            return self.read();
-        }
-        let name = ("file/1", &self.path, stamp(then));
-        let known = digests.recall::<Blob>(&name);
-        let known = known.filter(|b| b.validate().is_ok());
+        let known = digests.known(&self.path, then);
         if let (Some(known), false) = (&known, touched) {
             return Ok(known.clone());
         }
@@ -81,7 +75,7 @@ impl Held {
         let now = self.read()?;
         match known {
             Some(known) => ensure!(known == now, "written after it was finished: {p}"),
-            None if settled && !touched => digests.remember(&name, &now),
+            None if settled && !touched => digests.know(&self.path, then, &now),
             None => (),
         }
         Ok(now)
@@ -136,13 +130,20 @@ mod tests {
     #[test]
     fn a_file_is_only_read_once() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let digests = Digests::new(Some(dir.path().into()));
-        let large = dir.path().join("large");
-        fs::write(&large, vec![1; 64 << 10])?;
-        sleep(STEP);
-        let made = digests.of(&large)?;
-        let name = ("file/1", &large, stamp(&fs::metadata(&large)?));
-        assert_eq!(digests.recall(&name), Some(made));
+        let file = dir.path().join("file");
+        for (size, kept) in [(1, false), (64 << 10, true)] {
+            let digests = Digests::new(Some(dir.path().into()));
+            fs::write(&file, vec![1; size])?;
+            sleep(STEP);
+            let made = digests.of(&file)?;
+            let now = fs::metadata(&file)?;
+            assert_eq!(digests.known(&file, &now), Some(made.clone()));
+            let next = Digests::new(Some(dir.path().into()));
+            assert_eq!(next.known(&file, &now), kept.then_some(made.clone()));
+            fs::write(&file, vec![2; size])?;
+            assert_eq!(digests.known(&file, &fs::metadata(&file)?), None);
+            assert_ne!(digests.of(&file)?, made);
+        }
         Ok(())
     }
     #[test]

@@ -2,6 +2,7 @@
 use crate::{
     worker::{
         asked::{names, Listener},
+        digest::each,
         executor::{Request, Run},
         files::{at, identities, modified, newest, Listing, Time},
         kinds::archive::{pack, unpack},
@@ -118,7 +119,7 @@ impl Action for Script {
         {
             for p in paths(v) {
                 if !IMAGE.iter().any(|d| p.starts_with(d)) && !self.fixed(&p) {
-                    self.tree(&p, DECLARED, &mut Vec::new(), &mut upstream)?;
+                    self.tree(&p, DECLARED, &mut upstream)?;
                 }
             }
         }
@@ -146,7 +147,7 @@ impl Action for Script {
             // Cargo runs a script every time when a file it declares is missing,
             // and some scripts declare one for exactly that reason.
             ensure!(p.exists(), "declared file is missing: {}", p.display());
-            self.tree(&p, DECLARED, &mut Vec::new(), &mut found)?;
+            self.tree(&p, DECLARED, &mut found)?;
         }
         let vars: Vec<_> = d
             .env
@@ -210,7 +211,7 @@ impl Action for Script {
                     read: false,
                     ..DECLARED
                 };
-                self.tree(&p, walk, &mut Vec::new(), &mut now)?;
+                self.tree(&p, walk, &mut now)?;
             }
         }
         for f in now.iter().filter(|f| f.time.is_some_and(|t| t >= start)) {
@@ -286,37 +287,50 @@ impl Script {
                 read,
             },
         );
-        self.tree(&self.given.cwd, walk, &mut Vec::new(), &mut found)?;
+        self.tree(&self.given.cwd, walk, &mut found)?;
         Ok(found)
     }
     /// Names and contents below `p`, following links like Cargo does.
-    fn tree(
+    fn tree(&self, p: &Path, walk: Walk, found: &mut Vec<Found>) -> Result<()> {
+        let first = found.len();
+        self.walk(p, walk, &mut Vec::new(), found)?;
+        if walk.read {
+            // S_IFMT and S_IFREG, whose type depends on the system.
+            let file = |f: &&mut Found| f.mode & 0o170000 == 0o100000;
+            let files: Vec<_> = found[first..].iter_mut().filter(file).collect();
+            let read = each(files.iter().map(|f| &f.path), |p| {
+                self.services.digests.of(p)
+            })?;
+            let read: Vec<_> = files.iter().map(|f| read[&f.path].clone()).collect();
+            for (f, b) in files.into_iter().zip(read) {
+                f.contents = Some(b);
+            }
+        }
+        Ok(())
+    }
+    /// The same without contents.
+    fn walk(
         &self,
         p: &Path,
         walk: Walk,
         above: &mut Vec<(u64, u64)>,
         found: &mut Vec<Found>,
     ) -> Result<()> {
-        let mut add = |mode, time, contents| {
+        let mut add = |mode, time| {
             found.push(Found {
                 path: p.into(),
                 mode,
-                contents,
+                contents: None,
                 time,
             })
         };
         let Ok(m) = fs::metadata(p) else {
             // A dangling link.
-            add(0, None, None);
+            add(0, None);
             return Ok(());
         };
         if !m.is_dir() {
-            let contents = if m.is_file() && walk.read {
-                Some(self.services.digests.of(p)?)
-            } else {
-                None
-            };
-            add(m.mode(), Some(newest(&m)), contents);
+            add(m.mode(), Some(newest(&m)));
             return Ok(());
         }
         let id = (m.dev(), m.ino());
@@ -325,7 +339,7 @@ impl Script {
         }
         // It moves when a name is added or removed.
         let time = (!walk.package).then(|| modified(&m));
-        add(m.mode(), time, None);
+        add(m.mode(), time);
         let mut names: Vec<_> = at(p, fs::read_dir(p))?
             .map(|e| e.map(|e| e.path()))
             .collect::<io::Result<_>>()?;
@@ -337,7 +351,7 @@ impl Script {
             let foreign = walk.package
                 && (q.file_name() == Some(OsStr::new(".git")) || q.join("Cargo.toml").exists());
             if !output && !foreign {
-                self.tree(&q, walk, above, found)?;
+                self.walk(&q, walk, above, found)?;
             }
         }
         above.pop();
