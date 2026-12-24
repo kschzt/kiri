@@ -10,7 +10,12 @@ fn read(list: &Path) -> BTreeSet<Vec<u8>> {
 }
 fn watch(dir: &Path, script: &str) -> (i32, BTreeSet<Vec<u8>>) {
     let done = Command::new(env!("CARGO_BIN_EXE_kiri"))
-        .args([OsStr::new("--watch"), dir.as_ref(), "".as_ref()])
+        .args([
+            OsStr::new("--watch"),
+            dir.as_ref(),
+            "".as_ref(),
+            "".as_ref(),
+        ])
         .args(["/bin/sh", "-c", script])
         .current_dir(dir.join("package"))
         .status()

@@ -6,6 +6,7 @@
 //! is sent, and the command runs again. Whatever else the worker did not have, or may have
 //! had differently, means that the result does not count and the command runs here.
 mod compile;
+mod script;
 #[cfg(target_os = "linux")]
 pub mod watch;
 
@@ -28,7 +29,8 @@ use crate::{
     Blob,
 };
 use anyhow::{bail, ensure, Context, Result};
-pub use compile::Job;
+pub use compile::Compile;
+pub use script::Script;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -73,6 +75,11 @@ const GONE: &str = "gone";
 const CHANGED: &str = "changed";
 const STRANGE: &str = "strange";
 
+/// What a run on another machine needs.
+pub enum Job<'a> {
+    Compile(Compile<'a>),
+    Script(Script<'a>),
+}
 /// None: run it here. Nothing has been installed then.
 pub fn run<A: Action>(
     services: &Services,
@@ -90,7 +97,6 @@ pub fn run<A: Action>(
         services.events.say(why.into());
         return None;
     }
-    let job = action.job()?;
     let done = stores.block_on(async {
         let Store::Remote(service) = &*workers.open().await? else {
             bail!("a folder has no workers");
@@ -98,9 +104,14 @@ pub fn run<A: Action>(
         let limit = request.var(LIMIT).and_then(|v| v.to_str()?.parse().ok());
         let limit = limit.map_or(USUAL, Duration::from_secs);
         let client = Client::over(service.clone(), limit, workers.down());
-        let job = job?;
+        let job = action.job()?;
         tokio::select! {
-            done = job.run(&client, services) => done,
+            done = async {
+                match &job {
+                    Job::Compile(job) => job.run(&client, services).await,
+                    Job::Script(job) => job.run(&client, services).await,
+                }
+            } => done,
             () = gone => bail!("nobody waits for it any more"),
         }
     });
@@ -165,6 +176,8 @@ struct Order<'a> {
     words: Vec<String>,
     /// Where it writes.
     out: &'a Path,
+    /// The name of a file for all that is in OUT_DIR afterwards, or nothing.
+    archive: &'a str,
     /// The file that rustc opens after it has run all macros.
     expanded: &'a Path,
     after: &'a str,
@@ -247,7 +260,11 @@ impl<'a> Errand<'a> {
         }
     }
     /// Run it until the worker had all files that it looked for. An error if it failed.
-    async fn run(&mut self, order: &Order<'_>) -> Result<(Done, Asked)> {
+    async fn run(
+        &mut self,
+        order: &Order<'_>,
+        around: impl Fn(BTreeSet<PathBuf>) -> Result<BTreeSet<OsString>>,
+    ) -> Result<(Done, Asked)> {
         let digests = &self.services.digests;
         let kiri = env::current_exe()?;
         let digest = digests.of(&kiri)?;
@@ -288,7 +305,7 @@ impl<'a> Errand<'a> {
             let files = files.into_iter().chain(heard);
             let files = self.read(&done, files).await?;
             let looked = names(&files[LOOKED]);
-            if self.lacks(&looked)? {
+            if self.lacks(&looked, &around)? {
                 let lacked = &self.lacked;
                 let rounds = lacked.len() as u32;
                 ensure!(
@@ -340,12 +357,17 @@ impl<'a> Errand<'a> {
         }
     }
     /// Whether the worker lacked something that is here. The next run has it.
-    fn lacks(&mut self, looked: &[OsString]) -> Result<bool> {
+    fn lacks(
+        &mut self,
+        looked: &[OsString],
+        around: impl Fn(BTreeSet<PathBuf>) -> Result<BTreeSet<OsString>>,
+    ) -> Result<bool> {
         // The kernel names a listed directory by where it really is.
         let own: BTreeSet<_> = self.listed.iter().map(|d| self.sent.real(d)).collect();
         let listed = |p: &OsString| p.as_bytes().ends_with(b"/") && own.contains(Path::new(p));
         let looked = looked.iter().filter(|p| !listed(p));
         let looked: Vec<_> = looked.filter(|p| !self.is_written(p)).cloned().collect();
+        let mut missing = BTreeSet::new();
         let mut new = vec![];
         for p in looked {
             let whole = self.sent.whole(Path::new(&p));
@@ -358,11 +380,27 @@ impl<'a> Errand<'a> {
                 );
                 // Best effort, to save a run.
                 let _ = self.sent.open(at);
+                if !whole || at.is_dir() {
+                    missing.insert(at.to_owned());
+                }
                 new.push(p);
             }
         }
         if new.is_empty() {
             return Ok(false);
+        }
+        let mut more = around(missing)?;
+        let tools = more.iter().map(PathBuf::from).filter(|p| is_program(p));
+        let tools: Vec<_> = tools.collect();
+        if !tools.is_empty() {
+            // Best effort. It saves a round: the loader looks for them one by one.
+            let libraries = shared(&self.services.digests, self.request, &tools);
+            more.extend(libraries.unwrap_or_default().into_iter().map(Into::into));
+        }
+        for p in more {
+            if self.sent.look(&p).unwrap_or_default() {
+                new.push(p);
+            }
         }
         let few = new.iter().take(5).map(|p| p.to_string_lossy().into_owned());
         self.lacked.push(few.collect());
@@ -436,7 +474,7 @@ impl<'a> Errand<'a> {
              O=$K/out; made=$ROOT{out}\n\
              env -i {trap}=1 {vars} \
              \"$unshare\" --map-user={user} --map-group={group} --root=\"$ROOT\" --wd={cwd} \
-             {KIRI} {WATCH} /{OUT} {expanded} {words} </dev/null\n\
+             {KIRI} {WATCH} /{OUT} '{archive}' {expanded} {words} </dev/null\n\
              echo $? >\"$O/{CODE}\"; [ -e \"$O/{LOOKED}\" ] || exit 125\n\
              {after}\nexit 0\n",
             out = path(order.out)?,
@@ -444,6 +482,7 @@ impl<'a> Errand<'a> {
             expanded = path(order.expanded)?,
             vars = vars.collect::<Vec<_>>().join(" "),
             cwd = path(&self.request.cwd)?,
+            archive = order.archive,
             words = order.words.join(" "),
             after = order.after,
         ))
@@ -513,6 +552,12 @@ fn differs(p: &Path, listed: bool) -> bool {
     let known = !listed && (open || whole.iter().any(|d| p == Path::new(d)));
     !known && !below.iter().any(|d| p.starts_with(d))
 }
+fn is_program(p: &Path) -> bool {
+    use std::io::Read;
+    let mut start = [0; 4];
+    let read = fs::File::open(p).and_then(|mut f| f.read_exact(&mut start));
+    read.is_ok() && start == *b"\x7fELF"
+}
 /// What `command` looks for here, run beside a file `source` that holds `text`.
 fn tried(
     request: &Request,
@@ -526,7 +571,7 @@ fn tried(
     request
         .start(env::current_exe()?)
         .args([OsStr::new(WATCH), dir.path().as_ref()])
-        .arg("")
+        .args(["", ""])
         .args(command)
         .current_dir(dir.path())
         .output()?;

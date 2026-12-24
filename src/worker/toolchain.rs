@@ -189,6 +189,30 @@ fn ask(digests: &Digests, request: &Request, tool: &OsStr, file: &Path) -> Resul
     Ok((sys, id))
 }
 /// CC, HOST_CC, CC_x86_64_unknown_linux_gnu, TARGET_CFLAGS and so on.
+/// The C compiler, assembler and linker as this command would find them, also those that its
+/// variables choose. Which variables they read is known: see `relevant`.
+pub fn c_compilers(request: &Request) -> BTreeSet<PathBuf> {
+    let names = [
+        "cc", "c++", "gcc", "g++", "clang", "clang++", "as", "ld", "ar", "ranlib",
+    ];
+    let mut names: BTreeSet<OsString> = names
+        .iter()
+        .chain(&["nasm", "pkg-config"])
+        .map(Into::into)
+        .collect();
+    for (k, v) in &request.env {
+        let k = k.to_str().unwrap_or_default();
+        if c_tool(k)
+            && !["FLAGS", "CMAKE", "PKG_CONFIG_"]
+                .iter()
+                .any(|n| k.contains(n))
+        {
+            names.extend(v.to_string_lossy().split_whitespace().map(Into::into));
+        }
+    }
+    let real = |n| executable(request, n).ok()?.canonicalize().ok();
+    names.iter().filter_map(|n| real(n)).collect()
+}
 pub fn c_tool(k: &str) -> bool {
     let k = k
         .strip_prefix("HOST_")

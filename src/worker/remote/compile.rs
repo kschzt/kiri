@@ -27,8 +27,7 @@ use std::{
 /// Where the linker lists what it read.
 const LINKED: &str = "linked";
 
-/// What a compile on another machine needs.
-pub struct Job<'a> {
+pub struct Compile<'a> {
     pub request: &'a Request,
     pub unit: &'a Unit,
     pub sys: &'a Path,
@@ -40,7 +39,7 @@ pub struct Job<'a> {
     pub covered: BTreeSet<PathBuf>,
     pub link: Option<&'a Link>,
 }
-impl Job<'_> {
+impl Compile<'_> {
     pub async fn run(&self, client: &Client, services: &Services) -> Result<(Run, Value)> {
         let (request, u, sys) = (self.request, self.unit, self.sys);
         let real = executable(request, &request.program)?.canonicalize()?;
@@ -105,10 +104,12 @@ impl Job<'_> {
         let order = Order {
             words: self.words(clippy.into_iter().chain([rustc]))?,
             out: &u.out,
+            archive: "",
             expanded: &u.out.join(&u.slots[0]),
             after: &self.after(),
         };
-        let (done, asked) = errand.run(&order).await?;
+        let alone = |missing: BTreeSet<PathBuf>| Ok(missing.into_iter().map(Into::into).collect());
+        let (done, asked) = errand.run(&order, alone).await?;
         errand.heard(&asked, &first, linkers)?;
         let made = tempfile::tempdir_in(&u.out)?;
         let debug = done.names().filter(|n| u.debug_file(n));
