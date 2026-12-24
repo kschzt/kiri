@@ -152,17 +152,21 @@ pub fn at<T>(p: &Path, found: io::Result<T>) -> Result<T> {
 /// Missing files are listed too. Follows links; a directory met again is listed by name.
 fn walk(root: PathBuf, package: bool, found: &mut BTreeSet<PathBuf>) -> Result<()> {
     let aside = ASIDE.map(|d| root.join(d));
-    let (mut seen, mut todo) = (BTreeSet::new(), vec![root]);
-    while let Some(p) = todo.pop() {
-        if !p.is_dir() || !seen.insert(at(&p, p.canonicalize())?) {
+    let (mut seen, mut todo) = (BTreeSet::new(), vec![(root.is_dir(), root)]);
+    while let Some((dir, p)) = todo.pop() {
+        if !dir || !seen.insert(at(&p, p.canonicalize())?) {
             found.insert(p);
             continue;
         }
+        // A package can have thousands of files, and the folder tells which ones are folders.
         let mut inside = at(&p, fs::read_dir(&p))?
-            .map(|e| Ok(e?.path()))
+            .map(|e| {
+                let (kind, p) = e.and_then(|e| Ok((e.file_type()?, e.path())))?;
+                Ok((kind.is_dir() || kind.is_symlink() && p.is_dir(), p))
+            })
             .collect::<io::Result<Vec<_>>>()?;
-        inside.sort();
-        todo.extend(inside.into_iter().filter(|p| {
+        inside.sort_by(|a, b| a.1.cmp(&b.1));
+        todo.extend(inside.into_iter().filter(|(dir, p)| {
             let hidden = p
                 .file_name()
                 .is_some_and(|n| n.as_bytes().starts_with(b"."));
@@ -170,8 +174,8 @@ fn walk(root: PathBuf, package: bool, found: &mut BTreeSet<PathBuf>) -> Result<(
                 && (hidden
                     || aside.contains(p)
                     || p.extension().is_some_and(|e| e == "md")
-                    || p.join("Cargo.toml").exists());
-            !other && !p.join("CACHEDIR.TAG").exists()
+                    || *dir && p.join("Cargo.toml").exists());
+            !other && !(*dir && p.join("CACHEDIR.TAG").exists())
         }));
     }
     Ok(())
