@@ -136,12 +136,15 @@ impl Queue {
         });
         self.changed.notify_all();
     }
-    /// Asked again and again, so this also looks after the space.
     pub fn pace(&self, pace: Pace) {
         let mut s = self.state.lock().unwrap();
         if std::mem::replace(&mut s.pace, pace) != pace {
             self.changed.notify_all();
         }
+    }
+    /// Call this again and again: what waits may not take space that others need.
+    pub fn make_room(&self) {
+        let mut s = self.state.lock().unwrap();
         let before = s.copies.len();
         let gone = s.too_much();
         if s.copies.len() > before {
