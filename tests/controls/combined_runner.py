@@ -841,6 +841,13 @@ def check_controls(shared):
     same(c, 'clippy.toml above the real folder', misses={'linked'}, args=args)
     step('Clippy arguments', a=[*args, '--', '-Aclippy::needless_return'])
     step('other Clippy arguments', a=[*args, '--', '-Wclippy::missing_const_for_fn'])
+    # A package is the same whether the build names it or needs it for another one, unless
+    # Clippy leaves out those that are not named.
+    one = ['-p', 'app', '--all-targets']
+    same(c, 'every package', args=args)
+    same(c, 'one package', hits={'uses'}, args=one)
+    same(c, 'every package, --no-deps', args=[*args, '--no-deps'])
+    same(c, 'one package, --no-deps', misses={'uses'}, args=[*one, '--no-deps'])
     # Another lint driver may read files that Kiri does not know of.
     lints = c.root / 'lints'
     lints.write_text('#!/bin/sh\nexec "$@"\n')
