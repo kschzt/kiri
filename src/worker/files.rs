@@ -81,27 +81,40 @@ pub fn generated(request: &Request) -> Result<BTreeSet<PathBuf>> {
     Ok(files)
 }
 const ASIDE: [&str; 3] = ["tests", "benches", "examples"];
-/// Which file it is and what state it is in: device, inode, length and time of the last
-/// write. Not ctime, which also moves when Cargo links a finished file to another place. Of a
-/// folder only which one it is.
-pub type Identity = (u64, u64, u64, Time);
+/// Which file it is and what state it is in. Of a folder only which one it is.
+#[derive(Clone, Copy)]
+pub struct Identity {
+    /// Device, inode, length and time of the last write. Not ctime, which also moves when
+    /// Cargo links a finished file to another place.
+    state: (u64, u64, u64, Time),
+    /// `newest`
+    touched: Time,
+}
+impl PartialEq for Identity {
+    fn eq(&self, other: &Self) -> bool {
+        self.state == other.state
+    }
+}
 pub fn identity(m: &fs::Metadata) -> Identity {
     let (len, time) = match m.is_dir() {
         true => (0, (0, 0)),
         false => (m.len(), modified(m)),
     };
-    (m.dev(), m.ino(), len, time)
+    Identity {
+        state: (m.dev(), m.ino(), len, time),
+        touched: newest(m),
+    }
 }
 /// Whether the file `p` is still what it was `then`.
 pub fn same(p: &Path, then: &Identity, now: &Identity) -> bool {
-    // Cargo sets back the time of metadata after a check, while others may be reading it.
-    let set_back = p.extension() == Some(OsStr::new("rmeta")) && now.3 < then.3;
-    let now = if set_back {
-        (now.0, now.1, now.2, then.3)
-    } else {
-        *now
-    };
-    now == *then
+    // After a check Cargo sets the time of metadata to when the compile began, while others
+    // may be reading it. That can be later than before: metadata that did not change is
+    // rustc's file from an earlier compile, linked again. Writing gives a time after that.
+    let (mut now, touched) = (now.state, then.touched);
+    if p.extension() == Some(OsStr::new("rmeta")) && now.3 < touched {
+        now.3 = then.state.3;
+    }
+    now == then.state
 }
 pub type Listing = BTreeMap<PathBuf, Option<Identity>>;
 /// The files of a package as they are now, so that a deleted file, a renamed directory or a
@@ -244,5 +257,48 @@ mod writers {
         assert!(start.elapsed() >= writes && start.elapsed() < Duration::from_secs(5));
         let mut written = fs::File::options().write(true).open(&p).unwrap();
         io::Write::write_all(&mut written, b"x").unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs::File, thread::sleep, time::Duration};
+
+    #[test]
+    fn only_cargo_may_move_the_time_of_metadata() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tick = || sleep(Duration::from_millis(20));
+        for (name, moves) in [("a.rmeta", true), ("a.rlib", false)] {
+            let (old, out) = (dir.path().join("old"), dir.path().join(name));
+            let now = || identity(&fs::metadata(&out).unwrap());
+            let set = |m: &fs::Metadata| {
+                File::options()
+                    .write(true)
+                    .open(&out)?
+                    .set_modified(m.modified()?)
+            };
+            fs::write(&old, "one")?;
+            let before = fs::metadata(&old)?;
+            tick();
+            let began = tempfile::tempfile()?.metadata()?;
+            tick();
+            // As rustc does with metadata that it need not make again.
+            fs::hard_link(&old, &out)?;
+            let then = now();
+            assert!(same(&out, &then, &now()));
+            set(&began)?;
+            assert_eq!(same(&out, &then, &now()), moves, "{name}: later");
+            let then = now();
+            set(&before)?;
+            assert_eq!(same(&out, &then, &now()), moves, "{name}: back");
+            let then = now();
+            tick();
+            fs::write(&out, "two")?;
+            assert!(!same(&out, &then, &now()), "{name}: written");
+            fs::remove_file(&out)?;
+            fs::remove_file(&old)?;
+        }
+        Ok(())
     }
 }

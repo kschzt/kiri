@@ -1,6 +1,6 @@
 //! Selectors, keys and digests of files. Digests are remembered between processes by
 //! the full stat identity of the file.
-use super::files::{at, identity};
+use super::files::{at, identity, same};
 use crate::Blob;
 use anyhow::{ensure, Result};
 use serde::{de::DeserializeOwned, Serialize};
@@ -154,7 +154,7 @@ impl Digests {
     /// long enough after `finished` for a later change to show in the file's times.
     pub fn learn(&self, p: &Path, finished: &fs::Metadata, contents: &Blob) -> Result<()> {
         let m = fs::metadata(p)?;
-        ensure!(identity(&m) == identity(finished), "replaced");
+        ensure!(same(p, &identity(finished), &identity(&m)), "replaced");
         if m.len() >= SMALL {
             self.remember(&("file/1", p, stamp(&m)), contents);
         }
@@ -170,9 +170,8 @@ impl Digests {
             ahead(&f);
             let b = Blob::read(&f)?;
             let now = f.metadata()?;
-            // Not ctime: hard links to finished files come and go all the time.
             ensure!(
-                (now.len(), now.mtime(), now.mtime_nsec()) == (m.len(), m.mtime(), m.mtime_nsec()),
+                same(p, &identity(&m), &identity(&now)),
                 "input changed while reading"
             );
             Ok(b)
