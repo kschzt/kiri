@@ -46,8 +46,8 @@ pub struct Compile {
     unit: Unit,
     sys: PathBuf,
     places: Places,
-    /// The compiler, and the linker if this links.
-    tools: Blob,
+    /// The command and its tools, whatever the sources contain now.
+    command: Blob,
     /// Where the linker looks for libraries.
     linker_dirs: Vec<PathBuf>,
     /// How long it took to identify the tools, in milliseconds.
@@ -110,14 +110,15 @@ impl Compile {
             linked = Some(list);
             tools = key(&(tools, programs))?;
         }
+        let places = Places::new(given, &unit.out, &sys);
         Ok(Self {
-            places: Places::new(given, &unit.out, &sys),
+            command: command(given, &unit, &places, &tools)?,
+            places,
             services,
             given: given.clone(),
             request,
             unit,
             sys,
-            tools,
             linker_dirs,
             identified: began.elapsed().as_millis() as u64,
             linked,
@@ -159,7 +160,7 @@ impl Compile {
     }
     /// What the state of this command is stored under. It belongs to its folders.
     fn state(&self) -> Result<Blob> {
-        let command = command(self, "kiri/state/2", None)?;
+        let command = key(&("kiri/state/3", &self.command))?;
         self.places.bind(&command, &self.places.all())
     }
 }
@@ -232,10 +233,10 @@ impl Action for Compile {
     fn selector(&self) -> Result<Blob> {
         // Branches differ in which files they have; each gets its own input list.
         let source = self.services.digests.of(&self.unit.source)?;
-        command(self, SELECTOR, Some(source))
+        key(&(SELECTOR, &self.command, source))
     }
     fn group(&self) -> Result<Blob> {
-        command(self, SELECTOR, None)
+        key(&(SELECTOR, &self.command))
     }
     fn key(&self, selector: &Blob, reads: &Inputs, after: Option<&Libraries>) -> Result<Blob> {
         match after {
@@ -375,14 +376,11 @@ fn last_change(p: &Path) -> Result<Time> {
     Ok(last)
 }
 
-const SELECTOR: &str = "kiri/runner-library/selector/4";
-/// The command and its tools, whatever the sources contain now.
-fn command(c: &Compile, kind: &str, source: Option<Blob>) -> Result<Blob> {
-    let u = &c.unit;
+const SELECTOR: &str = "kiri/runner-library/selector/5";
+fn command(given: &Request, unit: &Unit, places: &Places, tools: &Blob) -> Result<Blob> {
     // Variables rustc itself reads. Source-level env!() reads are listed in the
     // depfile and bound by value; product() adds those a proc macro commonly reads.
-    let vars: Vec<_> = c
-        .given
+    let vars: Vec<_> = given
         .env
         .iter()
         .filter(|(k, _)| {
@@ -391,14 +389,12 @@ fn command(c: &Compile, kind: &str, source: Option<Blob>) -> Result<Blob> {
         })
         .collect();
     // The width of the terminal only changes how messages are wrapped.
-    let args: Vec<_> = without_state_folder(&c.given.args)
+    let args: Vec<_> = without_state_folder(&given.args)
         .into_iter()
         .filter(|a| !a.as_bytes().starts_with(b"--diagnostic-width="))
         .collect();
-    let key = c
-        .places
-        .key(&(kind, &c.tools, args, source, &u.cwd, vars))?;
-    processor::bind(key, c.given.args.iter().filter_map(|a| a.to_str()))
+    let key = places.key(&(tools, args, &unit.cwd, vars))?;
+    processor::bind(key, given.args.iter().filter_map(|a| a.to_str()))
 }
 /// What Clippy reads without reporting it.
 fn clippy(digests: &Digests, request: &Request) -> Result<Blob> {
