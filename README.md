@@ -33,7 +33,17 @@ Every Cargo command works this way: `kiri build --release`, `kiri run`, `kiri cl
 
 `kiri` starts your project's own Cargo and stays in charge until the build is done. Whenever Cargo wants to compile something, Kiri looks up the exact command together with the contents of everything it reads. If the result is known, it is restored. If not, the compile runs as usual and is stored for next time. Change one file, and only what depends on it is compiled.
 
-If something can't be cached, or a store doesn't answer, you get a normal Cargo build. [How Kiri builds a result](docs/architecture.md) tells the whole story, [the cache](docs/cache.md) explains when a result may be reused, and [why Kiri](docs/why-kiri.md) compares it with sccache, Bazel and Cargo alone.
+[How Kiri builds a result](docs/architecture.md) tells the whole story, [the cache](docs/cache.md) explains when a result may be reused, and [why Kiri](docs/why-kiri.md) compares it with sccache, Bazel and Cargo alone.
+
+## Why you get what Cargo would build
+
+- **The key covers what the command read.** That is the command itself, the compiler, the linker and the C tools, the contents of every source and library, the variables that were read, and files that were looked for and not found. If one of them differs, the command runs. File times don't count.
+- **If Kiri can't tell what a command read, it doesn't store the result.** The command runs every time, as with Cargo.
+- **Every file is checked before it is used.** A missing or damaged entry is a miss, and the command runs.
+- **Without a store, you get a plain Cargo build.** The same goes for a store that is slow, full or down, and for a disk that is.
+- **Tests always run.** So a restored test program that should fail fails.
+
+A build script or macro that reads something without telling Cargo is a blind spot, for Cargo in a kept target folder as well as for Kiri. [The cache](docs/cache.md#what-the-key-cant-see) says what to do about it. To compare, run the same command with `KIRI=off`.
 
 ## Three ways to use it
 
@@ -49,7 +59,11 @@ A shared store is any REAPI service. Give Kiri its address:
 export KIRI_STORE_URL=grpc://cache.example:50051
 ```
 
+Try it with `kiri build` on one machine, then on another. Add `KIRI_STORE_INSTANCE` if your server has a named instance. For a trial without a server, a folder on a shared disk works too: `KIRI_STORE_URL=file:///a/directory`.
+
 Keep Cargo's home at the same path on every machine. The project and its target folder can be anywhere: dependencies are [shared between folders](docs/cache.md#another-checkout-or-build-folder), your own crates only where the folder is the same.
+
+On a machine that disappears after the build, set `CI=true`. Kiri then stores results beside the build and ends only when all of them are on the server. [Operating a shared store](docs/shared-store.md) says how large the server should be and what happens when it is full or down.
 
 Use `grpcs://` for an encrypted connection. Share a store only among people and machines that trust each other: whoever can write to it decides what the others run.
 
@@ -59,16 +73,34 @@ Already using sccache or a compiler wrapper of your own? Cargo has room for only
 
 ## Platforms
 
-Linux on x86-64 and ARM64, and macOS on Apple Silicon. On Windows, `kiri` runs plain Cargo. With `--target` for another platform, checks and libraries are cached and programs are not; that comes [after 1.0](ROADMAP.md).
+Linux on x86-64 and ARM64, and macOS on Apple Silicon, with Rust 1.94 or later. On Windows, `kiri` runs plain Cargo. With `--target` for another platform, checks and libraries are cached and programs are not; that comes [after 1.0](ROADMAP.md).
+
+## Limits
+
+- **First build:** 2 to 6 % longer in the two projects where we could measure it.
+- **An edit with your target folder kept:** plain Cargo is hard to beat. Kiri took 0 to 0.13 s longer after a small edit and 6 to 8 % longer after one deep in the project.
+- **Another folder:** your own crates, build scripts, and crates that use a macro are made again there.
+- **Your own store** holds 10 GB. A shared one is as large as you make it.
+- **A store that hangs** costs a build 3 seconds once, or 30 while something is being sent.
+- **Each build script** takes about 12 MB more in the target folder, because a copy of Kiri starts it. On file systems that share copied blocks it takes nothing.
+- **State of eight versions** is kept for each of your crates and commands, and none for crates that compile in under half a second.
+
+When something is built again and you don't see why, look at [troubleshooting](docs/troubleshooting.md).
 
 ## Results
 
-| Build | Plain Cargo | Kiri |
+| Project, x86-64, 24 threads | Plain Cargo | Kiri |
 |---|---:|---:|
-| Small app with SQLite, zstd and ring, new build folder, x86-64 | 10.7 s | **0.9 s** |
-| The same on ARM64 | 15.0 s | **1.7 s** |
+| ripgrep, empty target folder, all stored | 4.10 s | **0.42 s** |
+| helix, the same | 24.5 s | **2.07 s** |
+| ruff, the same | 49.7 s | **2.20 s** |
+| bevy, the same | 80.1 s | **20.9 s** |
+| helix, first build, nothing stored | 24.5 s | 25.0 s |
+| helix, deep edit, target folder kept | 4.04 s | 4.36 s |
 
-One run each, with the cache already filled. The [results page](docs/results.md) has more, including remote builds, the comparison with Bazel, and where Kiri is slower.
+Medians of three to nine rounds on 24 December 2026, with a development version.
+
+The [results page](docs/results.md) has the ranges and more: remote builds, other projects, an older comparison with Bazel, and where Kiri is slower.
 
 ## Getting involved
 
