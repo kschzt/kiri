@@ -58,6 +58,10 @@ pub struct Compile {
     printed: OnceLock<String>,
     /// Why it had no incremental state, if it could have had some.
     without: OnceLock<Value>,
+    /// Where the state came from that it began with.
+    loaded: OnceLock<Blob>,
+    /// The sources that the compile read.
+    read: OnceLock<state::Files>,
 }
 /// None if this command cannot be stored, or there is no store. An event tells why.
 pub fn recognise(services: &'static Services, request: &Arc<Request>) -> Option<Compile> {
@@ -124,6 +128,8 @@ impl Compile {
             linked,
             printed: OnceLock::new(),
             without: OnceLock::new(),
+            loaded: OnceLock::new(),
+            read: OnceLock::new(),
         })
     }
 }
@@ -240,7 +246,12 @@ impl Action for Compile {
     }
     fn key(&self, selector: &Blob, reads: &Inputs, after: Option<&Libraries>) -> Result<Blob> {
         match after {
-            Some(after) => product(self, selector, reads, after),
+            Some(after) => {
+                let files = each(&reads.files, |p| self.services.digests.of(p))?;
+                let files = files.into_iter().map(|(p, b)| (p.clone(), b));
+                let _ = self.read.set(files.collect());
+                product(self, selector, reads, after)
+            }
             None => product(self, selector, reads, &Libraries::now(self, &reads.linked)?),
         }
     }
@@ -331,11 +342,16 @@ impl Action for Compile {
     fn prepare(&self) -> Option<PathBuf> {
         let root = self.request.watch.as_ref()?;
         let command = self.state().ok()?;
-        state::load(self.services, &self.given, &command, root, &self.without)
+        let (folder, slot) =
+            state::load(self.services, &self.given, &command, root, &self.without)?;
+        let _ = self.loaded.set(slot);
+        Some(folder)
     }
     fn keep(&self, cost: &Cost, replace: bool) {
-        if let (Some(_), Ok(command)) = (&self.request.watch, self.state()) {
-            state::store(self.services, &self.given, &command, cost, replace);
+        let state = (&self.request.watch, self.state(), self.read.get());
+        if let (Some(_), Ok(command), Some(read)) = state {
+            let crashed = self.loaded.get().filter(|_| replace);
+            state::store(self.services, &self.given, &command, read, cost, crashed);
         }
     }
     fn renew(&self) {
