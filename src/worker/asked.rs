@@ -1,9 +1,10 @@
-//! The variables that a build script asks for. Few scripts declare all of them.
+//! The variables that a program asks for: a build script, as few of them declare all, and
+//! rustc on a remote worker.
 //!
-//! A small library is loaded into the script, and only there: it takes itself out of the
-//! environment before the script starts. It stands in for `getenv`. A static program
-//! does not load it, and it cannot tell what a script looks at that reads the whole
-//! environment at once.
+//! A small library is loaded into the program, and only there: it takes itself out of the
+//! environment before the program starts. It stands in for `getenv`. A static program
+//! does not load it, and on this machine it cannot tell what a program looks at that reads
+//! the whole environment at once. On a worker `watch` notices that; see `asked/trap.rs`.
 use std::{
     collections::BTreeSet,
     env,
@@ -16,8 +17,23 @@ use tempfile::TempDir;
 
 #[cfg(target_os = "linux")]
 const LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/listen.so"));
+#[cfg(target_os = "linux")]
+const TRAPPING: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/trap.so"));
 #[cfg(not(target_os = "linux"))]
 const LIBRARY: &[u8] = &[];
+#[cfg(not(target_os = "linux"))]
+const TRAPPING: &[u8] = &[];
+/// Set to have a worker notice who reads all variables at once.
+pub const WANTED: &str = "KIRI_TRAP";
+/// In the list of names: it does.
+pub const SET: &str = "=";
+/// Where `asked/trap.rs` has the trap, how long that is, and where the environment is.
+#[cfg(target_os = "linux")]
+pub const TRAP: usize = 0x2a_0000_0000;
+#[cfg(target_os = "linux")]
+pub const STEP: usize = 0x1_0000;
+#[cfg(target_os = "linux")]
+pub const ENVIRONMENT: usize = TRAP + STEP + 8;
 const PRELOAD: &str = "LD_PRELOAD";
 const LIST: &str = "KIRI_ASKED";
 /// PT_INTERP: the header that names the loader.
@@ -27,8 +43,8 @@ const INTERPRETER: [u8; 4] = 3u32.to_ne_bytes();
 pub struct Listener(TempDir);
 impl Listener {
     /// Keeps its files in a directory of its own in `dir`, where programs can be started.
-    /// None if `program` would not load the library.
-    pub fn new(program: &Path, dir: &Path) -> io::Result<Option<Self>> {
+    /// None if `program` would not load the library. `trap`: `watch` runs it.
+    pub fn new(program: &Path, dir: &Path, trap: bool) -> io::Result<Option<Self>> {
         if !loads(program)? {
             return Ok(None);
         }
@@ -44,7 +60,8 @@ impl Listener {
             return Ok(None);
         };
         let dir = tempfile::Builder::new().prefix(".kiri-").tempdir_in(dir)?;
-        fs::write(dir.path().join("listen.so"), LIBRARY)?;
+        let library = if trap { TRAPPING } else { LIBRARY };
+        fs::write(dir.path().join("listen.so"), library)?;
         let listener = Self(dir);
         File::create(listener.list())?;
         Ok(Some(listener))
@@ -139,7 +156,7 @@ fn main() {
                 assert!(o.status.success());
                 (String::from_utf8(o.stdout).unwrap(), o.stderr)
             };
-            let listener = Listener::new(&program, dir.path()).unwrap().unwrap();
+            let listener = Listener::new(&program, dir.path(), false).unwrap().unwrap();
             let more = listener.variables(preload.map(OsStr::new)).to_vec();
             assert_eq!(run(more), run(vec![]));
             let names = names(&listener.list()).unwrap();
@@ -151,6 +168,8 @@ fn main() {
             );
         }
         rustc(&["-Ctarget-feature=+crt-static"]);
-        assert!(Listener::new(&program, dir.path()).unwrap().is_none());
+        assert!(Listener::new(&program, dir.path(), false)
+            .unwrap()
+            .is_none());
     }
 }

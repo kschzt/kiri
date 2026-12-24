@@ -30,7 +30,7 @@ use apple as system;
 mod gnu;
 #[cfg(not(target_os = "macos"))]
 use gnu as system;
-pub use system::ENDINGS;
+pub use system::{ENDINGS, VARIABLES};
 
 /// Every argument for the linker driver.
 fn link_args(raw: &[OsString]) -> Vec<&str> {
@@ -125,9 +125,16 @@ fn ask(request: &Request, driver: &Path) -> Result<(String, bool)> {
     let text = String::from_utf8_lossy(&o.stdout).into_owned();
     Ok((text, o.status.success()))
 }
-/// Contents of the driver and of each linker it could start, in search order, and the
-/// directories in which they look for libraries.
-pub fn programs(digests: &Digests, request: &Request, sys: &Path) -> Result<(Blob, Vec<PathBuf>)> {
+/// What starts when rustc links.
+pub struct Programs {
+    /// Their contents, and the variables they read.
+    pub key: Blob,
+    /// The driver and each linker it could start, in search order.
+    pub files: Vec<PathBuf>,
+    /// Where they look for libraries.
+    pub libraries: Vec<PathBuf>,
+}
+pub fn programs(digests: &Digests, request: &Request, sys: &Path) -> Result<Programs> {
     let raw = &request.args;
     let driver = driver(request)?;
     let mut names: Vec<String> = system::PROGRAMS.iter().map(|n| (*n).into()).collect();
@@ -178,16 +185,20 @@ pub fn programs(digests: &Digests, request: &Request, sys: &Path) -> Result<(Blo
         }
     }
     let mut seen = BTreeSet::new();
-    let files = files
+    files.retain(|p| p.is_file() && seen.insert(p.clone()));
+    let contents = files
         .iter()
-        .filter(|p| p.is_file() && seen.insert(*p))
         .map(|p| Ok((p.strip_prefix(sys).unwrap_or(p), digests.of(p)?)))
         .collect::<Result<Vec<_>>>()?;
     let vars: Vec<_> = system::VARIABLES.iter().map(|k| request.var(k)).collect();
     if system::LISTS_ABSENT {
         libraries.clear();
     }
-    Ok((key(&("kiri/linker/2", files, vars))?, libraries))
+    Ok(Programs {
+        key: key(&("kiri/linker/2", contents, vars))?,
+        files,
+        libraries,
+    })
 }
 /// The rustc argument that makes the linker list what it read, or an error if this
 /// linker cannot. The list does not change the linked file.

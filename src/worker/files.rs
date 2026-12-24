@@ -48,18 +48,8 @@ pub fn macro_inputs(
             .var("CARGO_MANIFEST_DIR")
             .context("manifest directory")?,
     );
-    let declared = |key: &str| {
-        script
-            .lines()
-            .filter_map(|l| {
-                l.strip_prefix("cargo::")
-                    .or_else(|| l.strip_prefix("cargo:"))
-            })
-            .filter_map(|l| l.strip_prefix(key)?.strip_prefix('='))
-            .collect::<Vec<_>>()
-    };
     let mut files = BTreeSet::new();
-    for p in declared("rerun-if-changed") {
+    for p in declared(script, "rerun-if-changed") {
         walk(root.join(p), false, &mut files)?;
     }
     walk(root.clone(), true, &mut files)?;
@@ -69,8 +59,16 @@ pub fn macro_inputs(
             walk(dir, true, &mut files)?;
         }
     }
-    let vars = declared("rerun-if-env-changed").into_iter().map(Into::into);
+    let vars = declared(script, "rerun-if-env-changed").map(Into::into);
     Ok((files, vars.collect()))
+}
+/// What a build script that printed `script` told Cargo with this directive.
+pub fn declared<'a>(script: &'a str, directive: &'a str) -> impl Iterator<Item = &'a str> {
+    let lines = script.lines().filter_map(|l| {
+        l.strip_prefix("cargo::")
+            .or_else(|| l.strip_prefix("cargo:"))
+    });
+    lines.filter_map(move |l| l.strip_prefix(directive)?.strip_prefix('='))
 }
 /// Files a build script made. The code can name them through `OUT_DIR`.
 pub fn generated(request: &Request) -> Result<BTreeSet<PathBuf>> {
@@ -148,6 +146,33 @@ pub fn unreplaced(then: &Listing) -> Result<()> {
 /// An error of the system does not say which file it is about.
 pub fn at<T>(p: &Path, found: io::Result<T>) -> Result<T> {
     found.with_context(|| p.display().to_string())
+}
+/// What a name in a folder stands for.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Entry {
+    File,
+    Folder,
+    /// And where it leads, which need not exist.
+    Link(PathBuf),
+    /// A socket, a pipe or a device.
+    Special,
+}
+/// What a program sees that lists `dir`.
+pub fn entries(dir: &Path) -> Result<BTreeMap<PathBuf, Entry>> {
+    let entry = |e: fs::DirEntry| {
+        let (path, kind) = (e.path(), e.file_type()?);
+        let entry = if kind.is_symlink() {
+            Entry::Link(fs::read_link(&path)?)
+        } else if kind.is_dir() {
+            Entry::Folder
+        } else if kind.is_file() {
+            Entry::File
+        } else {
+            Entry::Special
+        };
+        Ok((path, entry))
+    };
+    at(dir, fs::read_dir(dir))?.map(|e| entry(e?)).collect()
 }
 /// Missing files are listed too. Follows links; a directory met again is listed by name.
 fn walk(root: PathBuf, package: bool, found: &mut BTreeSet<PathBuf>) -> Result<()> {

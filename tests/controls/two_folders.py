@@ -1,12 +1,16 @@
 """Results that two folders share, on Linux or macOS with a C compiler:
 
-    python3 -I two_folders.py WORKER SDK_BIN [--jobs N] [--public CHECKOUT_A CHECKOUT_B CARGO_HOME [CARGO_ARG...]]
+    python3 -I two_folders.py WORKER SDK_BIN [--jobs N] [--remote URL INSTANCE] [--public CHECKOUT_A CHECKOUT_B CARGO_HOME [CARGO_ARG...]]
 
 CARGO_HOME can be two folders joined by a colon, one for each checkout.
 
 Builds a project in folder A with the worker, then in folder B from the same store.
 Every file in B's target directory must be what plain Cargo makes in B. Without
 --public the project is generated: crates that hide their folder in each way we know.
+
+With --remote the results are at a REAPI service, and what it lacks is built there. A worker
+must give each unit of folder A the key and the bound folders that this machine gives it.
+This needs workers with user namespaces: elsewhere a library gets another crate hash.
 """
 import ctypes
 import hashlib
@@ -31,6 +35,9 @@ front = worker if worker.name == 'kiri' else sdk / 'cargo'
 jobs = '4'
 if args[:1] == ['--jobs']:
     jobs, args = args[1], args[2:]
+remote = {}
+if args[:1] == ['--remote']:
+    remote, args = dict(KIRI_STORE_URL=args[1], KIRI_STORE_INSTANCE=args[2], KIRI_REMOTE='on'), args[3:]
 if not MAC:
     # PR_SET_CHILD_SUBREAPER: what a child leaves running becomes ours.
     ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)
@@ -54,6 +61,8 @@ HASH = 'fn h(s: String)->u64 {s.bytes().fold(7, |a, b| (a ^ b as u64).wrapping_m
 
 
 OTHER_HOME = '--cfg other_home'
+REMOTE = 'remote'
+turn = 0
 
 
 def generated():
@@ -196,6 +205,9 @@ def turns(home):
 
 def build(ws, home, extra, flags, store=None):
     flags = flags.replace('{home}', str(home)).replace('{ws}', str(ws))
+    if remote:
+        # Not what the runs before this one built.
+        flags += f' --cfg run{turn}'
     target = ws / 'target'
     shutil.rmtree(target, ignore_errors=True)
     events = top / 'events'
@@ -203,9 +215,13 @@ def build(ws, home, extra, flags, store=None):
     env = dict(PATH=f'{sdk}:/usr/bin:/bin', HOME=str(top), CARGO_HOME=str(home), RUSTC=str(sdk / 'rustc'), CARGO_INCREMENTAL='0', CARGO_BUILD_JOBS=jobs, TMPDIR=str(top), RUSTFLAGS=flags, ZERO_AR_DATE='1')
     if extra and extra[0].startswith('-Z'):
         env['RUSTC_BOOTSTRAP'] = '1'
+    if remote:
+        # With coverage, scripts and macros would add a file to their package here, but not there.
+        env['LLVM_PROFILE_FILE'] = str(top / 'profiles/%p')
     env.update({k: v for k, v in os.environ.items() if k.startswith('CARGO_PROFILE_') or k == 'RUSTC_BOOTSTRAP'})
     if store:
-        env.update(RUSTC_WRAPPER=str(worker), KIRI_LOCAL_STORE=str(store), KIRI_NATIVE_METRICS=str(events))
+        env.update(RUSTC_WRAPPER=str(worker), KIRI_NATIVE_METRICS=str(events))
+        env.update(remote if store == REMOTE else dict(KIRI_LOCAL_STORE=str(store)))
     check = extra[:1] in (['check'], ['clippy'])
     spent = lambda: sum(resource.getrusage(resource.RUSAGE_CHILDREN)[:2])
     began, before = time.monotonic(), spent()
@@ -226,6 +242,15 @@ def build(ws, home, extra, flags, store=None):
     # What a warning quotes.
     quoted = [l for l in q.stderr.splitlines() if 'quoted' in l]
     return took, seen, contents(target), quoted
+
+
+def published(events):
+    """The key and the bound folders of every unit that was stored."""
+    units = {}
+    for e in events:
+        if e.get('phase') in ('library_published', 'script_published'):
+            units.setdefault((e['phase'], e.get('crate') or e['package']), []).append((e['key'], e['bound']))
+    return {name: sorted(all) for name, all in units.items()}
 
 
 def contents(target):
@@ -259,7 +284,8 @@ def main():
         runs = [(args[4:], '', ['any crate'])]
     else:
         a, b, home, other, runs = generated()
-    for extra, flags, shared in runs:
+    global turn
+    for turn, (extra, flags, shared) in enumerate(runs):
         if args[:1] != ['--public']:
             homes = [home, other] if '{home}' in flags or flags == OTHER_HOME else [home]
         plain, _, want, says = build(b, homes[-1], extra, flags)
@@ -272,6 +298,11 @@ def main():
         shutil.rmtree(store, ignore_errors=True)
         store.mkdir()
         fill, first, _, _ = build(a, homes[0], extra, flags, store)
+        if remote:
+            here, store = published(first), REMOTE
+            fill, first, _, _ = build(a, homes[0], extra, flags, store)
+            there = published(first)
+            assert here and here == there, [(k, here.get(k), there.get(k)) for k in here | there if here.get(k) != there.get(k)]
         hit, second, got, said = build(b, homes[-1], extra, flags, store)
         names = sorted(set(want) | set(got))
         wrong = [n for n in names if want.get(n) != got.get(n) and n not in unstable
@@ -292,9 +323,19 @@ def main():
         print(json.dumps(dict(args=extra, flags=flags, plain_s=plain, fill_s=fill, other_folder_s=hit,
               files=len(names), unstable=sorted(unstable), wrong=len(wrong), built_here_and_other=timing, bound=bound,
               units=count(second, 'library_hit', 'library_miss'), units_restored=count(second, 'library_hit'),
+              remote=count(first + second, 'library_remote'),
               scripts=count(second, 'script_hit', 'script_miss'), scripts_restored=count(second, 'script_hit'),
               not_restored=crates(second, 'library_miss') + ['run:' + n for n in crates(second, 'script_miss')],
               kept_local=crates(second, 'library_local') + crates(second, 'script_local'))), flush=True)
+        if remote:
+            # All that was compiled went to a worker, but for code for this machine's processor and
+            # what is instrumented and writes into its package when it runs.
+            fine = ("this machine's processor", '.profraw')
+            ran = first + second
+            here = [e for e in ran if e.get('phase') == 'library_remote_declined']
+            unexpected = [(e['crate'], e['reason']) for e in here if not any(f in e['reason'] for f in fine)]
+            built, there = count(ran, 'library_published'), count(ran, 'library_remote')
+            assert not unexpected and built and there == built - len(here), (built, there, len(here), unexpected)
         for n in wrong[:20]:
             print('  WRONG', n, 'missing' if n not in got else 'extra' if n not in want else 'differs')
         assert not wrong

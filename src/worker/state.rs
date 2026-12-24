@@ -12,9 +12,13 @@ use super::{
     queue::Step,
     services::Services,
     stage::Stage,
-    store::{within, Missing, Store, Streams, Tier, LOOKUP},
+    store::{Missing, Store, Streams, Tier, LOOKUP},
 };
-use crate::{remote::Unreachable, worker::digest::key, Blob};
+use crate::{
+    remote::{within, Unreachable},
+    worker::digest::key,
+    Blob,
+};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -567,6 +571,7 @@ mod tests {
             stores: Stores::at(&format!("file://{}/store", dir.display())),
             events: Events::from_env(),
             queue: Default::default(),
+            needed: Default::default(),
             used: Default::default(),
             space: Space::new(&dir).unwrap(),
         };

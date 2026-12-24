@@ -2,15 +2,16 @@
 use super::{
     executor::when_idle,
     limit::{self, Filed},
+    remote,
     services::{ci, folder},
     space::{fits, made},
     stage::Item,
 };
 use crate::{
-    remote::{is_packed, Copying, Remote, Unreachable, MOST, SILENT, WINDOW},
+    remote::{is_packed, within, Copying, Remote, Unreachable, MOST, SILENT},
     Blob,
 };
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{anyhow, ensure, Result};
 use futures_util::{stream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -28,18 +29,24 @@ use std::{
     },
     time::{Duration, SystemTime},
 };
-use tokio::{runtime::Runtime, sync::OnceCell};
+use tokio::{
+    runtime::Runtime,
+    sync::{watch, OnceCell},
+};
 
 /// For a question. What moves contents has no limit in all, see `unless_silent`.
 pub const LOOKUP: Duration = SILENT;
-/// Between two questions whether a store answers again.
+/// Between the first two questions whether a store answers again, and between later ones.
 const PAUSE: Duration = Duration::from_secs(1);
+const PAUSES: Duration = Duration::from_secs(10);
 /// What a command wrote to stdout and stderr.
 pub type Streams = (Vec<u8>, Vec<u8>);
 
 /// The configured stores.
 pub struct Stores {
     tiers: Vec<Arc<Tier>>,
+    /// Those of the shared store, which can fail while that answers.
+    workers: Option<Arc<Tier>>,
     /// The connections live on it.
     runtime: Runtime,
 }
@@ -47,12 +54,16 @@ pub struct Tier {
     pub name: &'static str,
     url: String,
     instance: String,
+    /// It is there to run commands.
+    runs: bool,
     /// The first connection, for which everybody waits.
     first: OnceCell<()>,
     /// Or why there is none.
     store: Mutex<Result<Arc<Store>, String>>,
     /// Whether somebody asks if the store answers again.
     asking: AtomicBool,
+    /// The same as `store`, for those who wait.
+    down: watch::Sender<bool>,
     /// How long to wait before asking the next time.
     pause: Mutex<Duration>,
 }
@@ -75,22 +86,36 @@ impl Stores {
             Some(url) if enough(url) => None,
             _ => own(),
         });
+        let served = shared.clone().filter(|u| !u.starts_with("file://"));
+        let workers = served.map(|url| Tier::new("workers", url, &instance, true));
         let tiers = [("local", local), ("shared", shared)];
         let tiers = tiers.into_iter().filter_map(|(n, u)| Some((n, u?)));
-        let tiers = tiers.map(|(n, url)| Tier::new(n, url, &instance)).collect();
-        Self::new(tiers)
+        let tiers = tiers.map(|(n, url)| Tier::new(n, url, &instance, false));
+        Self::new(tiers.collect(), workers)
     }
-    fn new(tiers: Vec<Arc<Tier>>) -> io::Result<Self> {
+    fn new(tiers: Vec<Arc<Tier>>, workers: Option<Arc<Tier>>) -> io::Result<Self> {
         let mut runtime = tokio::runtime::Builder::new_multi_thread();
         let runtime = runtime.worker_threads(2).enable_all().build()?;
-        Ok(Self { tiers, runtime })
+        Ok(Self {
+            tiers,
+            workers,
+            runtime,
+        })
     }
     #[cfg(test)]
     pub fn at(url: &str) -> Self {
-        Self::new(vec![Tier::new("local", url.into(), "")]).unwrap()
+        Self::new(vec![Tier::new("local", url.into(), "", false)], None).unwrap()
     }
     pub fn block_on<T>(&self, f: impl Future<Output = Result<T>>) -> Result<T> {
         self.runtime.block_on(f)
+    }
+    /// What a session has asked of its stores.
+    pub fn stats(&self) -> BTreeMap<&str, serde_json::Value> {
+        let open = |t: &Arc<Tier>| match &**t.store.lock().unwrap().as_ref().ok()? {
+            Store::Remote(r) => Some((t.name, r.stats())),
+            Store::Directory(_) => None,
+        };
+        self.tiers.iter().filter_map(open).collect()
     }
     /// Whether there is no store at all. While one only does not answer, compiles go on
     /// as usual: it may answer again when they end.
@@ -99,8 +124,11 @@ impl Stores {
     }
     /// Those that answer, the nearest first.
     pub fn tiers(&self) -> Vec<&Arc<Tier>> {
-        let up = |t: &&Arc<Tier>| !t.first.initialized() || t.store.lock().unwrap().is_ok();
-        self.tiers.iter().filter(up).collect()
+        self.tiers.iter().filter(|t| t.up()).collect()
+    }
+    /// If they answer.
+    pub fn workers(&self) -> Option<&Arc<Tier>> {
+        self.workers.as_ref().filter(|t| t.up())
     }
     /// Whether one of them does not answer.
     pub fn down(&self) -> bool {
@@ -145,6 +173,7 @@ impl Stores {
             return;
         }
         *tier.store.lock().unwrap() = Err(format!("{:#}", e.root_cause()));
+        tier.down.send_replace(true);
         if !tier.asking.swap(true, Relaxed) {
             let tier = Arc::clone(tier);
             // One that fails again and again is asked less and less often: each time that it
@@ -155,35 +184,47 @@ impl Stores {
             drop(next);
             self.runtime.spawn(async move {
                 tokio::time::sleep(pause).await;
+                let mut pause = PAUSE;
                 loop {
                     let store = tier.connect(true).await;
                     if store.is_ok() {
                         // First this: another failure after it needs somebody who asks.
                         tier.asking.store(false, Relaxed);
+                        tier.down.send_replace(false);
                         *tier.store.lock().unwrap() = store;
                         return;
                     }
-                    tokio::time::sleep(PAUSE).await;
+                    tokio::time::sleep(pause).await;
+                    pause = PAUSES.min(pause * 2);
                 }
             });
         }
     }
 }
 impl Tier {
-    fn new(name: &'static str, url: String, instance: &str) -> Arc<Self> {
+    fn new(name: &'static str, url: String, instance: &str, runs: bool) -> Arc<Self> {
         Arc::new(Self {
             name,
             url,
             instance: instance.into(),
+            runs,
             first: OnceCell::new(),
             store: Mutex::new(Err(String::new())),
             asking: AtomicBool::new(false),
+            down: watch::Sender::new(false),
             pause: Mutex::default(),
         })
     }
     /// A server that other machines use too. Kiri's own store has rules for what goes first.
     pub fn is_server(&self) -> bool {
         !self.url.starts_with("file://")
+    }
+    /// Turns true when somebody finds that it does not answer.
+    pub fn down(&self) -> watch::Receiver<bool> {
+        self.down.subscribe()
+    }
+    fn up(&self) -> bool {
+        !self.first.initialized() || self.store.lock().unwrap().is_ok()
     }
     pub async fn open(&self) -> Result<Arc<Store>> {
         let first = || async {
@@ -198,16 +239,22 @@ impl Tier {
     async fn connect(&self, ask: bool) -> Result<Arc<Store>, String> {
         let store = within(LOOKUP, async {
             let store = Store::new(&self.url, &self.instance).await?;
-            if ask {
+            if self.runs {
+                ensure!(store.runs().await?, "the service has no workers");
+            } else if ask {
                 store.answers().await?;
             }
             Ok(Arc::new(store))
         });
-        store.await.map_err(|e| format!("{e:#}"))
+        let asks = async {
+            let store = store.await?;
+            if let (true, true, Store::Remote(r)) = (self.runs, ask, &*store) {
+                remote::ask(r.clone()).await?;
+            }
+            Ok(store)
+        };
+        asks.await.map_err(|e: anyhow::Error| format!("{e:#}"))
     }
-}
-pub async fn within<T>(limit: Duration, f: impl Future<Output = Result<T>>) -> Result<T> {
-    tokio::time::timeout(limit, f).await.context(Unreachable)?
 }
 
 /// The format of an entry, and part of its name. Change it together with `Record`.
@@ -243,19 +290,25 @@ pub enum Missing {
 /// Entries lead from a key to the digest of a `Record`; objects are named by digest.
 pub enum Store {
     Directory(PathBuf),
-    Remote(Box<Remote>),
+    Remote(Arc<Remote>),
 }
 impl Store {
     async fn new(url: &str, instance: &str) -> Result<Self> {
         let Some(dir) = url.strip_prefix("file://").map(PathBuf::from) else {
             let mut r = Remote::connect(url, instance, true).await?;
             r.fetching = folder().map(|d| d.join("fetching"));
-            return Ok(Self::Remote(Box::new(r)));
+            return Ok(Self::Remote(Arc::new(r)));
         };
         for n in ["objects", "entries", "results"] {
             fs::create_dir_all(dir.join(n))?;
         }
         Ok(Self::Directory(dir))
+    }
+    async fn runs(&self) -> Result<bool> {
+        match self {
+            Self::Directory(_) => Ok(false),
+            Self::Remote(r) => r.runs().await,
+        }
     }
     /// Wait for `f`, unless this store hangs. A folder does not.
     pub async fn unless_silent<T>(&self, f: impl Future<Output = Result<T>>) -> Result<T> {
@@ -305,14 +358,7 @@ impl Store {
                 let gone = || objects.iter().filter(|b| !holds(d, b)).cloned().collect();
                 Ok(when_idle(gone))
             }
-            Self::Remote(r) => {
-                let objects: Vec<_> = objects.iter().cloned().collect();
-                let some = objects.chunks(MOST).map(|c| c.iter().cloned().collect());
-                let some: Vec<BTreeSet<_>> = some.collect();
-                let gone = stream::iter(&some).map(|c| r.missing(c));
-                let gone: Vec<_> = gone.buffer_unordered(WINDOW).try_collect().await?;
-                Ok(gone.into_iter().flatten().collect())
-            }
+            Self::Remote(r) => r.missing(objects).await,
         }
     }
     /// The contents of those that are there, by way of files in a folder in `dir`.
