@@ -68,7 +68,7 @@ struct Place {
     ms: u64,
     /// When it was stored, in seconds since 1970.
     time: u64,
-    /// The sources that the compile read.
+    /// The sources that the compile read, and those of its libraries.
     read: Files,
 }
 /// Files and what was in them.

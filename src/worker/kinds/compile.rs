@@ -60,7 +60,7 @@ pub struct Compile {
     without: OnceLock<Value>,
     /// Where the state came from that it began with.
     loaded: OnceLock<Blob>,
-    /// The sources that the compile read.
+    /// The sources that the compile read, and those of its libraries.
     read: OnceLock<state::Files>,
 }
 /// None if this command cannot be stored, or there is no store. An event tells why.
@@ -247,8 +247,9 @@ impl Action for Compile {
     fn key(&self, selector: &Blob, reads: &Inputs, after: Option<&Libraries>) -> Result<Blob> {
         match after {
             Some(after) => {
-                let files = each(&reads.files, |p| self.services.digests.of(p))?;
-                let files = files.into_iter().map(|(p, b)| (p.clone(), b));
+                let files = sources(self, reads);
+                let files = each(&files, |p| Ok(self.services.digests.of(p).ok()))?;
+                let files = files.into_iter().filter_map(|(p, b)| Some((p.clone(), b?)));
                 let _ = self.read.set(files.collect());
                 product(self, selector, reads, after)
             }
@@ -720,6 +721,10 @@ const BELOW: &str = "below/1";
 fn note(c: &Compile, inputs: &Inputs, name: &str, contents: &Blob) {
     let u = &c.unit;
     let p = u.out.join(name);
+    if u.incremental && !u.links {
+        let name = (SOURCES, &p, contents);
+        c.services.digests.remember(&name, &sources(c, inputs));
+    }
     let below: Vec<_> = match shared(&p) {
         // What a macro was made from does not reach the crates that use it.
         true if u.macros => vec![&p],
@@ -727,6 +732,20 @@ fn note(c: &Compile, inputs: &Inputs, name: &str, contents: &Blob) {
         _ => return,
     };
     c.services.digests.remember(&(BELOW, &p, contents), &below);
+}
+const SOURCES: &str = "kiri/sources/1";
+/// The sources of the crate and of the libraries below it, as far as Cargo compiles them
+/// incrementally: those are the user's own. A new type in one of them makes rustc check as much
+/// again as one in the crate itself.
+fn sources(c: &Compile, inputs: &Inputs) -> BTreeSet<PathBuf> {
+    let digests = &c.services.digests;
+    let below =
+        |p: &PathBuf| digests.recall::<BTreeSet<PathBuf>>(&(SOURCES, p, digests.of(p).ok()?));
+    let below = c.unit.externs.iter().filter_map(|(_, p)| below(p));
+    below
+        .flatten()
+        .chain(inputs.files.iter().cloned())
+        .collect()
 }
 /// What can read files unreported in any crate that uses the finished library `p`: the
 /// proc macros it loads and the libraries that export a macro with assembler includes.
