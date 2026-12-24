@@ -1241,6 +1241,49 @@ fn a_build_script_can_ask_for_the_compilers_version() {
     assert!(out.status.success(), "{out:?}");
 }
 
+/// After a check Cargo changes the time of metadata, also of what rustc took from an earlier
+/// compile because nothing in it changed.
+#[test]
+fn a_check_that_changes_no_metadata_is_stored() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().canonicalize().unwrap().join("app");
+    let leaf = app.with_file_name("leaf");
+    package(&app, "app", "[dependencies]\nleaf={path='../leaf'}\n");
+    package(&leaf, "leaf", "");
+    let log = app.join("events");
+    let check = |edit: &str| {
+        write(
+            &leaf.join("src/lib.rs"),
+            &format!("pub fn f() {{}}\n{edit}"),
+        );
+        write(
+            &app.join("src/lib.rs"),
+            &format!("pub fn g() {{ leaf::f() }}\n{edit}"),
+        );
+        let _ = fs::remove_file(&log);
+        let mut c = kiri(&app);
+        c.arg("check").env("CI", "true");
+        // CI turns it off, and the case needs it.
+        c.env("CARGO_INCREMENTAL", "1")
+            .env("KIRI_NATIVE_METRICS", &log);
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let results = events(&log).into_iter().filter_map(|e| {
+            let phase = e["phase"].as_str()?.strip_prefix("library_")?.to_owned();
+            let name = e["crate"].as_str()?.to_owned();
+            (phase != "miss").then(|| (name, phase, e["reason"].to_string()))
+        });
+        let mut results: Vec<_> = results.collect();
+        results.sort();
+        results
+    };
+    let all = |phase: &str| ["app", "leaf"].map(|n| (n.into(), phase.into(), "null".into()));
+    assert_eq!(check(""), all("published"));
+    sleep(Duration::from_millis(1100)); // Cargo compares times.
+    assert_eq!(check("// Nothing changes.\n"), all("published"));
+    fs::remove_dir_all(app.join("target")).unwrap();
+    assert_eq!(check("// Nothing changes.\n"), all("hit"));
+}
 /// With nothing set, results are kept in the user's cache folder, up to a size.
 #[test]
 fn edits_do_not_push_out_the_dependencies() {
