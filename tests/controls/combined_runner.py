@@ -38,14 +38,16 @@ if '--crate-name' in a and '___' not in a:
         f.write(json.dumps(a) + '\\n')
 os.execv(RUSTC, [RUSTC, *a])
 '''
-# Crashes when `low` has incremental state and the file `crash` says when to.
+# Crashes when `low` has incremental state and the file `crash` says when to, and perhaps which.
 CRASH = '''import glob, subprocess
 root = [v[12:] for v in a if v.startswith('incremental=')]
 flag = os.path.dirname(os.path.realpath(sys.argv[0])) + '/crash'
-if root and 'low' in a and os.path.exists(flag) and glob.glob(root[0] + '/low-*/s-*-*-*'):
-    if open(flag).read() == 'late':
-        subprocess.run([RUSTC, *a], check=True)
-    sys.exit(101)
+if root and 'low' in a and os.path.exists(flag):
+    when, which = (open(flag).read() + ' s-*-*-*').split()[:2]
+    if glob.glob(root[0] + '/low-*/' + which):
+        if when == 'late':
+            subprocess.run([RUSTC, *a], check=True)
+        sys.exit(101)
 '''
 
 
@@ -914,7 +916,10 @@ def chain(ws, n):
         let mut v: Vec<_> = m.values().cloned().collect(); v.sort_by(|p, q| q.partial_cmp(p).unwrap()); v.iter().map(|s| s.a + format!("{{s:?}}").len() as u64).sum()}}
 }}
 """ for i in range(8))
-        write(ws / name / 'src/lib.rs', ('mod edited;\n' if not below else '') + body
+        # So that a change of one file is a small one.
+        for i in range(4):
+            write(ws / name / f'src/part{i}.rs', '')
+        write(ws / name / 'src/lib.rs', ('mod edited;\n' if not below else '') + ''.join(f'mod part{i};\n' for i in range(4)) + body
               + f'pub fn small(x: u64)->u64 {{x ^ 1}}\npub fn generic<T: Copy + Into<u64>>(v: &[T])->u64 {{v.iter().map(|x| small((*x).into())).sum()}}\nfn unused_{name}() {{}}\n'
               + f'pub fn total(x: u64)->u64 {{{call} + ' + ' + '.join(f'm{i}::run(x)' for i in range(8)) + '}\n')
         below = name
@@ -1159,11 +1164,30 @@ def states(shared):
         assert set(c.compiled(False)) == crates and c.harnesses() == 1
         # The library and the test of `app` each ask.
         assert sum(e['phase'] in ('state_loaded', 'state_not_loaded') for e in c.events) == 5
-        # The state is still new for all of these machines, and only the first one stored its state.
-        new = {e['crate'] for e in c.events if e.get('reason') == 'the stored state is new'}
-        assert 'low' in new and not c.phase('state_stored'), c.events
+        # One file is a small change, so the first state is still good enough for all of these.
+        near = {e['crate']: (e['changed_files'], e['files']) for e in c.events if e.get('reason') == 'a stored state is nearly as good'}
+        assert near['low'] == (1, 7) and not c.phase('state_stored'), c.events
         keys = {e['crate']: e['key'] for e in stored}
         assert all(e['key'] == keys['low'] for e in c.events if e.get('crate') == 'low' and e['phase'].startswith('state')), c.events
+    # Another branch has a large change, so its state is stored too. Whoever does not have that
+    # change goes on from the first state, although it is older.
+    def low(phase):
+        return next((e['changed_files'], e['files']) for e in c.events if e.get('crate') == 'low' and e['phase'] == phase)
+    parts = [c.ws / f'low/src/part{i}.rs' for i in range(4)]
+    part = [f'#[derive(Clone, Debug, PartialEq)] pub struct Part{i}(pub Vec<u64>);\n' for i in range(4)]
+    for p, text in zip(parts, part):
+        p.write_text(text)
+    edited.write_text(good.replace('1', '21') + SLOW % ('EDIT', '21'))
+    build('another branch', crates)
+    assert low('state_loaded') == low('state_stored') == (5, 7), c.events
+    edited.write_text(good.replace('1', '22') + SLOW % ('EDIT', '22'))
+    build('the same branch', crates)
+    assert low('state_loaded') == low('state_not_stored') == (1, 7), c.events
+    for p in parts:
+        p.write_text('')
+    edited.write_text(good.replace('1', '23') + SLOW % ('EDIT', '23'))
+    build('the first branch', crates)
+    assert low('state_loaded') == low('state_not_stored') == (1, 7), c.events
     # Cargo's folder is left alone when it has state.
     edited.write_text(good.replace('1', '4'))
     before = objects(state)
@@ -1245,6 +1269,22 @@ def states(shared):
         edited.write_text(good.replace('1', value + '0'))
         build('after a crash', crates)
         assert not c.phase('library_crash')
+    # Of two states that are as near, the one that made it crash goes, not the other.
+    edited.write_text(good.replace('1', '9'))
+    parts[0].write_text(part[0])
+    parts[1].write_text(part[1])
+    build('two states', crates)
+    assert low('state_stored') == (2, 7), c.events
+    session, = state.glob('low-*/s-*-*-*')
+    crash.write_text('early ' + session.name)
+    parts[1].write_text('')
+    build('between them', crates)
+    assert c.phase('library_crash') == {'low'} and low('state_loaded') == low('state_stored') == (1, 7), c.events
+    parts[0].write_text('')
+    parts[1].write_text(part[1])
+    build('between them again', crates)
+    assert not c.phase('library_crash') and low('state_loaded') == (1, 7), c.events
+    parts[1].write_text('')
     # Over state of its own it crashes as with plain Cargo.
     crash.write_text('early')
     edited.write_text(good.replace('1', '11'))

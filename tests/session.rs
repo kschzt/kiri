@@ -1433,7 +1433,12 @@ fn state_goes_before_results() {
             .collect();
         // Seconds on any machine: that of a compile that is done in a moment is not stored.
         let slow = format!("#[allow(long_running_const_eval)] pub const SLOW: u64 = {{ let (mut x, mut i) = ({edit}, 0); while i < 1_500_000 {{ x = x ^ (x << 1) ^ i; i += 1; }} x }};\n");
-        write(&app.join("src/lib.rs"), &(functions + &slow));
+        // Four more files, so that a change of this one leaves the state nearly as good.
+        let others: String = (0..4).map(|n| format!("mod m{n};\n")).collect();
+        for n in 0..4 {
+            write(&app.join(format!("src/m{n}.rs")), "");
+        }
+        write(&app.join("src/lib.rs"), &(others + &functions + &slow));
         let _ = fs::remove_dir_all(app.join("target"));
         let log = app.join("events");
         let _ = fs::remove_file(&log);
@@ -1457,7 +1462,7 @@ fn state_goes_before_results() {
         files.map(|f| f.unwrap().metadata().unwrap().len()).sum()
     };
     assert_eq!(build(1), ["state_not_loaded", "state_stored"]);
-    // Machines that build the same all the time do not replace it each time.
+    // That is near enough, so it is not stored again.
     assert_eq!(build(2), ["state_loaded", "state_not_stored"]);
     // The state of the first build leads nowhere now, so it goes before anything else.
     fs::remove_dir_all(store.join("entries")).unwrap();

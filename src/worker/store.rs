@@ -380,17 +380,15 @@ impl Store {
         };
         Ok(records.iter().map(whole).collect())
     }
-    /// For each of `keys`, the first file stored under it, if all of them are there. They
-    /// are small.
+    /// For each of `keys`, the first file stored under it, which is small.
     pub async fn texts(&self, keys: &[Blob], dir: &Path) -> Result<Vec<Result<Vec<u8>, Missing>>> {
         let records = self.records(keys, dir).await?;
-        let all = records.iter().flatten().flat_map(Record::objects);
-        let read = self.read(&all.cloned().collect(), dir).await?;
+        let first = |r: &Record| Some(r.files.first()?.contents.clone());
+        let all = records.iter().flatten().filter_map(first).collect();
+        let read = self.read(&all, dir).await?;
         let text = |r: Result<Record, _>| {
-            let r = r?;
-            let first = r.files.first().and_then(|f| read.get(&f.contents));
-            let all = r.objects().all(|b| read.contains_key(b));
-            first.filter(|_| all).cloned().ok_or(Missing::Part)
+            let text = first(&r?).and_then(|b| read.get(&b));
+            text.cloned().ok_or(Missing::Part)
         };
         Ok(records.into_iter().map(text).collect())
     }
