@@ -81,6 +81,7 @@ impl Compile {
     fn new(services: &'static Services, given: &Arc<Request>, unit: Unit) -> Result<Self> {
         let (began, digests) = (Instant::now(), &services.digests);
         let (sys, mut tools) = compiler(digests, given, &given.program)?;
+        let places = Places::new(given, &unit.out, &sys);
         if given.wrapped() {
             ensure!(part_of(&sys, given)?, "a workspace wrapper");
             for a in given
@@ -90,7 +91,7 @@ impl Compile {
             {
                 package_lints(a.as_bytes())?;
             }
-            tools = key(&(tools, clippy(digests, given)?))?;
+            tools = key(&(tools, clippy(digests, given, &places)?))?;
         }
         if let Some(t) = &unit.target {
             // The key has the name, and the libraries of every installed target.
@@ -110,7 +111,6 @@ impl Compile {
             linked = Some(list);
             tools = key(&(tools, programs))?;
         }
-        let places = Places::new(given, &unit.out, &sys);
         Ok(Self {
             command: command(given, &unit, &places, &tools)?,
             places,
@@ -397,7 +397,7 @@ fn command(given: &Request, unit: &Unit, places: &Places, tools: &Blob) -> Resul
     processor::bind(key, given.args.iter().filter_map(|a| a.to_str()))
 }
 /// What Clippy reads without reporting it.
-fn clippy(digests: &Digests, request: &Request) -> Result<Blob> {
+fn clippy(digests: &Digests, request: &Request, places: &Places) -> Result<Blob> {
     // Whether the package is one that the build names. Only with this option Clippy asks,
     // and then it leaves out the others.
     let args = request.env.get(OsStr::new("CLIPPY_ARGS"));
@@ -411,7 +411,7 @@ fn clippy(digests: &Digests, request: &Request) -> Result<Blob> {
         .filter(|(k, _)| k.to_str().is_some_and(own))
         .collect();
     // Clippy goes up from the real folder. The first configuration file counts, so a new
-    // one matters too.
+    // one matters too. A message about one names it.
     let start = request
         .var("CLIPPY_CONF_DIR")
         .or_else(|| request.var("CARGO_MANIFEST_DIR"));
@@ -419,9 +419,10 @@ fn clippy(digests: &Digests, request: &Request) -> Result<Blob> {
     let files = start
         .ancestors()
         .flat_map(|d| [d.join(".clippy.toml"), d.join("clippy.toml")])
-        .map(|p| p.exists().then(|| digests.of(&p)).transpose())
+        .filter(|p| p.exists())
+        .map(|p| Ok((digests.of(&p)?, p)))
         .collect::<Result<Vec<_>>>()?;
-    key(&(files, vars))
+    places.key(&(files, vars))
 }
 /// Clippy's lint group `cargo` reads the manifests of all packages.
 fn package_lints(b: &[u8]) -> Result<()> {
