@@ -1479,6 +1479,47 @@ fn state_goes_before_results() {
     assert_eq!(build(5)[0], "state_loaded");
 }
 
+/// Cargo compiles a crate as soon as the libraries below it have metadata, so it can be done
+/// while one of them still makes code.
+#[test]
+fn state_counts_the_sources_of_a_library_that_is_not_done() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().canonicalize().unwrap();
+    let below = |n| format!("[dependencies]\n{n} = {{ path = \"../{n}\" }}");
+    package(&ws.join("low"), "low", "");
+    package(&ws.join("mid"), "mid", &below("low"));
+    package(&ws.join("high"), "high", &below("mid"));
+    let code: String = (0..4000)
+        .map(|n| {
+            format!("pub fn f{n}(x: u64) -> String {{ format!(\"{{x}} {{:?}}\", vec![x; {n}]) }}\n")
+        })
+        .collect();
+    write(&ws.join("low/src/more.rs"), "");
+    write(&ws.join("low/src/lib.rs"), &format!("mod more;\n{code}"));
+    for n in ["mid", "high"] {
+        write(&ws.join(n).join("src/lib.rs"), "pub fn f() {}\n");
+    }
+    let log = ws.join("events");
+    let out = kiri(&ws.join("high"))
+        .arg("build")
+        .env("CARGO_INCREMENTAL", "1")
+        .env("CI", "true")
+        .env("KIRI_NATIVE_METRICS", &log)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let events = events(&log);
+    let first = |n: &str, phase: &str| {
+        let is = |e: &serde_json::Value| {
+            e["crate"] == n && e["phase"].as_str().unwrap().starts_with(phase)
+        };
+        events.iter().position(is).unwrap()
+    };
+    assert!(first("high", "library_published") < first("low", "library_published"));
+    let files = |n| &events[first(n, "state_")]["files"];
+    assert_eq!([files("mid"), files("high")], [3, 4], "{events:?}");
+}
+
 /// The macro writes a file into OUT_DIR for rustc, during the compile.
 #[test]
 fn an_event_names_the_file_that_changed() {
