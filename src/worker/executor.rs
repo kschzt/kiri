@@ -170,17 +170,24 @@ pub struct Cost {
     pub lock: Option<PathBuf>,
 }
 /// Run a command here and pass its messages on as they come: Cargo starts dependents
-/// as soon as it hears that the metadata is ready.
-pub fn local(request: &Request) -> io::Result<Run> {
-    fn pass(from: impl io::Read, mut to: impl Write, skip: fn(&[u8]) -> bool) -> Vec<u8> {
+/// as soon as it hears that the metadata is ready. Then `ready` gets that message too.
+pub fn local(request: &Request, mut ready: impl FnMut(&[u8])) -> io::Result<Run> {
+    fn pass(
+        from: impl io::Read,
+        mut to: impl Write,
+        skip: fn(&[u8]) -> bool,
+        mut passed: impl FnMut(&[u8]),
+    ) -> Vec<u8> {
         let (mut from, mut all) = (BufReader::new(from), Vec::new());
         loop {
             let old = all.len();
             if !matches!(from.read_until(b'\n', &mut all), Ok(n) if n > 0) {
                 return all;
             }
-            if !skip(&all[old..]) {
-                let _ = to.write_all(&all[old..]).and_then(|()| to.flush());
+            let line = &all[old..];
+            if !skip(line) {
+                let _ = to.write_all(line).and_then(|()| to.flush());
+                passed(line);
             }
         }
     }
@@ -199,7 +206,7 @@ pub fn local(request: &Request) -> io::Result<Run> {
         |_: &[u8]| false
     };
     let (stdout, stderr, lock) = thread::scope(|s| {
-        let out = s.spawn(|| pass(out, io::stdout(), |_| false));
+        let out = s.spawn(|| pass(out, io::stdout(), |_| false, |_| ()));
         let lock = s.spawn(move || {
             let root = watch?;
             while running.recv_timeout(LOOK) == Err(RecvTimeoutError::Timeout) {
@@ -209,7 +216,11 @@ pub fn local(request: &Request) -> io::Result<Run> {
             }
             None
         });
-        let err = pass(err, io::stderr(), skip);
+        let err = pass(err, io::stderr(), skip, |line| {
+            if announces(line) {
+                ready(line)
+            }
+        });
         let out = out.join().unwrap_or_default();
         drop(done);
         (out, err, lock.join().ok().flatten())

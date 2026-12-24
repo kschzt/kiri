@@ -4,7 +4,7 @@
 //! It belongs to a process: to the `kiri` command, which starts it, or, if something else
 //! started Cargo, to that Cargo, and then the first compile starts it. It is a process of its
 //! own, because uploads may go on after the build has ended.
-use super::wire::{recv, send, Ask, Reply, ENDPOINT};
+use super::wire::{recv, send, Ask, Reply, Told, ENDPOINT};
 use crate::{
     process::{briefly, Process},
     worker::{
@@ -361,6 +361,7 @@ fn answer(
         services.queue.pace(Pace::Wait);
     }
     let mut asker = Asker {
+        services,
         conn: Some(conn),
         state,
         // Cargo hides what a build script prints.
@@ -382,6 +383,7 @@ fn answer(
 }
 /// The process that Cargo started for one command.
 struct Asker<'a> {
+    services: &'static Services,
     conn: Option<UnixStream>,
     state: &'a Mutex<State>,
     /// If the user sees what it prints: what to tell.
@@ -400,13 +402,23 @@ impl Host for Asker<'_> {
     /// compiler. If it goes away, so does this run.
     fn run(&mut self, request: &Request) -> io::Result<Run> {
         self.send(&Reply::Run(request.clone()))?;
-        let (status, stdout, stderr, cost) = recv(self.conn()?)?;
-        Ok(Run {
-            status: ExitStatus::from_raw(status),
-            stdout,
-            stderr,
-            cost,
-        })
+        loop {
+            match recv(self.conn()?)? {
+                // Whoever uses it asks for its digest in a few milliseconds.
+                Told::Metadata(path) => {
+                    let made = &self.services.made;
+                    thread::spawn(move || made.digest(&path));
+                }
+                Told::Ended(status, stdout, stderr, cost) => {
+                    return Ok(Run {
+                        status: ExitStatus::from_raw(status),
+                        stdout,
+                        stderr,
+                        cost,
+                    })
+                }
+            }
+        }
     }
     fn done(&mut self, status: ExitStatus, restored: Option<Streams>) -> io::Result<()> {
         if restored.is_some() {

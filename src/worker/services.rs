@@ -1,13 +1,14 @@
 //! What outlives one command.
 use super::{
-    digest::Digests, events::Events, limit, queue::Queue, space::Space, state, store::Stores,
+    digest::{Digests, Made},
+    events::Events,
+    limit,
+    queue::Queue,
+    space::Space,
+    state,
+    store::Stores,
 };
-use std::{
-    collections::BTreeSet,
-    env, fs, io,
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+use std::{env, fs, io, path::PathBuf, sync::Arc};
 
 pub struct Services {
     pub digests: Digests,
@@ -16,8 +17,7 @@ pub struct Services {
     pub queue: Queue,
     pub space: Arc<Space>,
     pub used: state::Used,
-    /// The metadata of the libraries that were compiled here, not restored.
-    pub made: Mutex<BTreeSet<PathBuf>>,
+    pub made: Made,
 }
 impl Services {
     /// As the environment of this process asks for them.
