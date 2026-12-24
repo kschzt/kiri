@@ -158,6 +158,9 @@ fn main() {
         (['--profile', 'bare'], '-Crpath -Cprefer-dynamic', []),
         # Both folders are inside the one that the compiler replaces.
         ([], f'--remap-path-prefix={top}=/x', libraries),
+        # The compiler replaces each checkout itself, so what it makes of them is the same.
+        (['check'], '--remap-path-prefix={ws}=/x', ['leaf', 'hollow']),
+        (['clippy'], '--remap-path-prefix={ws}=/x', ['leaf', 'hollow']),
         # Each checkout has a Cargo home of its own, replaced as with `trim-paths`.
         ([], '--remap-path-prefix={home}/registry/src=/cargo/registry', libraries),
         # The same without. A script's program contains its own path or was made from it.
@@ -192,7 +195,7 @@ def turns(home):
 
 
 def build(ws, home, extra, flags, store=None):
-    flags = flags.replace('{home}', str(home))
+    flags = flags.replace('{home}', str(home)).replace('{ws}', str(ws))
     target = ws / 'target'
     shutil.rmtree(target, ignore_errors=True)
     events = top / 'events'
@@ -203,7 +206,7 @@ def build(ws, home, extra, flags, store=None):
     env.update({k: v for k, v in os.environ.items() if k.startswith('CARGO_PROFILE_') or k == 'RUSTC_BOOTSTRAP'})
     if store:
         env.update(RUSTC_WRAPPER=str(worker), KIRI_LOCAL_STORE=str(store), KIRI_NATIVE_METRICS=str(events))
-    check = extra[:1] == ['check']
+    check = extra[:1] in (['check'], ['clippy'])
     spent = lambda: sum(resource.getrusage(resource.RUSAGE_CHILDREN)[:2])
     began, before = time.monotonic(), spent()
     q = subprocess.run([front if store else sdk / 'cargo', extra[0] if check else 'build', '--offline', '--locked', *extra[check:]], cwd=ws, env=env, capture_output=True, text=True)
@@ -301,7 +304,7 @@ def main():
         assert bool(count(second, 'library_hit')) == bool(shared)
         for n in shared:
             assert n not in crates(second, 'library_miss'), n
-        if args[:1] != ['--public'] and 'check' not in extra:
+        if args[:1] != ['--public'] and not {'check', 'clippy'} & set(extra):
             assert ('split' in extra) == any(n.endswith('.dwo') for n in got) or MAC
             # With `rpath`, nightly programs don't find it under plain Cargo either.
             library = str(next((sdk.parent / 'lib/rustlib').glob('*/lib')))
