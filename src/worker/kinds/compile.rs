@@ -33,7 +33,7 @@ use std::{
     fs,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::Instant,
 };
 
@@ -56,6 +56,8 @@ pub struct Compile {
     linked: Option<tempfile::TempPath>,
     /// What the build script of the package printed. Later it may be gone.
     printed: OnceLock<String>,
+    /// The files of the package, if the lookup had to find them.
+    package: Mutex<Option<BTreeSet<PathBuf>>>,
     /// Why it had no incremental state, if it could have had some.
     without: OnceLock<Value>,
     /// Where the state came from that it began with.
@@ -131,6 +133,7 @@ impl Compile {
             identified: began.elapsed().as_millis() as u64,
             linked,
             printed: OnceLock::new(),
+            package: Mutex::new(None),
             without: OnceLock::new(),
             loaded: OnceLock::new(),
             read: OnceLock::new(),
@@ -264,7 +267,8 @@ impl Action for Compile {
         }
     }
     fn before(&self) -> Result<Listing> {
-        Ok(self.package())
+        let known = self.package.lock().unwrap().take();
+        Ok(known.map_or_else(|| self.package(), identities))
     }
     /// rustc rewrites dep-info in place, so that one is copied.
     fn collect(&self, start: Time, run: &Run, stage: &mut Stage) -> Result<(Listing, Libraries)> {
@@ -591,6 +595,7 @@ fn product(c: &Compile, selector: &Blob, inputs: &Inputs, libraries: &Libraries)
     let (mut around, mut extra) = (inputs.macros.clone(), BTreeMap::new());
     if !inputs.macros.is_empty() {
         let (read, vars) = macro_inputs(&c.given, u, c.printed())?;
+        *c.package.lock().unwrap() = Some(read.clone());
         let made = assembles(c, inputs)?;
         around.extend(read.into_iter().chain(made));
         let look = |p: &PathBuf| {
