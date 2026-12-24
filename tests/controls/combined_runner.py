@@ -1159,7 +1159,7 @@ def states(shared):
         assert set(c.compiled(False)) == crates and c.harnesses() == 1
         # The library and the test of `app` each ask.
         assert sum(e['phase'] in ('state_loaded', 'state_not_loaded') for e in c.events) == 5
-        # All of these machines build within an hour, and only the first one stored its state.
+        # The state is still new for all of these machines, and only the first one stored its state.
         new = {e['crate'] for e in c.events if e.get('reason') == 'the stored state is new'}
         assert 'low' in new and not c.phase('state_stored'), c.events
         keys = {e['crate']: e['key'] for e in stored}

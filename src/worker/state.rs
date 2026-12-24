@@ -40,8 +40,10 @@ const LOAD: u64 = 300 << 20;
 const ASK: Duration = Duration::from_millis(250);
 /// State stays in the store for so many seconds. After an edit in a base crate everything above
 /// it has new state, and machines that build the same again and again would replace it each
-/// time. What they write must not depend on how many they are.
-const AGE: u64 = 3600;
+/// time. What they write must not depend on how many they are. Much longer costs compiles:
+/// after a large change each one repeats it until there is newer state. In ten commits of bevy
+/// that all began with the first state, Clippy took 18 % longer.
+const AGE: u64 = 600;
 /// Older state is stored again when this part of the objects is new.
 const PART: u64 = 4;
 /// How often a load looks at how fast it is.
@@ -532,7 +534,7 @@ mod tests {
     const LONG: Duration = Duration::from_secs(400);
 
     #[test]
-    fn state_is_stored_again_after_an_hour_when_a_quarter_is_new() {
+    fn old_state_is_stored_again_when_a_quarter_is_new() {
         let objects = |n: i64, new: i64| -> Objects {
             let time = |i| if i < new { 2 } else { 1 };
             (0..n).map(|i| (format!("{i}.o"), (10, time(i)))).collect()
