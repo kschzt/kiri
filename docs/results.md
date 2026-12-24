@@ -78,7 +78,11 @@ As on a new machine, or in a new checkout at the same path, but with a change no
 | bevy, leaf | 77.5 s (73.3–81.9) | **13.2 s** (12.5–15.8) |
 | bevy, deep | 82.2 s (80.5–107.7) | **63.4 s** (54.7–69.5) |
 
-**bevy's deep edit gains least.** Kiri used 74 s of processor time there, against 776 s with plain Cargo, yet the build took 63 s. We don't know yet what it waited for. In ruff's leaf edit plain Cargo varied so much that only the size of the gain can be trusted.
+**bevy's deep edit gains least.** Kiri used 74 s of processor time there, against 776 s with plain Cargo, yet the build took 63 s. The slowest step in the events is loading compiler state. Kiri found it for 44 or 45 commands, one file away from the new source, but it is 6.7 GB. It loaded at about 0.1 GB per second, against 1 GB per second in helix. For the crate `bevy_pbr` alone that took 13 to 28 s, longer than its compile of 7 to 10 s. We think the disk is the limit, but haven't measured that.
+
+**A kept folder is still faster.** Kiri with an empty folder takes 0.4 to 1.8 s longer than plain Cargo with its old folder in ripgrep, helix and ruff, and 10 and 45 s longer in bevy.
+
+In ruff's leaf edit plain Cargo varied so much that only the size of the gain can be trusted.
 
 ## In production
 
