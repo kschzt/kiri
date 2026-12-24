@@ -1131,8 +1131,11 @@ def states(shared):
         assert not notices(got) and (loaded is None or loaded_for(loaded)), (what, c.events)
         return got
 
+    def missing():
+        """Why each compile had no state."""
+        return [e['reason'] for e in c.events if e['phase'] == 'state_not_loaded']
     build('first build', set())
-    assert c.phase('state_stored') == crates, c.events
+    assert c.phase('state_stored') == crates and missing() == ['no store has it'] * 5, c.events
     # The library and the test of `app` each have their own.
     stored = [e for e in c.events if e['phase'] == 'state_stored']
     assert len(stored) == 5 and all(e['bytes'] and e['compile_cpu_ms'] for e in stored), stored
@@ -1208,6 +1211,7 @@ def states(shared):
         edited.write_text(good.replace('1', '16'))
         c.run(dict(KIRI_STORE_URL=f'file://{store}'), args=show)
         assert not c.phase('state_loaded') and c.phase('state_stored') == crates, c.events
+        assert missing() == ['part of it is gone'] * 5, c.events
     # rustc does not see that a file changed which only the assembler reads, and would go on
     # with the old object. The state of such a compile is not stored.
     blob = c.root / 'blob'

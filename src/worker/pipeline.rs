@@ -373,7 +373,7 @@ fn lookup<A: Action>(
             let list = [A::LIST.into()];
             if within(LOOKUP, db.restore(selector, &list, |_| false, dir))
                 .await?
-                .is_none()
+                .is_err()
             {
                 return Ok(None);
             }
@@ -386,7 +386,7 @@ fn lookup<A: Action>(
             };
             let key = places.bind(&key, &list.bound)?;
             let hit = db.restore(&key, action.names(), |n| action.may_add(n), dir);
-            let Some((streams, mut files)) = db.unless_silent(hit).await? else {
+            let Ok((streams, mut files)) = db.unless_silent(hit).await? else {
                 return Ok(None);
             };
             let copy = (i > 0).then(|| -> Result<_> {

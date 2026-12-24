@@ -10,10 +10,10 @@ use super::{
     pieces,
     services::Services,
     stage::Stage,
-    store::{within, Store, Streams, Tier, LOOKUP},
+    store::{within, Missing, Store, Streams, Tier, LOOKUP},
 };
 use crate::{worker::digest::key, Blob};
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -29,6 +29,7 @@ use std::{
 use tokio::time::timeout;
 
 const LIST: &str = "state.json";
+const GONE: &str = "part of it is gone";
 /// How much state a machine loads in a second. Only the order of magnitude matters.
 const LOAD: u64 = 300 << 20;
 /// How much state rustc reads and writes again in a second when nothing has changed.
@@ -114,15 +115,21 @@ pub fn load(
         return None;
     }
     let began = Instant::now();
+    let passed = || began.elapsed().as_millis() as u64;
+    let mut missing = match services.stores.down() {
+        true => json!({"reason":"a store does not answer"}),
+        false => json!({"reason":"no store has it"}),
+    };
     for tier in services.stores.tiers() {
         let found = services.stores.block_on(async {
             let db = tier.open().await?;
             let _ = fs::create_dir_all(root);
             let stage = Stage::beside(&root.join("x"))?;
             let dir = stage.dir();
-            let list = within(LOOKUP, db.restore(command, &[LIST.into()], |_| false, dir)).await?;
-            if list.is_none() {
-                return Ok(None);
+            match within(LOOKUP, db.restore(command, &[LIST.into()], |_| false, dir)).await? {
+                Ok(_) => (),
+                Err(Missing::All) => return Ok(None),
+                Err(Missing::Part) => bail!(GONE),
             }
             let place: Place = serde_json::from_slice(&fs::read(dir.join(LIST))?)?;
             let lock = lock(&place.session).context("session")?;
@@ -141,9 +148,7 @@ pub fn load(
             let without = Duration::from_millis(place.ms);
             let files = worthwhile(files, dir, place.packed(), without);
             let files = db.unless_silent(files).await?;
-            if files.is_none() {
-                return Ok(None);
-            }
+            ensure!(files.is_ok(), GONE);
             let made = dir.join(&place.folder);
             fs::create_dir_all(made.join(&place.session))?;
             let to = made.join(&place.session);
@@ -159,28 +164,24 @@ pub fn load(
             let _ = db.used(command);
             Ok(Some(Some((folder, place.size, place.packed()))))
         });
-        let mut event = json!({"tier":tier.name,"ms":began.elapsed().as_millis() as u64});
-        let filled = match found {
+        match found {
             Ok(Some(None)) => return None,
-            Ok(None) => continue,
+            Ok(None) => (),
             Ok(Some(Some((folder, bytes, packed)))) => {
-                event["phase"] = json!("state_loaded");
-                event["bytes"] = json!(bytes);
-                event["packed_bytes"] = json!(packed);
-                Some(folder)
+                let event = json!({"phase":"state_loaded","tier":tier.name,"ms":passed(),"bytes":bytes,"packed_bytes":packed});
+                services.events.note(request, event);
+                return Some(folder);
             }
             Err(e) => {
                 services.stores.failed(tier, &e);
-                event["phase"] = json!("state_not_loaded");
-                event["reason"] = json!(format!("{e:#}"));
-                None
+                missing = json!({"tier":tier.name,"reason":format!("{e:#}")});
             }
-        };
-        services.events.note(request, event);
-        if filled.is_some() {
-            return filled;
         }
     }
+    // One event, about the last store that has it or did not answer.
+    missing["phase"] = json!("state_not_loaded");
+    missing["ms"] = json!(passed());
+    services.events.note(request, missing);
     // This compile is one without state.
     remember(services, command, &Known::default());
     None
@@ -317,7 +318,7 @@ fn kept(services: &Services, command: &Blob) -> bool {
             let whole = async {
                 let list = [LIST.into()];
                 let found = db.restore(command, &list, |_| false, dir.path()).await?;
-                if found.is_none() {
+                if found.is_err() {
                     return Ok(false);
                 }
                 let place = serde_json::from_slice(&fs::read(dir.path().join(LIST))?)?;

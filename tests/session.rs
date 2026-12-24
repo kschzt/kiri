@@ -1454,7 +1454,7 @@ fn state_goes_before_results() {
         let files = fs::read_dir(store.join("objects")).unwrap();
         files.map(|f| f.unwrap().metadata().unwrap().len()).sum()
     };
-    assert_eq!(build(1), ["state_stored"]);
+    assert_eq!(build(1), ["state_not_loaded", "state_stored"]);
     assert_eq!(build(2), ["state_loaded", "state_stored"]);
     // The state of the first build leads nowhere now, so it goes before anything else.
     let both = size();
@@ -1464,7 +1464,7 @@ fn state_goes_before_results() {
     // Enough for the latest result, but not for its state too.
     trim(&store, 0, size() / 2).unwrap();
     assert_eq!(build(2), ["library_hit"]);
-    assert_eq!(build(3), ["state_stored"]);
+    assert_eq!(build(3), ["state_not_loaded", "state_stored"]);
     assert_eq!(build(4)[0], "state_loaded");
 }
 
