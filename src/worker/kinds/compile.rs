@@ -56,6 +56,8 @@ pub struct Compile {
     linked: Option<tempfile::TempPath>,
     /// What the build script of the package printed. Later it may be gone.
     printed: OnceLock<String>,
+    /// Why it had no incremental state, if it could have had some.
+    without: OnceLock<Value>,
 }
 /// None if this command cannot be stored, or there is no store. An event tells why.
 pub fn recognise(services: &'static Services, request: &Arc<Request>) -> Option<Compile> {
@@ -120,6 +122,7 @@ impl Compile {
             identified: began.elapsed().as_millis() as u64,
             linked,
             printed: OnceLock::new(),
+            without: OnceLock::new(),
         })
     }
 }
@@ -244,7 +247,10 @@ impl Action for Compile {
         Ok(self.package())
     }
     /// rustc rewrites dep-info in place, so that one is copied.
-    fn collect(&self, start: Time, _: &Run, stage: &mut Stage) -> Result<(Listing, Libraries)> {
+    fn collect(&self, start: Time, run: &Run, stage: &mut Stage) -> Result<(Listing, Libraries)> {
+        if let Some(why) = self.without.get() {
+            state::went_without(self.services, &self.given, why, run.cost.elapsed);
+        }
         for (i, n) in self.unit.slots.iter().enumerate() {
             let from = self.unit.out.join(n);
             if i == 0 {
@@ -323,7 +329,8 @@ impl Action for Compile {
     }
     fn prepare(&self) -> Option<PathBuf> {
         let root = self.request.watch.as_ref()?;
-        state::load(self.services, &self.given, &self.state().ok()?, root)
+        let command = self.state().ok()?;
+        state::load(self.services, &self.given, &command, root, &self.without)
     }
     fn keep(&self, cost: &Cost, replace: bool) {
         if let (Some(_), Ok(command)) = (&self.request.watch, self.state()) {
@@ -810,14 +817,17 @@ fn unchanged(
         old.retain(|p, _| inputs.files.contains(p));
         now.retain(|p, _| inputs.files.contains(p));
     }
-    ensure!(old == now, "package changed during compilation");
+    let mut all = old.keys().chain(now.keys());
+    if let Some(p) = all.find(|p| old.get(*p) != now.get(*p)) {
+        bail!("package changed during compilation: {}", p.display());
+    }
     let mut sources = inputs.files.clone();
     sources.extend(now.into_keys());
     for p in sources.into_iter().filter(|p| p.exists()) {
         let other = other_module(&p).filter(|p| p.exists());
         for p in [Some(p), other].into_iter().flatten() {
             let same = newest(&at(&p, fs::metadata(&p))?) < start;
-            ensure!(same, "source changed during compilation");
+            ensure!(same, "source changed during compilation: {}", p.display());
         }
     }
     let mut built: Vec<PathBuf> = u.externs.iter().map(|(_, p)| p.clone()).collect();
@@ -842,7 +852,11 @@ fn unchanged(
             false => newest(&m),
         };
         let same = time < start;
-        ensure!(same, "dependency changed during compilation");
+        ensure!(
+            same,
+            "dependency changed during compilation: {}",
+            p.display()
+        );
     }
     Ok(())
 }
