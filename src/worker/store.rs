@@ -211,7 +211,7 @@ pub async fn within<T>(limit: Duration, f: impl Future<Output = Result<T>>) -> R
 }
 
 /// The format of an entry, and part of its name. Change it together with `Record`.
-const FORMAT: &str = "kiri/isolated-reported-dso-compiler-files/2";
+const FORMAT: &str = "kiri/entry/1";
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {

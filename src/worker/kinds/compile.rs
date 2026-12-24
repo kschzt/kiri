@@ -376,7 +376,7 @@ fn last_change(p: &Path) -> Result<Time> {
     Ok(last)
 }
 
-const SELECTOR: &str = "kiri/runner-library/selector/5";
+const SELECTOR: &str = "kiri/compile/selector/1";
 fn command(given: &Request, unit: &Unit, places: &Places, tools: &Blob) -> Result<Blob> {
     // Variables rustc itself reads. Source-level env!() reads are listed in the
     // depfile and bound by value; product() adds those a proc macro commonly reads.
@@ -595,21 +595,19 @@ fn product(c: &Compile, selector: &Blob, inputs: &Inputs, libraries: &Libraries)
         let names = u.search.iter().zip(&libraries.names);
         let names: Vec<_> = names.map(|((k, d), names)| (k, d, names)).collect();
         let candidates: BTreeMap<_, _> = libraries.candidates.iter().map(|p| (p, ())).collect();
-        let kind = "kiri/runner-link/product/4";
+        let kind = "kiri/link/1";
         let appeared: Vec<_> = inputs.appeared().collect();
         let linked = (linked, candidates, names, appeared);
         let link = c
             .places
             .key(&(kind, selector, files, extra, vars, externs, linked))?;
         return match u.bundles {
-            true => c
-                .places
-                .key(&("kiri/runner-archive/product/2", link, search()?)),
+            true => c.places.key(&("kiri/static-library/1", link, search()?)),
             false => Ok(link),
         };
     }
     c.places.key(&(
-        "kiri/runner-library/product/3",
+        "kiri/compile/1",
         selector,
         files,
         extra,
