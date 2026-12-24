@@ -210,7 +210,7 @@ pub fn report(
             .is_some_and(|f| !f.contains("cc"))),
         "the linker is started without a driver"
     );
-    digests.remembered(&("linker-reports/1", programs, choosing(raw)), true, || {
+    digests.remembered(&("linker-reports/1", programs, choosing(raw)), || {
         system::can_list(request, &driver(request)?)?;
         Ok(Blob::bytes(b""))
     })?;

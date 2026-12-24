@@ -82,6 +82,7 @@ impl Action for Script {
     type Reads = Declared;
     const LIST: &'static str = "declared.json";
     type Before = Vec<Found>;
+    type After = ();
 
     fn request(&self) -> &Request {
         &self.request
@@ -131,7 +132,7 @@ impl Action for Script {
         ))?;
         processor::bind(key, vars.iter().filter_map(|(_, v)| v.to_str()))
     }
-    fn key(&self, selector: &Blob, d: &Declared) -> Result<Blob> {
+    fn key(&self, selector: &Blob, d: &Declared, _: Option<&()>) -> Result<Blob> {
         let mut found = Vec::new();
         if d.files.is_empty() && d.env.is_empty() && !self.fixed(&self.given.cwd) {
             // Cargo then watches the package's own files.
@@ -165,7 +166,7 @@ impl Action for Script {
         ensure!(empty, "OUT_DIR was not empty");
         self.package(!self.fixed(&self.given.cwd))
     }
-    fn collect(&self, _: Time, run: &Run, stage: &mut Stage) -> Result<Listing> {
+    fn collect(&self, _: Time, run: &Run, stage: &mut Stage) -> Result<(Listing, ())> {
         if let Some(l) = &self.listener {
             stage.hold(ASKED, &l.list())?;
         }
@@ -179,9 +180,9 @@ impl Action for Script {
         let declared = declared(&run.stdout).files;
         let declared = declared.into_iter().map(|p| cwd.join(p));
         let read = package.into_iter().map(|f| f.path).chain(declared);
-        Ok(identities(read.chain([cwd.clone()])))
+        Ok((identities(read.chain([cwd.clone()])), ()))
     }
-    fn reads(&self, run: &Run, stage: &Stage) -> Result<Declared> {
+    fn reads(&self, run: &Run, stage: &Stage, _: &()) -> Result<Declared> {
         if let Some(p) = self.elsewhere(&run.stdout) {
             bail!("it names its own file outside OUT_DIR: {}", p.display());
         }
@@ -196,7 +197,7 @@ impl Action for Script {
     /// Stored results only bring back OUT_DIR. A file written into the package would be
     /// missing, and an input written meanwhile may not be what was read. Writing the
     /// same contents again is harmless.
-    fn unchanged(&self, before: Vec<Found>, start: Time, list: &Declared) -> Result<()> {
+    fn unchanged(&self, before: Vec<Found>, start: Time, list: &Declared, _: &()) -> Result<()> {
         let mut now = self.package(false)?;
         let gone = before
             .iter()

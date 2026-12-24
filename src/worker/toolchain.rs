@@ -1,6 +1,6 @@
 //! What the compiler and the C tools of this machine are, by their contents.
 use super::{
-    digest::{key, settled, stamp, Digests, Stamp},
+    digest::{each, key, settled, stamp, Digests, Stamp},
     executor::Request,
 };
 use crate::Blob;
@@ -174,8 +174,7 @@ fn ask(digests: &Digests, request: &Request, tool: &OsStr, file: &Path) -> Resul
     let found = contents(&sys)?;
     let name = ("compiler/2", &found.stamps, found.sources);
     let id = digests.once(&name, found.settled, || {
-        let all: Vec<_> = digests
-            .all(found.stamps.keys())?
+        let all: Vec<_> = each(found.stamps.keys(), |p| digests.of(p))?
             .into_iter()
             .map(|(p, b)| Ok((p.strip_prefix(&sys)?, b)))
             .collect::<Result<_>>()?;

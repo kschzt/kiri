@@ -26,11 +26,14 @@ use std::{
 /// A command whose result can be stored, and what is particular to its kind.
 pub trait Action: Send + Sync + 'static {
     /// Names of what a run read. Stored under the selector; contents never are.
-    type Reads: Serialize + DeserializeOwned + Send;
+    type Reads: Serialize + DeserializeOwned + Send + Sync;
     /// The file name under which they are stored.
     const LIST: &'static str;
     /// What has to be known before the run, to notice changes during it.
     type Before: Send;
+    /// What a run read of the outputs of other commands, as it was when the run ended. Soon
+    /// after they may be gone.
+    type After: Send + Sync;
 
     fn request(&self) -> &Request;
     /// Where the outputs go.
@@ -69,18 +72,35 @@ pub trait Action: Send + Sync + 'static {
         self.selector()
     }
     /// The full key: the present contents of what the last run read.
-    fn key(&self, selector: &Blob, reads: &Self::Reads) -> Result<Blob>;
+    /// `after` is there for a run that has just ended.
+    fn key(
+        &self,
+        selector: &Blob,
+        reads: &Self::Reads,
+        after: Option<&Self::After>,
+    ) -> Result<Blob>;
 
     /// An error means that this run cannot be stored.
     fn before(&self) -> Result<Self::Before>;
     /// Hand over the stored files of `run`, which began at `start`, and tell which files it
     /// read. Cargo waits for this, so nothing large is copied.
-    fn collect(&self, start: Time, run: &Run, stage: &mut Stage) -> Result<Listing>;
+    fn collect(&self, start: Time, run: &Run, stage: &mut Stage) -> Result<(Listing, Self::After)>;
     /// An error means that the list may be incomplete.
-    fn reads(&self, run: &Run, stage: &Stage) -> Result<Self::Reads>;
+    fn reads(&self, run: &Run, stage: &Stage, after: &Self::After) -> Result<Self::Reads>;
     /// Asked after the key was made: an error means that something it covers may have
     /// changed since `start`, just before the run.
-    fn unchanged(&self, before: Self::Before, start: Time, reads: &Self::Reads) -> Result<()>;
+    fn unchanged(
+        &self,
+        before: Self::Before,
+        start: Time,
+        reads: &Self::Reads,
+        after: &Self::After,
+    ) -> Result<()>;
+
+    /// Remember what the commands that use the stored files need.
+    fn teach(&self, _: &Self::Reads, _: &Stage) -> Result<()> {
+        Ok(())
+    }
 
     /// Just before a run: fill a folder with what makes it quicker. It must not change the
     /// result.
@@ -150,13 +170,14 @@ pub fn run<A: Action>(
     let upload = status.success().then(|| {
         let (selector, before, start) = ready?;
         let mut stage = Stage::new(&services.space)?;
-        let read = action.collect(start, &run, &mut stage)?;
+        let (read, after) = action.collect(start, &run, &mut stage)?;
         anyhow::Ok(Upload::Ran(Ran {
             services,
             action: Arc::clone(&action),
             selector,
             before,
             read,
+            after,
             start,
             run,
             replace,
@@ -240,6 +261,7 @@ pub struct Ran<A: Action> {
     before: A::Before,
     /// Everything it read, as it was when the run ended.
     read: Listing,
+    after: A::After,
     start: Time,
     run: Run,
     replace: bool,
@@ -294,24 +316,33 @@ impl<A: Action> Ran<A> {
         let (action, stage) = (&*self.action, &self.stage);
         let (digests, out, places) = (&self.services.digests, action.out(), action.places());
         let (selector, before, start) = (&self.selector, self.before, self.start);
+        // First what the next edit can change, and what a test can delete.
+        let decided = (|| {
+            let reads = action.reads(&self.run, stage, &self.after)?;
+            // Read the inputs before looking for changes, so that none is missed.
+            let key = action.key(selector, &reads, Some(&self.after))?;
+            action.unchanged(before, start, &reads, &self.after)?;
+            files::unreplaced(&self.read)?;
+            ensure!(self::selector(action)? == *selector, "an input changed");
+            anyhow::Ok((reads, key))
+        })();
         // The contents are read once: for the digest, and to find the folders in them.
         let bound = Mutex::new(action.belongs());
         let read = |file: &File| places.read(file, &mut bound.lock().unwrap());
-        // At once, if a compile that starts soon needs the digests.
+        // At once, if a compile that starts soon needs the digests, also of a result that
+        // cannot be stored.
         if action.read_by_compiles() {
             stage.teach(digests, out, read)?;
+            if let Ok((reads, _)) = &decided {
+                action.teach(reads, stage)?;
+            }
         }
-        let (key, streams) = when_idle(|| {
+        let (reads, key) = decided?;
+        let streams = when_idle(|| {
             if !action.read_by_compiles() {
                 stage.teach(digests, out, read)?;
             }
-            let reads = action.reads(&self.run, stage)?;
-            // Read the inputs before looking for changes, so that none is missed.
-            let key = action.key(selector, &reads)?;
             action.used(&reads, &mut bound.lock().unwrap())?;
-            action.unchanged(before, start, &reads)?;
-            files::unreplaced(&self.read)?;
-            ensure!(self::selector(action)? == *selector, "an input changed");
             for n in action.text() {
                 stage.rewrite(n, |text| places.name(text))?;
             }
@@ -341,7 +372,7 @@ impl<A: Action> Ran<A> {
                 bound: bound.clone(),
             };
             fs::write(stage.join(A::LIST), serde_json::to_vec(&list)?)?;
-            anyhow::Ok((key, streams))
+            anyhow::Ok(streams)
         })?;
         let bound = bound.into_inner().unwrap();
         Ok(Ready {
@@ -394,7 +425,7 @@ fn lookup<A: Action>(
             let places = action.places();
             let reads = places.located(list.reads)?;
             // A listed file may simply be gone now.
-            let Ok(key) = action.key(selector, &reads) else {
+            let Ok(key) = action.key(selector, &reads, None) else {
                 return Ok(None);
             };
             let key = places.bind(&key, &list.bound)?;

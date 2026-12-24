@@ -2,12 +2,13 @@
 use crate::{
     worker::{
         depinfo::{self, exports_unreported, unreported},
-        digest::{key, Digests},
+        digest::{each, key, Digests},
         executor::{Cost, Request, Run},
         files::{
-            at, generated, identities, libraries, library_files, listing, macro_inputs, modified,
-            newest, wait_for_writers, Listing, Time,
+            at, generated, identities, library_files, listing, macro_inputs, modified, newest,
+            printed, unreplaced, wait_for_writers, Listing, Time,
         },
+        held::Held,
         kinds::archive::{pack, unpack},
         linker,
         pipeline::Action,
@@ -32,7 +33,7 @@ use std::{
     fs,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Instant,
 };
 
@@ -53,6 +54,8 @@ pub struct Compile {
     identified: u64,
     /// Where the linker lists what it read.
     linked: Option<tempfile::TempPath>,
+    /// What the build script of the package printed. Later it may be gone.
+    printed: OnceLock<String>,
 }
 /// None if this command cannot be stored, or there is no store. An event tells why.
 pub fn recognise(services: &'static Services, request: &Arc<Request>) -> Option<Compile> {
@@ -116,10 +119,18 @@ impl Compile {
             linker_dirs,
             identified: began.elapsed().as_millis() as u64,
             linked,
+            printed: OnceLock::new(),
         })
     }
 }
 impl Compile {
+    fn printed(&self) -> &str {
+        let read = || printed(&self.given).unwrap_or_default();
+        self.printed.get_or_init(read)
+    }
+    fn package(&self) -> Listing {
+        listing(&self.given, &self.unit, self.printed())
+    }
     /// Which of these files with debug info the finished outputs name. Only asked with
     /// incremental state: elsewhere the times tell. A kept target can have thousands.
     fn named(&self, files: &BTreeSet<String>) -> Result<BTreeSet<String>> {
@@ -159,6 +170,7 @@ impl Action for Compile {
     type Reads = Inputs;
     const LIST: &'static str = "inputs.json";
     type Before = Listing;
+    type After = Libraries;
 
     fn request(&self) -> &Request {
         &self.request
@@ -222,14 +234,17 @@ impl Action for Compile {
     fn group(&self) -> Result<Blob> {
         command(self, SELECTOR, None)
     }
-    fn key(&self, selector: &Blob, reads: &Inputs) -> Result<Blob> {
-        product(self, selector, reads)
+    fn key(&self, selector: &Blob, reads: &Inputs, after: Option<&Libraries>) -> Result<Blob> {
+        match after {
+            Some(after) => product(self, selector, reads, after),
+            None => product(self, selector, reads, &Libraries::now(self, &reads.linked)?),
+        }
     }
     fn before(&self) -> Result<Listing> {
-        Ok(listing(&self.given, &self.unit))
+        Ok(self.package())
     }
     /// rustc rewrites dep-info in place, so that one is copied.
-    fn collect(&self, start: Time, _: &Run, stage: &mut Stage) -> Result<Listing> {
+    fn collect(&self, start: Time, _: &Run, stage: &mut Stage) -> Result<(Listing, Libraries)> {
         for (i, n) in self.unit.slots.iter().enumerate() {
             let from = self.unit.out.join(n);
             if i == 0 {
@@ -263,22 +278,23 @@ impl Action for Compile {
         let u = &self.unit;
         let read = depinfo::parse(&fs::read(stage.join(&u.slots[0]))?)?.files;
         let mut read: Vec<_> = read.into_iter().map(|p| u.cwd.join(p)).collect();
-        read.extend(u.externs.iter().map(|(_, p)| p.clone()));
-        read.extend(u.search.iter().map(|(_, p)| p.clone()));
-        read.extend([u.out.clone(), u.cwd.clone()]);
+        read.push(u.cwd.clone());
+        let mut linked = (BTreeSet::new(), BTreeSet::new());
         if let Some(list) = &self.linked {
-            let linked = linker::consumed(u, &self.sys, &fs::read(list)?)?;
+            linked = linker::consumed(u, &self.sys, &fs::read(list)?)?;
             fs::write(stage.join(LINKED), serde_json::to_vec(&linked)?)?;
-            read.extend(linker::candidates(&self.linker_dirs, &linked.0));
-            read.extend(linked.0.into_iter().chain(linked.1));
         }
-        for (k, dir) in u.search.iter().filter(|_| !u.links || u.bundles) {
-            read.extend(library_files(k, dir)?.unwrap_or_default());
-        }
-        Ok(identities(read))
+        let mut libraries = Libraries::now(self, &linked.0)?;
+        libraries.dirs = identities(u.library_dirs().map(Path::to_owned));
+        let mut all = linked.0;
+        all.extend(u.externs.iter().map(|(_, p)| p.clone()));
+        all.extend(libraries.files().chain(&libraries.candidates).cloned());
+        libraries.hold(all)?;
+        read.extend(linked.1);
+        Ok((identities(read), libraries))
     }
-    fn reads(&self, _: &Run, stage: &Stage) -> Result<Inputs> {
-        let mut inputs = observed(self, stage)?;
+    fn reads(&self, _: &Run, stage: &Stage, libraries: &Libraries) -> Result<Inputs> {
+        let mut inputs = observed(self, stage, libraries)?;
         // rustc does not notice such a file change, and would reuse what it made before.
         let reused = self.unit.incremental && inputs.assemble();
         ensure!(!reused, "an incremental compile with assembler includes");
@@ -290,8 +306,20 @@ impl Action for Compile {
         }
         Ok(inputs)
     }
-    fn unchanged(&self, before: Listing, start: Time, reads: &Inputs) -> Result<()> {
-        unchanged(self, reads, before, start)
+    fn unchanged(
+        &self,
+        before: Listing,
+        start: Time,
+        reads: &Inputs,
+        libraries: &Libraries,
+    ) -> Result<()> {
+        unchanged(self, reads, libraries, before, start)
+    }
+    fn teach(&self, reads: &Inputs, stage: &Stage) -> Result<()> {
+        for n in &self.unit.slots[1..] {
+            note(self, reads, n, &stage.describe(n)?.0);
+        }
+        Ok(())
     }
     fn prepare(&self) -> Option<PathBuf> {
         let root = self.request.watch.as_ref()?;
@@ -440,18 +468,82 @@ impl Inputs {
         self.absent.iter().filter(|p| p.is_file())
     }
 }
-/// Files of `OUT_DIR`, if anything mentions assembler includes.
+/// Files of `OUT_DIR`, if anything mentions assembler includes. There can be thousands, so
+/// these are not held: if they are deleted before the key is made, the result is not stored.
 fn assembles(c: &Compile, inputs: &Inputs) -> Result<BTreeSet<PathBuf>> {
     if !inputs.assemble() {
         return Ok(BTreeSet::new());
     }
     generated(&c.given)
 }
-fn product(c: &Compile, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
+/// Libraries, and what is where they were looked for. Those of a compile that ended are held:
+/// a test can delete them, or the next build replace them, before they are read.
+pub struct Libraries {
+    held: BTreeMap<PathBuf, Arc<Held>>,
+    /// Where the crates are.
+    dirs: Listing,
+    /// What rustc finds in each search directory, if it is there.
+    found: Vec<Option<(fs::Metadata, Vec<PathBuf>)>>,
+    /// What the linker finds there.
+    names: Vec<BTreeSet<OsString>>,
+    candidates: BTreeSet<PathBuf>,
+}
+impl Libraries {
+    /// As they are now. `linked`: what the linker read.
+    fn now(c: &Compile, linked: &BTreeSet<PathBuf>) -> Result<Self> {
+        let u = &c.unit;
+        let mut new = Self {
+            held: BTreeMap::new(),
+            dirs: Listing::new(),
+            found: vec![],
+            names: vec![],
+            candidates: BTreeSet::new(),
+        };
+        for (kind, dir) in &u.search {
+            if !u.links || u.bundles {
+                let files = library_files(kind, dir)?;
+                let files = files.map(|f| anyhow::Ok((at(dir, fs::metadata(dir))?, f)));
+                new.found.push(files.transpose()?);
+            }
+            if u.links || u.bundles {
+                new.names.push(linker::names(dir));
+            }
+        }
+        if u.links || u.bundles {
+            new.candidates = linker::candidates(&c.linker_dirs, linked);
+        }
+        Ok(new)
+    }
+    fn hold(&mut self, files: impl IntoIterator<Item = PathBuf>) -> Result<()> {
+        for p in files {
+            let held = Held::new(&p)?;
+            self.held.insert(p, held);
+        }
+        Ok(())
+    }
+    fn get(&self, p: &Path) -> Result<Arc<Held>> {
+        self.held.get(p).cloned().map_or_else(|| Held::new(p), Ok)
+    }
+    fn digest(&self, digests: &Digests, p: &Path) -> Result<Blob> {
+        self.get(p)?.digest(digests)
+    }
+    fn metadata(&self, p: &Path) -> Result<fs::Metadata> {
+        match self.held.get(p) {
+            Some(held) => Ok(held.finished.clone()),
+            None => at(p, fs::metadata(p)),
+        }
+    }
+    /// The files that rustc finds in the search directories.
+    fn files(&self) -> impl Iterator<Item = &PathBuf> {
+        self.found.iter().flatten().flat_map(|(_, files)| files)
+    }
+}
+fn product(c: &Compile, selector: &Blob, inputs: &Inputs, libraries: &Libraries) -> Result<Blob> {
     let (u, digests) = (&c.unit, &c.services.digests);
     ensure!(inputs.files.contains(&u.source), "wrong input list");
     let externs = u.externs.iter().map(|(_, p)| p);
-    let known = digests.all(inputs.files.iter().chain(externs).chain(&inputs.linked))?;
+    let all = inputs.files.iter().chain(externs).chain(&inputs.linked);
+    let known = each(all, |p| libraries.digest(digests, p))?;
     let files: BTreeMap<_, _> = inputs
         .files
         .iter()
@@ -463,10 +555,12 @@ fn product(c: &Compile, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
     let mut names = inputs.env.clone();
     let mut extra = BTreeMap::new();
     if !inputs.macros.is_empty() {
-        let (read, vars) = macro_inputs(&c.given, u)?;
+        let (read, vars) = macro_inputs(&c.given, u, c.printed())?;
         let made = assembles(c, inputs)?;
         for p in read.into_iter().chain(made).chain(inputs.macros.clone()) {
-            let b = p.is_file().then(|| digests.of(&p)).transpose()?;
+            let is_file = libraries.held.contains_key(&p) || p.is_file();
+            let b = is_file.then(|| libraries.digest(digests, &p));
+            let b = b.transpose()?;
             let dir = p.is_dir().then(|| p.canonicalize()).transpose()?;
             extra.insert(p, (b, dir));
         }
@@ -484,18 +578,21 @@ fn product(c: &Compile, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
     // An extern's metadata carries the hashes of everything below it.
     let externs: Vec<_> = u.externs.iter().map(|(n, p)| (n, p, &known[p])).collect();
     let search = || -> Result<Vec<_>> {
-        let found = |(k, d)| Ok((k, d, libraries(digests, k, d)?));
-        u.search.iter().map(|(k, d)| found((k, d))).collect()
+        let mut all = vec![];
+        for ((k, d), found) in u.search.iter().zip(&libraries.found) {
+            let files = match found {
+                Some((_, files)) => Some(each(files, |p| libraries.digest(digests, p))?),
+                None => None,
+            };
+            all.push((k, d, files));
+        }
+        Ok(all)
     };
     if u.links || u.bundles {
         let linked: BTreeMap<_, _> = inputs.linked.iter().map(|p| (p, &known[p])).collect();
-        let names: Vec<_> = u
-            .search
-            .iter()
-            .map(|(k, d)| (k, d, linker::names(d)))
-            .collect();
-        let candidates = linker::candidates(&c.linker_dirs, &inputs.linked);
-        let candidates: BTreeMap<_, _> = candidates.into_iter().map(|p| (p, ())).collect();
+        let names = u.search.iter().zip(&libraries.names);
+        let names: Vec<_> = names.map(|((k, d), names)| (k, d, names)).collect();
+        let candidates: BTreeMap<_, _> = libraries.candidates.iter().map(|p| (p, ())).collect();
         let kind = "kiri/runner-link/product/3";
         let linked = (linked, candidates, names);
         let mut link = c
@@ -523,7 +620,7 @@ fn product(c: &Compile, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
     ))
 }
 /// The inputs of the compile that just finished, or an error if they may be incomplete.
-fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
+fn observed(c: &Compile, stage: &Stage, libraries: &Libraries) -> Result<Inputs> {
     let (u, digests) = (&c.unit, &c.services.digests);
     let d = depinfo::parse(&fs::read(stage.join(&u.slots[0]))?)?;
     ensure!(
@@ -561,31 +658,32 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
         let apart = *p != alone && u.externs.iter().any(|(_, p)| *p == alone);
         if u.bundles && !shared(p) {
             inputs.linked.insert(p.clone());
-            let below = if apart { vec![] } else { loaded(c, p)? };
+            let below = if apart {
+                vec![]
+            } else {
+                loaded(c, p, libraries)?
+            };
             let rlibs = below.into_iter().filter(|p| !shared(p));
             inputs
                 .linked
                 .extend(rlibs.map(|p| p.with_extension("rlib")));
         }
         if !apart {
-            inputs.macros.extend(comes_with(c, p)?);
+            inputs.macros.extend(comes_with(c, p, libraries)?);
         }
     }
     // Other directories can hold crates that no argument names.
     let other = |(k, _): &(String, PathBuf)| k != "native" && k != "framework";
     // A checked program or test leaves empty metadata.
-    let none = stage.describe(&u.slots[1])?.0.size == 0;
+    let none = stage.size(&u.slots[1]) == 0;
     if !u.links && !u.bundles && !none && u.search.iter().any(other) {
         // rustc goes by the name of the file.
         let metadata = stage.named(&u.slots[1])?;
-        for p in loaded(c, &metadata)? {
-            if shared(&p) || exports_unreported(digests, &p)? {
+        for p in loaded(c, &metadata, libraries)? {
+            if shared(&p) || exports_unreported(digests, &*libraries.get(&p)?)? {
                 inputs.macros.insert(p);
             }
         }
-    }
-    for n in &u.slots[1..] {
-        note(c, &inputs, n, &stage.describe(n)?.0);
     }
     Ok(inputs)
 }
@@ -609,24 +707,26 @@ fn note(c: &Compile, inputs: &Inputs, name: &str, contents: &Blob) {
 }
 /// What can read files unreported in any crate that uses the finished library `p`: the
 /// proc macros it loads and the libraries that export a macro with assembler includes.
-fn comes_with(c: &Compile, p: &Path) -> Result<BTreeSet<PathBuf>> {
+fn comes_with(c: &Compile, p: &Path, libraries: &Libraries) -> Result<BTreeSet<PathBuf>> {
     let digests = &c.services.digests;
-    let name = (BELOW, p, digests.of(p)?);
+    let library = libraries.get(p)?;
+    let name = (BELOW, p, library.digest(digests)?);
     let known = digests.recall::<BTreeSet<PathBuf>>(&name);
     let mut with = match known {
         Some(below) => below,
         None => {
             let mut below = BTreeSet::new();
-            for p in loaded(c, p)? {
-                if shared(&p) || exports_unreported(digests, &p)? {
+            for p in loaded(c, p, libraries)? {
+                if shared(&p) || exports_unreported(digests, &*libraries.get(&p)?)? {
                     below.insert(p);
                 }
             }
+            ensure!(library.is_there(), "replaced meanwhile: {}", p.display());
             digests.remember(&name, &below);
             below
         }
     };
-    if !with.contains(p) && exports_unreported(digests, p)? {
+    if !with.contains(p) && exports_unreported(digests, &library)? {
         ensure!(
             !shared(p),
             "a dynamic library that can export assembler includes"
@@ -637,7 +737,7 @@ fn comes_with(c: &Compile, p: &Path) -> Result<BTreeSet<PathBuf>> {
 }
 /// Every crate that the finished library `p` loads, except those of the toolchain. A proc
 /// macro loads only itself: what it was made from does not reach the crates that use it.
-fn loaded(c: &Compile, p: &Path) -> Result<Vec<PathBuf>> {
+fn loaded(c: &Compile, p: &Path, libraries: &Libraries) -> Result<Vec<PathBuf>> {
     let o = c
         .given
         .compiler()
@@ -681,6 +781,7 @@ fn loaded(c: &Compile, p: &Path) -> Result<Vec<PathBuf>> {
             None => ensure!(find(&sdk).is_some(), "loaded crate not found: {}", w[1]),
         }
     }
+    unreplaced(&libraries.dirs)?;
     Ok(found)
 }
 /// The files in `dirs` by name. The first of them that has a name counts.
@@ -696,9 +797,15 @@ fn names<'a>(dirs: impl Iterator<Item = &'a Path>) -> BTreeMap<OsString, PathBuf
 }
 /// Called after the inputs were digested: anything written since just before the
 /// compiler started may not be what it read.
-fn unchanged(c: &Compile, inputs: &Inputs, mut old: Listing, start: Time) -> Result<()> {
-    let (u, digests) = (&c.unit, &c.services.digests);
-    let mut now = listing(&c.given, u);
+fn unchanged(
+    c: &Compile,
+    inputs: &Inputs,
+    libraries: &Libraries,
+    mut old: Listing,
+    start: Time,
+) -> Result<()> {
+    let u = &c.unit;
+    let mut now = c.package();
     if inputs.macros.is_empty() {
         old.retain(|p, _| inputs.files.contains(p));
         now.retain(|p, _| inputs.files.contains(p));
@@ -717,17 +824,18 @@ fn unchanged(c: &Compile, inputs: &Inputs, mut old: Listing, start: Time) -> Res
     built.extend(inputs.macros.iter().cloned());
     built.extend(assembles(c, inputs)?);
     built.extend(inputs.linked.iter().cloned());
-    built.extend(linker::candidates(&c.linker_dirs, &inputs.linked));
+    built.extend(libraries.candidates.iter().cloned());
     built.extend(inputs.appeared().cloned());
-    for (k, dir) in u.search.iter().filter(|_| !u.links || u.bundles) {
-        if let Some(found) = libraries(digests, k, dir)? {
-            built.push(dir.clone());
-            built.extend(found.into_keys());
-        }
-    }
+    built.extend(libraries.files().cloned());
+    let mut built = built
+        .into_iter()
+        .map(|p| Ok((libraries.metadata(&p)?, p)))
+        .collect::<Result<Vec<_>>>()?;
+    let dirs = u.search.iter().zip(&libraries.found);
+    let dirs = dirs.filter_map(|((_, d), found)| Some((found.as_ref()?.0.clone(), d.clone())));
+    built.extend(dirs);
     let cargos: BTreeSet<_> = u.library_dirs().collect();
-    for p in built {
-        let m = at(&p, fs::metadata(&p))?;
+    for (m, p) in built {
         // Cargo links the libraries it finished to other places, which moves their ctime.
         let time = match p.parent().is_some_and(|d| cargos.contains(d)) {
             true => modified(&m),

@@ -5,6 +5,7 @@ mod digest;
 pub mod events;
 pub mod executor;
 mod files;
+mod held;
 mod kinds;
 pub mod limit;
 mod linker;
@@ -142,6 +143,50 @@ mod tests {
     use executor::local;
     use std::{os::unix::fs::PermissionsExt, process::Command, thread, time::Duration};
 
+    /// Everything below a folder of its own.
+    fn services(dir: &Path) -> &'static Services {
+        let services: &'static Services = Box::leak(Box::new(Services {
+            digests: digest::Digests::new(Some(dir.into())),
+            stores: store::Stores::at(&format!("file://{}/store", dir.display())),
+            events: events::Events::from_env(),
+            queue: Default::default(),
+            used: Default::default(),
+            space: space::Space::new(dir).unwrap(),
+        }));
+        services.queue.start();
+        services.queue.pace(queue::Pace::Full);
+        services
+    }
+    fn request(rustc: &Path, args: &str, cwd: &Path) -> Request {
+        let mut env: std::collections::BTreeMap<_, _> = env::vars_os().collect();
+        // Not a build script: its launcher would be a copy of this large test.
+        env.insert("CARGO_BIN_NAME".into(), "app".into());
+        Request {
+            program: rustc.into(),
+            args: args.split_whitespace().map(Into::into).collect(),
+            cwd: cwd.into(),
+            env,
+            script: false,
+            id: String::new(),
+            watch: None,
+            announced: false,
+        }
+    }
+    /// Counts how often the command ran.
+    struct Counting<F>(u32, F);
+    impl<F: FnMut()> Host for Counting<F> {
+        fn run(&mut self, request: &Request) -> io::Result<Run> {
+            self.0 += 1;
+            local(request)
+        }
+        /// Cargo may go on, and so may whoever started it.
+        fn done(&mut self, status: ExitStatus, _: Option<Streams>) -> io::Result<()> {
+            assert!(status.success());
+            self.1();
+            Ok(())
+        }
+    }
+
     /// Cargo may start a program as soon as it is there, while the session starts tools
     /// for other commands. Those must not hold the program open for writing by then.
     #[test]
@@ -156,39 +201,14 @@ mod tests {
         let text = format!("#!/bin/sh\nexec {}/bin/rustc \"$@\"\n", real.trim());
         fs::write(&rustc, text).unwrap();
         fs::set_permissions(&rustc, PermissionsExt::from_mode(0o755)).unwrap();
-        let services: &'static Services = Box::leak(Box::new(Services {
-            digests: digest::Digests::new(Some(dir.clone())),
-            stores: store::Stores::at(&format!("file://{}/store", dir.display())),
-            events: events::Events::from_env(),
-            queue: Default::default(),
-            used: Default::default(),
-            space: space::Space::new(&dir).unwrap(),
-        }));
-        services.queue.start();
-        services.queue.pace(queue::Pace::Full);
+        let services = services(&dir);
         let build = |out: &Path| {
             fs::create_dir_all(out).unwrap();
             let args = "--crate-name app --edition=2021 main.rs --crate-type bin \
                         --emit=dep-info,link -C debuginfo=0 --out-dir";
-            let mut env: std::collections::BTreeMap<_, _> = env::vars_os().collect();
-            // Not a build script: its launcher would be a copy of this large test.
-            env.insert("CARGO_BIN_NAME".into(), "app".into());
-            let request = Request {
-                program: rustc.clone().into(),
-                args: args
-                    .split_whitespace()
-                    .map(Into::into)
-                    .chain([out.into()])
-                    .collect(),
-                cwd: dir.clone(),
-                env,
-                script: false,
-                id: String::new(),
-                watch: None,
-                announced: false,
-            };
-            let mut host = Counting(0);
-            assert!(serve(services, request, &mut host).unwrap());
+            let args = format!("{args} {}", out.display());
+            let mut host = Counting(0, || ());
+            assert!(serve(services, request(&rustc, &args, &dir), &mut host).unwrap());
             host.0
         };
         thread::scope(|s| {
@@ -207,16 +227,78 @@ mod tests {
             }
         });
     }
-    /// How often the command ran.
-    struct Counting(u32);
-    impl Host for Counting {
-        fn run(&mut self, request: &Request) -> io::Result<Run> {
-            self.0 += 1;
-            local(request)
-        }
-        fn done(&mut self, status: ExitStatus, _: Option<Streams>) -> io::Result<()> {
-            assert!(status.success());
-            Ok(())
-        }
+    /// A test may delete the target folder, and the next build replace a library, as soon as
+    /// Cargo has ended.
+    #[test]
+    fn a_library_can_go_when_its_user_has_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let (services, library) = (services(&dir), dir.join("liblow.rlib"));
+        fs::write(dir.join("low.rs"), "pub const N: u32 = 1;").unwrap();
+        let main = "fn main() { std::process::exit(low::N as i32) }";
+        fs::write(dir.join("main.rs"), main).unwrap();
+        let here = format!("--edition=2021 -C debuginfo=0 --out-dir {}", dir.display());
+        let low = format!("--crate-name low low.rs --crate-type lib --emit=dep-info,link {here}");
+        let app = format!(
+            "--crate-name app main.rs --crate-type bin --emit=dep-info,link {here} \
+             --extern low={} -L dependency={}",
+            library.display(),
+            dir.display()
+        );
+        let built = |args: &str, then: &mut dyn FnMut()| {
+            let request = request(Path::new("rustc"), args, &dir);
+            let mut host = Counting(0, then);
+            assert!(serve(services, request, &mut host).unwrap());
+            assert!(services.queue.wait(Duration::from_secs(60)));
+            host.0
+        };
+        let program = || Command::new(dir.join("app")).status().unwrap().code();
+        let edit = |more: &str| fs::write(dir.join("main.rs"), format!("{main} {more}")).unwrap();
+        let kept = dir.join("kept");
+        assert_eq!(built(&low, &mut || ()), 1);
+        fs::copy(&library, &kept).unwrap();
+        let back = || {
+            fs::copy(&kept, &library).unwrap();
+        };
+
+        let gone = &mut || fs::remove_file(&library).unwrap();
+        assert_eq!(built(&app, gone), 1);
+        assert_eq!(built(&low, &mut || ()), 0);
+        assert_eq!(built(&app, &mut || ()), 0, "deleted");
+
+        // Another library with the same name.
+        edit("// 1");
+        fs::write(dir.join("low.rs"), "pub const N: u32 = 2;").unwrap();
+        let replace = &mut || {
+            fs::remove_file(&library).unwrap();
+            assert!(local(&request(Path::new("rustc"), &low, &dir))
+                .unwrap()
+                .status
+                .success());
+        };
+        assert_eq!(built(&app, replace), 1);
+        assert_eq!(program(), Some(1));
+        assert_eq!(built(&app, &mut || ()), 1, "replaced");
+        assert_eq!(program(), Some(2));
+        back();
+        assert_eq!(built(&app, &mut || ()), 0, "the first one again");
+        assert_eq!(program(), Some(1));
+
+        // Nobody knows what this one contains.
+        edit("// 2");
+        let link = &mut || fs::hard_link(&library, dir.join("other")).unwrap();
+        assert_eq!(built(&app, link), 1);
+        assert_eq!(built(&app, &mut || ()), 0, "linked");
+        edit("// 3");
+        fs::remove_file(dir.join("other")).unwrap();
+        back();
+        assert_eq!(built(&app, gone), 1);
+        back();
+        assert_eq!(
+            built(&app, &mut || ()),
+            1,
+            "it could have been written before"
+        );
+        assert_eq!(built(&app, &mut || ()), 0);
     }
 }

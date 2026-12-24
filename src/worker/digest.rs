@@ -1,6 +1,9 @@
 //! Selectors, keys and digests of files. Digests are remembered between processes by
 //! the full stat identity of the file.
-use super::files::{at, identity, same};
+use super::{
+    files::{identity, same},
+    held::Held,
+};
 use crate::Blob;
 use anyhow::{ensure, Result};
 use serde::{de::DeserializeOwned, Serialize};
@@ -41,19 +44,6 @@ pub fn settled(m: &fs::Metadata) -> bool {
         .duration_since(UNIX_EPOCH)
         .is_ok_and(|n| n.as_secs() as i64 > m.ctime() + 1)
 }
-/// A shorter file is read faster than looked up.
-const SMALL: u64 = 64 << 10;
-/// Ask the system to read all of a file now. On a slow disk, one request after another
-/// takes several times as long.
-fn ahead(f: &File) {
-    #[cfg(target_os = "linux")]
-    unsafe {
-        use std::os::fd::AsRawFd;
-        libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_WILLNEED);
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = f;
-}
 /// The memory of digests that were already made.
 pub struct Digests {
     dir: Option<PathBuf>,
@@ -67,11 +57,9 @@ impl Digests {
         self.dir.as_deref()
     }
     /// A digest that is made once for each `key`. Losing the memory only costs time.
-    /// `settled` says whether a new one may be remembered.
     pub fn remembered(
         &self,
         key: &impl Serialize,
-        settled: bool,
         make: impl FnOnce() -> Result<Blob>,
     ) -> Result<Blob> {
         let known = self.recall::<Blob>(key);
@@ -79,9 +67,7 @@ impl Digests {
             return Ok(b);
         }
         let b = make()?;
-        if settled {
-            self.remember(key, &b);
-        }
+        self.remember(key, &b);
         Ok(b)
     }
     /// What takes long to find out. Others who need it at the same time wait for it.
@@ -124,61 +110,42 @@ impl Digests {
             Ok(())
         })();
     }
-    /// The digests of many files. Before a link, all the libraries that were just compiled
-    /// are read while Cargo waits, so this uses several processors.
-    pub fn all<'a>(
-        &self,
-        paths: impl IntoIterator<Item = &'a PathBuf>,
-    ) -> Result<BTreeMap<&'a PathBuf, Blob>> {
-        let paths: Vec<_> = BTreeSet::from_iter(paths).into_iter().collect();
-        let (next, found) = (AtomicUsize::new(0), Mutex::new(BTreeMap::new()));
-        let work = || -> Result<()> {
-            while let Some(p) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
-                let b = self.of(p)?;
-                found.lock().unwrap().insert(*p, b);
-            }
-            Ok(())
-        };
-        let most = available_parallelism().map_or(1, usize::from).min(8);
-        thread::scope(|s| {
-            let others: Vec<_> = (1..most.min(paths.len())).map(|_| s.spawn(work)).collect();
-            let mine = work();
-            others
-                .into_iter()
-                .fold(mine, |r, t| r.and(t.join().expect("no panics")))
-        })?;
-        Ok(found.into_inner().unwrap())
-    }
     /// Remember the contents of a file that was just finished, for the commands that read
     /// it next. Only for the process that knows it is finished, and that read `contents`
     /// long enough after `finished` for a later change to show in the file's times.
     pub fn learn(&self, p: &Path, finished: &fs::Metadata, contents: &Blob) -> Result<()> {
         let m = fs::metadata(p)?;
         ensure!(same(p, &identity(finished), &identity(&m)), "replaced");
-        if m.len() >= SMALL {
-            self.remember(&("file/1", p, stamp(&m)), contents);
-        }
+        self.remember(&("file/1", p, stamp(&m)), contents);
         Ok(())
     }
     /// The digest of a file.
     pub fn of(&self, p: &Path) -> Result<Blob> {
-        let f = at(p, File::open(p))?;
-        let m = f.metadata()?;
-        ensure!(m.is_file(), "input is not a regular file");
-        let stamp = stamp(&m);
-        let read = || -> Result<Blob> {
-            ahead(&f);
-            let b = Blob::read(&f)?;
-            let now = f.metadata()?;
-            ensure!(
-                same(p, &identity(&m), &identity(&now)),
-                "input changed while reading"
-            );
-            Ok(b)
-        };
-        if m.len() < SMALL {
-            return read();
-        }
-        self.remembered(&("file/1", p, stamp), settled(&m), read)
+        Held::alone(p)?.digest(self)
     }
+}
+/// What `make` finds out about each of many things, with several processors: before a link,
+/// all the libraries that were just compiled are read.
+pub fn each<K: Ord + Copy + Send + Sync, T: Send>(
+    all: impl IntoIterator<Item = K>,
+    make: impl Fn(K) -> Result<T> + Sync,
+) -> Result<BTreeMap<K, T>> {
+    let all: Vec<_> = BTreeSet::from_iter(all).into_iter().collect();
+    let (next, found) = (AtomicUsize::new(0), Mutex::new(BTreeMap::new()));
+    let work = || -> Result<()> {
+        while let Some(k) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let made = make(*k)?;
+            found.lock().unwrap().insert(*k, made);
+        }
+        Ok(())
+    };
+    let most = available_parallelism().map_or(1, usize::from).min(8);
+    thread::scope(|s| {
+        let others: Vec<_> = (1..most.min(all.len())).map(|_| s.spawn(work)).collect();
+        let mine = work();
+        others
+            .into_iter()
+            .fold(mine, |r, t| r.and(t.join().expect("no panics")))
+    })?;
+    Ok(found.into_inner().unwrap())
 }
