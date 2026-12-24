@@ -10,7 +10,9 @@ use crate::{
     worker::{
         events::Events,
         executor::{when_idle, Request, Run},
-        limit, serve,
+        limit,
+        queue::{self, Pace},
+        serve,
         services::{ci, folder, Services},
         Host, Streams,
     },
@@ -19,10 +21,11 @@ use anyhow::Result;
 use std::{
     env,
     fs::{self, File},
-    io,
+    io::{self, Read},
     os::{
         fd::{AsRawFd, RawFd},
         unix::{
+            fs::FileTypeExt,
             net::{UnixListener, UnixStream},
             process::ExitStatusExt,
         },
@@ -32,7 +35,7 @@ use std::{
     process::{id, ExitStatus},
     sync::{Condvar, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Where the session of `owner` listens.
@@ -113,7 +116,13 @@ fn start(owner: Process, path: &Path, cargo: Option<Process>) -> io::Result<Unix
             detach(listener.as_raw_fd());
             // Without services everybody sees that the session is gone.
             if let Ok(services) = Services::new() {
-                listen(&services, &listener, &owner, cargo, path);
+                listen(
+                    Box::leak(Box::new(services)),
+                    &listener,
+                    &owner,
+                    cargo,
+                    path,
+                );
             }
             unsafe { libc::_exit(0) }
         }
@@ -129,7 +138,8 @@ fn named<T>(path: &Path, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T
 }
 
 /// Cargo has ended, so tell its session. A machine that runs CI may be gone in a moment, so
-/// wait there until the store has everything; elsewhere the session goes on alone.
+/// wait there until the store has everything, also from earlier builds. Elsewhere the sessions
+/// go on alone.
 pub(super) fn finish(path: &Path, started: Option<UnixStream>) {
     let end = |mut session: UnixStream| -> Result<()> {
         send(&mut session, &Ask::End)?;
@@ -145,6 +155,19 @@ pub(super) fn finish(path: &Path, started: Option<UnixStream>) {
     // The same one, except if its name was gone and a compile started another.
     for session in [connect(path).ok(), started].into_iter().flatten() {
         let _ = end(session);
+    }
+    if ci() {
+        let all = path.parent().and_then(|d| fs::read_dir(d).ok());
+        let all = all.into_iter().flatten().flatten();
+        let sessions = all.filter(|e| e.file_type().is_ok_and(|t| t.is_socket()));
+        let asked = sessions.filter(|e| e.path() != path).filter_map(|e| {
+            let mut session = connect(&e.path()).ok()?;
+            send(&mut session, &Ask::Finish).ok()?;
+            Some(session)
+        });
+        for mut session in asked.collect::<Vec<_>>() {
+            let _ = session.read(&mut [0]);
+        }
     }
 }
 pub(super) fn tell(text: &str) {
@@ -190,46 +213,81 @@ struct State {
     ended: bool,
     /// The `kiri` command, once its Cargo has ended.
     command: Option<UnixStream>,
+    /// Somebody waits until everything is stored.
+    hurry: bool,
 }
 /// How often to look whether the owner still runs.
 const LOOK: Duration = Duration::from_millis(100);
+/// So long after the last compile of its own build, a session waits for those of others.
+const LONG: Duration = Duration::from_secs(10);
 
 /// Ends the process when its owner has ended and all uploads are done.
 /// `cargo`: the one that a `kiri` command runs.
 fn listen(
-    services: &Services,
+    services: &'static Services,
     listener: &UnixListener,
     owner: &Process,
     cargo: Option<Process>,
     path: &Path,
 ) {
     let (state, changed) = (&Mutex::new(State::default()), &Condvar::new());
-    let command = cargo.is_some();
+    let (command, queue) = (cargo.is_some(), &services.queue);
+    queue.start();
+    // Only `kiri` can wait at the end, and what is done by then need not be waited for.
+    state.lock().unwrap().hurry = ci();
     thread::scope(|scope| {
         scope.spawn(move || {
             for conn in listener.incoming() {
                 let Ok(conn) = conn else { continue };
                 scope.spawn(move || {
-                    answer(services, conn, state, command);
+                    answer(services, conn, state, command, owner);
                     changed.notify_all();
                 });
             }
         });
+        // Whether somebody compiled when it was asked last. One look can fall between two
+        // compiles of a build.
+        let mut busy = true;
+        let mut used = Instant::now();
+        let mut look = |s: &State| {
+            if s.active > 0 {
+                used = Instant::now();
+            }
+            let was = std::mem::replace(&mut busy, !queue::nobody_compiles());
+            queue.pace(match (busy || was, used.elapsed() > LONG) {
+                _ if s.hurry => Pace::Full,
+                (false, _) => Pace::Full,
+                (true, true) => Pace::Slow,
+                (true, false) => Pace::Wait,
+            });
+        };
         let mut s = state.lock().unwrap();
         while s.command.is_none() && owner.runs() {
+            look(&s);
             s = changed.wait_timeout(s, LOOK).unwrap().0;
         }
-        let _ = fs::remove_file(path);
         let mut command = s.command.take();
         if let (None, Some(cargo)) = (&command, cargo) {
             // `kiri` was killed. Linux has ended its Cargo then, macOS has not.
             cargo.signal(libc::SIGKILL);
         }
         if let Some(command) = &mut command {
-            let _ = send(command, &(services.events.take_said(), s.active));
+            let left = s.active + queue.left();
+            let _ = send(command, &(services.events.take_said(), left));
         }
-        while s.active > 0 {
-            s = changed.wait(s).unwrap();
+        // It keeps its name meanwhile: somebody may ask it to finish.
+        loop {
+            look(&s);
+            if s.active > 0 {
+                s = changed.wait_timeout(s, LOOK).unwrap().0;
+                continue;
+            }
+            drop(s);
+            let done = queue.wait(LOOK);
+            s = state.lock().unwrap();
+            if done && s.active == 0 {
+                break;
+            }
         }
         if s.served == 0 {
             // Everything was fresh.
@@ -242,13 +300,22 @@ fn listen(
             let _ = send(command, &services.events.take_said());
         }
         drop(command);
+        services.events.leave();
+        services.space.end();
         when_idle(limit::keep);
+        let _ = fs::remove_file(path);
         // The listener still waits. Whoever connects now finds no session.
         unsafe { libc::_exit(0) }
     });
 }
 
-fn answer(services: &Services, mut conn: UnixStream, state: &Mutex<State>, command: bool) {
+fn answer(
+    services: &'static Services,
+    mut conn: UnixStream,
+    state: &Mutex<State>,
+    command: bool,
+    owner: &Process,
+) {
     let request = match recv(&mut conn) {
         Ok(Ask::Do(request)) => request,
         Ok(Ask::End) => {
@@ -258,8 +325,19 @@ fn answer(services: &Services, mut conn: UnixStream, state: &Mutex<State>, comma
             }
             return;
         }
+        Ok(Ask::Finish) => {
+            if !owner.runs() {
+                state.lock().unwrap().hurry = true;
+                while !services.queue.wait(LOOK) {}
+            }
+            return;
+        }
         Err(_) => return,
     };
+    let _compiling = queue::compiling();
+    if !state.lock().unwrap().hurry {
+        services.queue.pace(Pace::Wait);
+    }
     let mut asker = Asker {
         conn: Some(conn),
         state,
@@ -273,7 +351,7 @@ fn answer(services: &Services, mut conn: UnixStream, state: &Mutex<State>, comma
     }
     // Whatever goes wrong, Cargo's process sees the end of the stream and does the work itself.
     let _ = catch_unwind(AssertUnwindSafe(move || {
-        if !serve(services, &request, &mut asker)? {
+        if !serve(services, request, &mut asker)? {
             asker.send(&Reply::NotReused)?;
         }
         io::Result::Ok(())

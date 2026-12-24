@@ -270,11 +270,11 @@ pub fn store(services: &Services, request: &Request, command: &Blob, cost: &Cost
         if !replace && cost.cpu / PART < Duration::from_millis(size * 1000 / RATE) {
             return Ok(None);
         }
-        let stage = Stage::new()?;
+        let stage = Stage::new(&services.space)?;
+        stage.take(size)?;
         let (_files, names) = when_idle(|| {
-            // Not in the build's folders: someone may be deleting them. A local store takes
-            // them over while they have their names.
-            let files = pieces::pack(&services.stores.space(), |w| archive::write(&from, w))?;
+            // Not in the build's folders: someone may be deleting them.
+            let files = pieces::pack(services.space.dir(), |w| archive::write(&from, w))?;
             latest(folder, lock)?;
             let names = names(files.len());
             for (n, f) in names.iter().zip(&files) {
@@ -293,12 +293,12 @@ pub fn store(services: &Services, request: &Request, command: &Blob, cost: &Cost
         };
         fs::write(stage.join(LIST), serde_json::to_vec(&place)?)?;
         let entry = entry(command, &place)?;
-        let _turn = services.stores.turn(&entry);
         let none = Streams::default();
+        let (files, list) = (stage.items(&names)?, stage.items(&[LIST.into()])?);
         let send = async |db: &Store| {
-            db.publish(&entry, &names, &stage, &none).await?;
+            db.publish(&entry, &files, &none, stage.dir()).await?;
             // Last: it leads to the files. Those it led to before belong to nothing now.
-            db.publish(command, &[LIST.into()], &stage, &none).await?;
+            db.publish(command, &list, &none, stage.dir()).await?;
             db.file(command, command, &entry, 1)
         };
         services.stores.everywhere(send, |_, _| ())?;

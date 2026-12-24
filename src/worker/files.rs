@@ -1,7 +1,7 @@
 //! The files a compile may read, and noticing when one of them changes.
 use super::{digest::Digests, executor::Request, rustc::Unit};
 use crate::Blob;
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env::consts::DLL_EXTENSION,
@@ -81,29 +81,67 @@ pub fn generated(request: &Request) -> Result<BTreeSet<PathBuf>> {
     Ok(files)
 }
 const ASIDE: [&str; 3] = ["tests", "benches", "examples"];
-pub type Listing = BTreeMap<PathBuf, Option<(u64, u64)>>;
-/// The same files, each with the inode it is now, so that a deleted file, a renamed
-/// directory or a retargeted link shows although no remaining file is newer.
+/// Which file it is and what state it is in: device, inode, length and time of the last
+/// write. Not ctime, which also moves when Cargo links a finished file to another place. Of a
+/// folder only which one it is.
+pub type Identity = (u64, u64, u64, Time);
+pub fn identity(m: &fs::Metadata) -> Identity {
+    let (len, time) = match m.is_dir() {
+        true => (0, (0, 0)),
+        false => (m.len(), modified(m)),
+    };
+    (m.dev(), m.ino(), len, time)
+}
+/// Whether the file `p` is still what it was `then`.
+pub fn same(p: &Path, then: &Identity, now: &Identity) -> bool {
+    // Cargo sets back the time of metadata after a check, while others may be reading it.
+    let set_back = p.extension() == Some(OsStr::new("rmeta")) && now.3 < then.3;
+    let now = if set_back {
+        (now.0, now.1, now.2, then.3)
+    } else {
+        *now
+    };
+    now == *then
+}
+pub type Listing = BTreeMap<PathBuf, Option<Identity>>;
+/// The files of a package as they are now, so that a deleted file, a renamed directory or a
+/// retargeted link shows although no remaining file is newer.
 pub fn listing(request: &Request, unit: &Unit) -> Listing {
-    let files = macro_inputs(request, unit).map(|v| v.0).unwrap_or_default();
-    files
+    identities(macro_inputs(request, unit).map(|v| v.0).unwrap_or_default())
+}
+/// What these names lead to now. None: nothing.
+pub fn identities(names: impl IntoIterator<Item = PathBuf>) -> Listing {
+    let now = |p: &Path| Some(identity(&fs::metadata(p).ok()?));
+    names
         .into_iter()
-        .map(|p| {
-            let m = fs::metadata(&p).ok().map(|m| (m.dev(), m.ino()));
-            (p, m)
-        })
+        .map(|p| (now(&p), p))
+        .map(|(m, p)| (p, m))
         .collect()
+}
+/// An error if something else is under one of these names now. What is gone was not read
+/// since either.
+pub fn unreplaced(then: &Listing) -> Result<()> {
+    for (p, now) in identities(then.keys().cloned()) {
+        let Some(now) = now else { continue };
+        let same = then[&p].is_some_and(|then| same(&p, &then, &now));
+        ensure!(same, "replaced after it was read: {}", p.display());
+    }
+    Ok(())
+}
+/// An error of the system does not say which file it is about.
+pub fn at<T>(p: &Path, found: io::Result<T>) -> Result<T> {
+    found.with_context(|| p.display().to_string())
 }
 /// Missing files are listed too. Follows links; a directory met again is listed by name.
 fn walk(root: PathBuf, package: bool, found: &mut BTreeSet<PathBuf>) -> Result<()> {
     let aside = ASIDE.map(|d| root.join(d));
     let (mut seen, mut todo) = (BTreeSet::new(), vec![root]);
     while let Some(p) = todo.pop() {
-        if !p.is_dir() || !seen.insert(p.canonicalize()?) {
+        if !p.is_dir() || !seen.insert(at(&p, p.canonicalize())?) {
             found.insert(p);
             continue;
         }
-        let mut inside = fs::read_dir(&p)?
+        let mut inside = at(&p, fs::read_dir(&p))?
             .map(|e| Ok(e?.path()))
             .collect::<io::Result<Vec<_>>>()?;
         inside.sort();
@@ -127,26 +165,34 @@ pub fn libraries(
     kind: &str,
     dir: &Path,
 ) -> Result<Option<BTreeMap<PathBuf, Blob>>> {
+    let Some(files) = library_files(kind, dir)? else {
+        return Ok(None);
+    };
+    let digest = |p: PathBuf| digests.of(&p).map(|b| (p, b));
+    files
+        .into_iter()
+        .map(digest)
+        .collect::<Result<_>>()
+        .map(Some)
+}
+pub fn library_files(kind: &str, dir: &Path) -> Result<Option<Vec<PathBuf>>> {
     let entries = match fs::read_dir(dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        v => v?,
+        v => at(dir, v)?,
     };
-    let mut found = BTreeMap::new();
+    let mut found = Vec::new();
     for e in entries {
         let p = e?.path();
         // The library named `sub/x` is DIR/libsub/x.a.
         if p.is_dir() && p.file_name().unwrap().as_bytes().starts_with(b"lib") {
-            found.extend(libraries(digests, kind, &p)?.unwrap_or_default());
+            found.extend(library_files(kind, &p)?.unwrap_or_default());
         }
         let ext = p.extension().and_then(OsStr::to_str).unwrap_or("");
-        if !(matches!(ext, "a" | "o" | "lib")
-            || (kind != "native" && (matches!(ext, "rlib" | "rmeta") || ext == DLL_EXTENSION)))
-            || !p.is_file()
-        {
-            continue;
+        let library = matches!(ext, "a" | "o" | "lib")
+            || (kind != "native" && (matches!(ext, "rlib" | "rmeta") || ext == DLL_EXTENSION));
+        if library && p.is_file() {
+            found.push(p);
         }
-        let b = digests.of(&p)?;
-        found.insert(p, b);
     }
     Ok(Some(found))
 }

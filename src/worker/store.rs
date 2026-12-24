@@ -3,7 +3,8 @@ use super::{
     executor::when_idle,
     limit::{self, Filed},
     services::{ci, folder},
-    stage::Stage,
+    space::{fits, made},
+    stage::Item,
 };
 use crate::{
     remote::{is_packed, Copying, Remote},
@@ -18,7 +19,7 @@ use std::{
     fs::{self, File},
     future::Future,
     io::{self, Write},
-    os::{fd::AsRawFd, unix::fs::PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -38,7 +39,6 @@ pub type Streams = (Vec<u8>, Vec<u8>);
 /// The configured stores.
 pub struct Stores {
     tiers: Vec<Arc<Tier>>,
-    dir: Option<PathBuf>,
     /// The connections live on it.
     runtime: Runtime,
 }
@@ -56,8 +56,7 @@ pub struct Tier {
     pause: Mutex<Duration>,
 }
 impl Stores {
-    /// `dir` is shared by all processes of this user.
-    pub fn from_env(dir: Option<PathBuf>) -> io::Result<Self> {
+    pub fn from_env() -> io::Result<Self> {
         let set = |k| env::var(k).ok().filter(|v| !v.is_empty());
         let instance = set("KIRI_STORE_INSTANCE").unwrap_or_default();
         let local = set("KIRI_LOCAL_STORE").map(|d| format!("file://{d}"));
@@ -78,20 +77,16 @@ impl Stores {
         let tiers = [("local", local), ("shared", shared)];
         let tiers = tiers.into_iter().filter_map(|(n, u)| Some((n, u?)));
         let tiers = tiers.map(|(n, url)| Tier::new(n, url, &instance)).collect();
-        Self::new(tiers, dir)
+        Self::new(tiers)
     }
-    fn new(tiers: Vec<Arc<Tier>>, dir: Option<PathBuf>) -> io::Result<Self> {
+    fn new(tiers: Vec<Arc<Tier>>) -> io::Result<Self> {
         let mut runtime = tokio::runtime::Builder::new_multi_thread();
         let runtime = runtime.worker_threads(2).enable_all().build()?;
-        Ok(Self {
-            tiers,
-            dir,
-            runtime,
-        })
+        Ok(Self { tiers, runtime })
     }
     #[cfg(test)]
     pub fn at(url: &str) -> Self {
-        Self::new(vec![Tier::new("local", url.into(), "")], None).unwrap()
+        Self::new(vec![Tier::new("local", url.into(), "")]).unwrap()
     }
     pub fn block_on<T>(&self, f: impl Future<Output = Result<T>>) -> Result<T> {
         self.runtime.block_on(f)
@@ -105,14 +100,6 @@ impl Stores {
     pub fn tiers(&self) -> Vec<&Arc<Tier>> {
         let up = |t: &&Arc<Tier>| !t.first.initialized() || t.store.lock().unwrap().is_ok();
         self.tiers.iter().filter(up).collect()
-    }
-    /// Wait until fewer than eight uploads run. Test programs can take longer to upload
-    /// than to compile, and would otherwise pile up and slow the build down.
-    pub fn turn(&self, key: &Blob) -> Option<File> {
-        let slot = format!("upload.{}", key.hash.as_bytes()[0] % 8);
-        let f = File::create(self.dir.as_ref()?.join(slot)).ok()?;
-        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
-        Some(f)
     }
     /// Store something in every store that answers. One that has it is enough, and one
     /// that fails does not stop the others.
@@ -137,15 +124,10 @@ impl Stores {
         }
         stored
     }
-    /// Where a large file can be made: /tmp may be in memory.
-    pub fn space(&self) -> PathBuf {
-        let mut dirs = self
-            .tiers
-            .iter()
-            .filter_map(|t| t.url.strip_prefix("file://"));
-        let objects = dirs.next().map(|d| Path::new(d).join("objects"));
-        let there = objects.filter(|d| fs::create_dir_all(d).is_ok());
-        there.unwrap_or_else(env::temp_dir)
+    /// Of the nearest store that is one.
+    pub fn folder(&self) -> Option<PathBuf> {
+        let mut folders = self.tiers.iter().map(|t| t.url.strip_prefix("file://"));
+        folders.find_map(|d| d.map(Into::into))
     }
     /// Nobody waits again for a store that did not answer, until it does. One slow answer on
     /// a busy machine is no reason to lose what the rest of the build makes.
@@ -329,8 +311,8 @@ impl Store {
     }
     /// Whether everything stored under `key` is there. A server answers for the contents
     /// of what it has.
-    pub async fn whole(&self, key: &Blob) -> Result<bool> {
-        let dir = tempfile::tempdir()?;
+    pub async fn whole(&self, key: &Blob, dir: &Path) -> Result<bool> {
+        let dir = tempfile::tempdir_in(dir)?;
         let Some(r) = self.record(&entry(key)?, dir.path()).await? else {
             return Ok(false);
         };
@@ -390,26 +372,25 @@ impl Store {
         let files = r.files.into_iter().map(|f| (f.name, f.contents)).collect();
         Ok(Some((streams, files)))
     }
-    /// Store the files `names` of `stage` under `key`. The entry is written last.
+    /// Store `items` under `key`. The entry is written last. `dir` is for small files.
     pub async fn publish(
         &self,
         key: &Blob,
-        names: &[String],
-        stage: &Stage,
+        items: &[Item],
         streams: &Streams,
+        dir: &Path,
     ) -> Result<()> {
         let entry = entry(key)?;
-        let copies = tempfile::tempdir()?;
+        let copies = tempfile::tempdir_in(dir)?;
         let mut objects = BTreeMap::new();
         let mut files = Vec::new();
-        for n in names {
-            let (contents, mode) = stage.describe(n)?;
+        for i in items {
             files.push(Member {
-                name: n.clone(),
-                mode,
-                contents: contents.clone(),
+                name: i.name.clone(),
+                mode: i.mode,
+                contents: i.contents.clone(),
             });
-            objects.insert(contents, stage.source(n)?);
+            objects.insert(i.contents.clone(), i.path.clone());
         }
         let mut add = |bytes: &[u8]| -> Result<Blob> {
             let b = Blob::bytes(bytes);
@@ -482,13 +463,12 @@ fn keep(d: &Path, entry: &Blob, manifest: &Blob, objects: &BTreeMap<Blob, PathBu
         }
         let packed = is_packed(f)?;
         let to = place(d, b, packed);
-        // One that Kiri packed in this folder only needs its name.
-        let folder = |p: &Path| p.parent()?.canonicalize().ok();
-        let own = f.canonicalize().ok();
-        let own = own.filter(|p| packed && folder(p) == folder(&to));
+        // One that Kiri packed only needs its name. Nobody will write to it.
+        let own = f.canonicalize().ok().filter(|p| packed && made(d, p));
         if own.is_some_and(|p| fs::hard_link(p, &to).is_ok()) {
             continue;
         }
+        fits(d, b.size, 0)?;
         let mut made = tempfile::NamedTempFile::new_in(d.join("objects"))?;
         if packed {
             io::copy(&mut File::open(f)?, &mut made)?;
@@ -546,7 +526,8 @@ fn sorted(v: &impl Serialize) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
+    use crate::worker::space::Space;
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
     use std::{
         net::{TcpListener, TcpStream},
         thread::sleep,
@@ -626,24 +607,28 @@ mod tests {
         assert!(waited >= LOOKUP, "it could be reached");
         assert!(waited < LOOKUP + LOOKUP / 2, "{waited:?}");
     }
-    /// Compiler state can be gigabytes, and Kiri packs it where a local store has its files.
+    /// Compiler state can be gigabytes, and Kiri packs it on the disk of the store.
     #[test]
-    fn what_was_packed_in_the_store_is_not_copied() -> Result<()> {
+    fn what_kiri_packed_is_not_copied() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let url = format!("file://{}", dir.path().join("store").display());
-        let stores = Stores::at(&url);
+        let store = dir.path().join("store");
+        let stores = Stores::at(&format!("file://{}", store.display()));
         let packed = zstd::encode_all(&b"state"[..], 1)?;
-        let (inside, outside) = (stores.space(), dir.path().to_owned());
-        for (place, copied) in [(inside, false), (outside, true)] {
+        let space = Space::new(&store)?;
+        for (place, copied) in [(space.dir(), false), (dir.path(), true)] {
             let mut made = tempfile::NamedTempFile::new_in(place)?;
             made.write_all(&packed)?;
-            let stage = Stage::new()?;
-            std::os::unix::fs::symlink(made.path(), stage.join("0"))?;
-            let key = Blob::bytes(&[copied.into()]);
-            let (names, none) = (["0".into()], Streams::default());
-            let send = async |db: &Store| db.publish(&key, &names, &stage, &none).await;
+            let item = Item {
+                name: "0".into(),
+                mode: 0o600,
+                contents: Blob::bytes(&packed),
+                path: made.path().into(),
+            };
+            let (key, none) = (Blob::bytes(&[copied.into()]), Streams::default());
+            let items = [item];
+            let send = async |db: &Store| db.publish(&key, &items, &none, dir.path()).await;
             stores.everywhere(send, |_, e| panic!("{e:#}"))?;
-            let kept = object(&dir.path().join("store"), &Blob::bytes(&packed));
+            let kept = object(&store, &Blob::bytes(&packed));
             let same = fs::metadata(&kept)?.ino() == made.as_file().metadata()?.ino();
             assert_eq!(same, !copied);
             drop(made);

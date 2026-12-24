@@ -3,7 +3,7 @@ use crate::{
     worker::{
         asked::{names, Listener},
         executor::{Request, Run},
-        files::{modified, newest, Time},
+        files::{at, identities, modified, newest, Listing, Time},
         kinds::archive::{pack, unpack},
         pipeline::Action,
         places::Places,
@@ -23,10 +23,11 @@ use std::{
     fs, io,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// None if there is no store, or this run cannot be stored.
-pub fn recognise<'a>(services: &'a Services, request: &'a Request) -> Option<Script<'a>> {
+pub fn recognise(services: &'static Services, request: &Arc<Request>) -> Option<Script> {
     if services.stores.none() {
         return None;
     }
@@ -46,9 +47,9 @@ pub struct Declared {
     /// Not declared, but the script asked for it.
     asked: BTreeSet<String>,
 }
-pub struct Script<'a> {
-    services: &'a Services,
-    given: &'a Request,
+pub struct Script {
+    services: &'static Services,
+    given: Arc<Request>,
     /// The same, with the listener in its environment.
     request: Request,
     listener: Option<Listener>,
@@ -77,7 +78,7 @@ const IMAGE: &[&str] = if cfg!(target_os = "macos") {
     &["/usr", "/lib", "/lib64", "/bin", "/etc", "/opt"]
 };
 
-impl Action for Script<'_> {
+impl Action for Script {
     type Reads = Declared;
     const LIST: &'static str = "declared.json";
     type Before = Vec<Found>;
@@ -126,7 +127,7 @@ impl Action for Script<'_> {
             &self.given.cwd,
             &vars,
             upstream,
-            tools(&self.services.digests, self.given)?,
+            tools(&self.services.digests, &self.given)?,
         ))?;
         processor::bind(key, vars.iter().filter_map(|(_, v)| v.to_str()))
     }
@@ -160,15 +161,25 @@ impl Action for Script<'_> {
     }
     fn before(&self) -> Result<Vec<Found>> {
         // Files of an earlier run would be stored under the present inputs.
-        let empty = fs::read_dir(&self.out)?.next().is_none();
+        let empty = at(&self.out, fs::read_dir(&self.out))?.next().is_none();
         ensure!(empty, "OUT_DIR was not empty");
         self.package(!self.fixed(&self.given.cwd))
     }
-    fn collect(&self, _: Time, stage: &mut Stage) -> Result<()> {
+    fn collect(&self, _: Time, run: &Run, stage: &mut Stage) -> Result<Listing> {
         if let Some(l) = &self.listener {
             stage.hold(ASKED, &l.list())?;
         }
-        pack(&self.out, &stage.join(ARCHIVE))
+        pack(&self.out, &stage.join(ARCHIVE), |size| stage.take(size))?;
+        let cwd = &self.given.cwd;
+        let package = if self.fixed(cwd) {
+            vec![]
+        } else {
+            self.package(false)?
+        };
+        let declared = declared(&run.stdout).files;
+        let declared = declared.into_iter().map(|p| cwd.join(p));
+        let read = package.into_iter().map(|f| f.path).chain(declared);
+        Ok(identities(read.chain([cwd.clone()])))
     }
     fn reads(&self, run: &Run, stage: &Stage) -> Result<Declared> {
         if let Some(p) = self.elsewhere(&run.stdout) {
@@ -224,13 +235,13 @@ impl Action for Script<'_> {
         Ok(())
     }
 }
-impl<'a> Script<'a> {
-    fn new(services: &'a Services, request: &'a Request) -> Result<Self> {
+impl Script {
+    fn new(services: &'static Services, request: &Arc<Request>) -> Result<Self> {
         let digests = &services.digests;
         let rustc = request.var("RUSTC").context("no RUSTC")?;
         let home = request.cargo_home();
         let out = PathBuf::from(request.var("OUT_DIR").context("no OUT_DIR")?);
-        let mut started = request.clone();
+        let mut started = Request::clone(request);
         // Without it the run is stored all the same, as that of a static program is.
         let beside = out.parent().unwrap_or(&out);
         let listener = Listener::new(Path::new(&request.program), beside).unwrap_or_default();
@@ -241,7 +252,7 @@ impl<'a> Script<'a> {
         Ok(Self {
             services,
             places: Places::new(request, &out, &sys),
-            given: request,
+            given: request.clone(),
             request: started,
             listener,
             label: request
@@ -314,7 +325,7 @@ impl<'a> Script<'a> {
         // It moves when a name is added or removed.
         let time = (!walk.package).then(|| modified(&m));
         add(m.mode(), time, None);
-        let mut names: Vec<_> = fs::read_dir(p)?
+        let mut names: Vec<_> = at(p, fs::read_dir(p))?
             .map(|e| e.map(|e| e.path()))
             .collect::<io::Result<_>>()?;
         names.sort();

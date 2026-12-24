@@ -6,6 +6,7 @@
 use super::{
     digest::{key, Digests},
     executor::Request,
+    files::at,
     rustc::{codegen, Unit},
     toolchain::executable,
 };
@@ -231,7 +232,7 @@ pub fn consumed(
     list: &[u8],
 ) -> Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)> {
     let (read, absent) = system::read(list)?;
-    let (real, out) = (sys.canonicalize()?, u.out.canonicalize()?);
+    let (real, out) = (sys.canonicalize()?, at(&u.out, u.out.canonicalize())?);
     // What this compile made itself and leaves there for debuggers. The linker lists paths
     // as they were given, which can lead through a link.
     let own = |p: &Path| {

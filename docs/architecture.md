@@ -70,9 +70,25 @@ selector ─ look up what the last run read ─ key ─ look up the result ─ i
 
 There are two keys because the inputs are known only after a run. The **selector** covers what is known before: command, tools, working directory. It leads to the names of what the last run **read**. The **key** covers the present contents of those names.
 
-`collect` takes hold of the outputs before Cargo continues. It keeps the finished files open rather than copying them, so it takes no time or space, and later steps, or deleting the target, cannot change what is stored. The rest is an `Upload`, a value that the session can queue.
+`collect` takes hold of the outputs before Cargo continues. It keeps the finished files open rather than copying them, and notes the identity of each output and of everything the command read: device, inode, length and time. Then, still at once, the key is made, and the identities are compared again. If an input is another one by then, the result is not stored. After that an edit, another build in the same target or a deleted target changes neither the key nor what is stored under it. An output that is written to in place is not stored.
 
-The build comes first. A finished library is hashed at once, because the next compiles need its digest for their keys. Making the key of the finished command, and filling a local store, then only get the processor and disk time that nobody else wants (on Linux). The exchange with a shared store has normal priority: its time limits must measure the store, not a delay of Kiri's own.
+Some outputs cannot be kept open, so they are copied: `OUT_DIR` is packed into one file, and macOS copies a file that is on another disk than the store. `space.rs` keeps these copies on the store's disk, never in `TMPDIR`. The next session deletes what a killed one left there.
+
+The build comes first. Compressing and writing slow it down even at the lowest priority, so finished results wait in the session's `queue.rs`, and incremental state waits behind them. The queue goes on when nobody compiles: every session of a user holds a lock on one file while it has an open compile, and looks ten times a second whether anyone else does. During a long build its own results wait until the build pauses or ends. For the builds of others a session waits ten seconds after its own last compile. Then it stores two results at a time beside them.
+
+What waits must not fill a disk or use up the open files:
+
+- Copies, and outputs whose files were deleted meanwhile, take space of their own. They are stored at once, beside the build.
+- If either would take more than a quarter of the free space, the result is not stored, and Kiri says so once.
+- Two results at a time are stored beside the build when all that wait are larger than a quarter of the free space, and eight when they take half of the files that the session may open.
+
+The end of Cargo, also by Ctrl-C or a kill, does not stop the session: it stores what waits. If the session itself is killed, or the machine goes down, everything that still waits is lost. After a long build without a pause that can be nearly all of it. The next build compiles it again.
+
+Two builds can wait with results for the same selector. The list of what was read is then that of the later compile, whichever is stored first.
+
+With `CI` set the queue never waits. The machine may be gone after the build, so what is stored beside it need not be waited for at the end. For the same reason `kiri` then also asks sessions of earlier builds to finish, and waits for them.
+
+Making keys and filling a local store only get the processor and disk time that nobody else wants (on Linux). The exchange with a shared store has normal priority: its time limits must measure the store, not a delay of Kiri's own.
 
 Two steps of an action concern speed only. `prepare` runs just before the command and may fill a folder with what makes it quicker; `keep` runs after the result was stored and saves that for others. A compile uses them for rustc's incremental state. Neither may change the result: if the command crashes over what `prepare` brought, it runs again without.
 
@@ -97,6 +113,8 @@ Cargo starts build scripts itself. After one was compiled or restored, `kinds/la
 | `places.rs` | the folders that differ between checkouts: their symbols in keys, and which results depend on them |
 | `state.rs` | rustc's incremental state: filling an empty folder before a compile, storing it after one |
 | `events.rs` | the metrics file, and one `kiri:` line per session |
+| `queue.rs` | the results that are not stored yet, and whether anyone compiles |
+| `space.rs` | the files that Kiri makes itself before it stores them, and the space they may take |
 | `services.rs` | putting these together |
 | `stage.rs` | the files of one result, on their way to or from a store |
 | `files.rs` | the files of a package, and noticing when they change |

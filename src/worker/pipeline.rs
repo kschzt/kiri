@@ -2,10 +2,12 @@
 //! See docs/architecture.md.
 use super::{
     executor::{announces, crashed, is_artifact, when_idle, Cost, Request, Run},
-    files::{self, Time},
+    files::{self, Listing, Time},
     places::{Bound, Places},
+    queue::Step,
     services::Services,
-    stage::Stage,
+    space::{is_full, Full},
+    stage::{Item, Stage},
     store::{within, Store, Streams, Tier, LOOKUP, TRANSFER},
 };
 use crate::Blob;
@@ -17,15 +19,12 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::ExitStatus,
-    sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     time::Instant,
 };
 
 /// A command whose result can be stored, and what is particular to its kind.
-pub trait Action: Sync {
+pub trait Action: Send + Sync + 'static {
     /// Names of what a run read. Stored under the selector; contents never are.
     type Reads: Serialize + DeserializeOwned + Send;
     /// The file name under which they are stored.
@@ -74,9 +73,9 @@ pub trait Action: Sync {
 
     /// An error means that this run cannot be stored.
     fn before(&self) -> Result<Self::Before>;
-    /// Hand over the stored files of the run that began at `start`. Cargo waits for this,
-    /// so nothing large is copied.
-    fn collect(&self, start: Time, stage: &mut Stage) -> Result<()>;
+    /// Hand over the stored files of `run`, which began at `start`, and tell which files it
+    /// read. Cargo waits for this, so nothing large is copied.
+    fn collect(&self, start: Time, run: &Run, stage: &mut Stage) -> Result<Listing>;
     /// An error means that the list may be incomplete.
     fn reads(&self, run: &Run, stage: &Stage) -> Result<Self::Reads>;
     /// Asked after the key was made: an error means that something it covers may have
@@ -104,23 +103,23 @@ struct List {
     bound: Bound,
 }
 /// What became of an action.
-pub struct Done<'a, A: Action> {
+pub struct Done<A: Action> {
     pub status: ExitStatus,
     /// What a restored command would have printed. A command that ran has printed it.
     pub restored: Option<Streams>,
     /// What is left to do. Cargo need not wait for it.
-    pub upload: Option<Upload<'a, A>>,
+    pub upload: Option<Upload<A>>,
 }
 /// Restore the result of `action`, or run it with `execute`.
-pub fn run<'a, A: Action>(
-    services: &'a Services,
-    action: &'a A,
+pub fn run<A: Action>(
+    services: &'static Services,
+    action: Arc<A>,
     mut execute: impl FnMut(&Request) -> io::Result<Run>,
-) -> io::Result<Done<'a, A>> {
+) -> io::Result<Done<A>> {
     let began = Instant::now();
-    let selector = selector(action);
+    let selector = selector(&*action);
     if let Ok(selector) = &selector {
-        if let Some((streams, copy)) = lookup(services, action, selector, began) {
+        if let Some((streams, copy)) = lookup(services, &action, selector, began) {
             return Ok(Done {
                 status: ExitStatus::default(),
                 restored: Some(streams),
@@ -140,21 +139,22 @@ pub fn run<'a, A: Action>(
         let _ = fs::remove_dir_all(folder);
         let mut request = action.request().clone();
         request.announced = run.stderr.split(|b| *b == b'\n').any(announces);
-        tell(services, action, "crash", json!({"run_ms":ms(began)}));
+        tell(services, &*action, "crash", json!({"run_ms":ms(began)}));
         run = execute(&request)?;
     }
     let replace = crash.is_some();
     let status = run.status;
-    let mut times = json!({"run_ms":ms(began),"own_ms":looked});
+    let times = json!({"run_ms":ms(began),"own_ms":looked});
     let upload = status.success().then(|| {
         let (selector, before, start) = ready?;
-        let mut stage = Stage::new()?;
-        action.collect(start, &mut stage)?;
+        let mut stage = Stage::new(&services.space)?;
+        let read = action.collect(start, &run, &mut stage)?;
         anyhow::Ok(Upload::Ran(Ran {
             services,
-            action,
+            action: Arc::clone(&action),
             selector,
             before,
+            read,
             start,
             run,
             replace,
@@ -163,11 +163,8 @@ pub fn run<'a, A: Action>(
         }))
     });
     let upload = upload.and_then(|u| {
-        u.map_err(|e| {
-            times["reason"] = json!(format!("{e:#}"));
-            tell(services, action, "local", times);
-        })
-        .ok()
+        u.map_err(|e| not_stored(services, &*action, times, &e))
+            .ok()
     });
     Ok(Done {
         status,
@@ -177,112 +174,130 @@ pub fn run<'a, A: Action>(
 }
 /// A result that is not stored yet, or not in the nearest store. Its files are out of the
 /// build's way.
-pub enum Upload<'a, A: Action> {
-    Ran(Ran<'a, A>),
-    Copied(Copied<'a, A>),
+pub enum Upload<A: Action> {
+    Ran(Ran<A>),
+    Copied(Copied<A>),
 }
-impl<A: Action> Upload<'_, A> {
+impl<A: Action> Upload<A> {
     /// All that takes time after a command. If this never happens, the next job misses.
     pub fn publish(self) {
         match self {
             Self::Ran(u) => u.publish(),
-            Self::Copied(u) => u.publish(),
+            Self::Copied(u) => {
+                let (queue, stage) = (&u.services.queue, u.stage.clone());
+                queue.add(Step::Store, Some(stage), |room| {
+                    if room {
+                        u.publish()
+                    }
+                });
+            }
         }
     }
 }
-pub struct Copied<'a, A: Action> {
-    services: &'a Services,
-    action: &'a A,
+pub struct Copied<A: Action> {
+    services: &'static Services,
+    action: Arc<A>,
     selector: Blob,
     key: Blob,
     group: Blob,
+    since: Time,
     streams: Streams,
-    stage: Stage,
+    stage: Arc<Stage>,
 }
-impl<A: Action> Copied<'_, A> {
+impl<A: Action> Copied<A> {
     /// Best effort: the next job here need not ask the shared store.
     fn publish(self) {
-        let stores = &self.services.stores;
-        let _turn = stores.turn(&self.key);
-        if let Some(tier) = stores.tiers().first() {
+        let (services, stores) = (self.services, &self.services.stores);
+        if let (Some(tier), Ok(parcel)) = (stores.tiers().first(), self.parcel()) {
             let _ = stores.block_on(async {
                 let near = tier.open().await?;
-                publish(
-                    self.action,
-                    &near,
-                    (&self.selector, &self.key, &self.group),
-                    &self.stage,
-                    &self.streams,
-                )
-                .await
+                parcel.publish(services, &near).await
             });
         }
     }
+    fn parcel(&self) -> Result<Parcel<'_>> {
+        let keys = (&self.selector, &self.key, &self.group);
+        Parcel::new(&*self.action, keys, self.since, &self.stage, &self.streams)
+    }
 }
-pub struct Ran<'a, A: Action> {
-    services: &'a Services,
-    action: &'a A,
+pub struct Ran<A: Action> {
+    services: &'static Services,
+    action: Arc<A>,
     selector: Blob,
     before: A::Before,
+    /// Everything it read, as it was when the run ended.
+    read: Listing,
     start: Time,
     run: Run,
     replace: bool,
     stage: Stage,
     times: Value,
 }
-impl<A: Action> Ran<'_, A> {
-    /// Store it, unless its inputs changed.
+/// A result that needs only packing and sending. Nothing that happens to the build's files
+/// can change it any more.
+struct Ready {
+    selector: Blob,
+    key: Blob,
+    group: Blob,
+    bound: Bound,
+    /// When the run began.
+    since: Time,
+    streams: Streams,
+    stage: Arc<Stage>,
+}
+impl<A: Action> Ran<A> {
+    /// Decide at once whether it can be stored and under which key. The next edit, or a test
+    /// that runs now, may change what that depends on.
     fn publish(self) {
-        let (services, action) = (self.services, self.action);
-        let (began, mut times) = (Instant::now(), self.times.clone());
-        let (cost, replace) = (self.run.cost.clone(), self.replace);
-        let stored = self.store();
-        let good = stored.is_ok();
-        let what = match stored {
-            Ok((key, bound, read)) => {
-                times["key"] = json!(key.hash);
-                times["bound"] = json!(bound);
-                times["read_ms"] = json!(read);
-                times["upload_ms"] = json!(ms(began));
-                "published"
-            }
-            Err(e) => {
-                times["reason"] = json!(format!("{e:#}"));
-                "local"
-            }
+        let (services, action, replace) = (self.services, Arc::clone(&self.action), self.replace);
+        let (cost, mut times) = (self.run.cost.clone(), self.times.clone());
+        let began = Instant::now();
+        let ready = match self.key() {
+            Ok(ready) => ready,
+            Err(e) => return not_stored(services, &*action, times, &e),
         };
-        tell(services, action, what, times);
-        // Not after a run that read something it did not report: whoever went on from it
-        // would not notice a change there either.
-        if good {
-            action.keep(&cost, replace);
-        }
-    }
-    fn store(self) -> Result<(Blob, Bound, u64)> {
-        let (action, stores, stage) = (self.action, &self.services.stores, &self.stage);
-        let (services, out, places) = (self.services, action.out(), action.places());
-        // The contents are read once: for the digest, and to find the folders in them.
-        let (bound, spent) = (Mutex::new(action.belongs()), AtomicU64::new(0));
-        let read = |file: &File| {
+        times["key_ms"] = json!(ms(began));
+        times["key"] = json!(ready.key.hash);
+        times["bound"] = json!(ready.bound);
+        let stage = ready.stage.clone();
+        services.queue.add(Step::Store, Some(stage), move |room| {
             let began = Instant::now();
-            let blob = places.read(file, &mut bound.lock().unwrap())?;
-            spent.fetch_add(ms(began), Relaxed);
-            Ok(blob)
-        };
+            let stored = match room {
+                true => ready.store(services, &*action),
+                false => Err(Full.into()),
+            };
+            times["upload_ms"] = json!(ms(began));
+            if let Err(e) = stored {
+                return not_stored(services, &*action, times, &e);
+            }
+            tell(services, &*action, "published", times);
+            // Not after a run that read something it did not report: whoever went on from it
+            // would not notice a change there either.
+            let keep = move |_| action.keep(&cost, replace);
+            services.queue.add(Step::State, None, keep);
+        });
+    }
+    fn key(self) -> Result<Ready> {
+        let (action, stage) = (&*self.action, &self.stage);
+        let (digests, out, places) = (&self.services.digests, action.out(), action.places());
+        let (selector, before, start) = (&self.selector, self.before, self.start);
+        // The contents are read once: for the digest, and to find the folders in them.
+        let bound = Mutex::new(action.belongs());
+        let read = |file: &File| places.read(file, &mut bound.lock().unwrap());
         // At once, if a compile that starts soon needs the digests.
         if action.read_by_compiles() {
-            stage.teach(&services.digests, out, read)?;
+            stage.teach(digests, out, read)?;
         }
-        let (selector, before, start) = (&self.selector, self.before, self.start);
-        let (reads, key, streams) = when_idle(|| {
+        let (key, streams) = when_idle(|| {
             if !action.read_by_compiles() {
-                stage.teach(&services.digests, out, read)?;
+                stage.teach(digests, out, read)?;
             }
             let reads = action.reads(&self.run, stage)?;
             // Read the inputs before looking for changes, so that none is missed.
             let key = action.key(selector, &reads)?;
             action.used(&reads, &mut bound.lock().unwrap())?;
             action.unchanged(before, start, &reads)?;
+            files::unreplaced(&self.read)?;
             ensure!(self::selector(action)? == *selector, "an input changed");
             for n in action.text() {
                 stage.rewrite(n, |text| places.name(text))?;
@@ -308,22 +323,33 @@ impl<A: Action> Ran<'_, A> {
             for text in [&streams.0, &streams.1] {
                 places.search(text, &mut bound);
             }
-            anyhow::Ok((reads, key, streams))
+            let list = List {
+                reads: places.named(&reads)?,
+                bound: bound.clone(),
+            };
+            fs::write(stage.join(A::LIST), serde_json::to_vec(&list)?)?;
+            anyhow::Ok((key, streams))
         })?;
         let bound = bound.into_inner().unwrap();
-        let key = places.bind(&key, &bound)?;
-        let group = places.bind(&action.group()?, &bound)?;
-        let _turn = stores.turn(&key);
-        let list = List {
-            reads: places.named(&reads)?,
+        Ok(Ready {
+            key: places.bind(&key, &bound)?,
+            group: places.bind(&action.group()?, &bound)?,
+            selector: self.selector,
             bound,
-        };
-        fs::write(stage.join(A::LIST), serde_json::to_vec(&list)?)?;
+            since: start,
+            streams,
+            stage: Arc::new(self.stage),
+        })
+    }
+}
+impl Ready {
+    fn store<A: Action>(&self, services: &Services, action: &A) -> Result<()> {
+        let keys = (&self.selector, &self.key, &self.group);
+        let parcel = Parcel::new(action, keys, self.since, &self.stage, &self.streams)?;
         // Asks again which there are: the lookup may have found one that does not answer.
-        let send =
-            async |db: &Store| publish(action, db, (selector, &key, &group), stage, &streams).await;
-        stores.everywhere(send, |tier, e| failed(services, action, tier, e))?;
-        Ok((key, list.bound, spent.into_inner()))
+        let send = async |db: &Store| parcel.publish(services, db).await;
+        let stores = &services.stores;
+        stores.everywhere(send, |tier, e| failed(services, action, tier, e))
     }
 }
 /// Folders that cannot share a result do not share a list of inputs either: each would
@@ -331,12 +357,13 @@ impl<A: Action> Ran<'_, A> {
 fn selector<A: Action>(action: &A) -> Result<Blob> {
     action.places().bind(&action.selector()?, &action.belongs())
 }
-fn lookup<'a, A: Action>(
-    services: &'a Services,
-    action: &'a A,
+fn lookup<A: Action>(
+    services: &'static Services,
+    owned: &Arc<A>,
     selector: &Blob,
     began: Instant,
-) -> Option<(Streams, Option<Copied<'a, A>>)> {
+) -> Option<(Streams, Option<Copied<A>>)> {
+    let action = &**owned;
     let tiers = services.stores.tiers();
     for (i, tier) in tiers.iter().enumerate() {
         let found = services.stores.block_on(async {
@@ -363,7 +390,7 @@ fn lookup<'a, A: Action>(
                 return Ok(None);
             };
             let copy = (i > 0).then(|| -> Result<_> {
-                let mut held = Stage::new()?;
+                let mut held = Stage::new(&services.space)?;
                 fs::copy(dir.join(A::LIST), held.join(A::LIST))?;
                 for (n, b) in &files {
                     held.hold(n, &dir.join(n))?;
@@ -371,12 +398,13 @@ fn lookup<'a, A: Action>(
                 }
                 Ok(Copied {
                     services,
-                    action,
+                    action: Arc::clone(owned),
                     selector: selector.clone(),
                     key: key.clone(),
                     group: places.bind(&action.group()?, &list.bound)?,
+                    since: files::now()?,
                     streams: streams.clone(),
-                    stage: held,
+                    stage: Arc::new(held),
                 })
             });
             let copy = copy.and_then(Result::ok);
@@ -416,24 +444,56 @@ fn lookup<'a, A: Action>(
     }
     None
 }
-/// The result first, then the list that leads to it. Incremental compiles of the same
-/// source can differ in some bytes: a result that is there and whole stays, so that
-/// what was built on it keeps its keys.
-async fn publish<A: Action>(
-    action: &A,
-    db: &Store,
-    (selector, key, group): (&Blob, &Blob, &Blob),
-    stage: &Stage,
-    streams: &Streams,
-) -> Result<()> {
-    db.file(group, key, selector, 0)?;
-    if !db.whole(key).await.unwrap_or(false) {
-        db.publish(key, &stored(action, stage)?, stage, streams)
-            .await?;
+/// What is stored for one run: its files, and the list that leads to them.
+struct Parcel<'a> {
+    keys: (&'a Blob, &'a Blob, &'a Blob),
+    since: Time,
+    files: Vec<Item>,
+    list: Vec<Item>,
+    streams: &'a Streams,
+    dir: &'a Path,
+}
+impl<'a> Parcel<'a> {
+    /// An error if a file has changed.
+    fn new<A: Action>(
+        action: &A,
+        keys: (&'a Blob, &'a Blob, &'a Blob),
+        since: Time,
+        stage: &'a Stage,
+        streams: &'a Streams,
+    ) -> Result<Self> {
+        Ok(Self {
+            keys,
+            since,
+            files: stage.items(&stored(action, stage)?)?,
+            list: stage.items(&[A::LIST.into()])?,
+            streams,
+            dir: stage.dir(),
+        })
     }
-    let list = [A::LIST.into()];
-    db.publish(selector, &list, stage, &Streams::default())
-        .await
+    /// The result first, then the list. Incremental compiles of the same source can differ in
+    /// some bytes: a result that is there and whole stays, so that what was built on it keeps
+    /// its keys.
+    async fn publish(&self, services: &Services, db: &Store) -> Result<()> {
+        let (selector, key, group) = self.keys;
+        db.file(group, key, selector, 0)?;
+        if !db.whole(key, self.dir).await.unwrap_or(false) {
+            db.publish(key, &self.files, self.streams, self.dir).await?;
+        }
+        // Two builds can have stored results of the same command at the same time. The list of
+        // the later run leads to the present files.
+        let (digests, newest) = (&services.digests, ("list/1", selector));
+        let _turn = digests.turn(&format!("list-{}", &selector.hash[..2]));
+        // One from the future is from a clock that was wrong.
+        let (now, last) = (files::now()?, digests.recall::<Time>(&newest));
+        if last.is_some_and(|t| t > self.since && t <= now) {
+            return Ok(());
+        }
+        db.publish(selector, &self.list, &Streams::default(), self.dir)
+            .await?;
+        digests.remember(&newest, &self.since);
+        Ok(())
+    }
 }
 /// The names of all files that belong to the result.
 fn stored<A: Action>(action: &A, stage: &Stage) -> Result<Vec<String>> {
@@ -450,11 +510,22 @@ fn tell<A: Action>(services: &Services, action: &A, what: &str, more: Value) {
     }
     services.events.note(action.request(), event);
 }
+/// Nobody can find the result of this run later.
+fn not_stored<A: Action>(services: &Services, action: &A, mut event: Value, e: &anyhow::Error) {
+    if is_full(e) {
+        let text = format!("some results were not stored: {e:#}");
+        services.events.say_sometime(text);
+    }
+    event["reason"] = json!(format!("{e:#}"));
+    tell(services, action, "local", event);
+}
 fn failed<A: Action>(services: &Services, action: &A, tier: &Arc<Tier>, e: &anyhow::Error) {
     services.stores.failed(tier, e);
     let (tier, reason) = (tier.name, format!("{e:#}"));
-    let text = format!("{tier} store problem, compiling instead: {reason}");
-    services.events.say(text);
+    if !is_full(e) {
+        let text = format!("{tier} store problem, compiling instead: {reason}");
+        services.events.say(text);
+    }
     let mut event = action.event("");
     event["phase"] = json!("library_store_error");
     event["tier"] = json!(tier);
