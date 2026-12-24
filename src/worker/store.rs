@@ -210,12 +210,11 @@ pub async fn within<T>(limit: Duration, f: impl Future<Output = Result<T>>) -> R
     tokio::time::timeout(limit, f).await.context(Unreachable)?
 }
 
-/// The format of an entry. Change it together with `Record`.
-const FORMAT: &str = "kiri/isolated-reported-dso-compiler-files/1";
+/// The format of an entry, and part of its name. Change it together with `Record`.
+const FORMAT: &str = "kiri/isolated-reported-dso-compiler-files/2";
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
-    format: String,
     action: Blob,
     stdout: Blob,
     stderr: Blob,
@@ -349,8 +348,7 @@ impl Store {
                 return Ok(Err(Missing::Part));
             };
             let r: Record = serde_json::from_slice(text)?;
-            let same = r.action == *entry && r.format == FORMAT;
-            ensure!(same, "not the expected entry");
+            ensure!(r.action == *entry, "not the expected entry");
             Ok(Ok(r))
         };
         entries.iter().zip(&found).map(record).collect()
@@ -476,7 +474,6 @@ impl Store {
             Ok(b)
         };
         let record = Record {
-            format: FORMAT.into(),
             action: entry.clone(),
             stdout: add(&streams.0)?,
             stderr: add(&streams.1)?,
