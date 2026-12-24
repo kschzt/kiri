@@ -173,7 +173,7 @@ pub fn load(
             Ok(None) => (),
             Ok(Some(Some((folder, bytes, packed)))) => {
                 let event = json!({"phase":"state_loaded","tier":tier.name,"ms":passed(),"bytes":bytes,"packed_bytes":packed});
-                services.events.note(request, event);
+                note(services, request, command, event);
                 return Some(folder);
             }
             Err(e) => {
@@ -185,6 +185,7 @@ pub fn load(
     // The last store that has it or did not answer.
     missing["phase"] = json!("state_not_loaded");
     missing["ms"] = json!(passed());
+    missing["key"] = short(command);
     let _ = without.set(missing);
     // This compile is one without state.
     remember(services, command, &Known::default());
@@ -497,7 +498,15 @@ pub fn store(services: &Services, request: &Request, command: &Blob, cost: &Cost
     event["ms"] = json!(began.elapsed().as_millis() as u64);
     event["compile_cpu_ms"] = json!(cost.cpu.as_millis() as u64);
     event["compile_ms"] = json!(cost.elapsed.as_millis() as u64);
+    note(services, request, command, event);
+}
+fn note(services: &Services, request: &Request, command: &Blob, mut event: Value) {
+    event["key"] = short(command);
     services.events.note(request, event);
+}
+/// Tells whether two builds mean the same state.
+fn short(command: &Blob) -> Value {
+    json!(&command.hash[..12])
 }
 fn name(p: &Path) -> Result<String> {
     let n = p.file_name().and_then(|n| n.to_str());
