@@ -316,9 +316,13 @@ impl Store {
             }
         }
     }
-    /// The contents of those that are there, by way of files in `dir`.
+    /// The contents of those that are there, by way of files in a folder in `dir`.
     async fn read(&self, objects: &BTreeSet<Blob>, dir: &Path) -> Result<BTreeMap<Blob, Vec<u8>>> {
-        let at = |b: &Blob| (b.clone(), dir.join(name(b)));
+        if objects.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let dir = tempfile::tempdir_in(dir)?;
+        let at = |b: &Blob| (b.clone(), dir.path().join(name(b)));
         let mut there: BTreeMap<_, _> = objects.iter().map(at).collect();
         if !self.fetch(&there).await? {
             let gone = self.gone(objects).await?;
@@ -369,8 +373,7 @@ impl Store {
     /// For each of `keys`, whether everything stored under it is there. A server answers for
     /// the contents of what it has.
     pub async fn whole(&self, keys: &[Blob], dir: &Path) -> Result<Vec<bool>> {
-        let dir = tempfile::tempdir_in(dir)?;
-        let records = self.records(keys, dir.path()).await?;
+        let records = self.records(keys, dir).await?;
         let all = records.iter().flatten().flat_map(Record::objects);
         let gone = self.gone(&all.cloned().collect()).await?;
         let whole = |r: &Result<Record, _>| {
@@ -381,16 +384,15 @@ impl Store {
     }
     /// For each of `keys`, the first file stored under it, if all of them are there. They
     /// are small.
-    pub async fn texts(&self, keys: &[Blob], dir: &Path) -> Result<Vec<Option<Vec<u8>>>> {
-        let dir = tempfile::tempdir_in(dir)?;
-        let records = self.records(keys, dir.path()).await?;
+    pub async fn texts(&self, keys: &[Blob], dir: &Path) -> Result<Vec<Result<Vec<u8>, Missing>>> {
+        let records = self.records(keys, dir).await?;
         let all = records.iter().flatten().flat_map(Record::objects);
-        let read = self.read(&all.cloned().collect(), dir.path()).await?;
+        let read = self.read(&all.cloned().collect(), dir).await?;
         let text = |r: Result<Record, _>| {
-            let r = r
-                .ok()
-                .filter(|r| r.objects().all(|b| read.contains_key(b)))?;
-            read.get(&r.files.first()?.contents).cloned()
+            let r = r?;
+            let first = r.files.first().and_then(|f| read.get(&f.contents));
+            let all = r.objects().all(|b| read.contains_key(b));
+            first.filter(|_| all).cloned().ok_or(Missing::Part)
         };
         Ok(records.into_iter().map(text).collect())
     }
@@ -672,6 +674,7 @@ mod tests {
         }
         assert_eq!(store.whole(&keys, dir).await?, [true, false, false, false]);
         let texts = store.texts(&keys, dir).await?;
+        let texts: Vec<_> = texts.into_iter().map(Result::ok).collect();
         assert_eq!(texts, [Some(b"a".to_vec()), None, None, None]);
         Ok(())
     }

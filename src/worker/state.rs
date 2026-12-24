@@ -124,15 +124,12 @@ pub fn load(
     for tier in services.stores.tiers() {
         let found = services.stores.block_on(async {
             let db = tier.open().await?;
-            let _ = fs::create_dir_all(root);
-            let stage = Stage::beside(&root.join("x"))?;
-            let dir = stage.dir();
-            match within(LOOKUP, db.restore(command, &[LIST.into()], |_| false, dir)).await? {
-                Ok(_) => (),
-                Err(Missing::All) => return Ok(None),
-                Err(Missing::Part) => bail!(GONE),
-            }
-            let place: Place = serde_json::from_slice(&fs::read(dir.join(LIST))?)?;
+            let texts = db.texts(std::slice::from_ref(command), services.space.dir());
+            let place: Place = match within(LOOKUP, texts).await?.pop() {
+                Some(Ok(list)) => serde_json::from_slice(&list)?,
+                Some(Err(Missing::Part)) => bail!(GONE),
+                Some(Err(Missing::All)) | None => return Ok(None),
+            };
             let lock = lock(&place.session).context("session")?;
             ensure!(
                 plain(&place.folder) && plain(&place.session),
@@ -143,6 +140,9 @@ pub fn load(
                 remember(services, command, &Known::of(&place, None));
                 return Ok(Some(None));
             }
+            let _ = fs::create_dir_all(root);
+            let stage = Stage::beside(&root.join("x"))?;
+            let dir = stage.dir();
             let entry = entry(command, &place)?;
             let names = names(place.pieces.len());
             let files = db.restore(&entry, &names, |_| false, dir);
@@ -315,7 +315,7 @@ async fn whole(services: &Services, db: &Store, commands: &[Blob]) -> Result<Vec
     let mut whole = Vec::new();
     for (command, list) in commands.iter().zip(db.texts(commands, space).await?) {
         // One that cannot be read is of no use to a load either.
-        let place = list.and_then(|l| serde_json::from_slice(&l).ok());
+        let place = list.ok().and_then(|l| serde_json::from_slice(&l).ok());
         whole.push(place.is_some());
         if let Some(place) = place {
             entries.push(entry(command, &place)?);
