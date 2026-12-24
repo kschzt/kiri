@@ -1174,6 +1174,13 @@ def states(shared):
         edited.write_text(good.replace('1', '15') + SLOW % ('EDIT', '15'))
         c.run(lost, keep=True, args=show)
         assert 'low' not in c.phase('state_stored'), c.events
+        # The list alone, without the packed pieces, is of no use.
+        for p in (c.root / 'lost/objects').iterdir():
+            if p.suffix != '.zst':
+                p.unlink()
+        edited.write_text(good.replace('1', '17') + SLOW % ('EDIT', '17'))
+        c.run(lost, keep=True, args=show)
+        assert 'low' in c.phase('state_stored'), c.events
     lib.write_text(text)
     # Very different sources, and a compiler error.
     lib.write_text(text.replace('pub mod m3', 'pub mod other').replace('m3::run', 'other::run').replace('k.to_string()', 'String::new()'))

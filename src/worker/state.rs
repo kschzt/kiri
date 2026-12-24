@@ -305,14 +305,25 @@ fn recall(services: &Services, command: &Blob) -> Option<Known> {
 fn remember(services: &Services, command: &Blob, now: &Known) {
     services.digests.remember(&known(command), now);
 }
-/// Whether the farthest store, which other machines share, still has state for `command`. If a
-/// nearer one has it, this build has used it.
+/// Whether the farthest store, which other machines share, still has state for `command`, with
+/// all its pieces. If a nearer one has it, this build has used it.
 fn kept(services: &Services, command: &Blob) -> bool {
     let has = |tier: &Arc<Tier>| {
         let there = services.stores.block_on(async {
             let db = tier.open().await?;
             let _ = db.used(command);
-            within(LOOKUP, db.whole(command, services.space.dir())).await
+            let space = services.space.dir();
+            let dir = tempfile::tempdir_in(space)?;
+            let whole = async {
+                let list = [LIST.into()];
+                let found = db.restore(command, &list, |_| false, dir.path()).await?;
+                if found.is_none() {
+                    return Ok(false);
+                }
+                let place = serde_json::from_slice(&fs::read(dir.path().join(LIST))?)?;
+                db.whole(&entry(command, &place)?, space).await
+            };
+            within(LOOKUP, whole).await
         });
         // One that does not answer would not take it either.
         there.unwrap_or(true)
