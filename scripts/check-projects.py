@@ -153,10 +153,11 @@ class Project:
 
     def env(self, arm):
         e = {k: v for k, v in os.environ.items() if not k.startswith(("KIRI_", "RUSTC", "CARGO_"))}
-        e |= {"CARGO_HOME": os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")), "CARGO_TERM_COLOR": "never", "CARGO_NET_OFFLINE": "true"}
+        e |= {"CARGO_HOME": os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")), "CARGO_TERM_COLOR": "never", "CARGO_NET_OFFLINE": "true",
+              "RUSTC": shutil.which("rustc")}  # A build script may declare it, and Cargo notes its value.
         e |= {k: v.replace("$WORK", str(self.opt.work)) for k, v in self.spec.get("env", {}).items()}
         if not arm.startswith("plain"):
-            e |= {"RUSTC_WRAPPER": str(self.opt.worker), "RUSTC": shutil.which("rustc"),
+            e |= {"RUSTC_WRAPPER": str(self.opt.worker),
                   "KIRI_STORE_URL": f"file://{self.dir}/{arm}/store",
                   "KIRI_NATIVE_METRICS": f"{self.dir}/metrics"}
         if arm in ("no-incremental", "plain-here-no-incremental"):

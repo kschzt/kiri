@@ -208,16 +208,16 @@ After an edit, Bazel was faster: it reused 2,285 results, and Kiri almost none. 
 
 ## The same files as plain Cargo
 
-`build` with version `6eb6585` in the four projects of the first section, without incremental compilation. We built each project twice with plain Cargo and once with Kiri from a filled store, at the same path, and compared every file in the target folder. Then the same after a deep edit. One comparison each.
+`build` with version `87fd573` in the four projects of the first section, without incremental compilation. We built each project twice with plain Cargo and once with Kiri from a filled store, at the same path, and compared every file in the target folder. Then the same after a deep edit. One comparison each.
 
 | Project | Commands restored | Files alike | Files that differ |
 |---|---:|---:|---:|
 | ripgrep | 63 of 63 | 474 | 0 |
 | helix | 325 of 325 | 2,512 | 0 |
 | ruff | 416 of 416 | 4,177 | 0 |
-| bevy | 557 of 557 | 4,652 | 116, all Cargo's own records |
+| bevy | 557 of 557 | 4,768 | 0 |
 
-One file in ruff also differs between two plain builds and is left out. The 116 files in bevy come from our test script: it sets the variable `RUSTC` for Kiri and not for plain Cargo. A build script in bevy's dependencies declares that variable as an input, so Cargo notes its value there and in the records of everything above. No compiled file differed.
+One file in ruff, a log that a build script writes, also differs between two plain builds and is left out.
 
 ## Measuring it yourself
 
