@@ -155,6 +155,10 @@ pub fn programs(digests: &Digests, request: &Request, sys: &Path) -> Result<(Blo
         libraries.push(d);
     }
     dirs.extend(request.split("PATH"));
+    let vars: Vec<_> = system::VARIABLES
+        .iter()
+        .map(|k| request.var(k).filter(|_| system::seen(k, request, &driver)))
+        .collect();
     let mut files = vec![driver];
     let (words, more) = words(request);
     files.extend(system::unlisted(request, &words));
@@ -183,7 +187,6 @@ pub fn programs(digests: &Digests, request: &Request, sys: &Path) -> Result<(Blo
         .filter(|p| p.is_file() && seen.insert(*p))
         .map(|p| Ok((p.strip_prefix(sys).unwrap_or(p), digests.of(p)?)))
         .collect::<Result<Vec<_>>>()?;
-    let vars: Vec<_> = system::VARIABLES.iter().map(|k| request.var(k)).collect();
     if system::LISTS_ABSENT {
         libraries.clear();
     }

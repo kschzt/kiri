@@ -3,7 +3,8 @@ use super::{ask, choosing, link_args, listing};
 use crate::worker::{
     digest::{settled, stamp, Digests},
     executor::Request,
-    toolchain::developer,
+    rustc::codegen,
+    toolchain::{developer, executable},
 };
 use anyhow::{bail, ensure, Context, Result};
 use std::{
@@ -18,8 +19,6 @@ pub const ENDINGS: &[&str] = &["a", "so", "o", "dylib", "tbd"];
 /// runs the last two on what was linked.
 pub const PROGRAMS: &[&str] = &["ld", "collect2", "clang", "ld-classic", "strip", "dsymutil"];
 pub const PREFIX: &str = "ld64.";
-/// With the last two, tools that rustc starts find their libraries. Without, the one that
-/// strips programs may only give a warning, and the program stays as it was.
 pub const VARIABLES: &[&str] = &[
     "COMPILER_PATH",
     "GCC_EXEC_PREFIX",
@@ -28,8 +27,24 @@ pub const VARIABLES: &[&str] = &[
     "SDKROOT",
     "TOOLCHAINS",
     "DYLD_LIBRARY_PATH",
-    "DYLD_FALLBACK_LIBRARY_PATH",
+    FALLBACK,
 ];
+/// Where a program finds a library that is not in its place. rustup's Cargo adds the folder
+/// of the toolchain, and the toolchain's own Cargo does not.
+const FALLBACK: &str = "DYLD_FALLBACK_LIBRARY_PATH";
+/// Whether a program that takes part can depend on this variable. macOS removes `FALLBACK`
+/// when it starts a program in /usr/bin, so what that one starts does not get it either.
+/// rustc itself starts the driver, `dsymutil`, and the toolchain's own program that strips.
+/// If that one lacks a library, rustc only warns, and the program stays as it was.
+pub fn seen(name: &str, request: &Request, driver: &Path) -> bool {
+    let removed = |p: &Path| p.parent() == Some(Path::new("/usr/bin"));
+    let strips = codegen(&request.args).into_iter().any(|(_, _, o)| {
+        let what = o.strip_prefix("strip=");
+        what.is_some_and(|w| w != "none")
+    });
+    let dsymutil = executable(request, OsStr::new("dsymutil"));
+    name != FALLBACK || strips || !removed(driver) || !dsymutil.is_ok_and(|p| removed(&p))
+}
 pub const LIST: &str = "-Wl,-dependency_info,";
 pub const LISTS_ABSENT: bool = true;
 
@@ -125,5 +140,31 @@ mod tests {
         );
         assert!(read(b"").is_err() && read(&list[..list.len() - 1]).is_err());
         assert!(read(b"\0ld\0\x10/a\0\x12/b\0").is_err());
+    }
+    #[test]
+    fn only_programs_of_others_see_where_to_find_libraries() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir.path().join("dsymutil");
+        fs::copy("/usr/bin/true", own).unwrap();
+        let seen = |args: &str, path: &str, driver: &str| {
+            let request = Request {
+                program: "rustc".into(),
+                args: args.split_whitespace().map(Into::into).collect(),
+                cwd: "/".into(),
+                env: [("PATH".into(), path.into())].into(),
+                script: false,
+                id: String::new(),
+                watch: None,
+                announced: false,
+            };
+            seen(FALLBACK, &request, Path::new(driver))
+        };
+        let (cc, path) = ("/usr/bin/cc", "/usr/bin:/bin");
+        assert!(!seen("-C debuginfo=2 -Cstrip=none", path, cc));
+        assert!(seen("-C strip=debuginfo", path, cc));
+        assert!(seen("-Cstrip=symbols", path, cc));
+        assert!(seen("", path, "/usr/local/bin/cc"));
+        let first = format!("{}:{path}", dir.path().display());
+        assert!(seen("", &first, cc));
     }
 }
