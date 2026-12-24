@@ -7,12 +7,13 @@ use prost::Message;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    future::Future,
     io::{self, Read, Write},
     os::fd::AsRawFd,
     path::{Path, PathBuf},
-    pin::Pin,
+    pin::{pin, Pin},
     sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         Arc,
     },
     task::{Context, Poll},
@@ -59,11 +60,26 @@ const METHODS: [&str; 8] = [
     GET, UPDATE, FIND, BATCH_GET, BATCH_PUT, STREAM_GET, STREAM_PUT, ASK,
 ];
 
+const LOOK: Duration = Duration::from_millis(100);
+/// How long a server that hangs is waited for, and a busy one that has to confirm what it
+/// received: that can take as long as its disk does.
+pub const SILENT: Duration = Duration::from_secs(3);
+const CONFIRM: Duration = Duration::from_secs(30);
+/// A server that does not answer.
+#[derive(Debug)]
+pub struct Unreachable;
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no answer")
+    }
+}
+
 // Released on status errors, timeout and cancellation as well as normal completion.
-struct Flight<'a>(&'a AtomicU64);
+struct Flight<'a>(&'a Remote, bool);
 impl Drop for Flight<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Relaxed);
+        self.0.in_flight.fetch_sub(1, Relaxed);
+        self.0.writing.fetch_sub(self.1.into(), Relaxed);
     }
 }
 
@@ -74,6 +90,8 @@ pub struct Remote {
     /// connection of its own, and all of them use the same line.
     pub fetching: Option<PathBuf>,
     in_flight: AtomicU64,
+    /// Those of them that send contents or a result.
+    writing: AtomicU64,
     peak: AtomicU64,
     by_method: [AtomicU64; METHODS.len()],
     put_objects: AtomicU64,
@@ -87,7 +105,10 @@ pub struct Remote {
     updates: AtomicU64,
     uploaded: AtomicU64,
     downloaded: AtomicU64,
+    /// Bytes on the line, in both directions.
     moved: Arc<AtomicU64>,
+    /// Somebody gave up waiting for it.
+    hangs: AtomicBool,
 }
 
 fn batches(keys: impl IntoIterator<Item = Blob>) -> Vec<Vec<Blob>> {
@@ -215,13 +236,17 @@ async fn attach(socket: &Path) -> io::Result<UnixStream> {
     }
 }
 /// Connect to `reapi+unix:///socket`, `grpc://host:port`, or `grpcs://host:port`,
-/// which is encrypted and checked against the certificates this machine trusts.
-pub async fn channel(url: &str) -> Result<Channel> {
+/// which is encrypted and checked against the certificates this machine trusts. `moved` counts
+/// the bytes.
+async fn channel(url: &str, moved: Arc<AtomicU64>) -> Result<Channel> {
     if let Some(socket) = url.strip_prefix("reapi+unix://") {
         let socket = std::path::PathBuf::from(socket);
         let connector = tower::service_fn(move |_: tonic::transport::Uri| {
-            let socket = socket.clone();
-            async move { attach(&socket).await.map(TokioIo::new) }
+            let (socket, moved) = (socket.clone(), moved.clone());
+            async move {
+                let s = attach(&socket).await?;
+                Ok::<_, io::Error>(TokioIo::new(Line(s, moved, |_| ())))
+            }
         });
         let endpoint = Endpoint::from_static("http://localhost");
         return Ok(wide(endpoint).connect_with_connector(connector).await?);
@@ -239,44 +264,63 @@ pub async fn channel(url: &str) -> Result<Channel> {
     tcp.enforce_http(false);
     tcp.set_nodelay(true);
     let connector = tower::service_fn(move |to: tonic::transport::Uri| {
-        let made = tcp.call(to);
-        async move { made.await.map(|s| TokioIo::new(Prompt(s.into_inner()))) }
+        let (made, moved) = (tcp.call(to), moved.clone());
+        async move {
+            let line = |s: TokioIo<TcpStream>| Line(s.into_inner(), moved, prompt);
+            made.await.map(|s| TokioIo::new(line(s)))
+        }
     });
     Ok(wide(endpoint).connect_with_connector(connector).await?)
 }
-/// A connection that confirms what arrives at once. Many servers send an answer in two small
-/// parts and hold the second until the first is confirmed, for which Linux takes 40 ms.
-struct Prompt(TcpStream);
-impl AsyncRead for Prompt {
+/// Confirm what arrived at once. Many servers send an answer in two small parts and hold the
+/// second until the first is confirmed, for which Linux takes 40 ms. It forgets this after a
+/// while, so it is asked for after every read. Other systems have no such option.
+fn prompt(_s: &TcpStream) {
+    #[cfg(target_os = "linux")]
+    let _ = _s.set_quickack(true);
+}
+/// A connection, the count of its bytes, and what to do after a read.
+struct Line<S>(S, Arc<AtomicU64>, fn(&S));
+impl<S: AsyncRead + Unpin> AsyncRead for Line<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
         let read = Pin::new(&mut self.0).poll_read(cx, buf);
-        // Linux forgets this after a while, so it is asked for after every read. Other
-        // systems have no such option.
-        #[cfg(target_os = "linux")]
         if read.is_ready() {
-            let _ = self.0.set_quickack(true);
+            self.1
+                .fetch_add((buf.filled().len() - before) as u64, Relaxed);
+            self.2(&self.0);
         }
         read
     }
 }
-impl AsyncWrite for Prompt {
+impl<S> Line<S> {
+    fn wrote(&self, n: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
+        if let Poll::Ready(Ok(n)) = n {
+            self.1.fetch_add(n as u64, Relaxed);
+        }
+        n
+    }
+}
+impl<S: AsyncWrite + Unpin> AsyncWrite for Line<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
+        let n = Pin::new(&mut self.0).poll_write(cx, buf);
+        self.wrote(n)
     }
     fn poll_write_vectored(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         parts: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write_vectored(cx, parts)
+        let n = Pin::new(&mut self.0).poll_write_vectored(cx, parts);
+        self.wrote(n)
     }
     fn is_write_vectored(&self) -> bool {
         self.0.is_write_vectored()
@@ -299,7 +343,10 @@ pub(crate) fn wide(endpoint: Endpoint) -> Endpoint {
 
 impl Remote {
     pub async fn connect(url: &str, scope: &str, writer: bool) -> Result<Self> {
-        Ok(Self::from_channel(channel(url).await?, scope, writer))
+        let moved = Arc::default();
+        let channel = channel(url, Arc::clone(&moved)).await?;
+        let new = Self::from_channel(channel, scope, writer);
+        Ok(Self { moved, ..new })
     }
     /// Whether the server takes and sends large objects as zstd. Digests stay those of
     /// the contents.
@@ -335,6 +382,7 @@ impl Remote {
             by_method: Default::default(),
             peak: 0.into(),
             in_flight: 0.into(),
+            writing: 0.into(),
             put_objects: 0.into(),
             calls: 0.into(),
             lookups: 0.into(),
@@ -344,6 +392,7 @@ impl Remote {
             uploaded: 0.into(),
             downloaded: 0.into(),
             moved: Default::default(),
+            hangs: false.into(),
         }
     }
     pub fn stats(&self) -> serde_json::Value {
@@ -374,9 +423,30 @@ impl Remote {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
-    /// Grows while anything is sent or received. If it does not, the server hangs.
-    pub fn moved(&self) -> u64 {
-        self.moved.load(Relaxed)
+    /// Wait for `f`, unless the server hangs: a call is open and nothing is on the line. It
+    /// does not hang while something is packed, or gives way to what others fetch. Whoever finds
+    /// out first does so for all who wait: their calls end with something on the line.
+    pub async fn unless_silent<T>(&self, f: impl Future<Output = Result<T>>) -> Result<T> {
+        let mut f = pin!(f);
+        let now = tokio::time::Instant::now;
+        let mut last = (now(), self.moved.load(Relaxed));
+        loop {
+            if let Ok(done) = tokio::time::timeout(LOOK, &mut f).await {
+                return done;
+            }
+            let moved = self.moved.load(Relaxed);
+            if moved != last.1 || self.in_flight.load(Relaxed) == 0 {
+                last = (now(), moved);
+            }
+            let limit = match self.writing.load(Relaxed) {
+                0 => SILENT,
+                _ => CONFIRM,
+            };
+            if now() - last.0 >= limit {
+                self.hangs.store(true, Relaxed);
+            }
+            ensure!(!self.hangs.load(Relaxed), Unreachable);
+        }
     }
     async fn slot(&self) -> Result<SemaphorePermit<'_>> {
         Ok(self.slots.acquire().await?)
@@ -397,7 +467,9 @@ impl Remote {
         if let Some(i) = METHODS.iter().position(|&p| p == path) {
             self.by_method[i].fetch_add(1, Relaxed);
         }
-        Flight(&self.in_flight)
+        let writes = [UPDATE, BATCH_PUT, STREAM_PUT].contains(&path);
+        self.writing.fetch_add(writes.into(), Relaxed);
+        Flight(self, writes)
     }
     async fn unary<I, O>(&self, path: &'static str, input: I) -> Result<O>
     where
@@ -423,8 +495,8 @@ impl Remote {
         );
         let mut req = Request::new(input);
         req.set_timeout(TIMEOUT);
-        let mut g = self.grpc().await?;
         let _rpc = self.start(slot, path);
+        let mut g = self.grpc().await?;
         let reply = tokio::time::timeout(
             TIMEOUT,
             g.unary(
@@ -435,7 +507,6 @@ impl Remote {
         )
         .await
         .context(CLIENT_DEADLINE)?;
-        self.moved.fetch_add(1, Relaxed);
         Ok(reply?.into_inner())
     }
     /// Execution-instance AC read keyed by the actual Command/input Action, never index(recipe).
@@ -635,8 +706,8 @@ impl Remote {
         };
         let id = session_id()?;
         let name = format!("uploads/{id}/{kind}/{}/{}", b.hash, b.size);
-        let mut grpc = self.grpc().await?;
         let _rpc = self.start(slot, STREAM_PUT);
+        let mut grpc = self.grpc().await?;
         let (tx, rx) = mpsc::channel(2);
         // What the server has to have received, known once everything was sent.
         let whole = Arc::new(AtomicU64::new(0));
@@ -662,10 +733,7 @@ impl Remote {
             ensure!(read == b, "input changed");
             Ok(to.end()?)
         });
-        let moved = self.moved.clone();
-        let messages = ReceiverStream::new(rx).inspect(move |_| {
-            moved.fetch_add(1, Relaxed);
-        });
+        let messages = ReceiverStream::new(rx);
         let send = async {
             self.write_calls.fetch_add(1, Relaxed);
             let response = grpc
@@ -748,8 +816,8 @@ impl Remote {
         let resource = self.resource(format!("{kind}/{}/{}", b.hash, b.size));
         let req = p::Read { resource };
         ensure!(req.encoded_len() <= BODY_LIMIT, "oversize storage message");
-        let mut grpc = self.grpc().await?;
         let _rpc = self.start(slot, STREAM_GET);
+        let mut grpc = self.grpc().await?;
         let mut chunks = grpc
             .server_streaming(
                 Request::new(req),
@@ -771,7 +839,6 @@ impl Remote {
             }
         });
         while let Some(chunk) = chunks.message().await? {
-            self.moved.fetch_add(1, Relaxed);
             // Its reader has stopped at an error, or has more than it should.
             if tx.send(chunk.data).await.is_err() {
                 break;
@@ -1020,7 +1087,10 @@ mod tests {
         });
         let stream = TcpStream::connect(to).await?;
         stream.set_nodelay(true)?;
-        let (mut stream, began) = (Prompt(stream), std::time::Instant::now());
+        let (mut stream, began) = (
+            Line(stream, Arc::default(), prompt),
+            std::time::Instant::now(),
+        );
         for _ in 0..TIMES {
             stream.write_all(b"q").await?;
             stream.read_exact(&mut [0; 2]).await?;

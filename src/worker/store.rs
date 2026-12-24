@@ -7,7 +7,7 @@ use super::{
     stage::Item,
 };
 use crate::{
-    remote::{is_packed, Copying, Remote},
+    remote::{is_packed, Copying, Remote, Unreachable, SILENT},
     Blob,
 };
 use anyhow::{anyhow, ensure, Context, Result};
@@ -29,8 +29,8 @@ use std::{
 };
 use tokio::{runtime::Runtime, sync::OnceCell};
 
-pub const LOOKUP: Duration = Duration::from_secs(3);
-pub const TRANSFER: Duration = Duration::from_secs(300);
+/// For a question. What moves contents has no limit in all, see `unless_silent`.
+pub const LOOKUP: Duration = SILENT;
 /// Between two questions whether a store answers again.
 const PAUSE: Duration = Duration::from_secs(1);
 /// What a command wrote to stdout and stderr.
@@ -112,7 +112,7 @@ impl Stores {
         for tier in self.tiers() {
             let sent = self.block_on(async {
                 let db = tier.open().await?;
-                within(TRANSFER, send(&db)).await
+                db.unless_silent(send(&db)).await
             });
             if let Err(e) = &sent {
                 self.failed(tier, e);
@@ -193,14 +193,6 @@ impl Tier {
         store.await.map_err(|e| format!("{e:#}"))
     }
 }
-/// A store that does not answer, as opposed to one damaged entry.
-#[derive(Debug)]
-struct Unreachable;
-impl std::fmt::Display for Unreachable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("no answer")
-    }
-}
 pub async fn within<T>(limit: Duration, f: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::time::timeout(limit, f).await.context(Unreachable)?
 }
@@ -240,11 +232,11 @@ impl Store {
         }
         Ok(Self::Directory(dir))
     }
-    /// As `Remote::moved`. A folder does not hang.
-    pub fn moved(&self) -> Option<u64> {
+    /// Wait for `f`, unless this store hangs. A folder does not.
+    pub async fn unless_silent<T>(&self, f: impl Future<Output = Result<T>>) -> Result<T> {
         match self {
-            Self::Directory(_) => None,
-            Self::Remote(r) => Some(r.moved()),
+            Self::Directory(_) => f.await,
+            Self::Remote(r) => r.unless_silent(f).await,
         }
     }
     async fn lookup(&self, entry: &Blob) -> Result<Option<Blob>> {

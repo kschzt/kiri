@@ -12,6 +12,8 @@ use tonic::{codegen::http, server, Response, Status};
 #[derive(Default)]
 struct Peer {
     stall_read: bool,
+    /// These answers come late.
+    late: BTreeMap<&'static str, Duration>,
     calls: Mutex<Vec<String>>,
     peak: AtomicU64,
     active: AtomicU64,
@@ -70,6 +72,9 @@ async fn dispatch(
     peer.peak.fetch_max(n, Relaxed);
     // Keep requests open long enough to expose overlapping independent callers.
     tokio::task::yield_now().await;
+    if let Some(late) = peer.late.get(path.as_str()) {
+        tokio::time::sleep(*late).await;
+    }
     let reply = match path.as_str() {
         GET => peer.lookup_error.clone().unwrap().into_http(),
         FIND => {
@@ -153,6 +158,8 @@ async fn dispatch(
 fn client(peer: Peer, writer: bool) -> (Remote, Arc<Peer>) {
     let peer = Arc::new(peer);
     let server = peer.clone();
+    let moved = Arc::<AtomicU64>::default();
+    let count = moved.clone();
     let connector = tower::service_fn(move |_| {
         let server = server.clone();
         let (client, transport) = tokio::io::duplex(128 << 10);
@@ -162,11 +169,79 @@ fn client(peer: Peer, writer: bool) -> (Remote, Arc<Peer>) {
                 .serve_connection(TokioIo::new(transport), svc)
                 .await;
         });
-        ready(Ok::<_, std::io::Error>(TokioIo::new(client)))
+        ready(Ok::<_, std::io::Error>(TokioIo::new(Line(
+            client,
+            count.clone(),
+            |_| (),
+        ))))
     });
     let channel = tonic::transport::Endpoint::from_static("http://in-memory.invalid")
         .connect_with_connector_lazy(connector);
-    (Remote::from_channel(channel, "test", writer), peer)
+    let remote = Remote::from_channel(channel, "test", writer);
+    (Remote { moved, ..remote }, peer)
+}
+
+/// Ending a call is something on the line too.
+#[tokio::test(start_paused = true)]
+async fn all_who_wait_for_a_server_that_hangs_give_up_together() -> Result<()> {
+    let late = BTreeMap::from([(FIND, Duration::from_secs(500))]);
+    let peer = Peer {
+        late,
+        ..Peer::default()
+    };
+    let (remote, _) = client(peer, true);
+    let source = tempfile::NamedTempFile::new()?;
+    let files = BTreeMap::from([(Blob::bytes(b""), source.path().into())]);
+    let began = tokio::time::Instant::now();
+    let ends = (0..8).map(|n| {
+        let (remote, files) = (&remote, &files);
+        async move {
+            tokio::time::sleep(LOOK / 10 * n).await;
+            remote.unless_silent(remote.put(files)).await.unwrap_err()
+        }
+    });
+    futures_util::future::join_all(ends).await;
+    assert!(began.elapsed() < SILENT * 2, "{:?}", began.elapsed());
+    Ok(())
+}
+
+/// The clock of this test jumps, so it takes no time.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_hangs_is_given_up_and_a_busy_one_is_not() -> Result<()> {
+    const HANGS: Duration = Duration::from_secs(500);
+    let tmp = tempfile::tempdir()?;
+    let source = tmp.path().join("source");
+    fs::write(&source, "contents")?;
+    let files = BTreeMap::from([(Blob::bytes(b"contents"), source)]);
+    for (call, late, limit) in [
+        (FIND, HANGS, Some(SILENT)),
+        (BATCH_PUT, HANGS, Some(CONFIRM)),
+        (BATCH_PUT, CONFIRM / 2, None),
+    ] {
+        let late = BTreeMap::from([(call, late)]);
+        let peer = Peer {
+            late,
+            ..Peer::default()
+        };
+        let (remote, _) = client(peer, true);
+        // Whoever packs something asks for nothing.
+        let packs = async {
+            tokio::time::sleep(HANGS).await;
+            Ok(())
+        };
+        remote.unless_silent(packs).await?;
+        let began = tokio::time::Instant::now();
+        let sent = remote.unless_silent(remote.put(&files)).await;
+        let took = began.elapsed();
+        match limit {
+            None => sent?,
+            Some(limit) => {
+                assert!(sent.unwrap_err().is::<Unreachable>());
+                assert!(took >= limit && took < limit * 2, "{call} {took:?}");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
