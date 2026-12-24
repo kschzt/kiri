@@ -13,8 +13,10 @@ mod pieces;
 mod pipeline;
 mod places;
 mod processor;
+pub mod queue;
 mod rustc;
 pub mod services;
+mod space;
 mod stage;
 mod state;
 mod store;
@@ -31,6 +33,7 @@ use std::{
     os::unix::{fs::MetadataExt, process::CommandExt},
     path::Path,
     process::ExitStatus,
+    sync::Arc,
 };
 pub use store::Streams;
 
@@ -89,13 +92,18 @@ pub trait Host {
     fn done(&mut self, status: ExitStatus, restored: Option<Streams>) -> io::Result<()>;
 }
 /// Reuse the command's result. False: nothing was done, as its results are not reused.
-pub fn serve(services: &Services, request: &Request, host: &mut impl Host) -> io::Result<bool> {
+pub fn serve(
+    services: &'static Services,
+    request: Request,
+    host: &mut impl Host,
+) -> io::Result<bool> {
+    let request = &Arc::new(request);
     match recognise(services, request) {
         // After a compile or a restore alike.
-        Kind::Compile(action) => reuse(services, &*action, host, || {
+        Kind::Compile(action) => reuse(services, action, host, || {
             launcher::place(services, request)
         })?,
-        Kind::Script(action) => reuse(services, &*action, host, || ())?,
+        Kind::Script(action) => reuse(services, action, host, || ())?,
         Kind::Other if launcher::program(request).is_some() => {
             let status = host.run(request)?.status;
             if status.success() {
@@ -108,8 +116,8 @@ pub fn serve(services: &Services, request: &Request, host: &mut impl Host) -> io
     Ok(true)
 }
 fn reuse<A: Action>(
-    services: &Services,
-    action: &A,
+    services: &'static Services,
+    action: Arc<A>,
     host: &mut impl Host,
     then: impl FnOnce(),
 ) -> io::Result<()> {
@@ -132,7 +140,7 @@ pub fn print((out, err): &Streams) -> io::Result<()> {
 mod tests {
     use super::*;
     use executor::local;
-    use std::{os::unix::fs::PermissionsExt, process::Command, thread};
+    use std::{os::unix::fs::PermissionsExt, process::Command, thread, time::Duration};
 
     /// Cargo may start a program as soon as it is there, while the session starts tools
     /// for other commands. Those must not hold the program open for writing by then.
@@ -148,11 +156,15 @@ mod tests {
         let text = format!("#!/bin/sh\nexec {}/bin/rustc \"$@\"\n", real.trim());
         fs::write(&rustc, text).unwrap();
         fs::set_permissions(&rustc, PermissionsExt::from_mode(0o755)).unwrap();
-        let services = Services {
+        let services: &'static Services = Box::leak(Box::new(Services {
             digests: digest::Digests::new(Some(dir.clone())),
             stores: store::Stores::at(&format!("file://{}/store", dir.display())),
             events: events::Events::from_env(),
-        };
+            queue: Default::default(),
+            space: space::Space::new(&dir).unwrap(),
+        }));
+        services.queue.start();
+        services.queue.pace(queue::Pace::Full);
         let build = |out: &Path| {
             fs::create_dir_all(out).unwrap();
             let args = "--crate-name app --edition=2021 main.rs --crate-type bin \
@@ -175,7 +187,7 @@ mod tests {
                 announced: false,
             };
             let mut host = Counting(0);
-            assert!(serve(&services, &request, &mut host).unwrap());
+            assert!(serve(services, request, &mut host).unwrap());
             host.0
         };
         thread::scope(|s| {
@@ -183,6 +195,7 @@ mod tests {
                 let (out, build) = (dir.join(n.to_string()), &build);
                 s.spawn(move || {
                     assert_eq!(build(&out), 1);
+                    assert!(services.queue.wait(Duration::from_secs(60)));
                     for _ in 0..40 {
                         fs::remove_dir_all(&out).unwrap();
                         assert_eq!(build(&out), 0, "not restored");

@@ -1,5 +1,9 @@
 //! The files of one result, on their way between a build's folders and a store.
-use super::digest::Digests;
+use super::{
+    digest::{stamp, Digests, Stamp},
+    files::{at, identity, same},
+    space::{free, Space, Taken},
+};
 use crate::Blob;
 use anyhow::{ensure, Context, Result};
 use std::{
@@ -11,7 +15,7 @@ use std::{
         unix::fs::{symlink, MetadataExt},
     },
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
@@ -21,14 +25,27 @@ use tempfile::TempDir;
 /// open file needs no copy and no space, and stays when its name is deleted or replaced.
 pub struct Stage {
     dir: TempDir,
+    /// As they were when they were finished.
     held: BTreeMap<String, (File, fs::Metadata)>,
-    /// Digests that were already made.
-    known: Mutex<BTreeMap<String, Blob>>,
+    /// Digests that were already made, and of held files what the file looked like then.
+    known: Mutex<BTreeMap<String, (Blob, Option<Stamp>)>>,
+    space: Option<Arc<Space>>,
+    /// For what is a copy here.
+    copies: Mutex<Vec<Taken>>,
+}
+/// One file, ready to be stored.
+pub struct Item {
+    pub name: String,
+    pub mode: u32,
+    pub contents: Blob,
+    pub path: PathBuf,
 }
 impl Stage {
     /// For collecting a result. Nothing is left in the build's folders.
-    pub fn new() -> io::Result<Self> {
-        Ok(Self::in_dir(tempfile::tempdir()?))
+    pub fn new(space: &Arc<Space>) -> io::Result<Self> {
+        let mut new = Self::in_dir(tempfile::tempdir_in(space.dir())?);
+        new.space = Some(space.clone());
+        Ok(new)
     }
     /// For restoring to `out`: on the same file system, so that files can be moved there.
     pub fn beside(out: &Path) -> io::Result<Self> {
@@ -39,8 +56,24 @@ impl Stage {
     }
     fn in_dir(dir: TempDir) -> Self {
         let held = BTreeMap::new();
-        let known = Mutex::default();
-        Self { dir, held, known }
+        Self {
+            dir,
+            held,
+            known: Mutex::default(),
+            space: None,
+            copies: Mutex::default(),
+        }
+    }
+    /// Before a copy of so many bytes is made here. An error if there is no room for it.
+    pub fn take(&self, bytes: u64) -> Result<()> {
+        if let Some(space) = &self.space {
+            self.copies.lock().unwrap().push(space.take(bytes)?);
+        }
+        Ok(())
+    }
+    /// Whether anything here takes space of its own.
+    pub fn copied(&self) -> bool {
+        !self.copies.lock().unwrap().is_empty()
     }
     pub fn dir(&self) -> &Path {
         self.dir.path()
@@ -49,8 +82,8 @@ impl Stage {
         self.dir().join(name)
     }
     /// Keep the finished file `path` under `name`, as it is now.
-    pub fn hold(&mut self, name: &str, path: &Path) -> io::Result<()> {
-        let f = File::open(path)?;
+    pub fn hold(&mut self, name: &str, path: &Path) -> Result<()> {
+        let f = at(path, File::open(path))?;
         let m = f.metadata()?;
         self.known.lock().unwrap().remove(name);
         let _ = fs::remove_file(self.join(name));
@@ -67,19 +100,48 @@ impl Stage {
     }
     /// Its contents are known already.
     pub fn know(&self, name: &str, contents: &Blob) {
-        let mut known = self.known.lock().unwrap();
-        known.insert(name.into(), contents.clone());
+        let now = self.held.get(name).and_then(|(f, _)| f.metadata().ok());
+        self.note(name, contents, now.as_ref());
+    }
+    fn note(&self, name: &str, contents: &Blob, seen: Option<&fs::Metadata>) {
+        let known = (contents.clone(), seen.map(stamp));
+        self.known.lock().unwrap().insert(name.into(), known);
     }
     /// Where to read `name` while this process runs. Each opening starts at the beginning.
-    pub fn source(&self, name: &str) -> io::Result<PathBuf> {
+    pub fn source(&self, name: &str) -> Result<PathBuf> {
         let path = self.join(name);
         match self.held.get(name) {
-            Some((f, _)) => reopen(f, path),
+            Some((f, _)) => self.reopen(f, path),
             None => Ok(path),
         }
     }
+    /// A path that leads to an open file.
+    #[cfg(not(target_os = "macos"))]
+    fn reopen(&self, f: &File, _: PathBuf) -> Result<PathBuf> {
+        Ok(format!("/proc/{}/fd/{}", std::process::id(), f.as_raw_fd()).into())
+    }
+    /// An open file has no path there. So make a clone at `to`, which shares the contents until
+    /// one of them changes. From another volume it is a copy.
+    #[cfg(target_os = "macos")]
+    fn reopen(&self, mut f: &File, to: PathBuf) -> Result<PathBuf> {
+        use std::{ffi::CString, io::Seek, os::unix::ffi::OsStrExt};
+        let name = CString::new(to.as_os_str().as_bytes())?;
+        let clone =
+            || unsafe { libc::fclonefileat(f.as_raw_fd(), libc::AT_FDCWD, name.as_ptr(), 0) };
+        if to.exists() || clone() == 0 {
+            return Ok(to);
+        }
+        self.take(f.metadata()?.len())?;
+        let mut copy = tempfile::NamedTempFile::new_in(self.dir())?;
+        f.rewind()?;
+        io::copy(&mut f, &mut copy)?;
+        copy.as_file()
+            .set_permissions(f.metadata()?.permissions())?;
+        copy.persist(&to)?;
+        Ok(to)
+    }
     /// The same, as a path that ends in `name`.
-    pub fn named(&self, name: &str) -> io::Result<PathBuf> {
+    pub fn named(&self, name: &str) -> Result<PathBuf> {
         let path = self.join(name);
         let source = self.source(name)?;
         if source != path {
@@ -94,8 +156,17 @@ impl Stage {
     }
     /// Make the digest of `name` with `read`, which can look at the contents meanwhile.
     pub fn read(&self, name: &str, read: impl FnOnce(&File) -> Result<Blob>) -> Result<()> {
-        let blob = read(&File::open(self.source(name)?)?)?;
-        self.known.lock().unwrap().insert(name.into(), blob);
+        let f = File::open(self.source(name)?)?;
+        let Some((held, finished)) = self.held.get(name) else {
+            self.note(name, &read(&f)?, None);
+            return Ok(());
+        };
+        let blob = read(&f)?;
+        let now = held.metadata()?;
+        // Some tools write into a finished file.
+        let same = same(Path::new(name), &identity(finished), &identity(&now));
+        ensure!(same, "a later build replaced the outputs");
+        self.note(name, &blob, Some(&now));
         Ok(())
     }
     pub fn is_read(&self, name: &str) -> bool {
@@ -118,48 +189,61 @@ impl Stage {
         }
         Ok(())
     }
-    /// Its contents and mode.
+    /// Its contents and mode. Those of a held file are what they were when it was read and
+    /// finished, or this fails.
     pub fn describe(&self, name: &str) -> Result<(Blob, u32)> {
-        let f = File::open(self.source(name)?).with_context(|| name.to_owned())?;
-        let known = self.known.lock().unwrap().get(name).cloned();
-        let contents = known.map_or_else(|| Blob::read(&f), Ok)?;
-        let held = self.held.get(name);
-        let now = held.map_or(&f, |(f, _)| f).metadata()?;
-        // Some tools write into a finished file. Its change time says nothing: it also
-        // moves when Cargo links the file or the launcher of a build script renames it.
-        let same = held.is_none_or(|(_, m)| {
-            // Cargo sets back the time of checked metadata. Writing only moves it on.
-            m.len() == now.len() && (now.mtime(), now.mtime_nsec()) <= (m.mtime(), m.mtime_nsec())
-        });
-        ensure!(same, "a later build replaced the outputs");
-        if self.held.contains_key(name) {
-            self.know(name, &contents);
+        if !self.is_read(name) {
+            self.read(name, |f| Blob::read(f))?;
         }
-        Ok((contents, now.mode() & 0o7777))
+        let (contents, seen) = self.known.lock().unwrap()[name].clone();
+        let Some((held, finished)) = self.held.get(name) else {
+            let m = fs::metadata(self.join(name)).with_context(|| name.to_owned())?;
+            return Ok((contents, m.mode() & 0o7777));
+        };
+        let now = held.metadata()?;
+        if seen != Some(stamp(&now)) {
+            // Usually only linked or renamed.
+            let again = Blob::read(File::open(self.source(name)?)?)?;
+            ensure!(again == contents, "a later build replaced the outputs");
+            self.note(name, &contents, Some(&now));
+        }
+        Ok((contents, finished.mode() & 0o7777))
+    }
+    /// These files, with their contents as they were when they were finished.
+    pub fn items(&self, names: &[String]) -> Result<Vec<Item>> {
+        let item = |name: &String| {
+            let (contents, mode) = self.describe(name)?;
+            Ok(Item {
+                name: name.clone(),
+                mode,
+                contents,
+                path: self.source(name)?,
+            })
+        };
+        names.iter().map(item).collect()
+    }
+    /// What keeping the held files costs.
+    pub fn weight(&self) -> Weight {
+        let files = || self.held.values();
+        Weight {
+            files: files().count() as u64,
+            bytes: files().map(|(_, m)| m.len()).sum(),
+            free: files().next().map_or(0, |(f, _)| free(f)),
+        }
+    }
+    /// How much space would be free without them: nobody else has these files any more.
+    pub fn only_here(&self) -> u64 {
+        let last = |(f, _): &(File, fs::Metadata)| f.metadata().ok().filter(|m| m.nlink() == 0);
+        self.held.values().filter_map(last).map(|m| m.len()).sum()
     }
 }
-/// A path that leads to an open file.
-#[cfg(not(target_os = "macos"))]
-fn reopen(f: &File, _: PathBuf) -> io::Result<PathBuf> {
-    Ok(format!("/proc/{}/fd/{}", std::process::id(), f.as_raw_fd()).into())
-}
-/// An open file has no path there. So make a clone at `to`, which shares the contents until
-/// one of them changes. From another volume it is a copy.
-#[cfg(target_os = "macos")]
-fn reopen(mut f: &File, to: PathBuf) -> io::Result<PathBuf> {
-    use std::{ffi::CString, io::Seek, os::unix::ffi::OsStrExt};
-    let name = CString::new(to.as_os_str().as_bytes())?;
-    let clone = || unsafe { libc::fclonefileat(f.as_raw_fd(), libc::AT_FDCWD, name.as_ptr(), 0) };
-    if to.exists() || clone() == 0 {
-        return Ok(to);
-    }
-    let mut copy = tempfile::NamedTempFile::new_in(to.parent().unwrap_or(&to))?;
-    f.rewind()?;
-    io::copy(&mut f, &mut copy)?;
-    copy.as_file()
-        .set_permissions(f.metadata()?.permissions())?;
-    copy.persist(&to)?;
-    Ok(to)
+/// Files that are kept open.
+#[derive(Clone, Copy, Default)]
+pub struct Weight {
+    pub files: u64,
+    pub bytes: u64,
+    /// What is left on their disk.
+    pub free: u64,
 }
 
 #[cfg(test)]
@@ -169,7 +253,7 @@ mod tests {
     fn a_held_file_outlives_its_name_but_not_a_change() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (out, other) = (dir.path().join("out"), dir.path().join("other"));
-        let mut stage = Stage::new()?;
+        let mut stage = Stage::new(&Space::new(dir.path())?)?;
         fs::write(&out, "one")?;
         stage.hold("out", &out)?;
         let one = Blob::bytes(b"one");
@@ -182,10 +266,23 @@ mod tests {
         // `other` is the last name of the held file.
         std::thread::sleep(std::time::Duration::from_millis(20));
         fs::write(&other, "six")?;
-        assert!(stage.describe("out").is_err(), "written in place");
+        // Where a clone was made to read it, that still has the old contents.
+        let written = stage.describe("out").map_or(true, |d| d.0 == one);
+        assert!(written, "written in place");
         stage.hold("out", &other)?;
-        drop(dir);
+        assert_eq!(stage.only_here(), 0);
+        fs::remove_file(&other)?;
         assert_eq!(stage.describe("out")?.0, Blob::bytes(b"six"), "deleted");
+        assert_eq!(stage.only_here(), 3);
+        // Put back with its old time, as `cp -p` does.
+        let old = fs::metadata(&out)?.modified()?;
+        stage.hold("out", &out)?;
+        fs::write(&out, "One")?;
+        File::options()
+            .write(true)
+            .open(&out)?
+            .set_modified(old - Duration::from_secs(9))?;
+        assert!(stage.describe("out").is_err(), "older");
         Ok(())
     }
 }

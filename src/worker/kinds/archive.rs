@@ -20,15 +20,28 @@ enum Entry {
     /// Another name of a file listed before.
     Same(PathBuf, PathBuf),
 }
-pub fn pack(dir: &Path, to: &Path) -> Result<()> {
+/// `room` is told how many bytes it takes, and can refuse.
+pub fn pack(dir: &Path, to: &Path, room: impl FnOnce(u64) -> Result<()>) -> Result<()> {
+    let list = list(dir)?;
+    let size = |e: &Entry| {
+        if let Entry::File(_, _, n, _) = e {
+            *n
+        } else {
+            0
+        }
+    };
+    room(list.iter().map(size).sum())?;
     let f = File::create(to)?;
     f.set_permissions(fs::Permissions::from_mode(MODE))?;
-    write(dir, f)
+    contents(dir, &list, f)
 }
 pub fn unpack(from: &Path, dir: &Path) -> Result<()> {
     read(BufReader::new(File::open(from)?), dir)
 }
 pub fn write(dir: &Path, to: impl Write) -> Result<()> {
+    contents(dir, &list(dir)?, to)
+}
+fn list(dir: &Path) -> Result<Vec<Entry>> {
     fn walk(
         root: &Path,
         at: &Path,
@@ -69,10 +82,13 @@ pub fn write(dir: &Path, to: impl Write) -> Result<()> {
     }
     let mut list = Vec::new();
     walk(dir, Path::new(""), &mut BTreeMap::new(), &mut list)?;
+    Ok(list)
+}
+fn contents(dir: &Path, list: &[Entry], to: impl Write) -> Result<()> {
     let mut w = BufWriter::with_capacity(256 << 10, to);
-    serde_json::to_writer(&mut w, &list)?;
+    serde_json::to_writer(&mut w, list)?;
     w.write_all(b"\n")?;
-    for e in &list {
+    for e in list {
         if let Entry::File(p, _, size, _) = e {
             let n = io::copy(&mut File::open(dir.join(p))?, &mut w)?;
             ensure!(n == *size, "OUT_DIR is still being written");
@@ -140,7 +156,7 @@ mod tests {
         fs::hard_link(a.join("d/x"), a.join("same"))?;
         symlink("d/missing", a.join("link"))?;
         fs::set_permissions(a.join("d"), fs::Permissions::from_mode(0o555))?;
-        pack(&a, &file)?;
+        pack(&a, &file, |_| Ok(()))?;
         fs::create_dir(&b)?;
         unpack(&file, &b)?;
         let m = fs::metadata(b.join("d/x"))?;

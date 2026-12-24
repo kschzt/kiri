@@ -10,7 +10,7 @@ use std::{
             process::{CommandExt, ExitStatusExt},
         },
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread::sleep,
     time::{Duration, Instant},
@@ -44,6 +44,8 @@ fn kiri(dir: &Path) -> Command {
     }
     c.env("CARGO_TARGET_DIR", dir.join("target"));
     c.env("XDG_CACHE_HOME", dir.join("cache"));
+    // Results wait for all builds that share this.
+    c.env("TMPDIR", dir.parent().unwrap());
     c
 }
 fn eventually(what: &str, mut done: impl FnMut() -> bool) {
@@ -205,6 +207,482 @@ fn two_builds_have_two_sessions() {
     assert_eq!(served, [3, 3]);
 }
 
+/// A build elsewhere is still compiling when this one has ended. Its results wait, unless a
+/// command in CI waits for them.
+#[test]
+fn results_wait_for_other_builds_but_not_in_ci() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let [slow, quick, ci] = ["slow", "quick", "ci"].map(|n| dir.join(n));
+    let command = |d: &Path| {
+        let mut c = kiri(d);
+        c.arg("build").stderr(Stdio::null());
+        c.env("KIRI_NATIVE_METRICS", d.with_extension("events"));
+        c
+    };
+    for d in [&slow, &quick, &ci] {
+        package(d, "app", "");
+        write(&d.join("src/lib.rs"), "");
+    }
+    let wait = "fn main() {
+        std::fs::write(\"../started\", \"\").unwrap();
+        while !std::path::Path::new(\"../go\").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }";
+    write(&slow.join("build.rs"), wait);
+    let stored = |d: &Path| {
+        let all = events(&d.with_extension("events")).into_iter();
+        all.filter(|e| e["phase"] == "library_published").count()
+    };
+    let mut other = command(&slow).spawn().unwrap();
+    eventually("the script does not start", || dir.join("started").exists());
+    assert!(command(&quick).status().unwrap().success());
+    sleep(Duration::from_millis(500));
+    assert_eq!(stored(&quick), 0, "stored beside a build");
+    assert!(command(&ci).env("CI", "true").status().unwrap().success());
+    assert_eq!((stored(&ci), stored(&quick)), (1, 1));
+    // The one that still builds goes on, and nobody waited for it.
+    assert!(other.try_wait().unwrap().is_none());
+    write(&dir.join("go"), "");
+    assert!(other.wait().unwrap().success());
+    eventually("the last build is not stored", || stored(&slow) == 2);
+}
+
+/// As an open compile of another build does. Its file is in the folder of the sessions.
+fn compile_elsewhere(app: &Path) -> fs::File {
+    let folder = format!("kiri-runner-{}", unsafe { libc::geteuid() });
+    let folder = app.parent().unwrap().join(folder);
+    fs::create_dir_all(&folder).unwrap();
+    let f = fs::File::create(folder.join("compiling")).unwrap();
+    f.lock_shared().unwrap();
+    f
+}
+/// Builds of one package while another build compiles, and what they gave the store.
+struct Beside {
+    app: PathBuf,
+    log: PathBuf,
+    _tmp: tempfile::TempDir,
+}
+impl Beside {
+    fn new(more: &str) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let (app, log) = (dir.join("app"), dir.join("events"));
+        package(&app, "app", more);
+        Self {
+            app,
+            log,
+            _tmp: tmp,
+        }
+    }
+    /// What Cargo printed to stdout.
+    fn run(&self, args: &[&str]) -> String {
+        let mut c = kiri(&self.app);
+        c.args(args).env("KIRI_NATIVE_METRICS", &self.log);
+        // Not in the package, whose files a macro may read.
+        c.env("XDG_CACHE_HOME", self.app.with_file_name("cache"));
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+    /// Why something was not looked up or not stored.
+    fn reasons(&self) -> Vec<String> {
+        let all = events(&self.log).into_iter();
+        let all = all.filter(|e| e["phase"].as_str().unwrap().starts_with("library_"));
+        all.filter_map(|e| Some(e["reason"].as_str()?.to_owned()))
+            .collect()
+    }
+    fn count(&self, phase: &str) -> usize {
+        let all = events(&self.log).into_iter();
+        all.filter(|e| e["phase"] == phase).count()
+    }
+    /// `kiri build`, and the process of its session.
+    fn build(&self) -> i32 {
+        let mut c = kiri(&self.app);
+        c.arg("build").env("KIRI_NATIVE_METRICS", &self.log);
+        c.env("XDG_CACHE_HOME", self.app.with_file_name("cache"));
+        let mut child = c.stderr(Stdio::null()).spawn().unwrap();
+        let mut session = None;
+        eventually("no session", || {
+            session = child_of(&child, false);
+            session.is_some()
+        });
+        assert!(child.wait().unwrap().success());
+        session.unwrap().parse().unwrap()
+    }
+    /// Until all sessions have ended, and an empty target after that.
+    fn settle(&self, sessions: usize) {
+        eventually("a session does not end", || {
+            self.count("session") == sessions
+        });
+        let _ = fs::remove_dir_all(self.app.join("target"));
+    }
+}
+#[test]
+fn an_input_replaced_after_the_build_does_not_change_its_result() {
+    let b = Beside::new("");
+    let object = |n: u32, how: &str| {
+        write(
+            &b.app.join("foo.c"),
+            &format!("int foo(void) {{ return {n}; }}"),
+        );
+        let mut c = Command::new("cc");
+        let made = c.args(["-c", "foo.c", "-o", "foo.o"]).current_dir(&b.app);
+        assert!(made.status().unwrap().success());
+        let _ = fs::remove_file(b.app.join("made.a"));
+        let mut c = Command::new("ar");
+        let made = c.args(["crs", "made.a", "foo.o"]).current_dir(&b.app);
+        assert!(made.output().unwrap().status.success());
+        let old = std::time::SystemTime::now() - Duration::from_secs(9999);
+        let made = b.app.join("made.a");
+        let f = fs::File::options().write(true).open(&made).unwrap();
+        f.set_modified(old).unwrap();
+        let to = b.app.join("lib/libfoo.a");
+        match how {
+            // The same file with other contents.
+            "cp -p" => {
+                fs::write(&to, fs::read(&made).unwrap()).unwrap();
+                let to = fs::File::options().write(true).open(&to).unwrap();
+                to.set_modified(old).unwrap();
+            }
+            "ln -f" => {
+                let _ = fs::remove_file(&to);
+                fs::hard_link(made, to).unwrap();
+            }
+            _ => fs::rename(made, to).unwrap(),
+        }
+    };
+    fs::create_dir(b.app.join("lib")).unwrap();
+    object(1, "mv");
+    let link = "fn main() {
+        println!(\"cargo:rerun-if-changed=build.rs\");
+        println!(\"cargo:rustc-link-search=native={}/lib\", std::env::var(\"CARGO_MANIFEST_DIR\").unwrap());
+        println!(\"cargo:rustc-link-lib=static=foo\");
+    }";
+    write(&b.app.join("build.rs"), link);
+    let main = "extern \"C\" { fn foo() -> i32; } fn main() { println!(\"{}\", unsafe { foo() }) }";
+    write(&b.app.join("src/main.rs"), main);
+    for (round, how) in [(1, "mv"), (2, "cp -p"), (3, "ln -f")] {
+        let n = 2 * round as u32 - 1;
+        // Two names, as Cargo's own libraries have.
+        fs::hard_link(b.app.join("lib/libfoo.a"), b.app.join("other.a")).unwrap();
+        let other = compile_elsewhere(&b.app);
+        b.run(&["build"]);
+        object(n + 1, how);
+        drop(other);
+        b.settle(2 * round - 1);
+        assert_eq!(b.run(&["run"]), format!("{}\n", n + 1));
+        b.settle(2 * round);
+        object(n + 2, "mv");
+        fs::remove_file(b.app.join("other.a")).unwrap();
+    }
+}
+#[test]
+fn a_target_that_moves_after_the_build_does_not_change_its_result() {
+    let b = Beside::new("[dependencies]\nleaf={path='leaf'}\n");
+    package(&b.app.join("leaf"), "leaf", "");
+    let text = fs::read_to_string(b.app.join("leaf/Cargo.toml")).unwrap();
+    write(
+        &b.app.join("leaf/Cargo.toml"),
+        &text.replace("[workspace]\n", ""),
+    );
+    let leaf = |n: u32| {
+        let text = format!("pub fn leaf() -> u32 {{ {n} }} pub const LEAF: u32 = {n};");
+        write(&b.app.join("leaf/src/lib.rs"), &text);
+    };
+    let app = |name: &str| {
+        let text =
+            format!("fn main() {{ println!(\"{name} {{}} {{}}\", leaf::leaf(), leaf::LEAF) }}");
+        write(&b.app.join("src/main.rs"), &text);
+    };
+    let moved = |from: &str, to: &str| fs::rename(b.app.join(from), b.app.join(to)).unwrap();
+    leaf(1);
+    app("old");
+    assert_eq!(b.run(&["run"]), "old 1 1\n");
+    eventually("a session does not end", || b.count("session") == 1);
+    moved("target", "one");
+    let other = compile_elsewhere(&b.app);
+    leaf(2);
+    app("new");
+    assert_eq!(b.run(&["run"]), "new 2 2\n");
+    moved("target", "two");
+    moved("one", "target");
+    drop(other);
+    b.settle(2);
+    leaf(1);
+    assert_eq!(b.run(&["run"]), "new 1 1\n");
+}
+#[test]
+fn an_output_is_stored_as_it_was_or_not_at_all() {
+    let b = Beside::new("");
+    write(&b.app.join("src/main.rs"), "fn main() { println!(\"it\") }");
+    // rustc's own file. What Cargo makes of it for the user can be a copy.
+    let program = || {
+        let mut all = Command::new("find");
+        all.args(["target", "-type", "f", "-perm", "-100"]);
+        let all = all.current_dir(&b.app).output().unwrap().stdout;
+        let all = String::from_utf8(all).unwrap();
+        let own = |p: &&str| !p.ends_with("debug/app") && !p.contains("/incremental/");
+        let mut all = all.lines().filter(own);
+        b.app.join(
+            all.find(|p| p.contains("/app-") || p.ends_with("/app"))
+                .expect("a program"),
+        )
+    };
+    let other = compile_elsewhere(&b.app);
+    b.run(&["build"]);
+    // Its mode belongs to the build.
+    fs::set_permissions(program(), fs::Permissions::from_mode(0o600)).unwrap();
+    drop(other);
+    b.settle(1);
+    assert_eq!(b.run(&["run"]), "it\n");
+    assert_eq!(b.count("library_hit"), 1);
+    b.settle(2);
+    // Other contents in the same file, as long and with the old time.
+    write(&b.app.join("src/main.rs"), "fn main() { println!(\"IT\") }");
+    let other = compile_elsewhere(&b.app);
+    b.run(&["build"]);
+    // Until its digest is made.
+    sleep(Duration::from_secs(3));
+    let changed = program();
+    let old = fs::metadata(&changed).unwrap().modified().unwrap();
+    let f = fs::File::options().write(true).open(&changed).unwrap();
+    let mut text = fs::read(&changed).unwrap();
+    text.iter_mut().for_each(|b| *b ^= 1);
+    std::io::Write::write_all(&mut &f, &text).unwrap();
+    f.set_modified(old).unwrap();
+    drop(other);
+    b.settle(3);
+    assert_eq!(b.run(&["run"]), "IT\n");
+    // A damaged entry would be one of these.
+    assert_eq!(b.count("library_store_error"), 0, "{:?}", b.reasons());
+    // An older one of the same length is put back, as `cp -p` does.
+    b.settle(4);
+    write(&b.app.join("src/main.rs"), "fn main() { println!(\"iT\") }");
+    b.run(&["build"]);
+    let changed = program();
+    let old = old - Duration::from_secs(100);
+    let f = fs::File::options().write(true).open(&changed).unwrap();
+    let text = fs::read(&changed).unwrap();
+    let at = text
+        .windows(3)
+        .position(|w| w == b"iT\n")
+        .expect("the text");
+    std::os::unix::fs::FileExt::write_all_at(&f, b"no", at as u64).unwrap();
+    f.set_modified(old).unwrap();
+    b.settle(5);
+    assert_eq!(b.run(&["run"]), "iT\n");
+}
+/// The list of what a command read is one for all states of its source file.
+#[test]
+fn the_later_of_two_waiting_builds_is_found() {
+    let b = Beside::new("");
+    write(&b.app.join("src/lib.rs"), "pub mod a;");
+    let other = compile_elsewhere(&b.app);
+    write(&b.app.join("src/a.rs"), "pub fn f() {}");
+    let first = [b.build()];
+    // Its key is made by then.
+    sleep(Duration::from_secs(1));
+    kill(&first, libc::SIGSTOP);
+    write(&b.app.join("src/a.rs"), "pub mod b;");
+    write(&b.app.join("src/a/b.rs"), "");
+    b.run(&["build"]);
+    drop(other);
+    eventually("not stored", || b.count("library_published") == 1);
+    kill(&first, libc::SIGCONT);
+    b.settle(2);
+    b.run(&["build"]);
+    assert_eq!(b.count("library_hit"), 1, "{:?}", b.reasons());
+}
+#[test]
+fn copies_do_not_wait_and_are_not_in_tmpdir() {
+    let b = Beside::new("");
+    let script = "fn main() {
+        let out = std::env::var(\"OUT_DIR\").unwrap();
+        std::fs::write(out + \"/large\", vec![7; 50 << 20]).unwrap();
+        println!(\"cargo:rerun-if-changed=build.rs\");
+    }";
+    write(&b.app.join("build.rs"), script);
+    write(&b.app.join("src/lib.rs"), "");
+    let parent = b.app.parent().unwrap();
+    let _other = compile_elsewhere(&b.app);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let mut session = 0;
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                for e in fs::read_dir(parent).unwrap().flatten() {
+                    if !["app", "cache"].contains(&&*e.file_name().to_string_lossy()) {
+                        let size = Command::new("du").arg("-sk").arg(e.path()).output();
+                        let size = String::from_utf8(size.unwrap().stdout).unwrap();
+                        let size = size.split('\t').next().and_then(|n| n.parse().ok());
+                        assert!(size.unwrap_or(0) < 10_000, "in TMPDIR: {:?}", e.path());
+                    }
+                }
+                sleep(Duration::from_millis(20));
+            }
+        });
+        session = b.build();
+        eventually("it waits", || b.count("script_published") == 1);
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    // The rest still waits. A session that is killed leaves it to the next one.
+    let waiting = parent.join("cache/kiri/store/waiting");
+    let kept = || fs::read_dir(&waiting).map_or(0, |d| d.count());
+    assert_eq!(kept(), 1);
+    kill(&[session], libc::SIGKILL);
+    write(&b.app.join("src/lib.rs"), "pub fn f() {}");
+    b.run(&["build"]);
+    b.settle(1);
+    eventually("something stays", || kept() == 0);
+}
+/// A session that ends after its `kiri` leaves what it has to say to the next one.
+#[test]
+fn what_an_earlier_session_left_to_say_is_said_once() {
+    let b = Beside::new("");
+    write(&b.app.join("src/lib.rs"), "");
+    let left = b.app.with_file_name("cache").join("kiri/to-tell");
+    write(
+        &left,
+        "some results were not stored: not enough free disk space",
+    );
+    let build = || {
+        let mut c = kiri(&b.app);
+        c.env("XDG_CACHE_HOME", b.app.with_file_name("cache"));
+        let said = c.arg("build").output().unwrap().stderr;
+        let said = String::from_utf8(said).unwrap();
+        said.matches("kiri: some results were not stored").count()
+    };
+    assert_eq!((build(), left.exists(), build()), (1, false, 0));
+}
+/// What was compiled until then waits, and is stored.
+#[test]
+fn an_interrupted_build_is_stored_as_far_as_it_came() {
+    for interrupt in [true, false] {
+        let b = Beside::new("[build-dependencies]\nleaf={path='leaf'}\n");
+        package(&b.app.join("leaf"), "leaf", "");
+        let toml = b.app.join("leaf/Cargo.toml");
+        let text = fs::read_to_string(&toml).unwrap();
+        write(&toml, &text.replace("[workspace]\n", ""));
+        write(&b.app.join("leaf/src/lib.rs"), "");
+        write(&b.app.join("src/lib.rs"), "");
+        // When it runs, both compiles have ended. It goes on until the file is gone.
+        let script = "fn main() {
+            std::fs::write(\"runs\", \"\").unwrap();
+            while std::path::Path::new(\"runs\").exists() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }";
+        write(&b.app.join("build.rs"), script);
+        let mut c = kiri(&b.app);
+        c.arg("build").env("KIRI_NATIVE_METRICS", &b.log);
+        c.stderr(Stdio::null());
+        std::os::unix::process::CommandExt::process_group(&mut c, 0);
+        let other = compile_elsewhere(&b.app);
+        let mut child = c.spawn().unwrap();
+        let runs = b.app.join("runs");
+        eventually("no script", || runs.exists());
+        assert_eq!(b.count("library_published"), 0);
+        match interrupt {
+            // From a terminal it goes to all of them.
+            true => kill(&[-(child.id() as i32)], libc::SIGINT),
+            false => kill(
+                &[child_of(&child, true).expect("it runs").parse().unwrap()],
+                libc::SIGKILL,
+            ),
+        }
+        child.wait().unwrap();
+        fs::remove_file(runs).unwrap();
+        drop(other);
+        b.settle(1);
+        assert_eq!(b.count("library_published"), 2, "{:?}", b.reasons());
+    }
+}
+/// Nothing is lost because a test writes into its package or the target is deleted, and a
+/// session does not wait for ever.
+#[test]
+fn a_project_that_is_deleted_after_the_build_is_stored() {
+    let b = Beside::new("");
+    // Long enough to check the inputs of the last compile.
+    let main = "fn main() { std::thread::sleep(std::time::Duration::from_secs(1)); }";
+    write(&b.app.join("src/main.rs"), main);
+    write(&b.app.join("src/lib.rs"), "");
+    let other = compile_elsewhere(&b.app);
+    b.run(&["run"]);
+    fs::remove_dir_all(&b.app).unwrap();
+    drop(other);
+    b.settle(1);
+    assert_eq!(b.count("library_published"), 2, "{:?}", b.reasons());
+}
+#[test]
+fn the_reason_names_a_file_that_is_missing() {
+    let b = Beside::new("[dependencies]\nleaf={path='leaf'}\n");
+    package(&b.app.join("leaf"), "leaf", "[lib]\nproc-macro=true\n");
+    let toml = b.app.join("leaf/Cargo.toml");
+    let text = fs::read_to_string(&toml).unwrap();
+    write(&toml, &text.replace("[workspace]\n", ""));
+    let leaf = "extern crate proc_macro; use proc_macro::TokenStream; #[proc_macro] pub fn delete(_: TokenStream) -> TokenStream { std::fs::remove_file(\"src/gone.rs\").unwrap(); TokenStream::new() }";
+    write(&b.app.join("leaf/src/lib.rs"), leaf);
+    write(&b.app.join("src/gone.rs"), "");
+    write(&b.app.join("src/lib.rs"), "mod gone; leaf::delete!();");
+    b.run(&["build"]);
+    b.settle(1);
+    let named = |r: &String| r.contains("src/gone.rs: No such file");
+    assert!(b.reasons().iter().any(named), "{:?}", b.reasons());
+}
+#[test]
+fn what_was_built_is_stored_though_others_go_on() {
+    let b = Beside::new("[dependencies]\nleaf={path='leaf'}\n");
+    package(&b.app.join("leaf"), "leaf", "[lib]\nproc-macro=true\n");
+    let text = fs::read_to_string(b.app.join("leaf/Cargo.toml")).unwrap();
+    write(
+        &b.app.join("leaf/Cargo.toml"),
+        &text.replace("[workspace]\n", ""),
+    );
+    let leaf = "extern crate proc_macro; use proc_macro::TokenStream; #[proc_macro] pub fn one(_: TokenStream) -> TokenStream { \"1\".parse().unwrap() }";
+    write(&b.app.join("leaf/src/lib.rs"), leaf);
+    let lib = "#[test] fn t() { std::thread::sleep(std::time::Duration::from_secs(2)); std::fs::write(\"out.db\", \"\").unwrap(); assert_eq!(leaf::one!(), 1); }";
+    write(&b.app.join("src/lib.rs"), lib);
+    let _other = compile_elsewhere(&b.app);
+    let start = Instant::now();
+    b.run(&["test", "--lib"]);
+    fs::remove_dir_all(b.app.join("target")).unwrap();
+    b.settle(1);
+    assert_eq!(b.count("library_published"), 2, "{:?}", b.reasons());
+    assert!(start.elapsed() < Duration::from_secs(30));
+}
+/// Results that wait hold open files, and compiles need some too.
+#[test]
+fn many_results_fit_a_low_limit_of_files() {
+    let b = Beside::new("");
+    let names: Vec<_> = (0..120).map(|n| format!("l{n}")).collect();
+    let text = format!("[workspace]\nmembers={names:?}\nresolver='2'\n");
+    write(&b.app.join("Cargo.toml"), &text);
+    for n in &names {
+        let text = format!("[package]\nname='{n}'\nversion='0.1.0'\nedition='2021'\n");
+        write(&b.app.join(n).join("Cargo.toml"), &text);
+        write(&b.app.join(n).join("src/lib.rs"), "");
+    }
+    let _other = compile_elsewhere(&b.app);
+    let mut c = kiri(&b.app);
+    // Each compile that runs needs a few files as well.
+    c.args(["build", "-j4"]).env("KIRI_NATIVE_METRICS", &b.log);
+    c.stderr(Stdio::null());
+    unsafe {
+        c.pre_exec(|| {
+            let mut few = std::mem::zeroed();
+            libc::getrlimit(libc::RLIMIT_NOFILE, &mut few);
+            few.rlim_cur = 256;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &few);
+            Ok(())
+        });
+    }
+    assert!(c.status().unwrap().success());
+    b.settle(1);
+    assert_eq!(b.count("library_published"), 120, "{:?}", b.reasons());
+}
+
 /// Without a session a compile is Cargo's own.
 #[test]
 fn a_build_needs_no_session() {
@@ -346,18 +824,19 @@ const SLEEPER: &str = r#"fn main() {
 #[test]
 fn a_signal_to_kiri_alone_ends_everything() {
     let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("app");
     package(
-        tmp.path(),
+        &dir,
         "sleeper",
         "[[test]]\nname='t'\npath='t.rs'\nharness=false\n",
     );
-    write(&tmp.path().join("t.rs"), SLEEPER);
-    let mut child = kiri(tmp.path())
+    write(&dir.join("t.rs"), SLEEPER);
+    let mut child = kiri(&dir)
         .args(["test", "--test", "t"])
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let ids = tmp.path().join("ids");
+    let ids = dir.join("ids");
     eventually("the test does not start", || ids.exists());
     let ids = fs::read_to_string(ids).unwrap();
     let ids: Vec<_> = ids.split(' ').collect();
@@ -369,7 +848,7 @@ fn a_signal_to_kiri_alone_ends_everything() {
 
 /// It cannot pass that signal on.
 /// The Cargo or the session that this `kiri` started.
-fn child_of(kiri: &Child, cargo: bool) -> String {
+fn child_of(kiri: &Child, cargo: bool) -> Option<String> {
     let mut all = Command::new("ps");
     all.args(["-ax", "-o", "pid=,ppid=,comm="]);
     let all = String::from_utf8(all.output().unwrap().stdout).unwrap();
@@ -378,7 +857,7 @@ fn child_of(kiri: &Child, cargo: bool) -> String {
         .lines()
         .map(|l| l.split_whitespace().collect::<Vec<_>>());
     let found = all.find(|p| p[1] == kiri && p[2].ends_with("cargo") == cargo);
-    found.expect("it runs")[0].to_owned()
+    Some(found?[0].to_owned())
 }
 fn kill(pids: &[i32], sig: i32) {
     for p in pids {
@@ -407,7 +886,10 @@ fn long_test(dir: &Path) -> (Child, Vec<i32>) {
 fn cargo_ends_with_kiri_when_everything_is_fresh() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut child, ids) = long_test(tmp.path());
-    let (cargo, session) = (child_of(&child, true), child_of(&child, false));
+    let (cargo, session) = (
+        child_of(&child, true).expect("it runs"),
+        child_of(&child, false).expect("it runs"),
+    );
     child.kill().unwrap();
     child.wait().unwrap();
     eventually("Cargo stays", || !alive(&cargo));
@@ -420,8 +902,8 @@ fn a_signal_ends_kiri_while_it_waits_for_the_store() {
     for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         let tmp = tempfile::tempdir().unwrap();
         let (mut child, ids) = long_test(tmp.path());
-        let cargo = child_of(&child, true);
-        let session = [child_of(&child, false).parse().unwrap()];
+        let cargo = child_of(&child, true).expect("it runs");
+        let session = [child_of(&child, false).expect("it runs").parse().unwrap()];
         kill(&session, libc::SIGSTOP);
         kill(&ids, libc::SIGKILL);
         eventually("Cargo stays", || !alive(&cargo));
@@ -461,18 +943,19 @@ fn a_session_without_a_name_is_replaced() {
 #[test]
 fn cargo_ends_when_kiri_is_killed() {
     let tmp = tempfile::tempdir().unwrap();
-    package(tmp.path(), "stuck", "");
-    write(&tmp.path().join("src/lib.rs"), "");
+    let dir = tmp.path().join("app");
+    package(&dir, "stuck", "");
+    write(&dir.join("src/lib.rs"), "");
     let wait = "fn main() { std::fs::write(\"started\", \"\").unwrap(); std::thread::sleep(std::time::Duration::from_secs(20)); }";
-    write(&tmp.path().join("build.rs"), wait);
-    let mut child = kiri(tmp.path())
+    write(&dir.join("build.rs"), wait);
+    let mut child = kiri(&dir)
         .arg("build")
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let started = tmp.path().join("started");
+    let started = dir.join("started");
     eventually("the script does not start", || started.exists());
-    let cargo = child_of(&child, true);
+    let cargo = child_of(&child, true).expect("it runs");
     assert!(alive(&cargo));
     child.kill().unwrap();
     child.wait().unwrap();
@@ -505,15 +988,16 @@ fn main() {
 #[test]
 fn a_program_keeps_the_terminal() {
     let tmp = tempfile::tempdir().unwrap();
-    package(tmp.path(), "talk", "");
-    write(&tmp.path().join("src/main.rs"), TALK);
+    let dir = tmp.path().join("app");
+    package(&dir, "talk", "");
+    write(&dir.join("src/main.rs"), TALK);
     let (mut master, mut slave) = (0, 0);
     let null = std::ptr::null_mut();
     assert_eq!(0, unsafe {
         libc::openpty(&mut master, &mut slave, null, null.cast(), null.cast())
     });
     let (master, slave) = unsafe { (fs::File::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
-    let mut cmd = kiri(tmp.path());
+    let mut cmd = kiri(&dir);
     cmd.arg("run")
         .env("TERM", "xterm")
         .stdin(slave.try_clone().unwrap())
@@ -552,15 +1036,16 @@ fn a_program_keeps_the_terminal() {
 #[test]
 fn a_project_keeps_its_own_wrapper() {
     let tmp = tempfile::tempdir().unwrap();
-    package(tmp.path(), "own", "");
-    write(&tmp.path().join("src/lib.rs"), "");
-    let own = tmp.path().join("own.sh");
+    let dir = tmp.path().join("app");
+    package(&dir, "own", "");
+    write(&dir.join("src/lib.rs"), "");
+    let own = dir.join("own.sh");
     script(&own, "#!/bin/sh\necho x >> own.log\nexec \"$@\"\n");
     let config = format!("[build]\nrustc-wrapper='{}'\n", own.display());
-    write(&tmp.path().join(".cargo/config.toml"), &config);
-    let out = kiri(tmp.path()).arg("build").output().unwrap();
+    write(&dir.join(".cargo/config.toml"), &config);
+    let out = kiri(&dir).arg("build").output().unwrap();
     assert!(out.status.success());
-    assert!(tmp.path().join("own.log").exists());
+    assert!(&dir.join("own.log").exists());
     let err = String::from_utf8(out.stderr).unwrap();
     assert_eq!(err.matches("kiri: ").count(), 1, "{err}");
 }
@@ -639,9 +1124,10 @@ fn kiri_knows_itself_as_the_wrapper() {
 #[test]
 fn the_session_lets_go_of_the_callers_files() {
     let tmp = tempfile::tempdir().unwrap();
-    package(tmp.path(), "pipe", "");
-    write(&tmp.path().join("src/lib.rs"), "");
-    let slow = tmp.path().join("slow.py");
+    let dir = tmp.path().join("app");
+    package(&dir, "pipe", "");
+    write(&dir.join("src/lib.rs"), "");
+    let slow = dir.join("slow.py");
     // A store that accepts connections and never answers.
     write(
         &slow,
@@ -649,14 +1135,14 @@ fn the_session_lets_go_of_the_callers_files() {
     );
     let mut store = Command::new("python3")
         .arg(&slow)
-        .current_dir(tmp.path())
+        .current_dir(&dir)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     store.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
-    let url = format!("reapi+unix://{}/s", tmp.path().display());
+    let url = format!("reapi+unix://{}/s", dir.display());
     let start = Instant::now();
-    let out = kiri(tmp.path())
+    let out = kiri(&dir)
         .arg("build")
         .env("KIRI_STORE_URL", url)
         .env("CARGO_INCREMENTAL", "0")

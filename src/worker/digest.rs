@@ -1,5 +1,6 @@
 //! Selectors, keys and digests of files. Digests are remembered between processes by
 //! the full stat identity of the file.
+use super::files::{at, identity};
 use crate::Blob;
 use anyhow::{ensure, Result};
 use serde::{de::DeserializeOwned, Serialize};
@@ -7,7 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Write,
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -47,6 +48,7 @@ const SMALL: u64 = 64 << 10;
 fn ahead(f: &File) {
     #[cfg(target_os = "linux")]
     unsafe {
+        use std::os::fd::AsRawFd;
         libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_WILLNEED);
     }
     #[cfg(not(target_os = "linux"))]
@@ -95,18 +97,18 @@ impl Digests {
         if let Some(known) = self.recall(key) {
             return Ok(known);
         }
-        let turn = |d: &PathBuf| {
-            let f = File::create(d.join(format!("{}.turn", Blob::of(key)?.hash)))?;
-            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
-            anyhow::Ok(f)
-        };
-        let _turn = self.dir.as_ref().map(turn);
+        let _turn = self.turn(&Blob::of(key)?.hash);
         if let Some(known) = self.recall(key) {
             return Ok(known);
         }
         let made = make()?;
         self.remember(key, &made);
         Ok(made)
+    }
+    /// Waits until no other process has this turn, and has it until the file is dropped.
+    pub fn turn(&self, name: &str) -> Option<File> {
+        let f = File::create(self.dir.as_ref()?.join(format!("{name}.turn"))).ok()?;
+        f.lock().ok().map(|()| f)
     }
     /// Something found out before, if `key` names all that it depends on.
     pub fn recall<T: DeserializeOwned>(&self, key: &impl Serialize) -> Option<T> {
@@ -152,8 +154,7 @@ impl Digests {
     /// long enough after `finished` for a later change to show in the file's times.
     pub fn learn(&self, p: &Path, finished: &fs::Metadata, contents: &Blob) -> Result<()> {
         let m = fs::metadata(p)?;
-        let same = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
-        ensure!(same(&m) == same(finished), "replaced");
+        ensure!(identity(&m) == identity(finished), "replaced");
         if m.len() >= SMALL {
             self.remember(&("file/1", p, stamp(&m)), contents);
         }
@@ -161,7 +162,7 @@ impl Digests {
     }
     /// The digest of a file.
     pub fn of(&self, p: &Path) -> Result<Blob> {
-        let f = File::open(p)?;
+        let f = at(p, File::open(p))?;
         let m = f.metadata()?;
         ensure!(m.is_file(), "input is not a regular file");
         let stamp = stamp(&m);

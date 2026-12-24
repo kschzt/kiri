@@ -43,7 +43,7 @@ A run is not stored in these cases, each of which could give a wrong build later
 
 **Faster test edits.** To compile the tests of the package you are editing without optimization, say so to Cargo, for example with `[profile.test.package.NAME]` and `opt-level = 0` in its configuration. Kiri keeps whatever level Cargo passes.
 
-**Publishing.** Compiler messages reach Cargo as they appear, so dependents start as early as in a plain build. The session uploads a result after Cargo has moved on. If the machine goes away first, it is simply missing next time. Stored files contain the values that `env!` and `option_env!` read, and whatever build scripts printed or left in `OUT_DIR`, so give secrets to programs at run time.
+**Publishing.** Compiler messages reach Cargo as they appear, so dependents start as early as in a plain build. The session stores results when nobody compiles, and with `CI` set beside the build. If the machine goes away first, they are simply missing next time. So in a container that ends with its command, use `kiri build` with `CI=true`: it waits until everything is stored, also from earlier builds. A plain Cargo with the worker can't wait. Stored files contain the values that `env!` and `option_env!` read, and whatever build scripts printed or left in `OUT_DIR`, so give secrets to programs at run time.
 
 **Scratch.** File digests are remembered in Kiri's cache folder, `~/.cache/kiri/digests` on Linux, and running sessions listen in `$TMPDIR/kiri-runner-UID`. Deleting the digests costs only hashing time; without the folder of a running session, the next compile starts another. On a runner that keeps its target directory, keep the digests as well.
 

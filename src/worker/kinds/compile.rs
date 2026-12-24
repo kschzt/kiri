@@ -5,8 +5,8 @@ use crate::{
         digest::{key, Digests},
         executor::{Cost, Request, Run},
         files::{
-            generated, libraries, listing, macro_inputs, modified, newest, wait_for_writers,
-            Listing, Time,
+            at, generated, identities, libraries, library_files, listing, macro_inputs, modified,
+            newest, wait_for_writers, Listing, Time,
         },
         kinds::archive::{pack, unpack},
         linker,
@@ -29,16 +29,17 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env::consts::{DLL_EXTENSION, DLL_SUFFIX},
     ffi::{OsStr, OsString},
-    fs, io,
+    fs,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Instant,
 };
 
-pub struct Compile<'a> {
-    services: &'a Services,
+pub struct Compile {
+    services: &'static Services,
     /// As Cargo gave it. Keys are made from this one.
-    given: &'a Request,
+    given: Arc<Request>,
     /// The same, and it makes the linker list what it reads.
     request: Request,
     unit: Unit,
@@ -54,7 +55,7 @@ pub struct Compile<'a> {
     linked: Option<tempfile::TempPath>,
 }
 /// None if this command cannot be stored, or there is no store. An event tells why.
-pub fn recognise<'a>(services: &'a Services, request: &'a Request) -> Option<Compile<'a>> {
+pub fn recognise(services: &'static Services, request: &Arc<Request>) -> Option<Compile> {
     // Not a compile: Cargo asks the compiler what it can do.
     let name = request.operand("--crate-name")?;
     if name == "___" || services.stores.none() {
@@ -71,8 +72,8 @@ pub fn recognise<'a>(services: &'a Services, request: &'a Request) -> Option<Com
     };
     compile().inspect_err(failed).ok()
 }
-impl<'a> Compile<'a> {
-    fn new(services: &'a Services, given: &'a Request, unit: Unit) -> Result<Self> {
+impl Compile {
+    fn new(services: &'static Services, given: &Arc<Request>, unit: Unit) -> Result<Self> {
         let (began, digests) = (Instant::now(), &services.digests);
         let (sys, mut tools) = compiler(digests, given, &given.program)?;
         if given.wrapped() {
@@ -93,12 +94,12 @@ impl<'a> Compile<'a> {
             let alike = !unit.links || *t == host(digests, given, &tools)?;
             ensure!(alike, "argument --target {t}");
         }
-        let (mut request, mut linked, mut linker_dirs) = (given.clone(), None, vec![]);
+        let (mut request, mut linked, mut linker_dirs) = (Request::clone(given), None, vec![]);
         request.watch = state_root(&given.args, &given.cwd);
         if unit.links {
             let (programs, dirs) = linker::programs(digests, given, &sys)?;
             linker_dirs = dirs.iter().map(|d| given.cwd.join(d)).collect();
-            let list = tempfile::NamedTempFile::new()?.into_temp_path();
+            let list = tempfile::NamedTempFile::new_in(services.space.dir())?.into_temp_path();
             let report = linker::report(digests, given, &programs, &list)?;
             request.args.push(report);
             linked = Some(list);
@@ -107,7 +108,7 @@ impl<'a> Compile<'a> {
         Ok(Self {
             places: Places::new(given, &unit.out, &sys),
             services,
-            given,
+            given: given.clone(),
             request,
             unit,
             sys,
@@ -118,7 +119,7 @@ impl<'a> Compile<'a> {
         })
     }
 }
-impl Compile<'_> {
+impl Compile {
     /// Which of these files with debug info the finished outputs name. Only asked with
     /// incremental state: elsewhere the times tell. A kept target can have thousands.
     fn named(&self, files: &BTreeSet<String>) -> Result<BTreeSet<String>> {
@@ -132,7 +133,8 @@ impl Compile<'_> {
             if n.ends_with(".d") || n.ends_with(".rmeta") {
                 continue;
             }
-            let output = fs::read(self.unit.out.join(n))?;
+            let p = self.unit.out.join(n);
+            let output = at(&p, fs::read(&p))?;
             for i in memmem::find_iter(&output, &end) {
                 let path = &output[..i + apart.len()];
                 let path = &path[memrchr(0, path).map_or(0, |z| z + 1)..];
@@ -153,7 +155,7 @@ fn at_end<'a>(path: &[u8], stem: &str, files: &'a BTreeSet<String>) -> Option<&'
     memmem::find_iter(path, stem.as_bytes())
         .find_map(|s| files.get(std::str::from_utf8(&path[s..]).ok()?))
 }
-impl Action for Compile<'_> {
+impl Action for Compile {
     type Reads = Inputs;
     const LIST: &'static str = "inputs.json";
     type Before = Listing;
@@ -224,10 +226,10 @@ impl Action for Compile<'_> {
         product(self, selector, reads)
     }
     fn before(&self) -> Result<Listing> {
-        Ok(listing(self.given, &self.unit))
+        Ok(listing(&self.given, &self.unit))
     }
     /// rustc rewrites dep-info in place, so that one is copied.
-    fn collect(&self, start: Time, stage: &mut Stage) -> Result<()> {
+    fn collect(&self, start: Time, _: &Run, stage: &mut Stage) -> Result<Listing> {
         for (i, n) in self.unit.slots.iter().enumerate() {
             let from = self.unit.out.join(n);
             if i == 0 {
@@ -238,7 +240,7 @@ impl Action for Compile<'_> {
         }
         let mut apart = BTreeSet::new();
         if self.unit.split {
-            for e in fs::read_dir(&self.unit.out)? {
+            for e in at(&self.unit.out, fs::read_dir(&self.unit.out))? {
                 let name = e?.file_name().into_string().ok();
                 apart.extend(name.filter(|n| self.unit.debug_file(n)));
             }
@@ -253,15 +255,27 @@ impl Action for Compile<'_> {
                 false => last_change(&from)? >= start,
             };
             if wanted && from.is_dir() {
-                pack(&from, &stage.join(name))?;
+                pack(&from, &stage.join(name), |size| stage.take(size))?;
             } else if wanted {
                 stage.hold(name, &from)?;
             }
         }
+        let u = &self.unit;
+        let read = depinfo::parse(&fs::read(stage.join(&u.slots[0]))?)?.files;
+        let mut read: Vec<_> = read.into_iter().map(|p| u.cwd.join(p)).collect();
+        read.extend(u.externs.iter().map(|(_, p)| p.clone()));
+        read.extend(u.search.iter().map(|(_, p)| p.clone()));
+        read.extend([u.out.clone(), u.cwd.clone()]);
         if let Some(list) = &self.linked {
-            fs::copy(list, stage.join(LINKED))?;
+            let linked = linker::consumed(u, &self.sys, &fs::read(list)?)?;
+            fs::write(stage.join(LINKED), serde_json::to_vec(&linked)?)?;
+            read.extend(linker::candidates(&self.linker_dirs, &linked.0));
+            read.extend(linked.0.into_iter().chain(linked.1));
         }
-        Ok(())
+        for (k, dir) in u.search.iter().filter(|_| !u.links || u.bundles) {
+            read.extend(library_files(k, dir)?.unwrap_or_default());
+        }
+        Ok(identities(read))
     }
     fn reads(&self, _: &Run, stage: &Stage) -> Result<Inputs> {
         let mut inputs = observed(self, stage)?;
@@ -270,7 +284,7 @@ impl Action for Compile<'_> {
         ensure!(!reused, "an incremental compile with assembler includes");
         if self.unit.links {
             let list = fs::read(stage.join(LINKED))?;
-            let (read, absent) = linker::consumed(&self.unit, &self.sys, &list)?;
+            let (read, absent) = serde_json::from_slice::<(BTreeSet<_>, _)>(&list)?;
             inputs.linked.extend(read);
             inputs.absent = absent;
         }
@@ -281,11 +295,11 @@ impl Action for Compile<'_> {
     }
     fn prepare(&self) -> Option<PathBuf> {
         let root = self.request.watch.as_ref()?;
-        state::load(self.services, self.given, &self.state().ok()?, root)
+        state::load(self.services, &self.given, &self.state().ok()?, root)
     }
     fn keep(&self, cost: &Cost, replace: bool) {
         if let (Some(_), Ok(command)) = (&self.request.watch, self.state()) {
-            state::store(self.services, self.given, &command, cost, replace);
+            state::store(self.services, &self.given, &command, cost, replace);
         }
     }
     fn install(&self, stage: &Path, reads: &Inputs, files: &[(String, Blob)]) -> Result<()> {
@@ -311,10 +325,10 @@ impl Action for Compile<'_> {
 const LINKED: &str = "linked";
 
 /// Of a file, or of anything in a directory.
-fn last_change(p: &Path) -> io::Result<Time> {
-    let mut last = newest(&fs::metadata(p)?);
+fn last_change(p: &Path) -> Result<Time> {
+    let mut last = newest(&at(p, fs::metadata(p))?);
     if p.is_dir() {
-        for e in fs::read_dir(p)? {
+        for e in at(p, fs::read_dir(p))? {
             last = last.max(last_change(&e?.path())?);
         }
     }
@@ -426,7 +440,7 @@ fn assembles(c: &Compile, inputs: &Inputs) -> Result<BTreeSet<PathBuf>> {
     if !inputs.assemble() {
         return Ok(BTreeSet::new());
     }
-    generated(c.given)
+    generated(&c.given)
 }
 fn product(c: &Compile, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
     let (u, digests) = (&c.unit, &c.services.digests);
@@ -444,7 +458,7 @@ fn product(c: &Compile, selector: &Blob, inputs: &Inputs) -> Result<Blob> {
     let mut names = inputs.env.clone();
     let mut extra = BTreeMap::new();
     if !inputs.macros.is_empty() {
-        let (read, vars) = macro_inputs(c.given, u)?;
+        let (read, vars) = macro_inputs(&c.given, u)?;
         let made = assembles(c, inputs)?;
         for p in read.into_iter().chain(made).chain(inputs.macros.clone()) {
             let b = p.is_file().then(|| digests.of(&p)).transpose()?;
@@ -521,7 +535,7 @@ fn observed(c: &Compile, stage: &Stage) -> Result<Inputs> {
     };
     let mut unread: Vec<_> = inputs.files.iter().cloned().collect();
     while let Some(p) = unread.pop() {
-        let source = fs::read(&p)?;
+        let source = at(&p, fs::read(&p))?;
         if c.given.wrapped() {
             package_lints(&source)?;
         }
@@ -679,7 +693,7 @@ fn names<'a>(dirs: impl Iterator<Item = &'a Path>) -> BTreeMap<OsString, PathBuf
 /// compiler started may not be what it read.
 fn unchanged(c: &Compile, inputs: &Inputs, mut old: Listing, start: Time) -> Result<()> {
     let (u, digests) = (&c.unit, &c.services.digests);
-    let mut now = listing(c.given, u);
+    let mut now = listing(&c.given, u);
     if inputs.macros.is_empty() {
         old.retain(|p, _| inputs.files.contains(p));
         now.retain(|p, _| inputs.files.contains(p));
@@ -690,11 +704,10 @@ fn unchanged(c: &Compile, inputs: &Inputs, mut old: Listing, start: Time) -> Res
     for p in sources.into_iter().filter(|p| p.exists()) {
         let other = other_module(&p).filter(|p| p.exists());
         for p in [Some(p), other].into_iter().flatten() {
-            let same = newest(&fs::metadata(p)?) < start;
+            let same = newest(&at(&p, fs::metadata(&p))?) < start;
             ensure!(same, "source changed during compilation");
         }
     }
-    // Cargo hard-links finished libraries, which moves their ctime, so use mtime there.
     let mut built: Vec<PathBuf> = u.externs.iter().map(|(_, p)| p.clone()).collect();
     built.extend(inputs.macros.iter().cloned());
     built.extend(assembles(c, inputs)?);
@@ -707,8 +720,15 @@ fn unchanged(c: &Compile, inputs: &Inputs, mut old: Listing, start: Time) -> Res
             built.extend(found.into_keys());
         }
     }
+    let cargos: BTreeSet<_> = u.library_dirs().collect();
     for p in built {
-        let same = modified(&fs::metadata(p)?) < start;
+        let m = at(&p, fs::metadata(&p))?;
+        // Cargo links the libraries it finished to other places, which moves their ctime.
+        let time = match p.parent().is_some_and(|d| cargos.contains(d)) {
+            true => modified(&m),
+            false => newest(&m),
+        };
+        let same = time < start;
         ensure!(same, "dependency changed during compilation");
     }
     Ok(())

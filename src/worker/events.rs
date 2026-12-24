@@ -1,24 +1,52 @@
 //! What the worker tells people and tools: the metrics file, and one line per session.
-use super::executor::Request;
+use super::{executor::Request, limit};
 use crate::Blob;
 use serde_json::{json, Value};
-use std::{env, fs::File, io::Write, path::PathBuf, sync::Mutex};
+use std::{
+    env,
+    fs::{self, File},
+    io::Write,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Mutex,
+    },
+};
 
 pub struct Events {
     metrics: Option<PathBuf>,
     /// The first thing to tell the user. Empty when it was told.
     said: Mutex<Option<String>>,
+    later: AtomicBool,
+}
+/// What the last session had left to tell.
+fn later() -> Option<PathBuf> {
+    Some(limit::folder()?.join("to-tell"))
 }
 impl Events {
     pub fn from_env() -> Self {
+        let left = later().and_then(|p| Some((fs::read_to_string(&p).ok()?, fs::remove_file(p))));
         Self {
             metrics: env::var_os("KIRI_NATIVE_METRICS").map(Into::into),
-            said: Mutex::default(),
+            said: Mutex::new(left.map(|(text, _)| text)),
+            later: AtomicBool::new(false),
         }
     }
     /// Tell the user something, once in each session.
     pub fn say(&self, reason: String) {
         self.said.lock().unwrap().get_or_insert(reason);
+    }
+    /// The same, and if this session ends before the user can see it, the next one tells it.
+    pub fn say_sometime(&self, reason: String) {
+        self.say(reason);
+        self.later.store(true, Relaxed);
+    }
+    /// For the end of a session.
+    pub fn leave(&self) {
+        let text = self.take_said();
+        if self.later.load(Relaxed) && !text.is_empty() {
+            let _ = later().map(|p| fs::write(p, text));
+        }
     }
     /// What nobody has told the user yet.
     pub fn take_said(&self) -> String {

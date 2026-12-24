@@ -19,7 +19,15 @@ Kiri stores programs, never verdicts. A restored test program is run again every
 
 ## Storing a result
 
-The outputs are set aside before Cargo continues, so later steps can't change what gets stored. Then, in the background, Kiri checks that no input changed during the run, uploads the files, and only then writes the entries that lead to them. An interrupted upload is simply a miss next time.
+Kiri holds on to the outputs before Cargo continues. It also makes the key at once, and checks that no input changed during the run. Whatever you do next, such as editing a source or deleting the target, does not change what is stored. If something writes into a finished output, that result is not stored. The check itself takes a moment: if a source is edited or deleted before it is over, that result is not stored. A test that builds a project and deletes it at once therefore loses the last compile. Only packing and writing wait until nothing is compiling. The files are stored first, and then the entries that lead to them. An interrupted upload is simply a miss next time.
+
+This goes on in the background after `kiri` has ended, for some seconds after a large first build. If other builds run meanwhile, it waits for them for ten seconds and then goes on slowly beside them. In CI, where `CI` is set, Kiri stores beside the build instead, and `kiri` ends only when everything is stored.
+
+Ctrl-C loses nothing that was compiled: it is stored afterwards. But if Kiri's background process is killed as well, or the machine is switched off, everything that still waited is lost. After a long build without a pause that can be nearly all of it, and the next build compiles it again.
+
+If the disk is nearly full, Kiri gives up storing results rather than take the space that the build needs, and says so once.
+
+A container that ends with its command, and in which `CI=true` is not set, can end before anything is stored. Set it there.
 
 A command that fails stores nothing. A test that fails later doesn't undo the compiles before it: those succeeded.
 

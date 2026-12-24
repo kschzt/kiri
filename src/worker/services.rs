@@ -1,21 +1,27 @@
 //! What outlives one command.
-use super::{digest::Digests, events::Events, limit, store::Stores};
-use std::{env, fs, io, path::PathBuf};
+use super::{digest::Digests, events::Events, limit, queue::Queue, space::Space, store::Stores};
+use std::{env, fs, io, path::PathBuf, sync::Arc};
 
 pub struct Services {
     pub digests: Digests,
     pub stores: Stores,
     pub events: Events,
+    pub queue: Queue,
+    pub space: Arc<Space>,
 }
 impl Services {
     /// As the environment of this process asks for them.
     pub fn new() -> io::Result<Self> {
         let digests = limit::folder().map(|d| d.join("digests"));
         let digests = digests.filter(|d| fs::create_dir_all(d).is_ok());
+        let stores = Stores::from_env()?;
+        let space = stores.folder().or_else(limit::folder);
         Ok(Self {
             digests: Digests::new(digests.or_else(folder)),
-            stores: Stores::from_env(folder())?,
+            space: Space::new(&space.unwrap_or_else(env::temp_dir))?,
+            stores,
             events: Events::from_env(),
+            queue: Queue::default(),
         })
     }
 }
