@@ -131,7 +131,20 @@ fn ahead(f: &File) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{thread::sleep, time::Duration};
+    use crate::worker::digest::STEP;
+    use std::thread::sleep;
+    #[test]
+    fn a_file_is_only_read_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let digests = Digests::new(Some(dir.path().into()));
+        let large = dir.path().join("large");
+        fs::write(&large, vec![1; 64 << 10])?;
+        sleep(STEP);
+        let made = digests.of(&large)?;
+        let name = ("file/1", &large, stamp(&fs::metadata(&large)?));
+        assert_eq!(digests.recall(&name), Some(made));
+        Ok(())
+    }
     #[test]
     fn a_held_file_is_what_it_was() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -151,7 +164,7 @@ mod tests {
             for change in ["link", "delete", "replace", "rewrite", "rewrite, delete"] {
                 let _ = (fs::remove_file(&file), fs::remove_file(&other));
                 fs::write(&file, "one")?;
-                sleep(Duration::from_millis(20));
+                sleep(STEP);
                 let held = Held::new(&file)?;
                 assert!(Arc::ptr_eq(&held, &Held::new(&file)?));
                 if known {

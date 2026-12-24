@@ -1,6 +1,6 @@
 //! The files of one result, on their way between a build's folders and a store.
 use super::{
-    digest::{stamp, Digests, Stamp},
+    digest::{stamp, Digests, Stamp, STEP},
     files::{identity, same},
     held::Held,
     space::{free, Space, Taken},
@@ -18,7 +18,6 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
-    time::Duration,
 };
 use tempfile::TempDir;
 
@@ -184,8 +183,8 @@ impl Stage {
         dir: &Path,
         read: impl Fn(&File) -> Result<Blob>,
     ) -> Result<()> {
-        // File times move in steps of a few milliseconds. A change from now on shows in them.
-        thread::sleep(Duration::from_millis(20));
+        // A change from now on shows in the files' times.
+        thread::sleep(STEP);
         for (name, held) in &self.held {
             self.read(name, &read)?;
             let contents = self.describe(name)?.0;
@@ -253,6 +252,7 @@ pub struct Weight {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     #[test]
     fn a_held_file_outlives_its_name_but_not_a_change() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -268,7 +268,7 @@ mod tests {
         assert_eq!(stage.describe("out")?.0, one, "replaced");
         fs::remove_file(dir.path().join("moved"))?;
         // `other` is the last name of the held file.
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        thread::sleep(STEP);
         fs::write(&other, "six")?;
         // Where a clone was made to read it, that still has the old contents.
         let written = stage.describe("out").map_or(true, |d| d.0 == one);

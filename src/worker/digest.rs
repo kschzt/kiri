@@ -18,7 +18,7 @@ use std::{
         Mutex,
     },
     thread::{self, available_parallelism},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub type Stamp = (u64, u64, u64, u32, i64, i64, i64, i64);
@@ -38,11 +38,20 @@ pub fn stamp(m: &fs::Metadata) -> Stamp {
 pub fn key(parts: &impl Serialize) -> Result<Blob> {
     Blob::of(parts)
 }
+/// File times move in steps of a few milliseconds. A change so long after another shows in
+/// them.
+pub const STEP: Duration = Duration::from_millis(20);
 /// A stat identity only proves unchanged contents once the clock has moved on.
 pub fn settled(m: &fs::Metadata) -> bool {
+    // Some file systems only have whole seconds.
+    let step = match m.ctime_nsec() {
+        0 => Duration::from_secs(2),
+        _ => STEP,
+    };
+    let changed = Duration::new(m.ctime().max(0) as u64, m.ctime_nsec() as u32);
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .is_ok_and(|n| n.as_secs() as i64 > m.ctime() + 1)
+        .is_ok_and(|now| now >= changed + step)
 }
 /// The memory of digests that were already made.
 pub struct Digests {
