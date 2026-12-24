@@ -1427,7 +1427,7 @@ fn state_goes_before_results() {
     package(&app, "app", "");
     let store = app.join("cache/kiri/store");
     let build = |edit: u32| {
-        // All of it changes, or the state is not stored again.
+        // All of it changes.
         let functions: String = (0..3000)
             .map(|n| format!("pub fn f{n}(x: u32) -> u32 {{ x + {n} + {edit} }}\n"))
             .collect();
@@ -1457,17 +1457,21 @@ fn state_goes_before_results() {
         files.map(|f| f.unwrap().metadata().unwrap().len()).sum()
     };
     assert_eq!(build(1), ["state_not_loaded", "state_stored"]);
-    assert_eq!(build(2), ["state_loaded", "state_stored"]);
+    // Machines that build the same all the time do not replace it each time.
+    assert_eq!(build(2), ["state_loaded", "state_not_stored"]);
     // The state of the first build leads nowhere now, so it goes before anything else.
+    fs::remove_dir_all(store.join("entries")).unwrap();
+    fs::create_dir(store.join("entries")).unwrap();
+    assert_eq!(build(3), ["state_not_loaded", "state_stored"]);
     let both = size();
     trim(&store, 0, both).unwrap();
     assert!(size() < both);
-    assert_eq!(build(2), ["library_hit"]);
+    assert_eq!(build(3), ["library_hit"]);
     // Enough for the latest result, but not for its state too.
     trim(&store, 0, size() / 2).unwrap();
-    assert_eq!(build(2), ["library_hit"]);
-    assert_eq!(build(3), ["state_not_loaded", "state_stored"]);
-    assert_eq!(build(4)[0], "state_loaded");
+    assert_eq!(build(3), ["library_hit"]);
+    assert_eq!(build(4), ["state_not_loaded", "state_stored"]);
+    assert_eq!(build(5)[0], "state_loaded");
 }
 
 /// The macro writes a file into OUT_DIR for rustc, during the compile. The compile is over in
