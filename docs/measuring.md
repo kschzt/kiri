@@ -19,7 +19,7 @@ The third row matters most for CI. The second is the easiest to win and says lit
 
 - Build Kiri with `--release --locked`. A debug build of Kiri spends its time on hashing.
 - Use the same source, `Cargo.lock`, toolchain, profile, features, command and paths.
-- Let Kiri know the toolchain, or say that it did not. It reads the compiler and its libraries once and remembers them in its cache folder, for all projects. The first compiles with a new toolchain, or with an empty cache folder, wait for that: 0.2 s with 320 MB of toolchain in memory, longer from a slow disk.
+- Let Kiri know the toolchain, or say that it did not. It reads the compiler and its libraries once and remembers them in its cache folder, for all projects. The first compiles with a new toolchain, or with an empty cache folder, wait for that: 0.2 s with 320 MB of toolchain in memory, longer from a slow disk. `kiri` starts to read as soon as Cargo asks for the version of the compiler, so part of that time passes while Cargo gets ready.
 - Use the same environment variables. `CI` alone matters: Cargo 1.100.1 compiles your own crates without incremental state when it is set, while 1.94.0 ignores it.
 - Give both sides the same CPUs and memory. `-j 8` on a machine with 32 CPUs is not a machine with 8.
 - Count remote workers as computers. Say how many there were and what the client did itself.

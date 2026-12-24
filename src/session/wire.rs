@@ -1,5 +1,5 @@
 //! What the session and the processes that Cargo starts say to each other.
-use super::server::{reach, tell};
+use super::server::{named, reach, tell};
 use crate::worker::{
     executor::{local, Request},
     print, Streams,
@@ -17,6 +17,9 @@ pub const ENDPOINT: &str = "KIRI_SESSION";
 #[derive(Serialize, Deserialize)]
 pub enum Ask {
     Do(Request),
+    /// Cargo has just started and asks this compiler for its version. Nobody waits for an
+    /// answer.
+    Compiler(Request),
     /// The build has ended. The answer is what to tell the user and how many results are not
     /// stored yet, and when they are, what else to tell.
     End,
@@ -47,6 +50,12 @@ pub fn recv<T: DeserializeOwned>(from: &mut UnixStream) -> io::Result<T> {
     Ok(serde_json::from_slice(&body)?)
 }
 
+/// If this `kiri` command has a session, let it look at the compiler while Cargo gets ready.
+pub fn announce(request: &Request) {
+    if let Some(mut session) = named() {
+        let _ = send(&mut session, &Ask::Compiler(request.clone()));
+    }
+}
 /// Let the session do `request`. None: run it as it is. There is no session, it went away
 /// before anything ran, or it does not reuse the results of such commands.
 pub fn ask(request: &Request) -> Option<ExitStatus> {

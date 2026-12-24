@@ -24,7 +24,7 @@ use attach::Attached;
 #[cfg(windows)]
 use signals::Attached;
 #[cfg(unix)]
-pub(crate) use wire::ask;
+pub(crate) use wire::{announce, ask};
 
 fn finish(result: Result<ExitStatus>) -> ExitCode {
     match result {

@@ -1569,3 +1569,30 @@ fn a_store_whose_contents_hang_costs_seconds() {
     let given_up = b.reasons().iter().any(|r| r == "no answer");
     assert!(given_up, "{:?}", b.reasons());
 }
+
+/// Reading a toolchain takes time, and a new machine does not know it.
+#[test]
+fn the_session_looks_at_the_compiler_before_the_first_compile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let digests = dir.join("cache/kiri/digests");
+    // Asks like Cargo does when it starts, and then takes long to get ready.
+    script(
+        &dir.join("cargo"),
+        &format!(
+            "#!/bin/sh\n\"$RUSTC_WRAPPER\" \"$RUSTC\" -vV\nfor i in $(seq 600); do\n\
+             [ -n \"$(find {digests:?} -type f ! -name '*.turn')\" ] && exit; sleep .1\ndone\nexit 1\n"
+        ),
+    );
+    let sysroot = Command::new("rustc").args(["--print", "sysroot"]).output();
+    let sysroot = String::from_utf8(sysroot.unwrap().stdout).unwrap();
+    let mut c = kiri(&dir);
+    let mut path = vec![dir.clone()];
+    path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    c.arg("build")
+        .env("PATH", std::env::join_paths(path).unwrap());
+    c.env("RUSTC", Path::new(sysroot.trim()).join("bin/rustc"));
+    let out = c.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("\nhost: "));
+}
