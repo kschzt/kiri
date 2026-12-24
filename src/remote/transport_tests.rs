@@ -15,8 +15,9 @@ struct Peer {
     /// These answers come late.
     late: BTreeMap<&'static str, Duration>,
     calls: Mutex<Vec<String>>,
+    /// Uploads now, and the most at one time.
+    sending: AtomicU64,
     peak: AtomicU64,
-    active: AtomicU64,
     partial: bool,
     lookup_error: Option<Status>,
     read: Vec<Result<p::Chunk, Status>>,
@@ -68,7 +69,8 @@ async fn dispatch(
 ) -> Result<http::Response<tonic::body::BoxBody>, Infallible> {
     let path = req.uri().path().to_owned();
     peer.calls.lock().unwrap().push(path.clone());
-    let n = peer.active.fetch_add(1, Relaxed) + 1;
+    let sends = (path == BATCH_PUT).into();
+    let n = peer.sending.fetch_add(sends, Relaxed) + sends;
     peer.peak.fetch_max(n, Relaxed);
     // Keep requests open long enough to expose overlapping independent callers.
     tokio::task::yield_now().await;
@@ -152,7 +154,7 @@ async fn dispatch(
         }
         _ => panic!("unexpected RPC {path}"),
     };
-    peer.active.fetch_sub(1, Relaxed);
+    peer.sending.fetch_sub(sends, Relaxed);
     Ok(reply)
 }
 fn client(peer: Peer, writer: bool) -> (Remote, Arc<Peer>) {
@@ -165,7 +167,9 @@ fn client(peer: Peer, writer: bool) -> (Remote, Arc<Peer>) {
         let (client, transport) = tokio::io::duplex(128 << 10);
         tokio::spawn(async move {
             let svc = service_fn(move |req| dispatch(server.clone(), req));
+            // Room for uploads that it does not read yet.
             let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .initial_connection_window_size(64 << 20)
                 .serve_connection(TokioIo::new(transport), svc)
                 .await;
         });
@@ -203,6 +207,45 @@ async fn all_who_wait_for_a_server_that_hangs_give_up_together() -> Result<()> {
     futures_util::future::join_all(ends).await;
     assert!(began.elapsed() < SILENT * 2, "{:?}", began.elapsed());
     Ok(())
+}
+
+/// A compile waits for these answers, and nobody for an upload.
+#[tokio::test(start_paused = true)]
+async fn a_question_and_a_fetch_do_not_wait_for_uploads() -> Result<()> {
+    const HANGS: Duration = Duration::from_secs(500);
+    let peer = Peer {
+        lookup_error: Some(Status::not_found("")),
+        late: BTreeMap::from([(STREAM_PUT, HANGS)]),
+        read: vec![Ok(p::Chunk {
+            data: vec![0; SMALL as usize + 1],
+        })],
+        ..Peer::default()
+    };
+    let (remote, _) = client(peer, true);
+    let tmp = tempfile::tempdir()?;
+    let mut files = BTreeMap::new();
+    for i in 0..WINDOW as u8 {
+        let bytes = vec![i; SMALL as usize + 1];
+        let path = tmp.path().join(i.to_string());
+        fs::write(&path, &bytes)?;
+        files.insert(Blob::bytes(&bytes), path);
+    }
+    let first = Blob::bytes(&vec![0; SMALL as usize + 1]);
+    let wanted = BTreeMap::from([(first, tmp.path().join("fetched"))]);
+    let asks = async {
+        while remote.writing.load(Relaxed) < WINDOW as u64 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let began = tokio::time::Instant::now();
+        assert_eq!(remote.lookup(&Blob::bytes(b"recipe")).await?, None);
+        remote.fetch(&wanted).await?;
+        assert!(began.elapsed() < HANGS / 2);
+        Ok(())
+    };
+    tokio::select! {
+        sent = remote.put(&files) => bail!("sent {sent:?}"),
+        asked = asks => asked,
+    }
 }
 
 /// The clock of this test jumps, so it takes no time.
@@ -363,8 +406,7 @@ async fn independent_puts_share_a_window() -> Result<()> {
     assert_eq!(stats["cas_upload_bytes"], 32);
     assert_eq!(stats["in_flight"], 0);
     eprintln!("concurrent publications: {stats}");
-    assert!((2..=8).contains(&stats["peak_in_flight"].as_u64().unwrap()));
-    assert!(peer.peak.load(Relaxed) <= 8);
+    assert!((2..=8).contains(&peer.peak.load(Relaxed)));
     Ok(())
 }
 #[tokio::test]

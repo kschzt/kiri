@@ -23,7 +23,7 @@ use tokio::{
     fs::File,
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpStream, UnixStream},
-    sync::{mpsc, OnceCell, Semaphore, SemaphorePermit},
+    sync::{mpsc, OnceCell, Semaphore},
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{
@@ -85,7 +85,10 @@ impl Drop for Flight<'_> {
 
 pub struct Remote {
     channel: Channel,
-    slots: Semaphore,
+    /// For contents. A build waits for what it fetches and not for what is stored, so each has
+    /// its own. Questions are small and need none.
+    fetches: Semaphore,
+    sends: Semaphore,
     /// Locked by everyone who fetches from a store. Each compile can have a process and a
     /// connection of its own, and all of them use the same line.
     pub fetching: Option<PathBuf>,
@@ -350,14 +353,14 @@ impl Remote {
     }
     /// Whether the server takes and sends large objects as zstd. Digests stay those of
     /// the contents.
-    async fn zstd(&self, slot: &SemaphorePermit<'_>) -> bool {
+    async fn zstd(&self) -> bool {
         let ask = || async {
             let instance = self.scope.clone();
             let q = p::Many {
                 instance,
                 digests: vec![],
             };
-            let can: Result<p::Capabilities> = self.unary_in(slot, ASK, q).await;
+            let can: Result<p::Capabilities> = self.unary(ASK, q).await;
             let cache = can.ok().and_then(|c| c.cache).unwrap_or_default();
             cache.compressors.contains(&1)
         };
@@ -377,7 +380,8 @@ impl Remote {
             scope: scope.to_owned(),
             writer,
             zstd: OnceCell::new(),
-            slots: Semaphore::new(WINDOW),
+            fetches: Semaphore::new(WINDOW),
+            sends: Semaphore::new(WINDOW),
             fetching: None,
             by_method: Default::default(),
             peak: 0.into(),
@@ -448,9 +452,6 @@ impl Remote {
             ensure!(!self.hangs.load(Relaxed), Unreachable);
         }
     }
-    async fn slot(&self) -> Result<SemaphorePermit<'_>> {
-        Ok(self.slots.acquire().await?)
-    }
     async fn grpc(&self) -> Result<Grpc<Channel>> {
         let mut g = Grpc::new(self.channel.clone())
             .max_decoding_message_size(BODY_LIMIT)
@@ -460,7 +461,7 @@ impl Remote {
             .map_err(|_| anyhow!("storage unavailable"))?;
         Ok(g)
     }
-    fn start(&self, _slot: &SemaphorePermit<'_>, path: &'static str) -> Flight<'_> {
+    fn start(&self, path: &'static str) -> Flight<'_> {
         let n = self.in_flight.fetch_add(1, Relaxed) + 1;
         self.peak.fetch_max(n, Relaxed);
         self.calls.fetch_add(1, Relaxed);
@@ -476,26 +477,13 @@ impl Remote {
         I: Message + Send + Sync + 'static,
         O: Message + Default + Send + Sync + 'static,
     {
-        let slot = self.slot().await?;
-        self.unary_in(&slot, path, input).await
-    }
-    async fn unary_in<I, O>(
-        &self,
-        slot: &SemaphorePermit<'_>,
-        path: &'static str,
-        input: I,
-    ) -> Result<O>
-    where
-        I: Message + Send + Sync + 'static,
-        O: Message + Default + Send + Sync + 'static,
-    {
         ensure!(
             input.encoded_len() <= BODY_LIMIT,
             "oversize storage message"
         );
         let mut req = Request::new(input);
         req.set_timeout(TIMEOUT);
-        let _rpc = self.start(slot, path);
+        let _rpc = self.start(path);
         let mut g = self.grpc().await?;
         let reply = tokio::time::timeout(
             TIMEOUT,
@@ -653,11 +641,11 @@ impl Remote {
                     let _ = tokio::time::timeout(GIVE_WAY, self.nobody_fetches()).await;
                 }
                 // Admit before loading a batch, not after buffering its payload.
-                let slot = self.slot().await?;
+                let _slot = self.sends.acquire().await?;
                 self.put_objects.fetch_add(chunk.len() as u64, Relaxed);
                 if chunk[0].size > SMALL {
                     let key = &chunk[0];
-                    return tokio::time::timeout(TIMEOUT, self.upload(&slot, key, &files[key]))
+                    return tokio::time::timeout(TIMEOUT, self.upload(key, &files[key]))
                         .await
                         .context(CLIENT_DEADLINE)?;
                 }
@@ -679,8 +667,7 @@ impl Remote {
                 }
                 self.write_calls.fetch_add(1, Relaxed);
                 let ack: p::BatchUpdateResponse = self
-                    .unary_in(
-                        &slot,
+                    .unary(
                         BATCH_PUT,
                         p::BatchUpdate {
                             instance: self.scope.clone(),
@@ -697,8 +684,8 @@ impl Remote {
             .await?;
         Ok(())
     }
-    async fn upload(&self, slot: &SemaphorePermit<'_>, b: &Blob, source: &Path) -> Result<()> {
-        let zstd = !is_packed(source)? && self.zstd(slot).await;
+    async fn upload(&self, b: &Blob, source: &Path) -> Result<()> {
+        let zstd = !is_packed(source)? && self.zstd().await;
         let kind = if zstd {
             "compressed-blobs/zstd"
         } else {
@@ -706,7 +693,7 @@ impl Remote {
         };
         let id = session_id()?;
         let name = format!("uploads/{id}/{kind}/{}/{}", b.hash, b.size);
-        let _rpc = self.start(slot, STREAM_PUT);
+        let _rpc = self.start(STREAM_PUT);
         let mut grpc = self.grpc().await?;
         let (tx, rx) = mpsc::channel(2);
         // What the server has to have received, known once everything was sent.
@@ -780,16 +767,16 @@ impl Remote {
         }
         stream::iter(batches(files.keys().cloned()))
             .map(|chunk| async move {
-                let slot = self.slot().await?;
+                let _slot = self.fetches.acquire().await?;
                 self.read_objects.fetch_add(chunk.len() as u64, Relaxed);
                 if chunk[0].size > SMALL {
                     let key = &chunk[0];
-                    return tokio::time::timeout(TIMEOUT, self.download(&slot, key, &files[key]))
+                    return tokio::time::timeout(TIMEOUT, self.download(key, &files[key]))
                         .await
                         .context(CLIENT_DEADLINE)?;
                 }
                 let response: p::BatchReadResponse =
-                    self.unary_in(&slot, BATCH_GET, self.many(&chunk)).await?;
+                    self.unary(BATCH_GET, self.many(&chunk)).await?;
                 for (b, data) in checked_batch(chunk, response)? {
                     let dest = &files[&b];
                     let (mut file, path) = staging(dest)?;
@@ -805,9 +792,9 @@ impl Remote {
             .await?;
         Ok(())
     }
-    async fn download(&self, slot: &SemaphorePermit<'_>, b: &Blob, dest: &Path) -> Result<()> {
+    async fn download(&self, b: &Blob, dest: &Path) -> Result<()> {
         let packed = dest.extension().is_some_and(|e| e == "zst");
-        let zstd = !packed && self.zstd(slot).await;
+        let zstd = !packed && self.zstd().await;
         let kind = if zstd {
             "compressed-blobs/zstd"
         } else {
@@ -816,7 +803,7 @@ impl Remote {
         let resource = self.resource(format!("{kind}/{}/{}", b.hash, b.size));
         let req = p::Read { resource };
         ensure!(req.encoded_len() <= BODY_LIMIT, "oversize storage message");
-        let _rpc = self.start(slot, STREAM_GET);
+        let _rpc = self.start(STREAM_GET);
         let mut grpc = self.grpc().await?;
         let mut chunks = grpc
             .server_streaming(
