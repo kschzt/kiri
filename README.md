@@ -78,7 +78,7 @@ Linux on x86-64 and ARM64, and macOS on Apple Silicon, with Rust 1.94 or later. 
 ## Limits
 
 - **First build:** 2 to 6 % longer in the two projects where we could measure it.
-- **An edit with your target folder kept:** plain Cargo is hard to beat. Kiri took 0 to 0.13 s longer after a small edit and 6 to 8 % longer after one deep in the project.
+- **An edit with your target folder kept:** plain Cargo is hard to beat. Kiri took 0 to 0.13 s longer after a small edit and 3 to 6 % longer after one deep in the project.
 - **Another folder:** your own crates, build scripts, and crates that use a macro are made again there.
 - **Your own store** holds 10 GB. A shared one is as large as you make it.
 - **A store that hangs** costs a build 3 seconds once, or 30 while something is being sent.
@@ -98,9 +98,9 @@ When something is built again and you don't see why, look at [troubleshooting](d
 | helix, deep edit, empty target folder | 24.4 s | **5.79 s** |
 | bevy, the same | 82.2 s | **63.4 s** |
 | helix, first build, nothing stored | 24.5 s | 25.0 s |
-| helix, deep edit, target folder kept | 4.04 s | 4.36 s |
+| helix, deep edit, target folder kept | 3.99 s | 4.13 s |
 
-Medians of three to nine rounds on 24 December 2026, with a development version.
+Medians of three to nine rounds on 24 December 2026, with development versions.
 
 The [results page](docs/results.md) has the ranges and more: remote builds, other projects, an older comparison with Bazel, and where Kiri is slower.
 

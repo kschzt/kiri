@@ -48,20 +48,22 @@ In bevy that is almost 10 GB of files, which have to be unpacked and written to 
 
 ### An edit, target folder kept
 
-Your daily build. Both sides keep their folder, and Cargo compiles the same crates on both.
+Your daily build. Both sides keep their folder, and Cargo compiles the same crates on both. The deep edits in ripgrep, helix and ruff were measured later the same day, on the same machine, with version [`5c178fb`](https://github.com/kschzt/kiri/commit/5c178fb), which starts the compiler sooner. The other rows are from the version above.
 
 | Project and edit | Rounds | Plain Cargo | Kiri | Kiri minus Cargo, median of the rounds |
 |---|---:|---:|---:|---:|
 | ripgrep, leaf | 15 | 0.32 s (0.31–0.38) | 0.34 s (0.33–0.35) | +18 ms (−37 ms to +37 ms) |
-| ripgrep, deep | 15 | 0.52 s (0.51–0.54) | 0.56 s (0.54–0.58) | +41 ms (+11 ms to +74 ms) |
+| ripgrep, deep | 5 | 0.51 s (0.50–0.52) | 0.54 s (0.53–0.55) | +30 ms (+25 ms to +32 ms) |
 | helix, leaf | 9 | 1.90 s (1.85–1.93) | 1.90 s (1.88–1.94) | −6 ms (−50 ms to +89 ms) |
-| helix, deep | 9 | 4.04 s (4.00–4.08) | 4.36 s (4.34–4.40) | +0.31 s (+0.30 s to +0.37 s) |
+| helix, deep | 5 | 3.99 s (3.98–4.06) | 4.13 s (4.06–4.17) | +0.12 s (+79 ms to +0.15 s) |
 | ruff, leaf | 5 | 4.60 s (4.55–4.68) | 4.73 s (4.72–4.77) | +0.13 s (+44 ms to +0.20 s) |
-| ruff, deep | 5 | 6.20 s (6.16–6.22) | 6.53 s (6.48–6.61) | +0.37 s (+0.25 s to +0.45 s) |
+| ruff, deep | 5 | 6.20 s (6.17–6.23) | 6.40 s (6.36–6.43) | +0.19 s (+0.14 s to +0.21 s) |
 | bevy, leaf | 5 | 2.79 s (2.73–2.83) | 2.85 s (2.80–2.94) | +52 ms (+25 ms to +0.12 s) |
 | bevy, deep | 5 | 18.0 s (16.1–19.3) | 17.2 s (14.4–17.7) | −1.43 s (−2.68 s to +1.51 s) |
 
-**Here Kiri is slower.** A leaf edit costs 0 to 0.13 s more. A deep edit costs 6 to 8 % more in three of the four projects, where 6 (ripgrep), 15 (helix) and 33 commands (ruff) run again. We haven't yet measured which part of Kiri's work takes that time. bevy's rounds differ too much to tell.
+**Here Kiri is slower.** A leaf edit costs 0 to 0.13 s more. A deep edit costs 3 to 6 % more in three of the four projects, where 6 (ripgrep), 15 (helix) and 33 commands (ruff) run again. bevy's rounds differ too much to tell.
+
+Most of that time passes before the compiler starts, in crates that wait for each other. In ruff 15 commands do. Kiri takes about 0.1 s for them: to recognise the command, list the package's files, ask the store about new libraries and start the compiler. Another 0.03 s goes into starting Kiri's own process 15 times. The version before took 0.34 s longer than plain Cargo in ruff and 0.31 s in helix, measured in the same rounds. There Kiri also read every input to look for a result that nobody could have.
 
 ### An edit, empty target folder
 
