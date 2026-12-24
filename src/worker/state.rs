@@ -614,6 +614,7 @@ mod tests {
             events: Events::from_env(),
             queue: Default::default(),
             used: Default::default(),
+            made: Default::default(),
             space: Space::new(dir).unwrap(),
         }
     }

@@ -145,6 +145,12 @@ impl Compile {
         let read = || printed(&self.given).unwrap_or_default();
         self.printed.get_or_init(read)
     }
+    /// Where rustc writes the metadata of a library.
+    fn metadata(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        let u = &self.unit;
+        let slots = u.slots.iter().filter(|n| n.ends_with(".rmeta"));
+        slots.map(|n| u.out.join(n))
+    }
     fn package(&self) -> Listing {
         listing(&self.given, &self.unit, self.printed())
     }
@@ -266,7 +272,28 @@ impl Action for Compile {
             None => product(self, selector, reads, &Libraries::now(self, &reads.linked)?),
         }
     }
+    /// The metadata is much smaller than the library, and there before it.
+    fn new_inputs(&self) -> Result<BTreeSet<Blob>> {
+        let made = self.services.made.lock().unwrap().clone();
+        let externs = self
+            .unit
+            .externs
+            .iter()
+            .map(|(_, p)| p.with_extension("rmeta"));
+        let new: Vec<_> = externs.filter(|p| made.contains(p)).collect();
+        let new = each(&new, |p| self.services.digests.of(p))?;
+        Ok(new.into_values().collect())
+    }
+    fn unknown(&self) {
+        let mut made = self.services.made.lock().unwrap();
+        for p in self.metadata() {
+            made.remove(&p);
+        }
+    }
     fn before(&self) -> Result<Listing> {
+        let mut made = self.services.made.lock().unwrap();
+        made.extend(self.metadata());
+        drop(made);
         let known = self.package.lock().unwrap().take();
         Ok(known.map_or_else(|| self.package(), identities))
     }

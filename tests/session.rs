@@ -1286,6 +1286,47 @@ fn a_check_that_changes_no_metadata_is_stored() {
     fs::remove_dir_all(app.join("target")).unwrap();
     assert_eq!(check("// Nothing changes.\n"), all("hit"));
 }
+/// Nobody can have a result made with a library that no store knows. After an edit that does
+/// not show in the library, its users are found although it was compiled.
+#[test]
+fn users_of_a_new_library_are_not_looked_up() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().canonicalize().unwrap().join("app");
+    let leaf = app.with_file_name("leaf");
+    package(&app, "app", "[dependencies]\nleaf={path='../leaf'}\n");
+    write(&app.join("src/lib.rs"), "pub fn g() -> u32 { leaf::f() }");
+    package(&leaf, "leaf", "");
+    let log = app.join("events");
+    let check = |source: &str, ci: &str| {
+        write(&leaf.join("src/lib.rs"), source);
+        let _ = (fs::remove_file(&log), sleep(Duration::from_millis(1100)));
+        let mut c = kiri(&app);
+        c.arg("check").env("CI", ci);
+        c.env("CARGO_INCREMENTAL", "1")
+            .env("KIRI_NATIVE_METRICS", &log);
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let new = |e: &serde_json::Value| {
+            (e["phase"] == "library_miss").then(|| e["new_input"].is_boolean())
+        };
+        let all = events(&log);
+        let of = |name: &str| all.iter().filter(|e| e["crate"] == name).find_map(new);
+        // None: found.
+        (of("leaf"), of("app"))
+    };
+    let (one, two) = (
+        "pub fn f() -> u32 { 1 }\n",
+        "pub fn f() -> u32 { 2 }\npub fn h() {}\n",
+    );
+    assert_eq!(check(one, "true"), (Some(false), Some(false)));
+    let remark = format!("{one}// A remark.\n");
+    assert_eq!(check(&remark, "true"), (Some(false), None));
+    // Without CI results wait for other builds, so the store does not have the library yet.
+    let other = compile_elsewhere(&app);
+    assert_eq!(check(two, "false"), (Some(false), Some(true)));
+    drop(other);
+    assert_eq!(check(one, "true"), (None, None));
+}
 /// With nothing set, results are kept in the user's cache folder, up to a size.
 #[test]
 fn edits_do_not_push_out_the_dependencies() {

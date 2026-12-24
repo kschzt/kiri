@@ -143,6 +143,7 @@ pub fn print((out, err): &Streams) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Blob;
     use executor::local;
     use std::{os::unix::fs::PermissionsExt, process::Command, thread, time::Duration};
 
@@ -154,6 +155,7 @@ mod tests {
             events: events::Events::from_env(),
             queue: Default::default(),
             used: Default::default(),
+            made: Default::default(),
             space: space::Space::new(dir).unwrap(),
         }));
         services.queue.start();
@@ -303,5 +305,83 @@ mod tests {
             "it could have been written before"
         );
         assert_eq!(built(&app, &mut || ()), 0);
+    }
+    /// What no store has now can be there a moment later: the answer is not remembered.
+    #[test]
+    fn a_library_that_is_still_being_sent_is_known_afterwards() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        fs::write(dir.join("low.rs"), "pub const N: u32 = 1;").unwrap();
+        fs::write(dir.join("top.rs"), "pub const N: u32 = low::N;").unwrap();
+        let low = "--crate-name low low.rs --crate-type lib --emit=dep-info,metadata";
+        let top = "--crate-name top top.rs --crate-type lib --emit=dep-info,metadata";
+        let here = format!("--edition=2021 --out-dir {}", dir.display());
+        let library = dir.join("liblow.rmeta");
+        let (low, top) = (
+            format!("{low} {here}"),
+            format!("{top} {here} --extern low={}", library.display()),
+        );
+        let built = |services, args: &str| {
+            let mut host = Counting(0, || ());
+            let request = request(Path::new("rustc"), args, &dir);
+            assert!(serve(services, request, &mut host).unwrap());
+            host.0
+        };
+        let stored = |s: &'static Services| {
+            s.queue.pace(queue::Pace::Full);
+            assert!(s.queue.wait(Duration::from_secs(60)));
+        };
+        let first = services(&dir);
+        assert_eq!((built(first, &low), built(first, &top)), (1, 1));
+        stored(first);
+        let metadata = Blob::bytes(&fs::read(&library).unwrap()).hash;
+        let objects = fs::read_dir(dir.join("store/objects")).unwrap();
+        let mut objects = objects.map(|e| e.unwrap().path());
+        let found = objects.find(|p| p.display().to_string().contains(&metadata));
+        fs::remove_file(found.unwrap()).unwrap();
+
+        let second = services(&dir);
+        second.queue.pace(queue::Pace::Wait);
+        assert_eq!(built(second, &low), 1);
+        assert_eq!(built(second, &top), 1, "nobody has the library");
+        stored(second);
+        assert_eq!(built(second, &top), 0, "in the same session");
+        let third = services(&dir);
+        assert_eq!((built(third, &low), built(third, &top)), (0, 0));
+    }
+    /// The user of a library that can never be stored is stored itself, and found.
+    #[test]
+    fn users_of_a_library_that_is_not_stored_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        // With incremental state, rustc does not notice when an included file changes.
+        let low = "pub const N: u32 = 1; // global_asm!(\".include \\\"x.s\\\"\")";
+        fs::write(dir.join("low.rs"), low).unwrap();
+        fs::write(dir.join("x.s"), "").unwrap();
+        fs::write(dir.join("top.rs"), "pub const N: u32 = low::N;").unwrap();
+        let here = "--crate-type lib --edition=2021 --emit=dep-info,metadata";
+        let here = format!("{here} --out-dir {}", dir.join("out").display());
+        let low = format!("--crate-name low low.rs {here} -C incremental=state");
+        let library = dir.join("out/liblow.rmeta");
+        let top = format!(
+            "--crate-name top top.rs {here} --extern low={}",
+            library.display()
+        );
+        let build = || {
+            let services = services(&dir);
+            let _ = fs::remove_dir_all(dir.join("state"));
+            let _ = fs::remove_dir_all(dir.join("out"));
+            fs::create_dir(dir.join("out")).unwrap();
+            let ran = [&low, &top].map(|args| {
+                let mut host = Counting(0, || ());
+                let request = request(Path::new("rustc"), args, &dir);
+                assert!(serve(services, request, &mut host).unwrap());
+                host.0
+            });
+            assert!(services.queue.wait(Duration::from_secs(60)));
+            ran
+        };
+        assert_eq!(build(), [1, 1]);
+        assert_eq!(build(), [1, 0]);
     }
 }
