@@ -8,8 +8,8 @@ use crate::Blob;
 use anyhow::{ensure, Result};
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fs::{self, File, Metadata},
     io::Write,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -56,10 +56,16 @@ pub fn settled(m: &fs::Metadata) -> bool {
 /// The memory of digests that were already made.
 pub struct Digests {
     dir: Option<PathBuf>,
+    /// The files that this process has read. One edit makes it ask for the files of a package
+    /// again and again.
+    read: Mutex<HashMap<PathBuf, (Stamp, Blob)>>,
 }
+/// Reading a shorter file is faster than looking for its digest on the disk.
+const SHORT: u64 = 64 << 10;
 impl Digests {
     pub fn new(dir: Option<PathBuf>) -> Self {
-        Self { dir }
+        let read = Mutex::default();
+        Self { dir, read }
     }
     /// What the processes of this user share.
     pub fn folder(&self) -> Option<&Path> {
@@ -125,12 +131,37 @@ impl Digests {
     pub fn learn(&self, p: &Path, finished: &fs::Metadata, contents: &Blob) -> Result<()> {
         let m = fs::metadata(p)?;
         ensure!(same(p, &identity(finished), &identity(&m)), "replaced");
-        self.remember(&("file/1", p, stamp(&m)), contents);
+        self.know(p, &m, contents);
         Ok(())
+    }
+    /// What `p` contains, if it still looks like `then`.
+    pub fn know(&self, p: &Path, then: &Metadata, contents: &Blob) {
+        if then.len() >= SHORT {
+            self.remember(&("file/1", p, stamp(then)), contents);
+        }
+        let known = (stamp(then), contents.clone());
+        self.read.lock().unwrap().insert(p.into(), known);
+    }
+    /// What `p` contained when it looked like `then`, if that is known.
+    pub fn known(&self, p: &Path, then: &Metadata) -> Option<Blob> {
+        if let Some((s, b)) = self.read.lock().unwrap().get(p) {
+            if *s == stamp(then) {
+                return Some(b.clone());
+            }
+        }
+        let name = || ("file/1", p, stamp(then));
+        let known = (then.len() >= SHORT).then(|| self.recall::<Blob>(&name()))??;
+        known.validate().ok()?;
+        let new = (stamp(then), known.clone());
+        self.read.lock().unwrap().insert(p.into(), new);
+        Some(known)
     }
     /// The digest of a file.
     pub fn of(&self, p: &Path) -> Result<Blob> {
-        Held::alone(p)?.digest(self)
+        match fs::metadata(p).ok().and_then(|m| self.known(p, &m)) {
+            Some(known) => Ok(known),
+            None => Held::alone(p)?.digest(self),
+        }
     }
 }
 /// What `make` finds out about each of many things, with several processors: before a link,

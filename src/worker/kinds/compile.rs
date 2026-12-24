@@ -533,7 +533,10 @@ impl Libraries {
         self.held.get(p).cloned().map_or_else(|| Held::new(p), Ok)
     }
     fn digest(&self, digests: &Digests, p: &Path) -> Result<Blob> {
-        self.get(p)?.digest(digests)
+        match self.held.get(p) {
+            Some(held) => held.digest(digests),
+            None => digests.of(p),
+        }
     }
     fn metadata(&self, p: &Path) -> Result<fs::Metadata> {
         match self.held.get(p) {
@@ -561,17 +564,18 @@ fn product(c: &Compile, selector: &Blob, inputs: &Inputs, libraries: &Libraries)
         })
         .collect();
     let mut names = inputs.env.clone();
-    let mut extra = BTreeMap::new();
+    let (mut around, mut extra) = (inputs.macros.clone(), BTreeMap::new());
     if !inputs.macros.is_empty() {
         let (read, vars) = macro_inputs(&c.given, u, c.printed())?;
         let made = assembles(c, inputs)?;
-        for p in read.into_iter().chain(made).chain(inputs.macros.clone()) {
-            let is_file = libraries.held.contains_key(&p) || p.is_file();
-            let b = is_file.then(|| libraries.digest(digests, &p));
-            let b = b.transpose()?;
-            let dir = p.is_dir().then(|| p.canonicalize()).transpose()?;
-            extra.insert(p, (b, dir));
-        }
+        around.extend(read.into_iter().chain(made));
+        let look = |p: &PathBuf| {
+            let is_file = libraries.held.contains_key(p) || p.is_file();
+            let b = is_file.then(|| libraries.digest(digests, p));
+            let dir = p.is_dir().then(|| p.canonicalize());
+            Ok((b.transpose()?, dir.transpose()?))
+        };
+        extra = each(&around, look)?;
         names.extend(vars);
         names.extend(
             c.given
