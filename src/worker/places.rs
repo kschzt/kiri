@@ -11,8 +11,8 @@
 use super::{digest, executor::Request, rustc::values};
 use crate::Blob;
 use anyhow::Result;
-use memchr::memmem;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use memchr::memmem::{self, Finder};
+use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{Map, Value};
 use std::{
     collections::BTreeSet,
@@ -31,6 +31,8 @@ const REMAPPED: &str = " remapped";
 struct Place {
     name: &'static str,
     path: Vec<u8>,
+    /// Finds it. To make this takes longer than to use it on an argument.
+    find: Finder<'static>,
     /// Where links lead. Programs may record this form instead.
     real: Vec<u8>,
     /// What the compiler writes instead, if an option replaces a folder around it.
@@ -103,6 +105,7 @@ impl Places {
                     remapped.iter().flat_map(|p| shifted(p)).collect(),
                 ],
                 remapped,
+                find: Finder::new(&path).into_owned(),
                 path,
                 real,
             });
@@ -158,9 +161,8 @@ impl Places {
     pub fn name(&self, text: &[u8]) -> Vec<u8> {
         let mut text = text.to_vec();
         for p in &self.all {
-            let mut out = Vec::with_capacity(text.len());
-            let mut at = 0;
-            for i in memmem::find_iter(&text, &p.path) {
+            let (mut out, mut at) = (Vec::new(), 0);
+            for i in p.find.find_iter(&text) {
                 let end = i + p.path.len();
                 let whole = text.get(end).is_none_or(|c| *c == b'/' || !in_path(*c));
                 // Not the rest of a longer path: only a flag such as `-L` may be before it.
@@ -175,8 +177,10 @@ impl Places {
                     at = end;
                 }
             }
-            out.extend_from_slice(&text[at..]);
-            text = out;
+            if at > 0 {
+                out.extend_from_slice(&text[at..]);
+                text = out;
+            }
         }
         text
     }
@@ -245,7 +249,11 @@ fn each(value: Value, change: &impl Fn(&[u8]) -> Vec<u8>) -> Result<Value> {
         }
         Value::Object(all) => {
             let raw = all.get("Unix").filter(|_| all.len() == 1);
-            if let Some(b) = raw.and_then(|v| Vec::<u8>::deserialize(v).ok()) {
+            // Most of a command is this, one number for each byte.
+            let byte = |v: &Value| u8::try_from(v.as_u64()?).ok();
+            let bytes =
+                raw.and_then(|v| v.as_array()?.iter().map(byte).collect::<Option<Vec<_>>>());
+            if let Some(b) = bytes {
                 let bytes = Value::from(change(&b));
                 return Ok(Value::Object(Map::from_iter([("Unix".into(), bytes)])));
             }
@@ -363,6 +371,7 @@ mod tests {
         let p = |name, path: &str| Place {
             name,
             path: path.into(),
+            find: Finder::new(path).into_owned(),
             real: path.into(),
             remapped: BTreeSet::new(),
             shifted: [shifted(path.as_bytes()), vec![]],

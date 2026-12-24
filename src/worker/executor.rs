@@ -3,6 +3,7 @@ use super::{kinds::launcher, rustc::operand};
 use crate::process::Process;
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     env,
     ffi::{OsStr, OsString},
@@ -21,6 +22,7 @@ use std::{
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Request {
     pub program: OsString,
+    #[serde(with = "texts")]
     pub args: Vec<OsString>,
     pub cwd: PathBuf,
     #[serde(with = "pairs")]
@@ -34,16 +36,51 @@ pub struct Request {
     /// Cargo already knows that the metadata is ready, and must not hear it twice.
     pub announced: bool,
 }
+/// Arguments and variables. serde writes each byte of an `OsString` as a number, and every
+/// compile sends all of them to the session and back.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Text<'a> {
+    #[serde(borrow)]
+    Plain(Cow<'a, str>),
+    Odd(OsString),
+}
+impl<'a> From<&'a OsString> for Text<'a> {
+    fn from(s: &'a OsString) -> Self {
+        let plain = s.to_str().map(|s| Self::Plain(s.into()));
+        plain.unwrap_or_else(|| Self::Odd(s.clone()))
+    }
+}
+impl From<Text<'_>> for OsString {
+    fn from(t: Text) -> Self {
+        match t {
+            Text::Plain(s) => s.into_owned().into(),
+            Text::Odd(s) => s,
+        }
+    }
+}
+mod texts {
+    use super::{OsString, Text};
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(all: &[OsString], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(all.iter().map(Text::from))
+    }
+    pub fn deserialize<'d, D: Deserializer<'d>>(d: D) -> Result<Vec<OsString>, D::Error> {
+        let all = Vec::<Text>::deserialize(d)?;
+        Ok(all.into_iter().map(Into::into).collect())
+    }
+}
 /// JSON has no objects with such keys.
 mod pairs {
-    use super::{BTreeMap, OsString};
+    use super::{BTreeMap, OsString, Text};
     use serde::{Deserialize, Deserializer, Serializer};
     type Env = BTreeMap<OsString, OsString>;
     pub fn serialize<S: Serializer>(env: &Env, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_seq(env)
+        s.collect_seq(env.iter().map(|(k, v)| (Text::from(k), Text::from(v))))
     }
     pub fn deserialize<'d, D: Deserializer<'d>>(d: D) -> Result<Env, D::Error> {
-        Ok(Vec::deserialize(d)?.into_iter().collect())
+        let all = Vec::<(Text, Text)>::deserialize(d)?;
+        Ok(all.into_iter().map(|(k, v)| (k.into(), v.into())).collect())
     }
 }
 impl Request {
