@@ -15,6 +15,7 @@ use crate::{
         serve,
         services::{ci, folder, Services},
         state::ask_for_states,
+        toolchain::compiler,
         Host, Streams,
     },
 };
@@ -88,12 +89,16 @@ pub(super) fn reach() -> Option<UnixStream> {
         })
         .ok()
 }
+/// That of the `kiri` command above this process, if it runs.
+pub(super) fn named() -> Option<UnixStream> {
+    connect(Path::new(&env::var_os(ENDPOINT)?)).ok()
+}
 /// The session for this `kiri` command, which runs `cargo`.
 pub(super) fn start_for(cargo: u32, path: &Path) -> Option<UnixStream> {
     start(Process::read(id())?, path, Process::read(cargo)).ok()
 }
 fn connect(path: &Path) -> io::Result<UnixStream> {
-    named(path, |p| UnixStream::connect(p))
+    shortly(path, |p| UnixStream::connect(p))
 }
 fn start(owner: Process, path: &Path, cargo: Option<Process>) -> io::Result<UnixStream> {
     // Whoever cleans up temporary files may have removed it.
@@ -105,7 +110,7 @@ fn start(owner: Process, path: &Path, cargo: Option<Process>) -> io::Result<Unix
         return Ok(session);
     }
     let _ = fs::remove_file(path); // Of a session that was killed.
-    let listener = named(path, |p| UnixListener::bind(p))?;
+    let listener = shortly(path, |p| UnixListener::bind(p))?;
     let session = connect(path)?;
     drop(turn);
     match unsafe { libc::fork() } {
@@ -131,7 +136,7 @@ fn start(owner: Process, path: &Path, cargo: Option<Process>) -> io::Result<Unix
         _ => Ok(session),
     }
 }
-fn named<T>(path: &Path, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+fn shortly<T>(path: &Path, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
     let (folder, name) = path
         .parent()
         .zip(path.file_name())
@@ -329,6 +334,12 @@ fn answer(
 ) {
     let request = match recv(&mut conn) {
         Ok(Ask::Do(request)) => request,
+        Ok(Ask::Compiler(request)) => {
+            if !services.stores.none() {
+                let _ = compiler(&services.digests, &request, &request.program);
+            }
+            return;
+        }
         Ok(Ask::End) => {
             let mut s = state.lock().unwrap();
             if !s.ended {

@@ -21,7 +21,7 @@ mod space;
 mod stage;
 pub mod state;
 mod store;
-mod toolchain;
+pub mod toolchain;
 use executor::{propagate, Request, Run};
 use kinds::{launcher, recognise, Kind};
 use pipeline::Action;
@@ -79,6 +79,9 @@ pub fn entry() -> io::Result<i32> {
     }
     // Cargo's questions about the compiler are not worth a session's time.
     let compiles = request.script || request.operand("--out-dir").is_some();
+    if request.args.last().is_some_and(|a| a == "-vV") {
+        crate::session::announce(&request);
+    }
     match compiles.then(|| crate::session::ask(&request)).flatten() {
         Some(status) => propagate(status),
         None => Err(request.command().exec()),
