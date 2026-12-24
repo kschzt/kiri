@@ -115,6 +115,7 @@ fn start(owner: Process, path: &Path, cargo: Option<Process>) -> io::Result<Unix
         }
         0 => {
             detach(listener.as_raw_fd());
+            queue::many_files();
             // Without services everybody sees that the session is gone.
             if let Ok(services) = Services::new() {
                 listen(
@@ -185,12 +186,6 @@ pub(super) fn tell(text: &str) {
 fn detach(keep: RawFd) {
     unsafe {
         libc::setsid();
-        // Results that wait for their upload are open files.
-        let mut files: libc::rlimit = std::mem::zeroed();
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut files) == 0 {
-            files.rlim_cur = files.rlim_max;
-            libc::setrlimit(libc::RLIMIT_NOFILE, &files);
-        }
     }
     let _ = env::set_current_dir("/");
     if let Ok(null) = File::options().read(true).write(true).open("/dev/null") {

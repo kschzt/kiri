@@ -164,10 +164,6 @@ impl Queue {
     }
     /// Do what waits, a few results at a time.
     pub fn start(&'static self) {
-        // What waits is open, and the usual limit is low. macOS allows no more than this.
-        let mut most = files();
-        most.rlim_cur = most.rlim_max.min(10240).max(most.rlim_cur);
-        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &most) };
         for _ in 0..THREADS {
             thread::spawn(|| {
                 let mut s = self.state.lock().unwrap();
@@ -199,7 +195,24 @@ impl Queue {
         s
     }
 }
-
+/// What waits is open, and the usual limit is low. Call this while the process has one thread:
+/// later Linux stops everyone who opens a file for about 10 ms whenever the table of open files
+/// grows, at 64 files, 128 and so on.
+pub fn many_files() {
+    // macOS allows no more than this.
+    const MANY: libc::rlim_t = 10240;
+    let mut most = files();
+    let many = most.rlim_max.min(MANY);
+    most.rlim_cur = if cfg!(target_os = "macos") {
+        many
+    } else {
+        most.rlim_max
+    };
+    unsafe {
+        libc::setrlimit(libc::RLIMIT_NOFILE, &most);
+        libc::close(libc::fcntl(0, libc::F_DUPFD, many as libc::c_int - 1));
+    }
+}
 fn files() -> libc::rlimit {
     let mut most = unsafe { std::mem::zeroed() };
     unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut most) };
