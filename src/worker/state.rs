@@ -16,7 +16,7 @@ use super::{
 use crate::{remote::Unreachable, worker::digest::key, Blob};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File},
@@ -24,13 +24,14 @@ use std::{
     os::unix::fs::{symlink, MetadataExt},
     path::{Path, PathBuf},
     pin::pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 use tokio::time::timeout;
 
 const LIST: &str = "state.json";
 const GONE: &str = "part of it is gone";
+const NOWHERE: &str = "no store has it";
 /// How much state a machine loads in a second. Only the order of magnitude matters.
 const LOAD: u64 = 300 << 20;
 /// How much state rustc reads and writes again in a second when nothing has changed.
@@ -100,12 +101,14 @@ fn plain(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('.') && !name.contains('/')
 }
 /// Before a compile: if a store has state for `command` and rustc has none, put it in
-/// place. Returns the folder that was filled.
+/// place. Returns the folder that was filled. If there is none although it was looked for,
+/// `without` gets the reason.
 pub fn load(
     services: &Services,
     request: &Request,
     command: &Blob,
     root: &Path,
+    without: &OnceLock<Value>,
 ) -> Option<PathBuf> {
     // rustc deletes a session that did not finish.
     let finished = |s: &String| !s.ends_with("-working");
@@ -119,7 +122,7 @@ pub fn load(
     let passed = || began.elapsed().as_millis() as u64;
     let mut missing = match services.stores.down() {
         true => json!({"reason":"a store does not answer"}),
-        false => json!({"reason":"no store has it"}),
+        false => json!({"reason":NOWHERE}),
     };
     for tier in services.stores.tiers() {
         let found = services.stores.block_on(async {
@@ -179,13 +182,20 @@ pub fn load(
             }
         }
     }
-    // One event, about the last store that has it or did not answer.
+    // The last store that has it or did not answer.
     missing["phase"] = json!("state_not_loaded");
     missing["ms"] = json!(passed());
-    services.events.note(request, missing);
+    let _ = without.set(missing);
     // This compile is one without state.
     remember(services, command, &Known::default());
     None
+}
+/// After a compile that took `elapsed`: one event that tells why it had no state. That of a
+/// quick compile is never stored, which is only known now, so it is not missing.
+pub fn went_without(services: &Services, request: &Request, why: &Value, elapsed: Duration) {
+    if why["reason"] != NOWHERE || !quick(elapsed.as_millis() as u64, 0) {
+        services.events.note(request, why.clone());
+    }
 }
 /// Wait for `files`, which put `size` bytes into `dir`, unless the rest would take longer than
 /// half of a compile `without` them. Other loads may share the store's connection and be done

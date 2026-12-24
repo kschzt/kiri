@@ -1470,6 +1470,52 @@ fn state_goes_before_results() {
     assert_eq!(build(4)[0], "state_loaded");
 }
 
+/// The macro writes a file into OUT_DIR for rustc, during the compile. The compile is over in
+/// a moment, so nobody misses incremental state for it.
+#[test]
+fn an_event_names_the_file_that_changed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().canonicalize().unwrap().join("app");
+    package(&app, "app", "[dependencies]\nmakes = { path = \"makes\" }");
+    write(&app.join("build.rs"), "fn main() {}");
+    write(&app.join("src/lib.rs"), "makes::file!();");
+    write(
+        &app.join("makes/Cargo.toml"),
+        "[package]\nname = \"makes\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n",
+    );
+    write(
+        &app.join("makes/src/lib.rs"),
+        r#"#[proc_macro]
+        pub fn file(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+            std::fs::write(std::env::var("OUT_DIR").unwrap() + "/made", "x").unwrap();
+            "pub const X: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/made\"));".parse().unwrap()
+        }"#,
+    );
+    // Not in the package, whose files must not change.
+    let log = tmp.path().join("events");
+    let out = kiri(&app)
+        .env("XDG_CACHE_HOME", tmp.path())
+        .arg("build")
+        .env("CARGO_INCREMENTAL", "1")
+        .env("CI", "true")
+        .env("KIRI_NATIVE_METRICS", &log)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let events = events(&log);
+    let of_app = |phase: &str| {
+        let mut found = events.iter().filter(|e| e["phase"] == phase);
+        found.find(|e| e["crate"] == "app").cloned()
+    };
+    let reason = of_app("library_local").unwrap()["reason"].to_string();
+    assert!(
+        reason.contains("source changed during compilation: "),
+        "{reason}"
+    );
+    assert!(reason.contains("/out/made"), "{reason}");
+    assert_eq!(of_app("state_not_loaded"), None);
+}
+
 /// Also in CI, where `kiri` waits until everything is stored.
 #[test]
 fn a_store_whose_contents_hang_costs_seconds() {
