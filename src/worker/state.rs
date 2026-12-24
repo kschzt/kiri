@@ -21,7 +21,7 @@ use crate::{
     worker::digest::{each, key},
     Blob,
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -477,7 +477,7 @@ pub fn store(
     services: &Services,
     request: &Request,
     command: &Blob,
-    read: &Files,
+    read: &Result<Files>,
     cost: &Cost,
     crashed: Option<&Blob>,
 ) {
@@ -502,6 +502,7 @@ pub fn store(
             return Ok(Err("compiling without state is about as quick"));
         }
         let keys = slots(command)?;
+        let read = read.as_ref().map_err(|e| anyhow!("{e:#}"))?;
         let there = stored(services, command)?;
         let slots = there.iter().enumerate();
         let near = slots.filter_map(|(i, p)| Some((p.as_ref()?.changed(read), i)));
@@ -565,7 +566,7 @@ pub fn store(
     if let Some(changed) = changed {
         event["changed_files"] = json!(changed);
     }
-    event["files"] = json!(read.len());
+    event["files"] = json!(read.as_ref().ok().map(Files::len));
     event["ms"] = json!(began.elapsed().as_millis() as u64);
     event["compile_cpu_ms"] = json!(cost.cpu.as_millis() as u64);
     event["compile_ms"] = json!(cost.elapsed.as_millis() as u64);

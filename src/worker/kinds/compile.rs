@@ -61,7 +61,7 @@ pub struct Compile {
     /// Where the state came from that it began with.
     loaded: OnceLock<Blob>,
     /// The sources that the compile read, and those of its libraries.
-    read: OnceLock<state::Files>,
+    read: OnceLock<Result<state::Files>>,
 }
 /// None if this command cannot be stored, or there is no store. An event tells why.
 pub fn recognise(services: &'static Services, request: &Arc<Request>) -> Option<Compile> {
@@ -115,6 +115,7 @@ impl Compile {
             linked = Some(list);
             tools = key(&(tools, programs))?;
         }
+        note_own(digests, &unit);
         Ok(Self {
             command: command(given, &unit, &places, &tools)?,
             places,
@@ -247,10 +248,14 @@ impl Action for Compile {
     fn key(&self, selector: &Blob, reads: &Inputs, after: Option<&Libraries>) -> Result<Blob> {
         match after {
             Some(after) => {
-                let files = sources(self, reads);
-                let files = each(&files, |p| Ok(self.services.digests.of(p).ok()))?;
-                let files = files.into_iter().filter_map(|(p, b)| Some((p.clone(), b?)));
-                let _ = self.read.set(files.collect());
+                if self.request.watch.is_some() {
+                    let digest = |p: &PathBuf| Ok(self.services.digests.of(p).ok());
+                    let files = sources(self, reads).and_then(|files| {
+                        let read = each(&files, digest)?.into_iter();
+                        Ok(read.filter_map(|(p, b)| Some((p.clone(), b?))).collect())
+                    });
+                    let _ = self.read.set(files);
+                }
                 product(self, selector, reads, after)
             }
             None => product(self, selector, reads, &Libraries::now(self, &reads.linked)?),
@@ -721,10 +726,6 @@ const BELOW: &str = "below/1";
 fn note(c: &Compile, inputs: &Inputs, name: &str, contents: &Blob) {
     let u = &c.unit;
     let p = u.out.join(name);
-    if u.incremental && !u.links {
-        let name = (SOURCES, &p, contents);
-        c.services.digests.remember(&name, &sources(c, inputs));
-    }
     let below: Vec<_> = match shared(&p) {
         // What a macro was made from does not reach the crates that use it.
         true if u.macros => vec![&p],
@@ -733,19 +734,58 @@ fn note(c: &Compile, inputs: &Inputs, name: &str, contents: &Blob) {
     };
     c.services.digests.remember(&(BELOW, &p, contents), &below);
 }
-const SOURCES: &str = "kiri/sources/1";
-/// The sources of the crate and of the libraries below it, as far as Cargo compiles them
-/// incrementally: those are the user's own. A new type in one of them makes rustc check as much
-/// again as one in the crate itself.
-fn sources(c: &Compile, inputs: &Inputs) -> BTreeSet<PathBuf> {
-    let digests = &c.services.digests;
-    let below =
-        |p: &PathBuf| digests.recall::<BTreeSet<PathBuf>>(&(SOURCES, p, digests.of(p).ok()?));
-    let below = c.unit.externs.iter().filter_map(|(_, p)| below(p));
-    below
-        .flatten()
-        .chain(inputs.files.iter().cloned())
-        .collect()
+/// What leads to the sources of a library that Cargo compiles incrementally, so one of the
+/// user's own. Noted before its compile: a crate that uses it can be done first, since Cargo
+/// only waits for the metadata. When that is there, so is the dep-info.
+#[derive(Serialize, Deserialize)]
+struct Own {
+    dep_info: PathBuf,
+    cwd: PathBuf,
+    externs: Vec<PathBuf>,
+}
+const OWN: &str = "kiri/own/1";
+fn note_own(digests: &Digests, u: &Unit) {
+    if let (true, Some(n)) = (u.incremental, u.slots.get(1)) {
+        let own = Own {
+            dep_info: u.out.join(&u.slots[0]),
+            cwd: u.cwd.clone(),
+            externs: u.externs.iter().map(|(_, p)| p.clone()).collect(),
+        };
+        digests.remember(&(OWN, u.out.join(n).with_extension("")), &own);
+    }
+}
+/// The sources of the crate and of the user's own libraries below it. A new type in one of them
+/// makes rustc check as much again as one in the crate itself. An error if one was compiled
+/// incrementally and nobody noted it: with a part of the list, state would look nearer than
+/// it is.
+fn sources(c: &Compile, inputs: &Inputs) -> Result<BTreeSet<PathBuf>> {
+    let (mut files, mut seen) = (inputs.files.clone(), BTreeSet::new());
+    let mut todo: Vec<_> = c.unit.externs.iter().map(|(_, p)| p.clone()).collect();
+    let root = c.request.watch.as_ref().context("no incremental state")?;
+    let states: Vec<_> = at(root, fs::read_dir(root))?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .collect();
+    while let Some(p) = todo.pop() {
+        let library = p.with_extension("");
+        if !seen.insert(library.clone()) {
+            continue;
+        }
+        let own = c.services.digests.recall::<Own>(&(OWN, &library));
+        let Some(own) = own else {
+            // `libNAME-HASH`, and its state is in `NAME-HASH`.
+            let name = library.file_name().and_then(|n| n.to_str());
+            let name = name.and_then(|n| Some(n.strip_prefix("lib")?.rsplit_once('-')?.0));
+            let state = |s: &String| s.rsplit_once('-').map(|(n, _)| n) == name;
+            let unknown = name.is_some() && states.iter().any(state);
+            ensure!(!unknown, "the sources of {} are not known", p.display());
+            continue;
+        };
+        let list = at(&own.dep_info, fs::read(&own.dep_info))?;
+        let list = depinfo::parse(&list)?.files.into_iter();
+        files.extend(list.map(|p| own.cwd.join(p)));
+        todo.extend(own.externs);
+    }
+    Ok(files)
 }
 /// What can read files unreported in any crate that uses the finished library `p`: the
 /// proc macros it loads and the libraries that export a macro with assembler includes.

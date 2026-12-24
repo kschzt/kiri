@@ -1166,6 +1166,8 @@ def states(shared):
         assert sum(e['phase'] in ('state_loaded', 'state_not_loaded') for e in c.events) == 5
         # One file is a small change, so the first state is still good enough for all of these.
         near = {e['crate']: (e['changed_files'], e['files']) for e in c.events if e.get('reason') == 'a stored state is nearly as good'}
+        # Each crate counts the files of those below it, also if it was done before them.
+        assert all(near.get(n, (1, k)) == (1, k) for n, k in (('mid', 12), ('high', 17))), near
         assert near['low'] == (1, 7) and not c.phase('state_stored'), c.events
         keys = {e['crate']: e['key'] for e in stored}
         assert all(e['key'] == keys['low'] for e in c.events if e.get('crate') == 'low' and e['phase'].startswith('state')), c.events
