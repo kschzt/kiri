@@ -68,7 +68,7 @@ selector ─ look up what the last run read ─ key ─ look up the result ─ i
                  reads ─ key ─ unchanged? ─ store the result, then the list that leads to it
 ```
 
-There are two keys because the inputs are known only after a run. The **selector** covers what is known before: command, tools, working directory. It leads to the names of what the last run **read**. The **key** covers the present contents of those names.
+There are two keys because the inputs are known only after a run. The **selector** covers what is known before: command, tools, working directory and, for a compile, the main source file. It leads to the names of what the last run **read**. The **key** covers the present contents of those names.
 
 `collect` takes hold of the outputs before Cargo continues. It keeps the finished files open rather than copying them, and also the libraries that the command read (`held.rs`): the next build can replace them, and a test can delete them, before anyone has looked into them. Of the other inputs it notes the identity: device, inode, length and time. Then, still at once, the key is made, and the identities are compared again. If a source is another one by then, the result is not stored. A library needs no name any more: the held file is asked for its digest, which is usually known since it was compiled. If nobody knows the digest and the name is gone too, the result is not stored, because someone could have written into the file before deleting it. The outputs are read right after the key. After that an edit, another build in the same target or a deleted target changes neither the key nor what is stored under it. An output that is written to in place is not stored.
 
@@ -90,7 +90,7 @@ With `CI` set the queue never waits. The machine may be gone after the build, so
 
 Making keys and filling a local store only get the processor and disk time that nobody else wants (on Linux). The exchange with a shared store has normal priority: its time limits must measure the store, not a delay of Kiri's own.
 
-Two steps of an action concern speed only. `prepare` runs just before the command and may fill a folder with what makes it quicker; `keep` runs after the result was stored and saves that for others. A compile uses them for rustc's incremental state. Neither may change the result: if the command crashes over what `prepare` brought, it runs again without.
+Three steps of an action concern speed only. `prepare` runs just before the command and may fill a folder with what makes it quicker. `keep` runs after the result was stored and saves that for others. `renew` runs when a server's result was used instead, and tells the server that what `keep` stored there is still wanted. A compile uses them for rustc's incremental state: `prepare` loads the state made from the most similar sources, and `keep` stores one only if it is far from those that are there ([the rules](cache.md#incremental-builds)). None may change the result: if the command crashes over what `prepare` brought, it runs again without.
 
 **An action** is a command whose result can be stored. `trait Action` lists what is particular to its kind:
 
@@ -111,7 +111,8 @@ Cargo starts build scripts itself. After one was compiled or restored, `kinds/la
 | `limit.rs` | the size of Kiri's own local store, and what is deleted first |
 | `digest.rs` | the memory of file digests, and `key`, which makes the hash of a key's parts |
 | `places.rs` | the folders that differ between checkouts: their symbols in keys, and which results depend on them |
-| `state.rs` | rustc's incremental state: filling an empty folder before a compile, storing it after one |
+| `state.rs` | rustc's incremental state: choosing the nearest one and filling an empty folder before a compile, storing it after one |
+| `pieces.rs` | packing state in pieces of 32 MB, several at a time |
 | `events.rs` | the metrics file, and one `kiri:` line per session |
 | `queue.rs` | the results that are not stored yet, and whether anyone compiles |
 | `space.rs` | the files that Kiri makes itself before it stores them, and the space they may take |
@@ -129,7 +130,7 @@ Cargo starts build scripts itself. After one was compiled or restored, `kinds/la
 
 - **Kiri never changes what a command builds.** It may add only what it needs to observe the command, without changing the result. Optimization levels and incremental compilation are Cargo's to decide.
 - **Never slower than Cargo alone.** What Cargo or rustc already has in the target directory is used where it is. Kiri loads something only when that is quicker than making it.
-- **A cache problem is not a build problem.** A missing or damaged entry is a miss: build it. A shared store is given up when a call is open and nothing has moved on its connection for 3 seconds. While something is being sent that is 30 seconds, because a busy server can be slow to confirm what it received. A transfer that goes on has no time limit. Nobody waits a second time for a store that did not answer; the session tries again beside the build and uses the store once it answers. Exit status and messages are the command's own.
+- **A cache problem is not a build problem.** A missing or damaged entry is a miss: build it. A shared store is given up when a call is open and nothing has moved on its connection for 3 seconds. While something is being sent that is 30 seconds, because a busy server can be slow to confirm what it received. A transfer that goes on may take up to ten minutes for each file. Nobody waits a second time for a store that did not answer; the session tries again beside the build and uses the store once it answers. Exit status and messages are the command's own.
 - **Ask of every key input which wrong result it prevents.** If two builds can differ in it and still make the same bytes, leave it out.
 - **Ask of every setting whether an unknown project needs it.** If only one user's machines do, it goes. Never decide on a crate or package name.
 
@@ -139,4 +140,4 @@ Cargo starts build scripts itself. After one was compiled or restored, `kinds/la
 - *An executor:* one file with a function from `Request` to `Run`, tried before the local one.
 - *Anything that goes into a key:* pass it through `Places::key`, with sets of paths as maps, and change the version string next to it.
 
-More: [cache format](cache.md), [remote execution](remote-execution.md), [setting up runners](runner-rollout.md), [measured results](results.md).
+More: [the cache](cache.md), [a shared store](shared-store.md), [remote building](remote-execution.md), [the worker](runner-rollout.md), [when something is built again](troubleshooting.md), [measured results](results.md).

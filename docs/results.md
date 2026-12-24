@@ -2,7 +2,83 @@
 
 Everything here can be repeated on public projects. Each table says what was compared and how often it ran. Where Kiri loses, the number is here too.
 
-Measured in December 2026 with development builds. A single run shows the size of an effect, not a precise speedup.
+Measured in December 2026 with development builds, each section with the version of its day. The first section is the newest. A single run shows the size of an effect, not a precise speedup.
+
+## Four public projects
+
+24 December 2026, development version [`6eb6585`](https://github.com/kschzt/kiri/commit/6eb6585). An x86-64 machine with 24 threads (Core i7-13700T), 62 GB of memory and one disk; Linux, Rust 1.100.1, Cargo's own settings, all processors. Plain Cargo and Kiri took turns, and each build began when the machine was idle. Medians, with the fastest and the slowest round. The store is a folder on the same disk.
+
+| Project | Command | Leaf edit | Deep edit |
+|---|---|---|---|
+| ripgrep | `build` | `crates/core/main.rs` | `crates/matcher` |
+| helix | `build` | `helix-term/src/main.rs` | `helix-stdx` |
+| ruff | `build --bin ruff` | `crates/ruff_linter` | `crates/ruff_text_size` |
+| bevy | `build --example breakout` | the example itself | `crates/bevy_platform` |
+
+The commits are in [`check-projects.toml`](../scripts/check-projects.toml). Every edit adds one unused function.
+
+### First build, nothing stored
+
+What it costs to fill the store. Three rounds.
+
+| Project | Plain Cargo | Kiri | Kiri, digests known |
+|---|---:|---:|---:|
+| ripgrep | 4.10 s (4.07–4.15) | 4.32 s (4.31–4.34) | 4.15 s (4.14–4.24) |
+| helix | 24.5 s (24.3–24.6) | 25.0 s (24.7–25.2) | 24.7 s (24.5–25.0) |
+| ruff | 49.7 s (44.8–54.2) | 46.9 s (46.7–62.2) | 51.7 s (51.6–52.1) |
+| bevy | 80.1 s (70.9–82.5) | 79.0 s (73.5–82.9) | 82.1 s (79.7–92.5) |
+
+- **ripgrep and helix take 0.2 to 0.5 s longer,** 6 % and 2 %. In ripgrep we looked closer, in seven rounds: of 0.22 s more, 0.12 s went away when Kiri already knew the toolchain. It reads the compiler and its libraries once on each machine and remembers them. The other 0.1 s comes with every first build. "Digests known" in the table means that Kiri still remembered everything from the same build before.
+- **ruff and bevy say nothing about a cost of a few percent.** Plain Cargo alone varied by 21 % and 16 % between its fastest and slowest round.
+- **Kiri goes on after the build** to compress and store: 0.4 s in ripgrep, 1.5 to 2 s in helix and ruff, 8 to 17 s in bevy. The next build can start meanwhile.
+- **The store** then holds 0.1 GB, 0.8 GB, 0.9 GB and 3.5 GB.
+
+### Same source, empty target folder
+
+As on a new machine: only the store is there, and Kiri has to read the toolchain again. Three rounds. Every command was restored.
+
+| Project | Plain Cargo | Kiri |
+|---|---:|---:|
+| ripgrep | 4.10 s (4.07–4.15) | **0.42 s** (0.41–0.45) |
+| helix | 24.5 s (24.3–24.6) | **2.07 s** (2.06–2.08) |
+| ruff | 49.7 s (44.8–54.2) | **2.20 s** (1.66–3.67) |
+| bevy | 80.1 s (70.9–82.5) | **20.9 s** (19.4–21.6) |
+
+In bevy that is almost 10 GB of files, which have to be unpacked and written to the disk.
+
+### An edit, target folder kept
+
+Your daily build. Both sides keep their folder, and Cargo compiles the same crates on both.
+
+| Project and edit | Rounds | Plain Cargo | Kiri | Kiri minus Cargo, median of the rounds |
+|---|---:|---:|---:|---:|
+| ripgrep, leaf | 15 | 0.32 s (0.31–0.38) | 0.34 s (0.33–0.35) | +18 ms (−37 ms to +37 ms) |
+| ripgrep, deep | 15 | 0.52 s (0.51–0.54) | 0.56 s (0.54–0.58) | +41 ms (+11 ms to +74 ms) |
+| helix, leaf | 9 | 1.90 s (1.85–1.93) | 1.90 s (1.88–1.94) | −6 ms (−50 ms to +89 ms) |
+| helix, deep | 9 | 4.04 s (4.00–4.08) | 4.36 s (4.34–4.40) | +0.31 s (+0.30 s to +0.37 s) |
+| ruff, leaf | 5 | 4.60 s (4.55–4.68) | 4.73 s (4.72–4.77) | +0.13 s (+44 ms to +0.20 s) |
+| ruff, deep | 5 | 6.20 s (6.16–6.22) | 6.53 s (6.48–6.61) | +0.37 s (+0.25 s to +0.45 s) |
+| bevy, leaf | 5 | 2.79 s (2.73–2.83) | 2.85 s (2.80–2.94) | +52 ms (+25 ms to +0.12 s) |
+| bevy, deep | 5 | 18.0 s (16.1–19.3) | 17.2 s (14.4–17.7) | −1.43 s (−2.68 s to +1.51 s) |
+
+**Here Kiri is slower.** A leaf edit costs 0 to 0.13 s more. A deep edit costs 6 to 8 % more in three of the four projects, where 6 (ripgrep), 15 (helix) and 33 commands (ruff) run again. We haven't yet measured which part of Kiri's work takes that time. bevy's rounds differ too much to tell.
+
+### An edit, empty target folder
+
+These rows are being measured with the newest version, which chooses compiler state better. They will be added here.
+
+## In production
+
+A private Rust workspace, about 10 crates of its own, several hundred builds an hour, on ARM64 Linux machines that mostly start with an empty target folder. Median time of a run, and the time that nine out of ten stay under. Before: 24 hours in December 2026 without Kiri. After: 6 hours with it.
+
+| Run | Before (runs) | After (runs) |
+|---|---:|---:|
+| `cargo test` by developers | 370 s, 925 s (922) | 130 s, 246 s (686) |
+| Full check before a merge | 1,000 s, 1,236 s (18) | 262 s, 339 s (17) |
+
+Not all of this is Kiri. In the same days came a quicker linker, no link-time optimisation for tests, test programs that run at the same time, and for the full check stronger machines and a build folder kept from the build before. The changes that were tested differ too.
+
+Of all compiles, 96 % were restored in developers' test and check runs (1,019 runs) and 88 % in full checks (55 runs). When a crate had to be compiled and asked for compiler state, a store had it in 91 % and 78 %.
 
 ## New build folder, filled cache
 
@@ -23,7 +99,9 @@ Most of the gain comes from build scripts that compile C code:
 
 Filling the cache costs a little: 5 to 60 ms per build script before Cargo goes on, with uploads in the background. A script that takes only a few milliseconds can cost more to restore than to run.
 
-## Public projects, everything already built
+## Ten public projects on ARM64, everything already built
+
+23 December, before compiler state was stored.
 
 The first build fills the store. The same build then runs again with an empty target folder. Seconds; the store is a folder on the same machine, ARM64 Linux, each project with its own Rust version. One run each, and other work ran on the machine.
 
@@ -43,7 +121,6 @@ The first build fills the store. The same build then runs again with an empty ta
 - **What is restored:** every compile and build script, with two exceptions. One small Clippy run in ruff reads files that Kiri doesn't follow. In embassy only what runs on the host was restored: this version did not yet store checks and libraries for another `--target`, as Kiri does now.
 - **The files are the same.** We compared what `build` and `build --release` leave behind with a plain Cargo build at the same path, without incremental compilation. No file differed, leaving out the few that also differ between two plain builds. embassy's release build is not part of this: our script had given the two builds different settings.
 - **Tests gain less,** because the tests themselves still run and documentation tests are not stored yet: `cargo test` took 86.1 → 53.5 s in tokio, 96.7 → 24.7 s in bevy and 70.5 → 6.5 s in ruff.
-- **After an edit, your own target folder is still faster** than an empty one with Kiri. For `cargo test --no-run` after an edit in one of ruff's inner crates, plain Cargo with its folder took 10.9 s, and Kiri with an empty folder 49.0 s. This version of Kiri did not store [compiler state](cache.md#incremental-builds) yet; the edits will be measured again.
 
 ## A second worktree
 
@@ -73,7 +150,7 @@ For bat's release build, both versions of Kiri were measured again in eight roun
 
 ## Remote builds with NativeLink
 
-The `nativelink` executable, about 550 compiler and build-script actions. Every one runs on a worker; the client has one CPU and starts no compiler or linker. Client and server are on the same machine. Three runs each.
+Measured with `kiri-re`, a separate experimental program; `kiri` itself doesn't build remotely [yet](../ROADMAP.md). The `nativelink` executable, about 550 compiler and build-script actions. Every one runs on a worker; the client has one CPU and starts no compiler or linker. Client and server are on the same machine. Three runs each.
 
 | Build | Mean |
 |---|---:|
@@ -103,7 +180,7 @@ Compression pays on slow or metered connections. On a fast one it gains nothing 
 
 ## Compared with Bazel
 
-**An older Kiri, 18 December.** It ran only a few of its compiles on workers and the rest on the client. The same comparison with fully remote Kiri is being repeated and will replace this table. Don't compare these times with the ones above: the machines and network differ.
+**An older Kiri, 18 December.** It ran only a few of its compiles on workers and the rest on the client, and it did not store compiler state. The comparison hasn't been repeated since, so this table says nothing about Kiri as it is now. Don't compare these times with the ones above: the machines and network differ.
 
 Both tools built the same `nativelink` executable from revision [`f22e642f`](https://github.com/TraceMachina/nativelink/tree/f22e642f2a416d091888955525edbabc9e8e4513), with Bazel 9.3.1 and NativeLink workers on another machine. The clock stops when the program passes the same check. Two runs each, in both orders.
 
@@ -116,18 +193,18 @@ Both tools built the same `nativelink` executable from revision [`f22e642f`](htt
 
 After an edit, Bazel was faster: it reused 2,285 results, and Kiri almost none. From scratch with six slots, Kiri was faster, but Bazel does more work there. It ran 2,287 actions, against 498 compiler runs for Kiri, partly because the project's Bazel setup brings its own C and C++ toolchain. On that client, plain Cargo needed 116.4 and 117.2 s.
 
-## Are the right things rebuilt?
+## The same files as plain Cargo
 
-These runs used `kiri local`, an older mode that kept a build folder and left the decision to Cargo. It has since been removed. They check that nothing stale is reused, not that Kiri is faster: with a kept folder, plain Cargo was faster in two of the three rows that compare them. Linux ARM64, Rust 1.100.1, one run each, 14 December.
+`build` with version `6eb6585` in the four projects of the first section, without incremental compilation. We built each project twice with plain Cargo and once with Kiri from a filled store, at the same path, and compared every file in the target folder. Then the same after a deep edit. One comparison each.
 
-| Project and edit | Kiri | Cargo, same folder kept | Cargo, empty folder | Compiler runs |
-|---|---:|---:|---:|---:|
-| [ripgrep](https://github.com/BurntSushi/ripgrep/tree/3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f), command-line edit | 3.0 s | 2.3 s | 14.0 s | 2 / 2 / 64 |
-| ripgrep, library edit | 3.9 s | 3.5 s | 13.8 s | 4 / 4 / 64 |
-| Serde `0233d417`, change in the derive macro | 3.2 s | 3.6 s | 7.5 s | 23 / 23 / 57 |
-| BLAKE3 `3d2992d47ca4`, change in its C code | 1.3 s | – | 6.3 s | 1 / – / 63 |
+| Project | Commands restored | Files alike | Files that differ |
+|---|---:|---:|---:|
+| ripgrep | 63 of 63 | 474 | 0 |
+| helix | 325 of 325 | 2,512 | 0 |
+| ruff | 416 of 416 | 4,177 | 0 |
+| bevy | 557 of 557 | 4,652 | 116, all Cargo's own records |
 
-All 603 ripgrep tests gave the same result as with plain Cargo, including one made to fail on purpose. So did the Serde and BLAKE3 tests, including the ones their edits break.
+One file in ruff also differs between two plain builds and is left out. The 116 files in bevy come from our test script: it sets the variable `RUSTC` for Kiri and not for plain Cargo. A build script in bevy's dependencies declares that variable as an input, so Cargo notes its value there and in the records of everything above. No compiled file differed.
 
 ## Measuring it yourself
 

@@ -1,0 +1,138 @@
+# When something is built again, or slow
+
+Kiri says little during a build. This page shows how to find out what it did, what the reasons mean, and what to do about them.
+
+## See what happened
+
+Name a file, with its full path, and build:
+
+```sh
+rm -r target
+KIRI_NATIVE_METRICS=/tmp/kiri.jsonl kiri build
+```
+
+Each line of the file is one event as JSON. New lines are added at the end, so delete the file before the next try. `phase` says what happened. Events about a compile begin with `library_`, for programs and tests too, and have `crate`, `input` (the main source file) and `role`. Those about a build script run begin with `script_` and have `package`.
+
+| Event | Meaning |
+|---|---|
+| `library_hit`, `script_hit` | Restored. `tier` says from where, `ms` how long it took. |
+| `library_miss`, `script_miss` | The store in `tier` has no result for these inputs, or a file of the result is gone. |
+| `library_published`, `script_published` | It ran and was stored. `run_ms` is the run itself, `own_ms` what Kiri took before it, `key_ms` and `upload_ms` what it took after it, while Cargo went on. `bound` names the folders the result [depends on](cache.md#another-checkout-or-build-folder). |
+| `library_local`, `script_local` | The result was not stored, or this command never is. `reason` says why. |
+| `library_store_error` | A store failed. `reason` says how. The command ran as usual. |
+| `library_crash` | The compiler crashed over a stored compiler state. It ran again without. |
+| `state_loaded`, `state_not_loaded` | A crate had to be compiled with an empty target folder: whether it got [compiler state](cache.md#incremental-builds). |
+| `state_stored`, `state_not_stored` | Whether its new state was stored. |
+| `session` | One line at the end: `served` commands, of which `restored`. |
+
+To list the reasons, the most frequent first:
+
+```sh
+jq -r 'select(.reason) | "\(.phase): \(.reason)"' /tmp/kiri.jsonl | sort | uniq -c | sort -rn
+```
+
+## Something was compiled that should have been restored
+
+A miss doesn't say which input differs. That is [still to come](../ROADMAP.md). Until then:
+
+- **On one machine, with the target folder kept,** ask Cargo: `cargo build -v` prints why a crate is `Dirty`.
+- **Between two machines,** compare the events of the same crate. If `argv_cwd_digest` differs, the command itself or its folder does: flags, features, profile, compiler path, or the place of the project. If it is the same, look at the contents: a source, a dependency that was itself compiled again, a variable the source reads, or another compiler or linker.
+- **Look at the first miss, not the longest list.** One crate that is compiled again can change everything above it.
+
+Usual causes:
+
+| What you see | Cause | What to do |
+|---|---|---|
+| Nothing is restored on another machine | The Cargo home is at another path, or the compiler or linker differs | Use the same path and the same image |
+| Only your own crates are compiled | The project or its target folder is at another path. Your own crates [belong to their folder](cache.md#another-checkout-or-build-folder) | Build at the same path |
+| Developers don't get what CI built | With `CI` set, newer Cargo compiles your own crates without incremental state. That is another command with another result. Dependencies are shared | Expected |
+| Build scripts run again after an image update | Their key holds the list of installed packages | Expected once per image |
+| No events at all | `KIRI=off` is set, the path of the file is relative, or another compiler wrapper doesn't hand on to Kiri | See the [worker guide](runner-rollout.md) |
+
+## Reasons a result was not stored
+
+These come with `library_local` and `script_local`. The build is not affected; the next one just can't reuse this result.
+
+| Reason | Meaning | What to do |
+|---|---|---|
+| `source changed during compilation: FILE` | The file was written, or its attributes changed, after the compiler started. Nobody can tell which version it read. | After an edit during the build: nothing. If it happens every time, find what writes the file. A file time in the future has the same effect. |
+| `package changed during compilation: FILE` | The same for a file that a macro could have read, or one that came or went. | Let tests and scripts write to `OUT_DIR` or the target folder, not into the package. |
+| `dependency changed during compilation: FILE` | A library was replaced meanwhile. | Don't let two different builds write to one target folder. |
+| `an input changed` | The main source file or a tool changed before the key was made. | Nothing. |
+| `gone before it was read: FILE`, `a later build replaced the outputs`, and others with `replaced` or `written` | Something deleted or wrote into a finished file before Kiri had looked at it. | Nothing, unless it happens every time. |
+| `not enough free disk space` | Waiting results would have taken more than a quarter of the free space. | Free some space. |
+| `argument …` | An option that Kiri doesn't know, or a program linked for another `--target`. It always runs. | If it is a common option, [report it](../CONTRIBUTING.md). |
+| `a workspace wrapper` | Another tool than Clippy stands between Cargo and rustc. | Kiri can't see what it reads. |
+| `a Clippy lint reads other manifests` | A lint of the group `clippy::cargo` is on. | Run that group in a separate job. |
+| `an incremental compile with assembler includes` | rustc doesn't notice when an included assembly file changes. | Compile that crate without incremental state. |
+| `the linker cannot list its inputs`, `the linker is started without a driver`, `the build asks for its own linker dependency file` | Kiri can't find out what the link read. | Use a current GNU ld or LLD through the C compiler, as Rust does by default. |
+| `declared file is missing: FILE` | A build script names a file in `rerun-if-changed` that doesn't exist. Cargo runs such a script every time, and so does Kiri. | Correct the name, if it is a mistake. |
+| `OUT_DIR was not empty` | The script ran before in this target folder. | Nothing. |
+| `it names its own file outside OUT_DIR: FILE` | The script told Cargo about a file that Kiri wouldn't restore. | Write it to `OUT_DIR`. |
+| `written during the run: FILE`, `a file of the package went away` | The script changed its own package. | Write to `OUT_DIR`. |
+
+## Reasons about compiler state
+
+State only saves time. Without it, a crate is compiled as Cargo would compile it in an empty target folder.
+
+`state_not_loaded`:
+
+| Reason | Meaning |
+|---|---|
+| `no store has it` | Nobody compiled this crate with this command and compiler at this path, or the server has dropped its state. If it comes often on a shared store, the store is [too small](shared-store.md#when-it-is-full). |
+| `part of it is gone` | The server dropped some of its files. The same advice. |
+| `the store takes long to answer`, `the rest would take … s, and a compile without state … s` | Loading would not have paid. The connection is slow or busy. |
+| `a store does not answer` | See [below](#kiri-prints-a-line). |
+
+Crates that compile in under half a second have no such event: their state is never stored.
+
+`state_not_stored`:
+
+| Reason | Meaning |
+|---|---|
+| `a stored state is nearly as good` | Few files changed since. The usual case after a small edit. |
+| `compiling without state is about as quick` | The crate is small. |
+| `the sources of LIBRARY are not known` | Plain Cargo or an older Kiri filled this target folder, or it was copied here from another path. Kiri can't tell how near the state would be to others, so it stores none. The crate's result is stored as usual. An empty target folder ends it. |
+| `rustc's lock was not seen` | The compile was over in a moment. |
+| `a later compile started` | You were quicker than Kiri. The next compile stores its own. |
+| `no store answers` | See below. |
+
+In `state_loaded`, `changed_files` of `files` says how near the state was. If many files differ and the compile still takes long, that is why. If few differ and it takes long all the same, see [large crates](large-crates.md).
+
+## Kiri prints a line
+
+Kiri prints at most one such line for each build about its stores, with the first reason. The build goes on.
+
+- **`shared store problem, compiling instead: …`** The server didn't answer in time, refused, or sent something damaged. Kiri goes on without it and asks it again in the background. Check the address, `KIRI_STORE_INSTANCE`, and that the server runs.
+- **`some results were not stored: not enough free disk space`** See above. It may appear in the next build.
+- **`saving 12 results to the store`** Only with `CI` set: the build is over and Kiri waits for its uploads.
+- **`this build has a compiler wrapper of its own (…)`** Cargo has room for one wrapper, and yours stays. Kiri caches what it hands on.
+
+To rule Kiri out, run the same command with `KIRI=off`. If a build differs from plain Cargo's, please [report it](../CONTRIBUTING.md).
+
+## The same library is compiled twice
+
+`cargo test -p x` after `cargo test --workspace` often compiles libraries again that haven't changed. That is Cargo, not the cache: it chooses the features of a dependency from the packages you select.
+
+Suppose `x` needs `util` with feature `a`, and `y` needs it with feature `b`. For the workspace Cargo compiles `util` with both. For `-p x` it compiles it with `a`, for `-p y` with `b`. Those are three different libraries with three different keys, and so is everything above them. Each one is stored and restored on its own, but the first time each one has to be compiled.
+
+Cargo has a setting for this, `resolver.feature-unification`, which is [not stable yet](https://github.com/rust-lang/cargo/issues/14774). Until it is, a small crate does the same for tests. It has no code; it names the shared packages with all the features the workspace uses:
+
+```toml
+# features/Cargo.toml, with an empty src/lib.rs
+[package]
+name = "features"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+util = { path = "../util", features = ["a", "b"] }
+```
+
+```toml
+# in each crate of the workspace
+[dev-dependencies]
+features = { path = "../features" }
+```
+
+Now `cargo test --workspace`, `cargo test -p x` and `cargo test -p y` use one `util`. We checked this with Cargo 1.94: one library instead of three. It does nothing for `cargo build -p x`, because Cargo leaves out dev-dependencies there. The price is that every test build also compiles what the crate names, even if `x` doesn't need it.

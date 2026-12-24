@@ -4,19 +4,20 @@ Kiri should make any Rust project build faster, with no setup: on one laptop, wi
 
 ## Before 1.0
 
-The main branch has the build session, a local store that needs no configuration, a shared store, and reuse of libraries, macros, programs, tests and build-script runs, on Linux and macOS. The other pages already describe these too, but they are still to come:
+The main branch has the build session, a local store that needs no configuration, a shared store, compiler state from the most similar sources, and reuse of checks, Clippy runs, libraries, macros, programs, tests and build-script runs, on Linux and macOS. The other pages already describe these too, but they are still to come:
 
 1. **Documentation tests** from the cache.
 2. **Remote building inside the same build.** `KIRI_REMOTE=on` runs a miss on any standard REAPI service and stores it under the same key as a local run. Until then, a separate experimental program, `kiri-re`, builds remotely.
 3. **The whole request first.** A build that is already known is restored at once, and Cargo runs its tests.
-4. **An answer to "why was this compiled?"** Which input changed, in Cargo's terms.
+4. **An answer to "why was this compiled?"** Which input changed, in Cargo's terms. Until then, [events](docs/troubleshooting.md) say what was restored, what was not, and why a result was not stored, but a miss doesn't name the input that differs.
+5. **A release.** There is no version number, package or ready-made program yet; you install from source.
 
 ## What 1.0 has to show
 
 - **Correct:** the same result and test verdicts as plain Cargo, for edits that must miss as well as for hits.
-- **Never slower in daily use** than plain Cargo with a warm target directory.
-- **Faster than plain Cargo** after an edit on an empty runner, on several public projects.
-- **Faster than Bazel** on the same project and hardware. The target is half of Bazel's time for a cold build, for restoring the same revision on an empty machine, and for a build after an edit, each reported separately. It is a target, not a result; the [results](docs/results.md) show where we stand.
+- **Never slower in daily use** than plain Cargo with a warm target directory. Not reached: an edit deep in a project [takes 6 to 8 % longer](docs/results.md#an-edit-target-folder-kept).
+- **Faster than plain Cargo** after an edit on an empty runner, on several public projects. Being measured.
+- **Faster than Bazel** on the same project and hardware. The target is half of Bazel's time for a cold build, for restoring the same revision on an empty machine, and for a build after an edit, each reported separately. It is a target, not a result. The [last comparison](docs/results.md#compared-with-bazel) is from an older Kiri and has to be repeated.
 - **Complete:** a list of what still compiles locally on real projects, and what it costs.
 
 ## After 1.0
