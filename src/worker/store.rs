@@ -101,6 +101,10 @@ impl Stores {
         let up = |t: &&Arc<Tier>| !t.first.initialized() || t.store.lock().unwrap().is_ok();
         self.tiers.iter().filter(up).collect()
     }
+    /// Whether one of them does not answer.
+    pub fn down(&self) -> bool {
+        self.tiers().len() < self.tiers.len()
+    }
     /// Store something in every store that answers. One that has it is enough, and one
     /// that fails does not stop the others.
     pub fn everywhere(
@@ -215,6 +219,12 @@ struct Member {
     mode: u32,
     contents: Blob,
 }
+/// Why nothing is found under a key.
+pub enum Missing {
+    All,
+    /// An entry is there, but not everything it leads to.
+    Part,
+}
 /// Entries lead from a key to the digest of a `Record`; objects are named by digest.
 pub enum Store {
     Directory(PathBuf),
@@ -273,18 +283,18 @@ impl Store {
         }
     }
     /// What is stored under `entry`. `dir` is for its document.
-    async fn record(&self, entry: &Blob, dir: &Path) -> Result<Option<Record>> {
+    async fn record(&self, entry: &Blob, dir: &Path) -> Result<Result<Record, Missing>> {
         let Some(manifest) = self.lookup(entry).await? else {
-            return Ok(None);
+            return Ok(Err(Missing::All));
         };
         let at = dir.join(name(&manifest));
         if !self.fetch(&[(manifest, at.clone())].into()).await? {
-            return Ok(None);
+            return Ok(Err(Missing::Part));
         }
         let r: Record = serde_json::from_slice(&fs::read(at)?)?;
         let same = r.action == *entry && r.format == FORMAT;
         ensure!(same, "not the expected entry");
-        Ok(Some(r))
+        Ok(Ok(r))
     }
     /// Stores something and reads it back: a server can keep entries, contents and the list
     /// of what it has in different places, and each of them can hang. One that refuses has
@@ -305,7 +315,7 @@ impl Store {
     /// of what it has.
     pub async fn whole(&self, key: &Blob, dir: &Path) -> Result<bool> {
         let dir = tempfile::tempdir_in(dir)?;
-        let Some(r) = self.record(&entry(key)?, dir.path()).await? else {
+        let Ok(r) = self.record(&entry(key)?, dir.path()).await? else {
             return Ok(false);
         };
         let mut objects: BTreeSet<_> = r.files.into_iter().map(|f| f.contents).collect();
@@ -327,11 +337,12 @@ impl Store {
         names: &[String],
         also: impl Fn(&str) -> bool,
         dir: &Path,
-    ) -> Result<Option<(Streams, Vec<(String, Blob)>)>> {
+    ) -> Result<Result<(Streams, Vec<(String, Blob)>), Missing>> {
         let other = tempfile::tempdir_in(dir)?;
         let at = |b: &Blob| other.path().join(name(b));
-        let Some(r) = self.record(&entry(key)?, other.path()).await? else {
-            return Ok(None);
+        let r = match self.record(&entry(key)?, other.path()).await? {
+            Ok(r) => r,
+            Err(missing) => return Ok(Err(missing)),
         };
         let (first, rest) = r.files.split_at(names.len().min(r.files.len()));
         let same = first.iter().map(|f| &f.name).eq(names.iter());
@@ -349,7 +360,7 @@ impl Store {
             objects.entry(b.clone()).or_insert(at(b));
         }
         if !self.fetch(&objects).await? {
-            return Ok(None);
+            return Ok(Err(Missing::Part));
         }
         for f in &r.files {
             // Separate files, also where the contents agree.
@@ -362,7 +373,7 @@ impl Store {
         let read = |b| fs::read(&objects[b]);
         let streams = (read(&r.stdout)?, read(&r.stderr)?);
         let files = r.files.into_iter().map(|f| (f.name, f.contents)).collect();
-        Ok(Some((streams, files)))
+        Ok(Ok((streams, files)))
     }
     /// Store `items` under `key`. The entry is written last. `dir` is for small files.
     pub async fn publish(
