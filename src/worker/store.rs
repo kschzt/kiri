@@ -315,6 +315,13 @@ impl Store {
             }
         }
     }
+    /// Whether all of these are there. Only asks for their names.
+    pub async fn has(&self, objects: &BTreeSet<Blob>) -> Result<bool> {
+        match self {
+            Self::Directory(d) => Ok(objects.iter().all(|b| object(d, b).exists())),
+            Self::Remote(_) => Ok(self.gone(objects).await?.is_empty()),
+        }
+    }
     /// The contents of those that are there, by way of files in a folder in `dir`.
     async fn read(&self, objects: &BTreeSet<Blob>, dir: &Path) -> Result<BTreeMap<Blob, Vec<u8>>> {
         if objects.is_empty() {

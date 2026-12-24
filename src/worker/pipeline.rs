@@ -12,14 +12,17 @@ use super::{
 };
 use crate::Blob;
 use anyhow::{ensure, Result};
+use futures_util::future::{select, Either};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     io,
     path::{Path, PathBuf},
+    pin::pin,
     process::ExitStatus,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::Instant,
 };
 
@@ -80,6 +83,14 @@ pub trait Action: Send + Sync + 'static {
         after: Option<&Self::After>,
     ) -> Result<Blob>;
 
+    /// Something of each input that was made by a run in this session. A store without it has no
+    /// result that was made with that input, since what makes an input is stored first.
+    fn new_inputs(&self) -> Result<BTreeSet<Blob>> {
+        Ok(BTreeSet::new())
+    }
+    /// The result of the run is not stored. So a store can have what was made with its outputs
+    /// and not know them.
+    fn unknown(&self) {}
     /// An error means that this run cannot be stored.
     fn before(&self) -> Result<Self::Before>;
     /// Hand over the stored files of `run`, which began at `start`, and tell which files it
@@ -189,6 +200,9 @@ pub fn run<A: Action>(
         u.map_err(|e| not_stored(services, &*action, times, &e))
             .ok()
     });
+    if upload.is_none() {
+        action.unknown();
+    }
     Ok(Done {
         status,
         restored: None,
@@ -326,6 +340,10 @@ impl<A: Action> Ran<A> {
             ensure!(self::selector(action)? == *selector, "an input changed");
             anyhow::Ok((reads, key))
         })();
+        if decided.is_err() {
+            // Now, not after the outputs were read: the next command may ask already.
+            action.unknown();
+        }
         // The contents are read once: for the digest, and to find the folders in them.
         let bound = Mutex::new(action.belongs());
         let read = |file: &File| places.read(file, &mut bound.lock().unwrap());
@@ -409,16 +427,33 @@ fn lookup<A: Action>(
 ) -> Option<(Streams, Upload<A>)> {
     let action = &**owned;
     let tiers = services.stores.tiers();
+    // After an edit the crates above it are compiled one after another. Each would find out
+    // slowly, from all its inputs, that nobody can have its result.
+    let new = LazyLock::new(|| action.new_inputs().unwrap_or_default());
     for (i, tier) in tiers.iter().enumerate() {
+        let mut why = json!({"tier":tier.name});
         let found = services.stores.block_on(async {
             let db = tier.open().await?;
             let stage = Stage::beside(action.out())?;
             let dir = stage.dir();
             let list = [A::LIST.into()];
-            if within(LOOKUP, db.restore(selector, &list, |_| false, dir))
-                .await?
-                .is_err()
-            {
+            let listed = within(LOOKUP, db.restore(selector, &list, |_| false, dir));
+            // After the first question is on its way. A store that has them all costs no more.
+            let known = within(LOOKUP, async { Ok(new.is_empty() || db.has(&new).await?) });
+            let (listed, known) = match select(pin!(listed), pin!(known)).await {
+                Either::Left((listed, known)) => match listed? {
+                    Ok(_) => (true, known.await?),
+                    Err(_) => (false, true),
+                },
+                Either::Right((known, listed)) => match known? {
+                    true => (listed.await?.is_ok(), true),
+                    false => (true, false),
+                },
+            };
+            if !known {
+                why["new_input"] = json!(true);
+            }
+            if !known || !listed {
                 return Ok(None);
             }
             let list: List = serde_json::from_slice(&fs::read(dir.join(A::LIST))?)?;
@@ -483,7 +518,7 @@ fn lookup<A: Action>(
                 let (action, far) = (Arc::clone(owned), tier.is_server());
                 return Some((streams, Upload::Found(Found { action, far, copy })));
             }
-            Ok(None) => tell(services, action, "miss", json!({"tier":tier.name})),
+            Ok(None) => tell(services, action, "miss", why),
             Err(e) => failed(services, action, tier, &e),
         }
     }
@@ -558,6 +593,7 @@ fn tell<A: Action>(services: &Services, action: &A, what: &str, more: Value) {
 }
 /// Nobody can find the result of this run later.
 fn not_stored<A: Action>(services: &Services, action: &A, mut event: Value, e: &anyhow::Error) {
+    action.unknown();
     if is_full(e) {
         let text = format!("some results were not stored: {e:#}");
         services.events.say_sometime(text);

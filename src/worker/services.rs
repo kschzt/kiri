@@ -2,7 +2,12 @@
 use super::{
     digest::Digests, events::Events, limit, queue::Queue, space::Space, state, store::Stores,
 };
-use std::{env, fs, io, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    env, fs, io,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 pub struct Services {
     pub digests: Digests,
@@ -11,6 +16,8 @@ pub struct Services {
     pub queue: Queue,
     pub space: Arc<Space>,
     pub used: state::Used,
+    /// The metadata of the libraries that were compiled here, not restored.
+    pub made: Mutex<BTreeSet<PathBuf>>,
 }
 impl Services {
     /// As the environment of this process asks for them.
@@ -26,6 +33,7 @@ impl Services {
             events: Events::from_env(),
             queue: Queue::default(),
             used: Default::default(),
+            made: Default::default(),
         })
     }
 }
