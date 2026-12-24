@@ -158,6 +158,10 @@ fn contents(sys: &Path) -> Result<Contents> {
     }
     Ok(found)
 }
+/// The files of a Rust toolchain that a compile depends on.
+pub fn files(sys: &Path) -> Result<Vec<PathBuf>> {
+    Ok(contents(sys)?.stamps.into_keys().collect())
+}
 fn ask(digests: &Digests, request: &Request, tool: &OsStr, file: &Path) -> Result<(PathBuf, Blob)> {
     let front = digests.of(file)?;
     let mut question = request.start(tool);

@@ -1,6 +1,6 @@
 # Remote building
 
-Kiri can compile what isn't stored yet on remote workers. It is one switch on top of a shared store:
+Kiri can compile what isn't stored yet on remote workers. Build scripts run on your machine. It is one switch on top of a shared store:
 
 ```sh
 export KIRI_STORE_URL=grpc://build.example:50051
@@ -12,11 +12,12 @@ The service has to speak the standard [Remote Execution API](https://github.com/
 
 ## What happens
 
-Nothing about the build changes except where a compile runs. Kiri looks a command up as always. If it isn't stored, the command and its inputs go to a worker, and the result is stored under **the same key as a local run**. So what a worker built, a laptop without remote building restores, and the reverse.
+Nothing about the build changes except where rustc runs. Kiri looks a compile up as always. If it isn't stored, the command and its inputs go to a worker, and the result is stored under **the same key as a local run**. So what a worker built, a laptop without remote building restores, and the reverse. That holds for libraries, proc macros, programs, tests and Clippy.
 
-- **Your toolchain goes along.** The compiler is one of the inputs, uploaded once, so workers don't need Rust installed. They do need the same operating system and processor type as your machine, and the C libraries your build links against.
-- **Bytes move only where they are needed.** A library that only another remote compile reads stays in the store. Kiri doesn't download it just to send it back.
-- **What can't run there runs here.** If a command needs something a worker doesn't have, or the service fails, the command runs on your machine. Remote building never fails a build that would work locally.
+- **Your toolchain goes along.** The compiler, the linker and the libraries it needs are inputs, uploaded once, so workers need neither Rust nor a C compiler. The files of a package's folder, hidden ones too, are sent to the build service and kept in its store. A file outside the workspace is not if only you can read it, or if it is in a folder that is closed to others. Workers do need the same operating system and processor type as your machine. They must also allow unprivileged user namespaces, so that a command runs at the paths it has on your machine; that is what makes the results the same. For now that means Linux; on macOS Kiri says so in one line and builds on your machine.
+- **Every result comes back.** Kiri downloads what a worker made, so the target directory is the same as after a local build. It sends a file only when the store doesn't have it.
+- **What can't run there runs here.** The [runner guide](runner-rollout.md#remote-workers) lists it. Kiri watches what a compile asks the worker, and compares it with your machine. If the answer may be another one, if Kiri doesn't know the question, or if the service fails, the compile runs on your machine. Remote building never fails a build that would work locally.
+- **Your variables stay on your machine.** A worker gets the values of these only, because the service keeps them: what Cargo sets for a compile (`CARGO_PKG_*`, `CARGO_MANIFEST_*`, `OUT_DIR` and so on), `cargo::rustc-env` of the package's build script, what rustc, Clippy and the linker read (`RUSTC_*`, `CLIPPY_*`, `LIBRARY_PATH` and so on), and `CI`, `HOME`, `LANG`, `LC_*`, `LD_LIBRARY_PATH`, `PATH` and `TMPDIR`. A compile that asks for any other variable that is set runs on your machine.
 - **Interruptions are repaired.** After a dropped connection Kiri picks up the running command again. If the store has thrown an input away, Kiri sends it again or rebuilds it.
 
 Tests run on your machine, started by Cargo, whether or not their programs were built remotely.

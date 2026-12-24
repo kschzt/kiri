@@ -162,6 +162,13 @@ pub struct Written {
 pub struct Capabilities {
     #[prost(message, optional, tag = "1")]
     pub cache: Option<CacheCapabilities>,
+    #[prost(message, optional, tag = "2")]
+    pub execution: Option<ExecutionCapabilities>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct ExecutionCapabilities {
+    #[prost(bool, tag = "2")]
+    pub enabled: bool,
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct CacheCapabilities {

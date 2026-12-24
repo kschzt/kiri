@@ -2,7 +2,15 @@
 use super::{
     digest::Digests, events::Events, limit, queue::Queue, space::Space, state, store::Stores,
 };
-use std::{env, fs, io, path::PathBuf, sync::Arc};
+use crate::Blob;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    ffi::OsString,
+    fs, io,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 pub struct Services {
     pub digests: Digests,
@@ -11,6 +19,9 @@ pub struct Services {
     pub queue: Queue,
     pub space: Arc<Space>,
     pub used: state::Used,
+    /// Paths that the tools of an earlier remote run looked for and that are here, by the
+    /// tools. See `Sent::look`.
+    pub needed: Mutex<BTreeMap<Blob, BTreeSet<OsString>>>,
 }
 impl Services {
     /// As the environment of this process asks for them.
@@ -26,6 +37,7 @@ impl Services {
             events: Events::from_env(),
             queue: Queue::default(),
             used: Default::default(),
+            needed: Mutex::default(),
         })
     }
 }

@@ -14,7 +14,7 @@ use std::{
     pin::{pin, Pin},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
-        Arc,
+        Arc, Mutex,
     },
     task::{Context, Poll},
     time::Duration,
@@ -23,7 +23,7 @@ use tokio::{
     fs::File,
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpStream, UnixStream},
-    sync::{mpsc, OnceCell, Semaphore},
+    sync::{mpsc, watch, OnceCell, Semaphore},
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{
@@ -67,7 +67,7 @@ const LOOK: Duration = Duration::from_millis(100);
 /// received: that can take as long as its disk does.
 pub const SILENT: Duration = Duration::from_secs(3);
 const CONFIRM: Duration = Duration::from_secs(30);
-/// A server that does not answer.
+/// A server that does not answer, as opposed to one damaged entry.
 #[derive(Debug)]
 pub struct Unreachable;
 impl std::fmt::Display for Unreachable {
@@ -100,9 +100,10 @@ pub struct Remote {
     peak: AtomicU64,
     by_method: [AtomicU64; METHODS.len()],
     put_objects: AtomicU64,
+    needed: Needed,
     scope: String,
     writer: bool,
-    zstd: OnceCell<bool>,
+    offers: OnceCell<Offers>,
     calls: AtomicU64,
     lookups: AtomicU64,
     read_objects: AtomicU64,
@@ -114,6 +115,34 @@ pub struct Remote {
     moved: Arc<AtomicU64>,
     /// Somebody gave up waiting for it.
     hangs: AtomicBool,
+}
+
+pub async fn within<T>(limit: Duration, f: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(limit, f).await.context(Unreachable)?
+}
+
+struct Offers {
+    /// It takes and sends large objects as zstd. Digests stay those of the contents.
+    zstd: bool,
+    runs: bool,
+}
+/// What is being sent for a remote action now, and whether the server has it. Parallel
+/// actions need the same files, such as the toolchain. Nothing is remembered afterwards: a
+/// server may drop an object at any time.
+type Needed = Mutex<BTreeMap<Blob, watch::Receiver<bool>>>;
+/// Ends with the caller, however it ends. Whoever waited then sends the rest.
+struct Claim<'a> {
+    needed: &'a Needed,
+    keys: Vec<Blob>,
+    sent: watch::Sender<bool>,
+}
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        let mut needed = self.needed.lock().unwrap_or_else(|e| e.into_inner());
+        for key in &self.keys {
+            needed.remove(key);
+        }
+    }
 }
 
 fn batches(keys: impl IntoIterator<Item = Blob>) -> Vec<Vec<Blob>> {
@@ -342,6 +371,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Line<S> {
 pub(crate) fn wide(endpoint: Endpoint) -> Endpoint {
     const STREAM: u32 = 8 << 20;
     endpoint
+        // Notices a peer that is gone while a request waits. Servers refuse a client that
+        // asks often, and those that run actions tell about one at least every minute.
+        .http2_keep_alive_interval(Duration::from_secs(75))
+        .keep_alive_timeout(Duration::from_secs(20))
         .initial_stream_window_size(STREAM)
         .initial_connection_window_size(STREAM * WINDOW as u32)
 }
@@ -353,20 +386,31 @@ impl Remote {
         let new = Self::from_channel(channel, scope, writer);
         Ok(Self { moved, ..new })
     }
-    /// Whether the server takes and sends large objects as zstd. Digests stay those of
-    /// the contents.
-    async fn zstd(&self) -> bool {
+    /// What the server says about itself. One that says nothing gets the plain protocol.
+    async fn offers(&self) -> &Offers {
         let ask = || async {
             let instance = self.scope.clone();
             let q = p::Many {
                 instance,
                 digests: vec![],
             };
-            let can: Result<p::Capabilities> = self.unary(ASK, q).await;
-            let cache = can.ok().and_then(|c| c.cache).unwrap_or_default();
-            cache.compressors.contains(&1)
+            let said: Result<p::Capabilities> = self.unary(ASK, q).await;
+            let Ok(said) = said else {
+                return Offers {
+                    zstd: false,
+                    runs: true,
+                };
+            };
+            Offers {
+                zstd: said.cache.unwrap_or_default().compressors.contains(&1),
+                runs: said.execution.is_some_and(|e| e.enabled),
+            }
         };
-        *self.zstd.get_or_init(ask).await
+        self.offers.get_or_init(ask).await
+    }
+    /// Whether the server also runs actions, and is no store alone.
+    pub(crate) async fn runs(&self) -> Result<bool> {
+        Ok(self.offers().await.runs)
     }
     // An empty instance name has no path segment.
     fn resource(&self, rest: String) -> String {
@@ -376,12 +420,16 @@ impl Remote {
             format!("{}/{rest}", self.scope)
         }
     }
+    /// The connection and the instance, to run actions where the results are.
+    pub(crate) fn channel(&self) -> (Channel, String) {
+        (self.channel.clone(), self.scope.clone())
+    }
     pub fn from_channel(channel: Channel, scope: &str, writer: bool) -> Self {
         Self {
             channel,
             scope: scope.to_owned(),
             writer,
-            zstd: OnceCell::new(),
+            offers: OnceCell::new(),
             fetches: Semaphore::new(WINDOW),
             sends: Semaphore::new(WINDOW),
             fetching: None,
@@ -390,6 +438,7 @@ impl Remote {
             in_flight: 0.into(),
             writing: 0.into(),
             put_objects: 0.into(),
+            needed: Needed::default(),
             calls: 0.into(),
             lookups: 0.into(),
             read_objects: 0.into(),
@@ -460,7 +509,7 @@ impl Remote {
             .max_encoding_message_size(BODY_LIMIT);
         g.ready()
             .await
-            .map_err(|_| anyhow!("storage unavailable"))?;
+            .map_err(|_| tonic::Status::unavailable("storage unavailable"))?;
         Ok(g)
     }
     fn start(&self, path: &'static str) -> Flight<'_> {
@@ -498,29 +547,6 @@ impl Remote {
         .await
         .context(CLIENT_DEADLINE)?;
         Ok(reply?.into_inner())
-    }
-    /// Execution-instance AC read keyed by the actual Command/input Action, never index(recipe).
-    #[cfg(feature = "remote-execution")]
-    pub(crate) async fn get_executable_action<O: Message + Default + Send + Sync + 'static>(
-        &self,
-        action: &Blob,
-    ) -> Result<Option<O>> {
-        action.validate()?;
-        let req = p::Get {
-            instance: self.scope.clone(),
-            action: Some(action.into()),
-        };
-        self.lookups.fetch_add(1, Relaxed);
-        match self.unary(GET, req).await {
-            Ok(value) => Ok(Some(value)),
-            Err(e)
-                if e.downcast_ref::<tonic::Status>()
-                    .is_some_and(|s| s.code() == Code::NotFound) =>
-            {
-                Ok(None)
-            }
-            Err(e) => Err(e),
-        }
     }
     pub async fn lookup(&self, recipe: &Blob) -> Result<Option<Blob>> {
         recipe.validate()?;
@@ -566,7 +592,8 @@ impl Remote {
                 entry.insert(path);
             }
         }
-        self.send(&files, true).await?;
+        let absent = self.missing(&files.keys().cloned().collect()).await?;
+        self.send(&files, absent, true).await?;
         let result = p::ActionResult {
             files: vec![p::OutputFile {
                 path: "manifest".into(),
@@ -597,31 +624,11 @@ impl Remote {
     }
     /// Which of these the server does not have.
     pub(crate) async fn missing(&self, keys: &BTreeSet<Blob>) -> Result<BTreeSet<Blob>> {
-        if keys.is_empty() {
-            return Ok(BTreeSet::new());
-        }
-        ensure!(keys.len() <= MOST, "too many graph inputs");
-        let requested: Vec<_> = keys.iter().cloned().collect();
-        let reply: p::Missing = self.unary(FIND, self.many(&requested)).await?;
-        let mut missing = BTreeSet::new();
-        for d in reply.digests {
-            let b = p::Digest::parse(Some(d))?;
-            ensure!(keys.contains(&b) && missing.insert(b), "bad missing set");
-        }
-        Ok(missing)
-    }
-    /// For something that is needed now, such as the inputs of a remote action.
-    pub async fn put(&self, files: &BTreeMap<Blob, PathBuf>) -> Result<()> {
-        self.send(files, false).await
-    }
-    async fn send(&self, files: &BTreeMap<Blob, PathBuf>, give_way: bool) -> Result<()> {
-        ensure!(self.writer, "reader cannot upload");
-        for key in files.keys() {
+        for key in keys {
             key.validate()?;
         }
-        let keys: Vec<_> = files.keys().cloned().collect();
-        let chunks: Vec<Vec<Blob>> = keys.chunks(512).map(<[_]>::to_vec).collect();
-        let groups: Vec<Vec<Blob>> = stream::iter(chunks)
+        let keys: Vec<_> = keys.iter().cloned().collect();
+        let groups: Vec<Vec<Blob>> = stream::iter(keys.chunks(512).map(<[Blob]>::to_vec))
             .map(|chunk| async move {
                 let missing: p::Missing = self.unary(FIND, self.many(&chunk)).await?;
                 let mut selected = BTreeSet::new();
@@ -637,7 +644,55 @@ impl Remote {
             .buffer_unordered(WINDOW)
             .try_collect()
             .await?;
-        stream::iter(batches(groups.into_iter().flatten()))
+        Ok(groups.into_iter().flatten().collect())
+    }
+    /// For something that is needed now: the inputs of a remote action.
+    pub async fn put(&self, files: &BTreeMap<Blob, PathBuf>) -> Result<()> {
+        ensure!(self.writer, "reader cannot upload");
+        let _urgent = self.fetches();
+        let mut left = self.missing(&files.keys().cloned().collect()).await?;
+        while !left.is_empty() {
+            let (mine, others) = self.claim(std::mem::take(&mut left));
+            // Before waiting, so that two callers never wait for each other.
+            self.send(files, mine.keys.iter().cloned(), false).await?;
+            mine.sent.send_replace(true);
+            drop(mine);
+            for (key, mut sent) in others {
+                if sent.wait_for(|sent| *sent).await.is_err() {
+                    left.insert(key);
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Divide `keys` into those that this caller now sends and those that another does.
+    fn claim(&self, keys: BTreeSet<Blob>) -> (Claim<'_>, Vec<(Blob, watch::Receiver<bool>)>) {
+        let (sent, waiting) = watch::channel(false);
+        let mut needed = self.needed.lock().unwrap();
+        let (mut mine, mut others) = (Vec::new(), Vec::new());
+        for key in keys {
+            match needed.get(&key) {
+                Some(other) => others.push((key, other.clone())),
+                None => {
+                    needed.insert(key.clone(), waiting.clone());
+                    mine.push(key);
+                }
+            }
+        }
+        let mine = Claim {
+            needed: &self.needed,
+            keys: mine,
+            sent,
+        };
+        (mine, others)
+    }
+    async fn send(
+        &self,
+        files: &BTreeMap<Blob, PathBuf>,
+        keys: impl IntoIterator<Item = Blob>,
+        give_way: bool,
+    ) -> Result<()> {
+        stream::iter(batches(keys))
             .map(|chunk| async move {
                 if give_way {
                     let _ = tokio::time::timeout(GIVE_WAY, self.nobody_fetches()).await;
@@ -655,11 +710,13 @@ impl Remote {
                 let mut items = Vec::new();
                 for b in chunk {
                     let mut data = vec![0; b.size as usize];
-                    let mut file = File::open(&files[&b]).await?;
+                    let path = &files[&b];
+                    let mut file = File::open(path).await?;
                     file.read_exact(&mut data).await?;
                     ensure!(
                         file.read(&mut [0; 1]).await? == 0 && Blob::bytes(&data) == b,
-                        "input changed"
+                        "input changed: {}",
+                        path.display()
                     );
                     items.push(p::WriteItem {
                         digest: Some((&b).into()),
@@ -687,7 +744,7 @@ impl Remote {
         Ok(())
     }
     async fn upload(&self, b: &Blob, source: &Path) -> Result<()> {
-        let zstd = !is_packed(source)? && self.zstd().await;
+        let zstd = !is_packed(source)? && self.offers().await.zstd;
         let kind = if zstd {
             "compressed-blobs/zstd"
         } else {
@@ -710,7 +767,7 @@ impl Remote {
         let (b, source) = (b.clone(), source.to_owned());
         let size = b.size;
         let feed = tokio::task::spawn_blocking(move || {
-            let from = fs::File::open(source)?.take(b.size + 1);
+            let from = fs::File::open(&source)?.take(b.size + 1);
             let read = if zstd {
                 let mut packed = zstd::Encoder::new(&mut to, 1)?;
                 let read = Blob::read(Copying(from, &mut packed))?;
@@ -719,7 +776,7 @@ impl Remote {
             } else {
                 Blob::read(Copying(from, &mut to))?
             };
-            ensure!(read == b, "input changed");
+            ensure!(read == b, "input changed: {}", source.display());
             Ok(to.end()?)
         });
         let messages = ReceiverStream::new(rx);
@@ -796,7 +853,7 @@ impl Remote {
     }
     async fn download(&self, b: &Blob, dest: &Path) -> Result<()> {
         let packed = dest.extension().is_some_and(|e| e == "zst");
-        let zstd = !packed && self.zstd().await;
+        let zstd = !packed && self.offers().await.zstd;
         let kind = if zstd {
             "compressed-blobs/zstd"
         } else {

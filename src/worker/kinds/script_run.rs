@@ -244,7 +244,8 @@ impl Script {
         let mut started = Request::clone(request);
         // Without it the run is stored all the same, as that of a static program is.
         let beside = out.parent().unwrap_or(&out);
-        let listener = Listener::new(Path::new(&request.program), beside).unwrap_or_default();
+        let listener =
+            Listener::new(Path::new(&request.program), beside, false).unwrap_or_default();
         if let Some(l) = &listener {
             started.env.extend(l.variables(request.var("LD_PRELOAD")));
         }

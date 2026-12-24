@@ -172,7 +172,8 @@ impl Digests {
             let now = f.metadata()?;
             ensure!(
                 same(p, &identity(&m), &identity(&now)),
-                "input changed while reading"
+                "input changed while reading: {}",
+                p.display()
             );
             Ok(b)
         };
