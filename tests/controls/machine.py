@@ -15,9 +15,9 @@ CRS = 'crs' if MAC else 'crsD'
 RODATA, C = ('__DATA,__const', '_') if MAC else ('.rodata', '')
 
 
-def empty_own_store(home):
-    """Remove what `kiri` keeps by itself for the user with this home folder."""
-    shutil.rmtree(home / ('Library/Caches' if MAC else '.cache') / 'kiri', ignore_errors=True)
+def empty_own_store(home, only=''):
+    """Remove what `kiri` keeps by itself for the user with this home folder, or `only` one folder of it."""
+    shutil.rmtree(home / ('Library/Caches' if MAC else '.cache') / 'kiri' / only, ignore_errors=True)
 
 
 def static_library(name, *objects, cwd):

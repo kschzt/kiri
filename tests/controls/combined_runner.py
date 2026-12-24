@@ -169,8 +169,9 @@ class Case:
             shutil.rmtree(self.target)
         self.count += 1
         self.turn = self.turn if again else 0 if self.steady else self.count
-        # The store that `kiri` keeps by itself starts empty each time.
-        empty_own_store(self.root)
+        # The store that `kiri` keeps by itself starts empty each time. A machine that keeps its
+        # target also remembers what it did.
+        empty_own_store(self.root, 'store' if keep else '')
         log, events = self.root / f'{self.count}.rustc', self.root / f'{self.count}.events'
         env = dict(self.stock, CONTROL_LOG=str(log), KIRI_RUN_ID=str(self.count), CONTROL_TURN=str(self.turn))
         if extra is not None:
@@ -1096,7 +1097,7 @@ def selections(shared):
     print(f'{c.root.name}: passed; {c.count} cargo runs')
 
 
-# Takes a moment to compile. Many more steps, and rustc would warn.
+# Takes a moment to compile, but nothing with state. Many more steps, and rustc would warn.
 SLOW = '#[allow(long_running_const_eval)] pub const %s: u64 = {let (mut x, mut i) = (%s, 0u64); while i < 300_000 {x = x ^ (x << 1) ^ i; i += 1;} x};\n'
 
 
@@ -1107,21 +1108,21 @@ def states(shared):
     edited, show, state = c.ws / 'low/src/edited.rs', ['-p', 'app', '--', '--nocapture'], c.target / 'debug/incremental'
     good, crates = edited.read_text(), {'low', 'mid', 'high', 'app'}
     # Large enough that loading its state is quicker, however busy the machine is.
-    with open(c.ws / 'low/src/lib.rs', 'a') as f:
-        f.writelines(SLOW % (f'LONG{i}', i) for i in range(5))
+    libs = {n: c.ws / n / 'src/lib.rs' for n in crates}
+    source = {n: p.read_text() for n, p in libs.items()}
 
-    def loaded_for(wanted):
-        """The others are small. Then Kiri may find that compiling them is as quick."""
-        found = c.phase('state_loaded')
-        quick = {e['crate'] for e in c.events if e['phase'] == 'state_not_loaded' and 'a compile without state' in e['reason']}
-        return found <= wanted <= found | quick and wanted & {'low'} <= found
+    def slow(start):
+        """State of a compile that is done in a moment would not be stored."""
+        for n, p in libs.items():
+            p.write_text(source[n] + ''.join(SLOW % (f'LONG{i}', start + i) for i in range(5)))
+    slow(0)
 
     def build(what, loaded, rc=0, **extra):
         """On an empty target: what plain Cargo says, and state loaded for these crates."""
         want = c.run(rc=rc, args=show)
         got = c.run(extra, rc, args=show)
         assert re.findall('^total .*', got.stdout, re.M) == re.findall('^total .*', want.stdout, re.M), what
-        assert not notices(got) and (loaded is None or loaded_for(loaded)), (what, c.events)
+        assert not notices(got) and loaded in (None, c.phase('state_loaded')), (what, c.events)
         return got
 
     build('first build', set())
@@ -1135,16 +1136,38 @@ def states(shared):
         edited.write_text(good.replace('1', value))
         build('edit', crates)
         assert set(c.compiled(False)) == crates and c.harnesses() == 1
-        # The library and the test of `app` each ask.
-        assert sum(e['phase'] in ('state_loaded', 'state_not_loaded') for e in c.events) == 5
+        assert sum(e['phase'] == 'state_loaded' for e in c.events) == 5
+        # Little is new, on a machine that loaded the state as on one that made it.
+        near = [e for e in c.events if e.get('reason') == 'the stored state is nearly as good']
+        assert len(near) == 5 and not c.phase('state_stored'), c.events
     # Cargo's folder is left alone when it has state.
     edited.write_text(good.replace('1', '4'))
     before = objects(state)
     c.run({}, keep=True, args=show)
     assert not c.phase('state_loaded') and len(before & objects(state)) > 10
+    # Small edits in a folder that is kept add up, until `low` is stored again.
+    lib = libs['low']
+    text, stored = lib.read_text(), []
+    for i in range(8):
+        # An object file of its own, with a tenth of all the bytes.
+        with open(lib, 'a') as f:
+            f.write(f'pub mod data{i} {{pub static DATA: [u8; 1 << 20] = [{i + 1}; 1 << 20];}}\n')
+        c.run({}, keep=True, args=show)
+        assert not c.phase('state_loaded') and 'low' in c.phase('state_stored') | c.phase('state_not_stored'), c.events
+        stored.append('low' in c.phase('state_stored'))
+    assert not any(stored[:2]) and 1 <= sum(stored) <= 3, stored
+    # The store may have lost it meanwhile.
+    if shared.startswith('file:'):
+        lost = dict(KIRI_STORE_URL=f'file://{c.root}/lost')
+        (c.root / 'lost').mkdir(mode=0o700)
+        edited.write_text(good.replace('1', '14'))
+        c.run(lost, keep=True, args=show)
+        assert c.phase('state_stored') == crates, c.events
+        edited.write_text(good.replace('1', '15'))
+        c.run(lost, keep=True, args=show)
+        assert not c.phase('state_stored'), c.events
+    lib.write_text(text)
     # Very different sources, and a compiler error.
-    lib = c.ws / 'low/src/lib.rs'
-    text = lib.read_text()
     lib.write_text(text.replace('pub mod m3', 'pub mod other').replace('m3::run', 'other::run').replace('k.to_string()', 'String::new()'))
     build('another version', crates)
     lib.write_text(text)
@@ -1209,16 +1232,13 @@ def states(shared):
     c.run(dict(CARGO_INCREMENTAL='0'), args=show)
     assert not any(e['phase'].startswith('state') for e in c.events)
     # Checking has state of its own. A warning in code that did not change comes from it.
-    # State of a compile that is done in a moment is not stored.
     c.cmd, warnings = 'check', lambda q: sorted(re.findall('^warning.*', q.stderr, re.M))
-    libs = {c.ws / n / 'src/lib.rs': (c.ws / n / 'src/lib.rs').read_text() for n in crates}
     for value, loaded in ('12', set()), ('13', crates):
-        for p, t in libs.items():
-            p.write_text(t + SLOW % ('SLOW', value))
+        slow(int(value))
         want = c.run(args=['-p', 'app'])
         got = c.run({}, args=['-p', 'app'])
         assert warnings(got) == warnings(want) and len(warnings(want)) > 4, (warnings(want), warnings(got))
-        assert loaded_for(loaded) and c.phase('state_stored') == crates, c.events
+        assert c.phase('state_loaded') == loaded and c.phase('state_stored') == crates, c.events
     print(f'{c.root.name}: passed; {c.count} cargo runs')
 
 
