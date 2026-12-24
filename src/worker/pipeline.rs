@@ -72,11 +72,8 @@ pub trait Action: Send + Sync + 'static {
     /// The full key: the present contents of what the last run read.
     fn key(&self, selector: &Blob, reads: &Self::Reads) -> Result<Blob>;
 
-    /// What a run on another machine needs; an error if it cannot run there. None if this
-    /// kind never does.
-    fn job(&self) -> Option<Result<Job<'_>>> {
-        None
-    }
+    /// What a run on another machine needs; an error if it cannot run there.
+    fn job(&self) -> Result<Job<'_>>;
     /// An error means that this run cannot be stored.
     fn before(&self) -> Result<Self::Before>;
     /// Hand over the stored files of `run`, which began at `start`, and tell which files it

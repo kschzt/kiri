@@ -3,11 +3,12 @@ use crate::{
     worker::{
         asked::{names, Listener},
         executor::{Request, Run},
-        files::{at, identities, modified, newest, Listing, Time},
+        files::{at, entries, identities, link, modified, newest, Listing, Time},
         kinds::archive::{pack, unpack},
         pipeline::Action,
         places::Places,
-        processor,
+        processor::{self, native},
+        remote::{self, Job},
         services::Services,
         stage::Stage,
         toolchain::{c_tool, compiler, tools},
@@ -20,7 +21,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
-    fs, io,
+    fs,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     sync::Arc,
@@ -43,7 +44,7 @@ pub fn recognise(services: &'static Services, request: &Arc<Request>) -> Option<
 #[derive(Serialize, Deserialize)]
 pub struct Declared {
     files: BTreeSet<PathBuf>,
-    env: BTreeSet<String>,
+    pub env: BTreeSet<String>,
     /// Not declared, but the script asked for it.
     asked: BTreeSet<String>,
 }
@@ -57,6 +58,7 @@ pub struct Script {
     out: PathBuf,
     places: Places,
     immutable: Vec<PathBuf>,
+    sys: PathBuf,
     /// The compiler's identity, the program and its arguments.
     parts: (String, Blob, Vec<OsString>),
     names: [String; 1],
@@ -159,6 +161,29 @@ impl Action for Script {
         let key = self.places.key(&parts)?;
         processor::bind(key, vars.iter().filter_map(|(_, v)| v.as_ref()?.to_str()))
     }
+    fn job(&self) -> Result<Job<'_>> {
+        let vars = self.given.env.iter();
+        let mut vars = vars.filter(|(k, _)| k.to_str().is_some_and(relevant));
+        ensure!(
+            !vars.any(|(_, v)| v.to_str().is_some_and(|v| native([v]))),
+            "asks for this machine's processor"
+        );
+        // What other scripts made for this one.
+        let upstream = self.given.env.iter();
+        let upstream = upstream.filter(|(k, _)| k.as_bytes().starts_with(b"DEP_"));
+        let made = |p: PathBuf| Some(p.ancestors().find(|d| d.ends_with("out"))?.to_owned());
+        let upstream = upstream.flat_map(|(_, v)| paths(v)).filter_map(made);
+        Ok(Job::Script(remote::Script {
+            request: &self.given,
+            sys: &self.sys,
+            tools: &self.parts.0,
+            out: &self.out,
+            trees: upstream.chain([self.given.cwd.clone()]).collect(),
+            archive: ARCHIVE,
+            asked: self.listener.as_ref().map(Listener::list),
+            install: Box::new(|stage| self.replace(stage)),
+        }))
+    }
     fn before(&self) -> Result<Vec<Found>> {
         // Files of an earlier run would be stored under the present inputs.
         let empty = at(&self.out, fs::read_dir(&self.out))?.next().is_none();
@@ -222,8 +247,13 @@ impl Action for Script {
         }
         Ok(())
     }
-    /// Replace OUT_DIR as a whole, so that a failure leaves the old one.
     fn install(&self, stage: &Path, _: &Self::Reads, _: &[(String, Blob)]) -> Result<()> {
+        self.replace(stage)
+    }
+}
+impl Script {
+    /// Replace OUT_DIR as a whole, so that a failure leaves the old one.
+    fn replace(&self, stage: &Path) -> Result<()> {
         let (new, old) = (stage.join("new"), stage.join("old"));
         fs::create_dir(&new)?;
         unpack(&stage.join(ARCHIVE), &new)?;
@@ -234,8 +264,6 @@ impl Action for Script {
         }
         Ok(())
     }
-}
-impl Script {
     fn new(services: &'static Services, request: &Arc<Request>) -> Result<Self> {
         let digests = &services.digests;
         let rustc = request.var("RUSTC").context("no RUSTC")?;
@@ -256,6 +284,7 @@ impl Script {
             given: request.clone(),
             request: started,
             listener,
+            sys,
             label: request
                 .var("CARGO_PKG_NAME")
                 .unwrap_or_default()
@@ -297,10 +326,12 @@ impl Script {
         above: &mut Vec<(u64, u64)>,
         found: &mut Vec<Found>,
     ) -> Result<()> {
+        let link = link(p);
         let mut add = |mode, time, contents| {
             found.push(Found {
                 path: p.into(),
                 mode,
+                link: link.clone(),
                 contents,
                 time,
             })
@@ -326,12 +357,8 @@ impl Script {
         // It moves when a name is added or removed.
         let time = (!walk.package).then(|| modified(&m));
         add(m.mode(), time, None);
-        let mut names: Vec<_> = at(p, fs::read_dir(p))?
-            .map(|e| e.map(|e| e.path()))
-            .collect::<io::Result<_>>()?;
-        names.sort();
         above.push(id);
-        for q in names {
+        for q in entries(p)?.into_keys() {
             // Cargo's own output directory, and what is not part of the package.
             let output = q.join("CACHEDIR.TAG").exists() || Some(&*q) == self.profile();
             let foreign = walk.package
@@ -391,6 +418,9 @@ impl Script {
 pub struct Found {
     path: PathBuf,
     mode: u32,
+    /// Where it leads, if it is a link.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link: Option<PathBuf>,
     contents: Option<Blob>,
     /// For comparing with the start of a run; not part of any key.
     #[serde(skip)]
@@ -412,7 +442,7 @@ fn directive(line: &str) -> Option<&str> {
         .or_else(|| line.strip_prefix("cargo:"))
 }
 /// Reads the declarations the way Cargo does.
-fn declared(stdout: &[u8]) -> Declared {
+pub fn declared(stdout: &[u8]) -> Declared {
     let mut d = Declared {
         files: BTreeSet::new(),
         env: BTreeSet::new(),
@@ -444,7 +474,7 @@ fn paths(v: &OsStr) -> BTreeSet<PathBuf> {
 /// A script may ask for these, but its result does not depend on them: how many jobs may
 /// run, where temporary files go, and what Kiri and others put around the compiler.
 /// RUSTC is in the key by its contents. What a script declares is taken at its word.
-fn unrelated(k: &str) -> bool {
+pub fn unrelated(k: &str) -> bool {
     let names = [
         "NUM_JOBS",
         "CARGO_MAKEFLAGS",
@@ -458,7 +488,7 @@ fn unrelated(k: &str) -> bool {
     names.contains(&k) || k.starts_with("KIRI_")
 }
 /// Variables Cargo sets for scripts, and those compilers and pkg-config read.
-fn relevant(k: &str) -> bool {
+pub fn relevant(k: &str) -> bool {
     if let Some(c) = k.strip_prefix("CARGO_") {
         // The job server and Cargo's own settings. Those that matter to a script
         // reach it as OPT_LEVEL, CARGO_ENCODED_RUSTFLAGS and so on.

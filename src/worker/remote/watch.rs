@@ -5,7 +5,10 @@
 //! done, so that the lists have what is there and what is not. A call that nobody here
 //! knows is listed too: then the answer may be another one than on the user's machine.
 use super::{ASKED, CHANGED, GONE, LOOKED, STARTED, STRANGE};
-use crate::worker::asked::{Listener, ENVIRONMENT, STEP, TRAP};
+use crate::worker::{
+    asked::{Listener, ENVIRONMENT, STEP, TRAP},
+    kinds::archive::pack,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
@@ -21,11 +24,12 @@ use std::{
     ptr,
 };
 
-/// TO EXPANDED PROGRAM ARGS: the folder for the lists, the file that rustc opens when it has
-/// run all macros, and what to run.
+/// TO ARCHIVE EXPANDED PROGRAM ARGS: the folder for the lists; there the name of a file for
+/// all that is in OUT_DIR, if that is wanted; the file that rustc opens when it has run all
+/// macros, if this is rustc; and what to run.
 pub fn run(args: &[OsString]) -> io::Result<i32> {
-    let [to, expanded, command @ ..] = args else {
-        return Err(Error::other("expected TO EXPANDED PROGRAM"));
+    let [to, archive, expanded, command @ ..] = args else {
+        return Err(Error::other("expected TO ARCHIVE EXPANDED PROGRAM"));
     };
     let to = Path::new(to);
     let program = command.first().ok_or(Error::other("no program"))?;
@@ -51,6 +55,10 @@ pub fn run(args: &[OsString]) -> io::Result<i32> {
         seen.started.iter().flat_map(|(p, by)| [p, by]),
     )?;
     list(&to.join(LOOKED), &seen.looked)?;
+    if code == 0 && !archive.is_empty() {
+        let out = env::var_os("OUT_DIR").unwrap_or_default();
+        pack(Path::new(&out), &to.join(archive), |_| Ok(())).map_err(Error::other)?;
+    }
     Ok(code)
 }
 fn list<'a>(to: &Path, names: impl IntoIterator<Item = &'a OsString>) -> io::Result<()> {

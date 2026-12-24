@@ -13,7 +13,7 @@ use crate::{
         pipeline::Action,
         places::{Bound, Places},
         processor::{self, native},
-        remote::Job,
+        remote::{self, Job},
         rustc::{parse, state_root, values, without_state_folder, Unit},
         services::Services,
         stage::Stage,
@@ -131,31 +131,6 @@ impl Compile {
     }
 }
 impl Compile {
-    /// What a worker needs for it.
-    fn elsewhere(&self) -> Result<Job<'_>> {
-        // It makes this compile quicker, and a worker would start from nothing. This comes
-        // first: the rest takes time that is lost if the compile runs here.
-        ensure!(
-            !self.unit.has_state(),
-            "rustc has state from an earlier compile here"
-        );
-        let args = self.request.args.iter().filter_map(|a| a.to_str());
-        ensure!(!native(args), "asks for this machine's processor");
-        let crates = crates(self)?;
-        let covered = match crates.iter().any(|p| shared(p)) {
-            true => covered(self)?.0,
-            false => Default::default(),
-        };
-        Ok(Job {
-            request: &self.request,
-            unit: &self.unit,
-            sys: &self.sys,
-            tools: &self.tools,
-            crates,
-            covered,
-            link: self.link.as_ref(),
-        })
-    }
     /// Which of these files with debug info the finished outputs name. Only asked with
     /// incremental state: elsewhere the times tell. A kept target can have thousands.
     fn named(&self, files: &BTreeSet<String>) -> Result<BTreeSet<String>> {
@@ -261,8 +236,29 @@ impl Action for Compile {
     fn key(&self, selector: &Blob, reads: &Inputs) -> Result<Blob> {
         product(self, selector, reads)
     }
-    fn job(&self) -> Option<Result<Job<'_>>> {
-        Some(self.elsewhere())
+    fn job(&self) -> Result<Job<'_>> {
+        // It makes this compile quicker, and a worker would start from nothing. This comes
+        // first: the rest takes time that is lost if the compile runs here.
+        ensure!(
+            !self.unit.has_state(),
+            "rustc has state from an earlier compile here"
+        );
+        let args = self.request.args.iter().filter_map(|a| a.to_str());
+        ensure!(!native(args), "asks for this machine's processor");
+        let crates = crates(self)?;
+        let covered = match crates.iter().any(|p| shared(p)) {
+            true => covered(self)?.0,
+            false => Default::default(),
+        };
+        Ok(Job::Compile(remote::Compile {
+            request: &self.request,
+            unit: &self.unit,
+            sys: &self.sys,
+            tools: &self.tools,
+            crates,
+            covered,
+            link: self.link.as_ref(),
+        }))
     }
     fn before(&self) -> Result<Listing> {
         Ok(listing(&self.given, &self.unit))
