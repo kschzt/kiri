@@ -1465,3 +1465,55 @@ fn state_goes_before_results() {
     assert_eq!(build(3), ["state_stored"]);
     assert_eq!(build(4)[0], "state_loaded");
 }
+
+/// Also in CI, where `kiri` waits until everything is stored.
+#[test]
+fn a_store_whose_contents_hang_costs_seconds() {
+    use hyper::{service::service_fn, Response};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    let b = Beside::new("members=['l*']\n");
+    for n in 0..8 {
+        let toml = format!("[package]\nname='l{n}'\nversion='0.1.0'\nedition='2021'\n");
+        write(&b.app.join(format!("l{n}/Cargo.toml")), &toml);
+        let text = format!("pub fn f() -> u8 {{ {n} }}");
+        write(&b.app.join(format!("l{n}/src/lib.rs")), &text);
+    }
+    write(&b.app.join("src/lib.rs"), "");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0");
+    let server = rt.block_on(server).unwrap();
+    let url = format!("grpc://{}", server.local_addr().unwrap());
+    rt.spawn(async move {
+        while let Ok((line, _)) = server.accept().await {
+            // No result is known. Whoever asks for contents gets no answer.
+            let answer = service_fn(|q: hyper::Request<hyper::body::Incoming>| async move {
+                if !q.uri().path().ends_with("/GetActionResult") {
+                    std::future::pending::<()>().await;
+                }
+                Response::builder()
+                    .header("content-type", "application/grpc")
+                    .header("grpc-status", "5")
+                    .body(String::new())
+            });
+            let serve = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+            tokio::spawn(serve.serve_connection(TokioIo::new(line), answer));
+        }
+    });
+    let mut c = kiri(&b.app);
+    c.args(["build", "--workspace"]).env("CI", "true");
+    c.env("KIRI_STORE_URL", url)
+        .env("KIRI_NATIVE_METRICS", &b.log);
+    let mut c = c.stderr(Stdio::piped()).spawn().unwrap();
+    let said = std::io::BufReader::new(c.stderr.take().unwrap());
+    let mut said = std::io::BufRead::lines(said).map(|l| l.unwrap());
+    assert!(said.any(|l| l.contains("Finished")));
+    // How long the build takes depends on the machine.
+    let end = Instant::now();
+    said.for_each(drop);
+    assert!(c.wait().unwrap().success());
+    let took = end.elapsed();
+    assert!(took < Duration::from_secs(20), "{took:?}");
+    assert_eq!(b.count("library_miss"), 9);
+    let given_up = b.reasons().iter().any(|r| r == "no answer");
+    assert!(given_up, "{:?}", b.reasons());
+}

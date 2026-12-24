@@ -8,7 +8,7 @@ use super::{
     services::Services,
     space::{is_full, Full},
     stage::{Item, Stage},
-    store::{within, Store, Streams, Tier, LOOKUP, TRANSFER},
+    store::{within, Store, Streams, Tier, LOOKUP},
 };
 use crate::Blob;
 use anyhow::{ensure, Result};
@@ -386,7 +386,7 @@ fn lookup<A: Action>(
             };
             let key = places.bind(&key, &list.bound)?;
             let hit = db.restore(&key, action.names(), |n| action.may_add(n), dir);
-            let Some((streams, mut files)) = within(TRANSFER, hit).await? else {
+            let Some((streams, mut files)) = db.unless_silent(hit).await? else {
                 return Ok(None);
             };
             let copy = (i > 0).then(|| -> Result<_> {

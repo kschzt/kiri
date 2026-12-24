@@ -128,7 +128,7 @@ Cargo starts build scripts itself. After one was compiled or restored, `kinds/la
 
 - **Kiri never changes what a command builds.** It may add only what it needs to observe the command, without changing the result. Optimization levels and incremental compilation are Cargo's to decide.
 - **Never slower than Cargo alone.** What Cargo or rustc already has in the target directory is used where it is. Kiri loads something only when that is quicker than making it.
-- **A cache problem is not a build problem.** A missing or damaged entry is a miss: build it. Nobody waits a second time for a store that did not answer; the session tries again beside the build and uses the store once it answers. Exit status and messages are the command's own.
+- **A cache problem is not a build problem.** A missing or damaged entry is a miss: build it. A shared store is given up when a call is open and nothing has moved on its connection for 3 seconds. While something is being sent that is 30 seconds, because a busy server can be slow to confirm what it received. A transfer that goes on has no time limit. Nobody waits a second time for a store that did not answer; the session tries again beside the build and uses the store once it answers. Exit status and messages are the command's own.
 - **Ask of every key input which wrong result it prevents.** If two builds can differ in it and still make the same bytes, leave it out.
 - **Ask of every setting whether an unknown project needs it.** If only one user's machines do, it goes. Never decide on a crate or package name.
 

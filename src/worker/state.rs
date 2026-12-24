@@ -132,8 +132,8 @@ pub fn load(
             let names = names(place.pieces.len());
             let files = db.restore(&entry, &names, |_| false, dir);
             let without = Duration::from_millis(place.ms);
-            let moved = || db.moved();
-            let files = worthwhile(files, dir, place.packed(), without, moved).await?;
+            let files = worthwhile(files, dir, place.packed(), without);
+            let files = db.unless_silent(files).await?;
             if files.is_none() {
                 return Ok(None);
             }
@@ -180,29 +180,22 @@ pub fn load(
 /// Wait for `files`, which put `size` bytes into `dir`, unless the rest would take longer than
 /// half of a compile `without` them. Other loads may share the store's connection and be done
 /// soon, so this goes by what arrives now, and says nothing about the next load.
-/// `moved` counts what the connection does. If it does nothing, the store hangs. If only this
-/// load gets nothing, it may be waiting for its turn, and that can be worth more time.
+/// While it gets nothing, it may be waiting for its turn, and that can be worth more time.
 async fn worthwhile<T>(
     files: impl Future<Output = Result<T>>,
     dir: &Path,
     size: u64,
     without: Duration,
-    moved: impl Fn() -> Option<u64>,
 ) -> Result<T> {
     let mut files = pin!(files);
     let other = arrived(dir);
     let began = tokio::time::Instant::now();
     let mut seen = VecDeque::from([(began, 0)]);
-    let mut last = (began, moved());
     loop {
         if let Ok(done) = timeout(LOOK, &mut files).await {
             return done;
         }
         let now = tokio::time::Instant::now();
-        if last.1.is_none() || last.1 != moved() {
-            last = (now, moved());
-        }
-        ensure!(now - last.0 < LOOKUP, "the store sends nothing");
         // A file that gets its name just now can be missing from the list.
         let have = arrived(dir)
             .saturating_sub(other)
@@ -324,25 +317,18 @@ fn name(p: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::Cell, future::pending};
+    use std::future::pending;
     use tokio::time::sleep;
 
     const LONG: Duration = Duration::from_secs(400);
 
-    /// How long a load that never gets anything goes on.
-    async fn nothing(moved: impl Fn() -> Option<u64>) -> Duration {
-        let (dir, began) = (tempfile::tempdir().unwrap(), tokio::time::Instant::now());
-        let load = worthwhile(pending::<Result<()>>(), dir.path(), 9, LONG, moved);
-        load.await.unwrap_err();
-        began.elapsed()
-    }
     #[tokio::test(start_paused = true)]
-    async fn a_store_that_hangs_is_given_up_soon_and_a_queue_later() {
-        let silent = nothing(|| Some(7)).await;
-        assert!(silent >= LOOKUP && silent < LOOKUP * 2, "{silent:?}");
-        let turns = Cell::new(0);
-        let queued = nothing(|| Some(turns.replace(turns.get() + 1))).await;
-        assert!(queued >= LONG / 4 && queued < LONG / 3, "{queued:?}");
+    async fn a_load_that_gets_nothing_waits_for_its_turn_but_not_for_long() {
+        let (dir, began) = (tempfile::tempdir().unwrap(), tokio::time::Instant::now());
+        let load = worthwhile(pending::<Result<()>>(), dir.path(), 9, LONG);
+        load.await.unwrap_err();
+        let waited = began.elapsed();
+        assert!(waited >= LONG / 4 && waited < LONG / 3, "{waited:?}");
     }
     /// Get `size` bytes, so many in each tenth of a second.
     async fn arrives(size: u64, speed: impl Fn(u64) -> u64) -> Result<()> {
@@ -360,7 +346,7 @@ mod tests {
             }
             Ok(())
         };
-        worthwhile(files, dir.path(), size, LONG, || None).await
+        worthwhile(files, dir.path(), size, LONG).await
     }
     #[tokio::test(start_paused = true)]
     async fn a_load_goes_on_if_the_rest_is_worth_it() {
