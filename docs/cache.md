@@ -52,10 +52,10 @@ Kiri also searches every output for the target directory, the Cargo home, the to
 
 For your own crates, Cargo usually asks rustc to compile incrementally: rustc keeps its working state in the target directory and reuses it after an edit. Kiri leaves that folder alone while it has content, so an edit in a warm target directory costs what it costs with Cargo.
 
-On a new machine the folder is empty, and a first edit deep in the project would compile everything above it from nothing. So Kiri also stores the state, as one more output of the compile. When a crate has to be compiled and its folder is empty, Kiri loads the state that the last build of that crate with the same command and compiler stored, and rustc continues from there.
+On a new machine the folder is empty, and a first edit deep in the project would compile everything above it from nothing. So Kiri also stores the state, as one more output of the compile. When a crate has to be compiled and its folder is empty, Kiri loads the state that an earlier build of that crate with the same command and compiler stored, and rustc continues from there.
 
 - **rustc checks an old state** against the present sources and compiles again whatever changed. It misses one thing, also under plain Cargo: a file that inline assembly includes with `.incbin` or `.include`. Kiri doesn't store incremental results of crates that do this.
-- **State is large and changes with every edit.** It is stored after a compile that took long, not after each one, and loaded only when that is quicker than compiling without it. The store keeps the newest state of each command, and Kiri's own store gives up state before the latest results.
+- **State is large and changes with every edit.** But an older one is often nearly as good, so it is stored again only when about a quarter of the compiled code is new since the stored state, or for a check, which compiles no code, when the changes since then took a quarter of the time of a full check. State of a crate that compiles in a moment isn't stored. It is loaded only when that is quicker than compiling without it. The store keeps one state of each command, and Kiri's own store gives up state before the latest results.
 - **Incremental results have their own keys.** rustc divides the code differently when it compiles incrementally, so optimized programs can run a little slower. A build that didn't ask for that doesn't get such a result.
 
 ## Local and shared stores
