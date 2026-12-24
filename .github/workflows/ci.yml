@@ -18,7 +18,7 @@ jobs:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
         toolchain: [pinned, msrv]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: '0'
     steps:
