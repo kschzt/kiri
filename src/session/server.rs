@@ -249,7 +249,13 @@ fn listen(
         // compiles of a build.
         let mut busy = true;
         let mut used = Instant::now();
+        let mut room = Instant::now();
         let mut look = |s: &State| {
+            // Every command wakes this up, and all files that wait are looked at.
+            if room.elapsed() >= LOOK {
+                queue.make_room();
+                room = Instant::now();
+            }
             if s.active > 0 {
                 used = Instant::now();
             }
