@@ -21,7 +21,7 @@ use std::{
 use tokio::{
     fs::File,
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
-    net::TcpStream,
+    net::{TcpStream, UnixStream},
     sync::{mpsc, OnceCell, Semaphore, SemaphorePermit},
 };
 use tokio_stream::wrappers::ReceiverStream;
@@ -202,6 +202,18 @@ fn checked_batch(keys: Vec<Blob>, reply: p::BatchReadResponse) -> Result<Vec<(Bl
     Ok(checked)
 }
 
+/// Connect to a socket. When many compiles start at once, more may knock than a server lets
+/// wait. Linux then says so at once instead of waiting, so do that here; the caller has a limit.
+async fn attach(socket: &Path) -> io::Result<UnixStream> {
+    loop {
+        match UnixStream::connect(socket).await {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            done => return done,
+        }
+    }
+}
 /// Connect to `reapi+unix:///socket`, `grpc://host:port`, or `grpcs://host:port`,
 /// which is encrypted and checked against the certificates this machine trusts.
 pub async fn channel(url: &str) -> Result<Channel> {
@@ -209,10 +221,7 @@ pub async fn channel(url: &str) -> Result<Channel> {
         let socket = std::path::PathBuf::from(socket);
         let connector = tower::service_fn(move |_: tonic::transport::Uri| {
             let socket = socket.clone();
-            async move {
-                let s = tokio::net::UnixStream::connect(socket).await?;
-                Ok::<_, io::Error>(TokioIo::new(s))
-            }
+            async move { attach(&socket).await.map(TokioIo::new) }
         });
         let endpoint = Endpoint::from_static("http://localhost");
         return Ok(wide(endpoint).connect_with_connector(connector).await?);

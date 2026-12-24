@@ -534,3 +534,24 @@ async fn large_objects_travel_compressed_and_are_checked_as_they_are() -> Result
     }
     Ok(())
 }
+
+/// macOS refuses instead, as if nobody listened.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_server_with_a_full_queue_is_waited_for() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("s");
+    let listener = std::os::unix::net::UnixListener::bind(&path)?;
+    // One may wait.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    let first = attach(&path).await?;
+    let full = UnixStream::connect(&path).await.unwrap_err();
+    assert_eq!(full.kind(), io::ErrorKind::WouldBlock);
+    let second = tokio::spawn(async move { attach(&path).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!second.is_finished());
+    drop(listener.accept()?);
+    second.await??;
+    drop(first);
+    Ok(())
+}
