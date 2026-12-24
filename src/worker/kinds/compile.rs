@@ -444,7 +444,6 @@ pub struct Inputs {
     /// What the linker read, or what a static library holds a copy of.
     linked: BTreeSet<PathBuf>,
     /// Where the linker looked for a library and found none, if its list says so.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     absent: BTreeSet<PathBuf>,
 }
 /// `mod x;` is an error when both x.rs and x/mod.rs exist.
@@ -596,15 +595,12 @@ fn product(c: &Compile, selector: &Blob, inputs: &Inputs, libraries: &Libraries)
         let names = u.search.iter().zip(&libraries.names);
         let names: Vec<_> = names.map(|((k, d), names)| (k, d, names)).collect();
         let candidates: BTreeMap<_, _> = libraries.candidates.iter().map(|p| (p, ())).collect();
-        let kind = "kiri/runner-link/product/3";
-        let linked = (linked, candidates, names);
-        let mut link = c
+        let kind = "kiri/runner-link/product/4";
+        let appeared: Vec<_> = inputs.appeared().collect();
+        let linked = (linked, candidates, names, appeared);
+        let link = c
             .places
             .key(&(kind, selector, files, extra, vars, externs, linked))?;
-        if !inputs.absent.is_empty() {
-            let now: Vec<_> = inputs.appeared().collect();
-            link = c.places.key(&("kiri/runner-link/absent/1", link, now))?;
-        }
         return match u.bundles {
             true => c
                 .places
