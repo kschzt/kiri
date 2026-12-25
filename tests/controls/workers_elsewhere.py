@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from remote_workspace import Workspace, crates, reasons, told
+from remote_workspace import FILES, Workspace, crates, reasons, told
 
 worker, sdk, nativelink = (Path(p).resolve(strict=True) for p in sys.argv[1:4])
 IMAGE = ('public.ecr.aws/docker/library/debian'
@@ -161,8 +161,14 @@ def main(top, folder):
     if any(delays):
         central.slow(1)
 
-    def lose(what, machine, how, wanted):
+    # The loss comes a second after the compile has begun, so a third of it is long enough.
+    long = FILES['long/src/lib.rs']
+    third = long.replace('30_000_000', '10_000_000')
+    assert third != long
+
+    def lose(what, machine, how, wanted, source=third):
         """Lose this machine in the middle of a long compile."""
+        FILES['long/src/lib.rs'] = source
         only = ws.renewed(['long', 'after'])
         code, messages, plain, _ = ws.build(only=only)
         assert code == 0, messages
@@ -194,7 +200,8 @@ def main(top, folder):
     first.renew()
     lose('the only worker cut off', first, Machine.cut, set())
     first.renew()
-    lose('the service restarted', central, Machine.restart, {'long', 'after'})
+    # All of it here, so that the answer comes after a longer silence than a store may have.
+    lose('the service restarted', central, Machine.restart, {'long', 'after'}, long)
     second = Machine(folder, 'second', 4, runs(central.at))
     on.append(second)
     lose('one of two workers killed', None, Machine.kill, {'long', 'after'})
