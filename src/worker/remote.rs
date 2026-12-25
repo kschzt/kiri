@@ -196,6 +196,7 @@ pub async fn ask(service: Arc<Remote>, pool: &Pool) -> Result<()> {
         cwd: "/".into(),
         env: env::vars_os().collect(),
         script: false,
+        doctest: None,
         id: String::new(),
         watch: None,
         announced: false,

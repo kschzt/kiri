@@ -445,6 +445,7 @@ mod tests {
             cwd: tmp.path().into(),
             env: Default::default(),
             script: false,
+            doctest: None,
             id: String::new(),
             watch: None,
             announced: false,

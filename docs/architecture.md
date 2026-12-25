@@ -110,6 +110,8 @@ Three steps of an action concern speed only. `prepare` runs just before the comm
 
 Cargo starts build scripts itself. After one was compiled or restored, `kinds/launcher.rs` puts a copy of Kiri in its place, so that the start reaches Kiri.
 
+Cargo starts rustdoc itself too, and rustdoc starts the compiler of its own toolchain for each doctest. So `kiri` names a link to itself as `build.rustdoc`, and `kinds/doctest.rs` starts the real rustdoc from a folder that looks like the toolchain but has Kiri as `bin/rustc`. It rewrites the compile of a doctest into the form that `kinds/compile.rs` knows. The session knows which libraries it compiled in this build, and leaves the doctests of those to rustdoc.
+
 **An executor** is a function from a `Request` to a `Run`: the exit status and both streams. `executor.rs` has the local one, which passes the messages on to Cargo as they come. `remote.rs` has the one for workers, whose messages Cargo gets at the end. The key does not depend on which executor ran. One that cannot do the job says so before it has shown or left anything, and the next is tried; the local one is last. Remote workers need only the standard [Remote Execution API](https://github.com/bazelbuild/remote-apis). A result from a worker counts only if the command got the answers there that this machine would have given. `watch` tells what it asked. Its files are then put where a local run would have left them, so all that follows is the same for both: `collect`, the key and the queue.
 
 **A `Request`** holds the program, arguments, directory and environment. **`Services`** holds what outlives a command. Nothing below `worker/mod.rs` looks at the process it runs in, because the session works on requests that came from other processes.

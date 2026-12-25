@@ -102,6 +102,8 @@ pub struct Unit {
     /// A static library, which holds a copy of everything below it.
     pub bundles: bool,
     pub test: bool,
+    /// Nothing but this compile uses the folder for its outputs.
+    pub alone: bool,
     /// What `--target` names.
     pub target: Option<String>,
     /// A proc macro.
@@ -480,6 +482,7 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Result<Unit> {
         target,
         shows_folders: shows_folders(raw, &kinds, linked == 1),
         test: kinds.contains(&"test"),
+        alone: false,
         macros: !checked && kinds == ["proc-macro"],
         incremental: codegen(raw)
             .iter()

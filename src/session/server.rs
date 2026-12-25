@@ -12,6 +12,7 @@ use super::{
 use crate::{
     process::{briefly, Process},
     worker::{
+        doctest,
         events::{take_left, Events},
         executor::{when_idle, Request, Run},
         limit,
@@ -24,6 +25,7 @@ use crate::{
     },
 };
 use std::{
+    collections::BTreeSet,
     env,
     fs::{self, File},
     io,
@@ -288,7 +290,9 @@ struct State {
     served: u32,
     restored: u32,
     active: usize,
-    /// Of those, whose command has ended.
+    /// The libraries that were compiled in this build, and not restored.
+    compiled: BTreeSet<String>,
+    /// Of those that are active, whose command has ended.
     ending: usize,
     ended: bool,
     /// The `kiri` command, once its Cargo has ended.
@@ -444,6 +448,17 @@ fn answer(
             }
             return;
         }
+        Ok(Ask::Rustdoc(request)) => {
+            let compiled = state.lock().unwrap().compiled.clone();
+            let ours = match services.stores.none() {
+                true => None,
+                false => doctest::ours(&request, &compiled)
+                    .inspect_err(|e| services.events.left_to_rustdoc(&request, e))
+                    .ok(),
+            };
+            let _ = send(&mut conn, &ours);
+            return;
+        }
         Ok(Ask::End) => {
             let mut s = state.lock().unwrap();
             if !s.ended {
@@ -471,9 +486,12 @@ fn answer(
         services,
         conn: Some(conn),
         state,
-        // Cargo hides what a build script prints.
-        shown: (!command && !request.script).then_some(&services.events),
-        turns: turns.filter(|_| !turns::has_one(&request)),
+        // Cargo hides what a build script prints, and rustdoc shows it as the compiler's.
+        shown: (!command && !request.script && request.doctest.is_none())
+            .then_some(&services.events),
+        // rustdoc has as many threads as it is told.
+        turns: turns.filter(|_| request.doctest.is_none() && !turns::has_one(&request)),
+        library: doctest::library(&request),
     };
     {
         let mut s = state.lock().unwrap();
@@ -488,6 +506,7 @@ fn answer(
                 let status = asker.run(&request)?.status;
                 return asker.done(status, None, false);
             }
+            asker.compiled();
             let said = asker.said();
             asker.send(&Reply::NotReused(said))?;
         }
@@ -504,10 +523,16 @@ struct Asker<'a> {
     shown: Option<&'a Events>,
     /// If it has to wait for one before it runs here.
     turns: Option<&'a Turns>,
+    /// What it makes, if that is a library.
+    library: Option<String>,
 }
 impl Asker<'_> {
     fn conn(&mut self) -> io::Result<&mut UnixStream> {
         Ok(self.conn.as_mut().ok_or(io::ErrorKind::NotConnected)?)
+    }
+    fn compiled(&mut self) {
+        let library = self.library.take();
+        self.state.lock().unwrap().compiled.extend(library);
     }
     fn said(&self) -> String {
         self.shown.map(Events::take_said).unwrap_or_default()
@@ -567,8 +592,9 @@ impl Host for Asker<'_> {
         unsaid: Option<Streams>,
         restored: bool,
     ) -> io::Result<()> {
-        if restored {
-            self.state.lock().unwrap().restored += 1;
+        match restored {
+            true => self.state.lock().unwrap().restored += 1,
+            false => self.compiled(),
         }
         let said = self.said();
         let mut conn = self.conn.take().ok_or(io::ErrorKind::NotConnected)?;
