@@ -8,6 +8,7 @@ use crate::Blob;
 use anyhow::{ensure, Result};
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, Metadata},
     io::Write,
@@ -182,29 +183,62 @@ impl Made {
         once.get_or_init(read).clone()
     }
 }
+thread_local! {
+    /// Set in a thread that is one of several for the same work.
+    static ONE_OF_MANY: Cell<bool> = const { Cell::new(false) };
+}
 /// What `make` finds out about each of many things, with several processors: before a link,
-/// all the libraries that were just compiled are read.
+/// all the libraries that were just compiled are read. Within another `each` it takes one.
 pub fn each<K: Ord + Copy + Send + Sync, T: Send>(
     all: impl IntoIterator<Item = K>,
     make: impl Fn(K) -> Result<T> + Sync,
 ) -> Result<BTreeMap<K, T>> {
     let all: Vec<_> = BTreeSet::from_iter(all).into_iter().collect();
-    let (next, found) = (AtomicUsize::new(0), Mutex::new(BTreeMap::new()));
-    let work = || -> Result<()> {
+    if ONE_OF_MANY.get() || all.len() < 2 {
+        return all.into_iter().map(|k| Ok((k, make(k)?))).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let work = || -> Result<Vec<(K, T)>> {
+        let mut found = vec![];
         while let Some(k) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
             // After an error nobody needs the others.
             let made = make(*k).inspect_err(|_| next.store(all.len(), Ordering::Relaxed))?;
-            found.lock().unwrap().insert(*k, made);
+            found.push((*k, made));
         }
-        Ok(())
+        Ok(found)
+    };
+    let one = || {
+        ONE_OF_MANY.set(true);
+        work()
     };
     let most = available_parallelism().map_or(1, usize::from).min(8);
-    thread::scope(|s| {
-        let others: Vec<_> = (1..most.min(all.len())).map(|_| s.spawn(work)).collect();
-        let mine = work();
-        others
-            .into_iter()
-            .fold(mine, |r, t| r.and(t.join().expect("no panics")))
+    let found = thread::scope(|s| {
+        let all: Vec<_> = (0..most.min(all.len())).map(|_| s.spawn(one)).collect();
+        let all = all.into_iter().map(|t| t.join().expect("no panics"));
+        all.collect::<Result<Vec<_>>>()
     })?;
-    Ok(found.into_inner().unwrap())
+    Ok(found.into_iter().flatten().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn each_finds_out_about_all_or_gives_an_error() -> Result<()> {
+        let found = each((0..100).chain(50..150), |n| {
+            let more = each(0..n % 5, |m| Ok(n * m))?;
+            Ok(more.into_values().sum::<usize>())
+        })?;
+        let sum = |n: usize| (n, (0..n % 5).map(|m| n * m).sum());
+        assert_eq!(found, (0..150).map(sum).collect());
+        assert!(each(0..0, |n: usize| Ok(n))?.is_empty());
+        assert!(each(0..100, |n| {
+            ensure!(n != 70, "not this one");
+            Ok(())
+        })
+        .is_err());
+        // The next one has several threads again.
+        assert!(!ONE_OF_MANY.get());
+        Ok(())
+    }
 }
