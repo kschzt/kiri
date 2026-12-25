@@ -45,6 +45,14 @@ Tests run on your machine, started by Cargo, whether or not their programs were 
 
 Remote workers help when there is more to compile at once than your machine has cores for: a first build, a change to a library that many crates use, or a small client. They don't make a single large crate compile faster, and an edit in one crate may finish sooner locally. The [results](results.md#a-small-client-with-workers-on-another-machine) have both cases.
 
+If your own crates are mostly compiled on workers, turn incremental compilation off:
+
+```sh
+export CARGO_INCREMENTAL=0
+```
+
+This is Cargo's setting. In development builds Cargo asks rustc to keep state for the next compile. Making it takes time on every worker, and Kiri keeps no state of a compile that ran there. In the NativeLink project, an edit in a library that all its other crates need took 30.4 s without it and 36.9 s with it, on one processor with 24 worker slots. The price is what the state is good for: if you compile on your machine and keep the target folder, the same edit took 7.3 s with it and 19.6 s without, on 24 threads. All are medians of five.
+
 With NativeLink, set `tcp_nodelay: true` on the listener that clients connect to. It is off by default, and small reads can then wait about 40 ms each.
 
 NativeLink also has a `read_buffer_size` for each `filesystem` store. It is 32 KB by default. With `read_buffer_size: 1048576` a file of 832 MB came back in 0.7 s and not in 6.7 s, measured once with the store in memory.
