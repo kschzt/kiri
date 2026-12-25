@@ -119,6 +119,7 @@ Cargo starts build scripts itself. After one was compiled or restored, `kinds/la
 | `store.rs` | the local store, which is compressed, and the shared one; the entry format, time limits, going on without a store that does not answer |
 | `limit.rs` | the size of Kiri's own local store, and what is deleted first |
 | `digest.rs` | the memory of file digests, and `key`, which makes the hash of a key's parts |
+| `why.rs` | the last inputs of each command in a folder, only to say why it ran |
 | `places.rs` | the folders that differ between checkouts: their symbols in keys, and which results depend on them |
 | `state.rs` | rustc's incremental state: choosing the nearest one and filling an empty folder before a compile, storing it after one |
 | `pieces.rs` | packing state in pieces of 32 MB, several at a time |

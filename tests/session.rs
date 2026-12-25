@@ -1923,3 +1923,177 @@ fn looks_at_the_compiler(dir: &Path, temporary: &Path) {
     assert!(out.status.success(), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stdout).contains("\nhost: "));
 }
+
+/// The answer that each command gave which ran in one build, by its crate or package.
+type Whys = std::collections::BTreeMap<String, String>;
+fn whys(log: &Path) -> Whys {
+    let ran = events(log).into_iter().filter(|e| {
+        let phase = e["phase"].as_str().unwrap();
+        phase.ends_with("_published") && e["crate"] != "build_script_build"
+    });
+    let why = ran.map(|e| {
+        let name = e["crate"].as_str().or(e["package"].as_str()).unwrap();
+        let kind = if e["package"].is_null() {
+            ""
+        } else {
+            " script"
+        };
+        let mut why = e["why"].as_str().unwrap().to_owned();
+        if let Some(names) = e["changed"].as_array() {
+            let names: Vec<_> = names.iter().map(|n| n.as_str().unwrap()).collect();
+            assert_eq!(e["changes"], names.len());
+            why = names.join(", ");
+        }
+        (format!("{name}{kind}"), why)
+    });
+    why.collect()
+}
+/// Builds the same project again and again.
+struct Again {
+    b: Beside,
+    env: Vec<(&'static str, String)>,
+}
+impl Again {
+    fn new(more: &str) -> Self {
+        let b = Beside::new(more);
+        let env = vec![];
+        Self { b, env }
+    }
+    fn write(&self, name: &str, text: &str) {
+        write(&self.b.app.join(name), text);
+    }
+    /// In an empty target, so that every command that Kiri knows is asked for.
+    fn build(&self, args: &[&str]) -> Whys {
+        self.b.settle(
+            events(&self.b.log)
+                .iter()
+                .filter(|e| e["phase"] == "session")
+                .count(),
+        );
+        let _ = fs::remove_file(&self.b.log);
+        let mut c = kiri(&self.b.app);
+        c.args(args).envs(self.env.iter().map(|(k, v)| (k, v)));
+        c.env("KIRI_NATIVE_METRICS", &self.b.log);
+        c.env("XDG_CACHE_HOME", self.b.app.with_file_name("cache"));
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        eventually("the session does not end", || self.b.count("session") == 1);
+        whys(&self.b.log)
+    }
+    fn set(&mut self, name: &'static str, value: &str) {
+        self.env.retain(|(k, _)| *k != name);
+        self.env.push((name, value.into()));
+    }
+    /// The files where Kiri remembers things.
+    fn memory(&self) -> Vec<PathBuf> {
+        let dir = self.b.app.with_file_name("cache/kiri/digests");
+        let all = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+        all.filter(|p| p.is_file()).collect()
+    }
+}
+fn is<const N: usize>(all: [(&str, &str); N]) -> Whys {
+    all.map(|(k, v)| (k.into(), v.into())).into()
+}
+/// `app` uses `low`, a file, a module and a variable, and has a build script.
+fn everything() -> Again {
+    let mut a = Again::new("[dependencies]\nlow = { path = 'low' }");
+    a.write(
+        "low/Cargo.toml",
+        "[package]\nname='low'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    a.write("low/src/lib.rs", "pub fn f() -> u32 { 1 }");
+    let main = "mod part; pub const T: &str = include_str!(\"text\"); pub const V: Option<&str> = option_env!(\"SOME_VARIABLE\"); pub fn g() -> u32 { low::f() + part::P }";
+    a.write("src/lib.rs", main);
+    a.write("src/part.rs", "pub const P: u32 = 1;");
+    a.write("src/text", "one");
+    a.write("data", "one");
+    a.write(
+        "build.rs",
+        "fn main() { println!(\"cargo:rerun-if-changed=data\"); }",
+    );
+    a.set("SOME_VARIABLE", "secret-one");
+    a
+}
+#[test]
+fn an_event_names_the_input_that_changed() {
+    let mut a = everything();
+    let new = "new command";
+    let first = is([("app", new), ("app script", new), ("low", new)]);
+    assert_eq!(a.build(&["build"]), first);
+    assert_eq!(a.build(&["build"]), is([]));
+    a.write("src/part.rs", "pub const P: u32 = 2;");
+    assert_eq!(a.build(&["build"]), is([("app", "src/part.rs")]));
+    // It is restored, and still what the next one is compared with.
+    a.write("src/part.rs", "pub const P: u32 = 1;");
+    assert_eq!(a.build(&["build"]), is([]));
+    a.write("src/text", "two");
+    assert_eq!(a.build(&["build"]), is([("app", "src/text")]));
+    a.set("SOME_VARIABLE", "secret-two");
+    assert_eq!(a.build(&["build"]), is([("app", "variable SOME_VARIABLE")]));
+    a.write("low/src/lib.rs", "pub fn f() -> u32 { 2 }");
+    let both = is([("app", "library low"), ("low", "src/lib.rs")]);
+    assert_eq!(a.build(&["build"]), both);
+    // The file that it names now is new, but not what changed.
+    let main = a.b.app.join("src/lib.rs");
+    let text = fs::read_to_string(&main).unwrap();
+    a.write("src/more.rs", "");
+    a.write("src/lib.rs", &format!("mod more; {text}"));
+    assert_eq!(a.build(&["build"]), is([("app", "src/lib.rs")]));
+    a.write("data", "two");
+    assert_eq!(a.build(&["build"]), is([("app script", "data")]));
+
+    let told = fs::read_to_string(&a.b.log).unwrap();
+    let kept = a.memory().into_iter().map(|p| fs::read(p).unwrap());
+    let kept = kept.map(|b| String::from_utf8_lossy(&b).into_owned());
+    let kept: Vec<_> = kept.collect();
+    assert!(kept.iter().any(|t| t.contains("variable SOME_VARIABLE")));
+    // Variables are often written as a list of their bytes.
+    let bytes = b"secret-".map(|b| b.to_string()).join(",");
+    let secret = |t: &String| t.contains("secret-") || t.contains(&bytes);
+    assert!(!secret(&told) && !kept.iter().any(secret));
+}
+#[test]
+fn an_event_names_a_file_that_a_macro_can_read() {
+    let a = Again::new("[dependencies]\nmakes = { path = 'makes' }");
+    a.write(
+        "makes/Cargo.toml",
+        "[package]\nname='makes'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+    );
+    let makes = "#[proc_macro] pub fn page(_: proc_macro::TokenStream) -> proc_macro::TokenStream { format!(\"{:?}\", std::fs::read_to_string(\"page\").unwrap()).parse().unwrap() }";
+    a.write("makes/src/lib.rs", makes);
+    a.write("src/lib.rs", "pub const PAGE: &str = makes::page!();");
+    a.write("page", "one");
+    a.build(&["build"]);
+    a.write("page", "two");
+    assert_eq!(a.build(&["build"]), is([("app", "page")]));
+    a.write("another", "");
+    assert_eq!(a.build(&["build"]), is([("app", "another")]));
+    a.write("makes/src/lib.rs", &format!("{makes} // edited"));
+    let both = is([("app", "library makes"), ("makes", "src/lib.rs")]);
+    assert_eq!(a.build(&["build"]), both);
+}
+#[test]
+fn an_event_tells_why_nothing_was_restored() {
+    let mut a = everything();
+    a.build(&["build"]);
+    // Another profile is another command.
+    let all = |why| is([("app", why), ("app script", why), ("low", why)]);
+    assert_eq!(a.build(&["build", "--release"]), all("new command"));
+    let store = a.b.app.with_file_name("cache/kiri/store");
+    fs::remove_dir_all(&store).unwrap();
+    assert_eq!(a.build(&["build"]), all("result gone"));
+    for damage in [|p: &Path| fs::write(p, "{"), |p: &Path| fs::remove_file(p)] {
+        fs::remove_dir_all(&store).unwrap();
+        a.memory().iter().for_each(|p| damage(p).unwrap());
+        assert_eq!(a.build(&["build"]), all("new command"));
+    }
+    // Such a machine is thrown away.
+    a.set("CI", "true");
+    a.set("KIRI_LOCAL_STORE", store.to_str().unwrap());
+    fs::remove_dir_all(&store).unwrap();
+    a.memory().iter().for_each(|p| fs::remove_file(p).unwrap());
+    assert_eq!(a.build(&["build"]), all("not kept"));
+    let kept = a.memory().into_iter().map(|p| fs::read(p).unwrap());
+    let seen = |b: Vec<u8>| String::from_utf8_lossy(&b).contains("\"seen\"");
+    assert!(!kept.into_iter().any(seen));
+}

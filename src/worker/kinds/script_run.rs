@@ -12,6 +12,7 @@ use crate::{
         services::Services,
         stage::Stage,
         toolchain::{c_tool, compiler, tools},
+        why::Seen,
     },
     Blob,
 };
@@ -133,7 +134,11 @@ impl Action for Script {
         ))?;
         processor::bind(key, vars.iter().filter_map(|(_, v)| v.to_str()))
     }
-    fn key(&self, selector: &Blob, d: &Declared, _: Option<&()>) -> Result<Blob> {
+    /// What it is about: its own program can change too.
+    fn command(&self) -> Result<Blob> {
+        self.places.key(&("script", &self.given.cwd, &self.out))
+    }
+    fn key(&self, selector: &Blob, d: &Declared, _: Option<&()>) -> Result<(Blob, Seen)> {
         let mut found = Vec::new();
         if d.files.is_empty() && d.env.is_empty() && !self.fixed(&self.given.cwd) {
             // Cargo then watches the package's own files.
@@ -157,9 +162,21 @@ impl Action for Script {
             .collect();
         let files: BTreeMap<_, _> = d.files.iter().map(|p| (p, ())).collect();
         let found: BTreeMap<_, _> = found.iter().map(|f| (&f.path, f)).collect();
+        let mut seen = Seen::default();
+        let (compiler, program, _) = &self.parts;
+        seen.add("the compiler".into(), compiler);
+        seen.add("the build script".into(), program);
+        let given = self.given.env.iter();
+        let given = given.filter_map(|(k, v)| Some((k.to_str().filter(|k| relevant(k))?, v)));
+        given.for_each(|(k, v)| seen.variable(k, &Some(v)));
+        vars.iter().for_each(|(k, v)| seen.variable(k, v));
+        for (p, f) in &found {
+            seen.file(&self.given, p, f);
+        }
         let parts = ("kiri/script-run/3", selector, files, found, &vars);
         let key = self.places.key(&parts)?;
-        processor::bind(key, vars.iter().filter_map(|(_, v)| v.as_ref()?.to_str()))
+        let key = processor::bind(key, vars.iter().filter_map(|(_, v)| v.as_ref()?.to_str()))?;
+        Ok((key, seen))
     }
     fn before(&self) -> Result<Vec<Found>> {
         // Files of an earlier run would be stored under the present inputs.
