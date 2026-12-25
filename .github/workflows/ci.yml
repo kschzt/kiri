@@ -18,14 +18,16 @@ jobs:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
         toolchain: [pinned, msrv]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: '0'
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Prepare locked dependencies and toolchain
+      - &prepare
+        name: Prepare locked dependencies and toolchain
         run: |
           if [[ '${{ matrix.toolchain }}' == msrv ]]; then
             export RUSTUP_TOOLCHAIN=1.94.0
@@ -43,30 +45,43 @@ jobs:
         run: ./scripts/check-linux-arm64.sh
       - name: Compatibility tests
         if: runner.arch == 'X64' || matrix.toolchain == 'msrv'
-        run: cargo test --locked --offline --all-targets
-      - name: Runner worker
         run: |
           if [[ '${{ matrix.toolchain }}' == pinned ]]; then
             cargo clippy --locked --offline --all-targets --features runner-worker -- -D warnings
           fi
-          cargo test --locked --offline --lib worker::
+          cargo test --locked --offline --all-targets
       - name: Switch the compiler and back
         if: matrix.toolchain == 'pinned'
         run: |
           rustup toolchain install 1.94.0 --profile minimal
           cargo build --locked --offline --bin kiri
           ./scripts/check-toolchain-switch.sh "$CARGO_TARGET_DIR/debug/kiri" "$(rustc +1.94.0 --print sysroot)/bin" "$RUST_BIN"
-      - name: Check the package as a user installs it
-        if: runner.arch == 'ARM64' && matrix.toolchain == 'pinned'
-        run: bash scripts/check-install.sh
       - name: Compare builds through Kiri with plain Cargo
         run: |
           rustup target add aarch64-apple-darwin x86_64-pc-windows-gnu
+          cargo build --locked --offline --release --features runner-worker --bin kiri
+          python3 -I tests/controls/combined_runner.py "$CARGO_TARGET_DIR/release/kiri" "$RUST_BIN"
+  # Beside `linux`, so that no job takes long.
+  controls:
+    if: github.event.repository.private == false
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, ubuntu-24.04]
+        toolchain: [pinned, msrv]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - *checkout
+      - *prepare
+      - name: Compare builds through Kiri with plain Cargo
+        run: |
           sudo apt-get install -y --no-install-recommends strace
-          features=(--locked --offline --release --features runner-worker --bin kiri-build-worker --bin kiri)
-          cargo build "${features[@]}"
+          cargo build --locked --offline --release --features runner-worker --bin kiri-build-worker --bin kiri
           python3 -I tests/controls/native_cc_ar.py "$CARGO_TARGET_DIR/release/kiri-build-worker"
-          for control in combined_runner host_links script_runs two_folders; do
+          for control in host_links script_runs two_folders; do
             echo "$control started at $(date -u +%T)"
             python3 -I "tests/controls/$control.py" "$CARGO_TARGET_DIR/release/kiri" "$RUST_BIN"
           done
@@ -82,7 +97,9 @@ jobs:
           # A project may pin an older compiler, whose Cargo also lays out its files differently.
           RUSTUP_TOOLCHAIN=1.90.0 python3 -I scripts/check-projects.py "$CARGO_TARGET_DIR/release/kiri-build-worker" \
             scripts/check-projects.toml "$RUNNER_TEMP/projects-older" --quick --only blake3
-  # Beside the others, which take most of their time already.
+      - name: Check the package as a user installs it
+        if: runner.arch == 'ARM64' && matrix.toolchain == 'pinned'
+        run: bash scripts/check-install.sh
   remote:
     if: github.event.repository.private == false
     strategy:
@@ -91,26 +108,12 @@ jobs:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
         toolchain: [pinned, msrv]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: '0'
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Prepare locked dependencies and toolchain
-        run: |
-          if [[ '${{ matrix.toolchain }}' == msrv ]]; then
-            export RUSTUP_TOOLCHAIN=1.94.0
-            echo "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" >> "$GITHUB_ENV"
-            rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
-          else
-            rustup toolchain install
-            rustup show active-toolchain
-          fi
-          cargo fetch --locked
-          echo "RUST_BIN=$(rustc --print sysroot)/bin" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_DIR=$(mktemp -d)" >> "$GITHUB_ENV"
+      - *checkout
+      - *prepare
       - name: Build on remote workers
         run: |
           cargo build --locked --offline --release --features runner-worker --bin kiri-build-worker --bin kiri
@@ -134,16 +137,15 @@ jobs:
       fail-fast: false
       matrix:
         toolchain: [1.100.1, 1.94.0]
-        control: [host_links, combined_runner, script_runs, two_folders]
+        # Few of these machines work at once, so the longest first and few jobs.
+        control: [combined_runner, host_links two_folders, script_runs]
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: '0'
       RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
+      - *checkout
       - name: Prepare locked dependencies and toolchain
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
@@ -162,4 +164,8 @@ jobs:
           xcodebuild -version
           rustup target add x86_64-unknown-linux-gnu
           cargo build --locked --offline --release --features runner-worker --bin kiri
-          python3 -I "tests/controls/${{ matrix.control }}.py" "$CARGO_TARGET_DIR/release/kiri" "$RUST_BIN"
+          for control in ${{ matrix.control }}; do
+            echo "$control started at $(date -u +%T)"
+            python3 -I "tests/controls/$control.py" "$CARGO_TARGET_DIR/release/kiri" "$RUST_BIN"
+          done
+          date -u +%T
