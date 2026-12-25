@@ -103,6 +103,7 @@ With `KIRI_REMOTE=on`, `library_remote_declined` has one of these. The compile t
 | `it lacked files in 2 runs: …` | The worker missed other files each time. Kiri remembers them, so the next build sends them at once. Usual with a new toolchain. |
 | `it reads a variable that stays here: NAME`, `a macro starts PROGRAM`, `it asks about the machine: PATH`, `it writes to PATH, which would stay there` | A macro did something for which a worker could give another result. |
 | `it may hold a credential: FILE` | A macro opened a file that only you can read. |
+| `the linker is a script, which may read any variable` | A worker gets only some of your variables. [Name the real linker](remote-execution.md#what-happens), and it links there. |
 | `asks for this machine's processor` | The command compiles for the `native` processor. |
 | `it failed there: …` | An error counts only when the compiler on your machine reports it too. |
 | `the worker has no namespaces: …`, `the worker cannot run it: …` | The workers lack [something they need](runner-rollout.md#remote-workers). |

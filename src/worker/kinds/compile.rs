@@ -34,6 +34,7 @@ use std::{
     env::consts::{DLL_EXTENSION, DLL_SUFFIX},
     ffi::{OsStr, OsString},
     fs,
+    io::Read,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
@@ -78,6 +79,12 @@ pub struct Link {
     pub dirs: Vec<PathBuf>,
     /// Where the linker lists what it read.
     pub list: tempfile::TempPath,
+}
+/// Whether another program reads this one and does what it says.
+fn is_script(program: &Path) -> bool {
+    let mut start = [0; 2];
+    let read = fs::File::open(program).and_then(|mut f| f.read_exact(&mut start));
+    read.is_ok() && start == *b"#!"
 }
 /// None if this command cannot be stored, or there is no store. An event tells why.
 pub fn recognise(services: &'static Services, request: &Arc<Request>) -> Option<Compile> {
@@ -195,6 +202,13 @@ impl Compile {
         ensure!(
             !self.unit.has_state(),
             "rustc has state from an earlier compile here"
+        );
+        // A shell takes all variables at once, so nobody can tell whether the script reads one
+        // that the worker did not get.
+        let driver = self.link.as_ref().and_then(|l| l.programs.first());
+        ensure!(
+            !driver.is_some_and(|p| is_script(p)),
+            "the linker is a script, which may read any variable"
         );
         let args = self.request.args.iter().filter_map(|a| a.to_str());
         ensure!(!native(args), "asks for this machine's processor");
