@@ -16,6 +16,7 @@ mod places;
 mod processor;
 pub mod queue;
 mod rustc;
+mod rustup;
 pub mod services;
 mod space;
 mod stage;
@@ -76,6 +77,10 @@ pub fn entry() -> io::Result<i32> {
     // A build script keeps it, for a Cargo that the script starts.
     if !request.script && request.var(WRAPPER).is_some_and(ours) {
         request.env.remove(OsStr::new(WRAPPER));
+    }
+    // From here on nothing in this request leads to the proxy.
+    if let Some(rustc) = rustup::behind(&request) {
+        request.set_tool(rustc.into());
     }
     // Cargo's questions about the compiler are not worth a session's time.
     let compiles = request.script || request.operand("--out-dir").is_some();

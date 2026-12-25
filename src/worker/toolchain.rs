@@ -119,7 +119,7 @@ pub fn described(
 const COMPILED: [[u8; 4]; 3] = [*b"\x7fELF", *b"\xcf\xfa\xed\xfe", *b"\xca\xfe\xba\xbe"];
 /// The toolchain that `file` is a compiled program of. That one gives the same answer
 /// until a file of the toolchain changes. What a script starts depends on more.
-fn own(file: &Path) -> Option<PathBuf> {
+pub fn own(file: &Path) -> Option<PathBuf> {
     let mut start = [0; 4];
     fs::File::open(file).ok()?.read_exact(&mut start).ok()?;
     let file = fs::canonicalize(file)
