@@ -419,6 +419,7 @@ impl<A: Action> Ran<A> {
             };
             times["upload_ms"] = json!(ms(began));
             if let Err(e) = stored {
+                services.events.lose(&e);
                 return not_stored(services, &*action, times, &e);
             }
             tell(services, &*action, "published", times);

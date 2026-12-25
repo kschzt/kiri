@@ -11,6 +11,9 @@ const CARGO: &str = "
   kiri build, kiri test, kiri run, kiri clippy, ...
       Any Cargo command, with Cargo's own arguments and output. `cargo kiri build`
       does the same.
+  kiri finish
+      Wait until all results of the builds before it are stored, and tell what was
+      lost. For CI with KIRI_SAVE=later, where a build doesn't wait for that.
 ";
 
 #[cfg(unix)]
