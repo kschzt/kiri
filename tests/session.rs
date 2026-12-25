@@ -483,6 +483,51 @@ fn an_output_is_stored_as_it_was_or_not_at_all() {
     b.settle(5);
     assert_eq!(b.run(&["run"]), "iT\n");
 }
+/// A test program is only read when nobody compiles any more.
+#[test]
+fn a_test_program_is_stored_as_it_was_or_not_at_all() {
+    let b = Beside::new("");
+    let test = |text: &str| {
+        let text =
+            format!("#[test] fn it() {{ assert_eq!(\"{text}\", \"{text}\") }} fn main() {{}}");
+        write(&b.app.join("src/main.rs"), &text);
+    };
+    let program = || {
+        let mut all = Command::new("find");
+        all.args(["target", "-type", "f", "-perm", "-100"]);
+        let all = all.current_dir(&b.app).output().unwrap().stdout;
+        let all = String::from_utf8(all).unwrap();
+        let own = |p: &&str| !p.contains("/incremental/");
+        b.app.join(all.lines().find(own).expect("a program"))
+    };
+    type Change<'a> = &'a dyn Fn(&Path);
+    let changes: [(&str, Change); 4] = [
+        ("nothing", &|_| sleep(Duration::from_secs(3))),
+        ("a link", &|p| fs::hard_link(p, b.app.join("link")).unwrap()),
+        ("deleted", &|p| fs::remove_file(p).unwrap()),
+        // As long as before and with the old time.
+        ("a write", &|p| {
+            let old = fs::metadata(p).unwrap().modified().unwrap();
+            let mut text = fs::read(p).unwrap();
+            text.iter_mut().for_each(|b| *b ^= 1);
+            let f = fs::File::options().write(true).open(p).unwrap();
+            std::io::Write::write_all(&mut &f, &text).unwrap();
+            f.set_modified(old).unwrap();
+        }),
+    ];
+    for (n, (what, change)) in changes.iter().enumerate() {
+        test(what);
+        let other = compile_elsewhere(&b.app);
+        b.run(&["test", "--no-run"]);
+        change(&program());
+        assert_eq!(b.count("library_published"), n, "{what}: too early");
+        drop(other);
+        b.settle(n + 1);
+        let stored = (n + 1).min(3);
+        assert_eq!(b.count("library_published"), stored, "{what}");
+    }
+    assert!(b.reasons()[0].starts_with("touched before it was read"));
+}
 /// The list of what a command read is one for all states of its source file.
 #[test]
 fn the_later_of_two_waiting_builds_is_found() {

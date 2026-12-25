@@ -262,6 +262,10 @@ impl Action for Compile {
         };
         self.unit.slots.iter().any(library)
     }
+    /// Cargo links programs to where the user looks for them, but not those of tests.
+    fn left_alone(&self) -> bool {
+        self.unit.test && !self.read_by_compiles()
+    }
     fn event(&self, what: &str) -> Value {
         json!({"phase":format!("library_{what}"),"crate":self.unit.name,"identify_ms":self.identified})
     }

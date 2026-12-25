@@ -17,6 +17,8 @@ use std::{
 /// What is left to do for a result. The first step of all of them comes first.
 #[derive(Clone, Copy)]
 pub enum Step {
+    /// Read what it made. Until then nothing may happen to that.
+    Read,
     /// Pack it and send it.
     Store,
     /// Store what only saves time.
@@ -49,7 +51,7 @@ pub struct Queue {
 struct State {
     /// Copies do not wait at all: they take space of their own.
     copies: VecDeque<Job>,
-    steps: [VecDeque<Job>; 2],
+    steps: [VecDeque<Job>; 3],
     running: usize,
     pace: Pace,
     /// What all of them keep.
@@ -80,14 +82,15 @@ impl State {
     fn too_much(&mut self) -> Vec<Job> {
         let free = |j: &Job| Some(j.stage.as_ref()?.weight()).filter(|w| w.files > 0);
         let only = |j: &Job| j.stage.as_ref().map_or(0, |s| s.only_here());
-        let [waiting, _] = &mut self.steps;
-        if let Some(now) = waiting.iter().rev().find_map(free) {
-            self.held.free = now.free;
-        }
-        for job in std::mem::take(waiting) {
-            match only(&job) {
-                0 => waiting.push_back(job),
-                _ => self.copies.push_back(job),
+        for waiting in &mut self.steps {
+            if let Some(now) = waiting.iter().rev().find_map(free) {
+                self.held.free = now.free;
+            }
+            for job in std::mem::take(waiting) {
+                match only(&job) {
+                    0 => waiting.push_back(job),
+                    _ => self.copies.push_back(job),
+                }
             }
         }
         let mut all: u64 = self.copies.iter().map(only).sum();
@@ -240,6 +243,27 @@ mod tests {
     use std::sync::mpsc::channel;
     const SECOND: Duration = Duration::from_secs(1);
 
+    #[test]
+    fn everything_is_read_before_anything_is_packed() {
+        let mut s = State {
+            pace: Pace::Full,
+            ..State::default()
+        };
+        let (tell, told) = channel();
+        for (step, name) in [(Step::State, 3), (Step::Store, 2), (Step::Read, 1)] {
+            let tell = tell.clone();
+            s.steps[step as usize].push_back(Job {
+                stage: None,
+                weight: Weight::default(),
+                run: Box::new(move |_| tell.send(name).unwrap()),
+            });
+        }
+        while let Some(job) = s.next() {
+            (job.run)(true);
+        }
+        drop(tell);
+        assert_eq!(told.iter().collect::<Vec<_>>(), [1, 2, 3]);
+    }
     #[test]
     fn results_wait_until_nobody_compiles() {
         let queue: &'static Queue = Box::leak(Box::default());
