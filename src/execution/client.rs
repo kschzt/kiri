@@ -308,7 +308,8 @@ impl Client {
                 Err(e) => {
                     let s: Status = e.downcast()?;
                     match s.code() {
-                        Code::Unavailable => said = format!(": {}", s.message()),
+                        // The second is what a call says whose connection breaks.
+                        Code::Unavailable | Code::Unknown => said = format!(": {}", s.message()),
                         // The service restarted and forgot the operation.
                         Code::NotFound if resumed => at.operation = None,
                         code => {
