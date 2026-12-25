@@ -9,7 +9,6 @@ use std::{
 
 pub(super) fn run(args: &[OsString]) -> Result<ExitStatus> {
     let mut cargo = Command::new("cargo");
-    cargo.args(args);
     let mut session = Attached::new(&mut cargo, args);
     // Cargo stays in our process group: the terminal's Ctrl-C and Ctrl-Z reach it,
     // and a program started by `kiri run` can read from the terminal.

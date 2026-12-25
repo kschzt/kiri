@@ -1,5 +1,5 @@
 //! The session that a Cargo run has, and which commands are for it.
-use super::{server, signals, wire::ENDPOINT};
+use super::{jobs, server, signals, wire::ENDPOINT};
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -19,17 +19,28 @@ pub(super) struct Attached {
     /// The one that this command started, also when its name is gone, or why there is none.
     /// None: nobody wanted one.
     started: Option<Result<UnixStream, String>>,
+    how: How,
+}
+/// What the session has to know of its command.
+#[derive(Clone, Copy, Default)]
+pub(super) struct How {
     /// Whether to tell why each command ran.
-    explain: bool,
+    pub explain: bool,
+    /// Whether Cargo starts more commands at once than it would by itself.
+    pub more_jobs: bool,
 }
 impl Attached {
+    /// Gives `cargo` its arguments too.
     pub(super) fn new(cargo: &mut Command, args: &[OsString]) -> Self {
         signals::end_together(cargo);
         let mut new = Self {
             path: None,
             socket: None,
             started: None,
-            explain: verbose(args),
+            how: How {
+                explain: verbose(args),
+                more_jobs: false,
+            },
         };
         let bound = attach(cargo, args).and_then(|path| {
             new.path = path;
@@ -43,13 +54,18 @@ impl Attached {
             }
             Err(e) => Some(Err(e.to_string())),
         };
+        // Without a session nothing would hold back what runs here.
+        let more = matches!(new.started, Some(Ok(_))).then(|| jobs::more(args));
+        let (more, more_jobs) = more.unwrap_or_default();
+        new.how.more_jobs = more_jobs;
+        cargo.args(more.as_deref().unwrap_or(args));
         new
     }
     /// Cargo runs. While this command has one thread, as it forks.
     pub(super) fn start(&mut self, cargo: u32) {
         // Closed here in any case: nobody may wait for a session that does not come.
         if let (Some(path), Some(socket)) = (&self.path, self.socket.take()) {
-            if let Err(e) = server::start_for(cargo, path, &socket, self.explain) {
+            if let Err(e) = server::start_for(cargo, path, &socket, self.how) {
                 self.started = Some(Err(e.to_string()));
             }
         }
@@ -89,7 +105,7 @@ fn attach(cargo: &mut Command, args: &[OsString]) -> io::Result<Option<PathBuf>>
 }
 
 /// A compiler wrapper that the user or the project chose, unless it is this program.
-fn own_wrapper(args: &[OsString]) -> Option<String> {
+pub(super) fn own_wrapper(args: &[OsString]) -> Option<String> {
     let cwd = env::current_dir().ok()?;
     let (wrapper, dir) = wrapper(args, &cwd)?;
     let ours = crate::worker::is_this(&wrapper, &dir, env::var_os("PATH").as_deref());
@@ -98,10 +114,18 @@ fn own_wrapper(args: &[OsString]) -> Option<String> {
 /// The wrapper that Cargo would take, and the directory that a relative path starts from.
 /// The first source that has one counts, also if it is empty, which means none.
 fn wrapper(args: &[OsString], cwd: &Path) -> Option<(OsString, PathBuf)> {
-    let variable = |k| Some((env::var_os(k)?, cwd.to_owned()));
+    let first = env::var_os("RUSTC_WRAPPER").map(|v| (v, cwd.to_owned()));
+    first.or_else(|| setting("rustc-wrapper", args, cwd))
+}
+/// What Cargo would take for `build.KEY`, and the directory that a relative path starts from.
+pub(super) fn setting(key: &str, args: &[OsString], cwd: &Path) -> Option<(OsString, PathBuf)> {
     let setting = |text: &str, dir: &Path| {
         let t = text.parse::<toml::Table>().ok()?;
-        let v = t.get("build")?.get("rustc-wrapper")?.as_str()?;
+        let v = match t.get("build")?.get(key)? {
+            toml::Value::String(s) => s.clone(),
+            toml::Value::Integer(n) => n.to_string(),
+            _ => return None,
+        };
         Some((v.into(), dir.to_owned()))
     };
     // Paths in a file start from the folder that has its folder, usually `.cargo`.
@@ -125,6 +149,10 @@ fn wrapper(args: &[OsString], cwd: &Path) -> Option<(OsString, PathBuf)> {
             file(cwd.join(v)).or_else(|| setting(v, cwd))
         })
     };
+    let variable = || {
+        let name = format!("CARGO_BUILD_{}", key.replace('-', "_").to_uppercase());
+        Some((env::var_os(name)?, cwd.to_owned()))
+    };
     let files = || {
         let home = env::var_os("CARGO_HOME")
             .map(PathBuf::from)
@@ -135,10 +163,7 @@ fn wrapper(args: &[OsString], cwd: &Path) -> Option<(OsString, PathBuf)> {
             .flat_map(|d| [d.join("config"), d.join("config.toml")])
             .find_map(file)
     };
-    variable("RUSTC_WRAPPER")
-        .or_else(given)
-        .or_else(|| variable("CARGO_BUILD_RUSTC_WRAPPER"))
-        .or_else(files)
+    given().or_else(variable).or_else(files)
 }
 
 /// Cargo runs its compiler wrapper as `kiri RUSTC ARGS`, and so do build scripts, for

@@ -28,6 +28,8 @@ fn store() -> String {
       {place}
   KIRI_STORE_URL adds a shared store: grpc://host:port, grpcs://host:port
   (encrypted), reapi+unix:///a/socket or file:///a/directory.
+  KIRI_REMOTE=on compiles on the workers of that address, on Linux, and more at
+  once than this computer has processors. -j sets another number.
   KIRI=off runs plain Cargo.
 ",
         LIMIT / 1_000_000_000

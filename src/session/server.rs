@@ -5,7 +5,8 @@
 //! started Cargo, to that Cargo, and then the first compile starts it. It is a process of its
 //! own, because uploads may go on after the build has ended.
 use super::{
-    turns::{self, Turns},
+    attach::How,
+    turns::{self, Turn, Turns},
     wire::{recv, send, Ask, Reply, Told, ENDPOINT},
 };
 use crate::{
@@ -101,10 +102,10 @@ pub(super) fn start_for(
     cargo: u32,
     path: &Path,
     listener: &UnixListener,
-    explain: bool,
+    how: How,
 ) -> io::Result<()> {
     let owner = Process::read(id()).ok_or(io::ErrorKind::NotFound)?;
-    run(owner, path, Process::read(cargo), listener, explain)
+    run(owner, path, Process::read(cargo), listener, how)
 }
 fn connect(path: &Path) -> io::Result<UnixStream> {
     shortly(path, |p| UnixStream::connect(p))
@@ -112,7 +113,7 @@ fn connect(path: &Path) -> io::Result<UnixStream> {
 fn start(owner: Process, path: &Path, cargo: Option<Process>) -> io::Result<UnixStream> {
     let (listener, session) = bind(path)?;
     if let Some(listener) = listener {
-        run(owner, path, cargo, &listener, false)?;
+        run(owner, path, cargo, &listener, How::default())?;
     }
     Ok(session)
 }
@@ -137,7 +138,7 @@ fn run(
     path: &Path,
     cargo: Option<Process>,
     listener: &UnixListener,
-    explain: bool,
+    how: How,
 ) -> io::Result<()> {
     match unsafe { libc::fork() } {
         -1 => {
@@ -149,10 +150,10 @@ fn run(
             queue::many_files();
             match Services::new() {
                 Ok(mut s) => {
-                    if explain {
+                    if how.explain {
                         s.events.explain();
                     }
-                    listen(Box::leak(Box::new(s)), listener, &owner, cargo, path)
+                    listen(Box::leak(Box::new(s)), listener, &owner, cargo, path, how)
                 }
                 // Everybody sees that the session is gone. The first to connect is the `kiri`
                 // command, and that reads why at the end.
@@ -308,10 +309,13 @@ fn listen(
     owner: &Process,
     cargo: Option<Process>,
     path: &Path,
+    how: How,
 ) {
     let (state, changed) = (&Mutex::new(State::default()), &Condvar::new());
     let (command, queue) = (cargo.is_some(), &services.queue);
-    let turns = remote::wanted().then(Turns::new).and_then(Result::ok);
+    let turns = remote::wanted()
+        .then(|| Turns::new(how.more_jobs))
+        .and_then(Result::ok);
     let turns = turns.as_ref();
     queue.start();
     // Only `kiri` can wait at the end, and what is done by then need not be waited for.
@@ -517,10 +521,11 @@ impl Host for Asker<'_> {
         let turn = self.turns.map(|t| t.take(self.conn()?.as_raw_fd()));
         let turn = turn.transpose()?;
         let waited = began.elapsed();
-        if turn.is_some() {
-            request.env.insert(turns::TURN.into(), "1".into());
+        if let Some(turn) = &turn {
+            turn.mark(&mut request);
         }
-        self.send(&Reply::Run(request))?;
+        let shared = turn.as_ref().and_then(Turn::shared);
+        self.send(&Reply::Run(request, shared))?;
         loop {
             match recv(self.conn()?)? {
                 // Whoever uses it asks for its digest in a few milliseconds.
