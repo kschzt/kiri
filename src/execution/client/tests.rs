@@ -261,6 +261,73 @@ async fn a_forgotten_operation_is_started_again() {
     let names: Vec<_> = calls.iter().map(|c| c.0).collect();
     assert_eq!(names, ["execute", "wait", "execute"]);
 }
+/// What the client knows of the parts of an action whose result has these `times`.
+async fn parts(times: Option<x::Times>) -> BTreeMap<String, u64> {
+    let result = x::ActionResult {
+        exit_code: 1,
+        times,
+        ..Default::default()
+    };
+    let response = x::ExecuteResponse {
+        result: Some(result),
+        status: None,
+    };
+    let mut end = finished(None);
+    end[0].as_mut().unwrap().response = Some(x::Any {
+        type_url: String::new(),
+        value: response.encode_to_vec(),
+    });
+    let (remote, _) = connect(Peer {
+        script: vec![Ok(end)],
+        takes: vec![Duration::from_secs(9)].into_iter(),
+        ..Default::default()
+    });
+    let client = Client::over(remote, Duration::from_secs(600), pool());
+    let tmp = tempfile::tempdir().unwrap();
+    let done = client.run("true", Inputs::default(), "out", tmp.path());
+    done.await.unwrap();
+    client.took()
+}
+#[tokio::test(start_paused = true)]
+async fn an_action_tells_its_parts() {
+    // The worker's clock is wrong by years, which does not matter.
+    let at = |ms: i64| {
+        Some(x::Time {
+            seconds: 77 + ms / 1000,
+            nanos: (ms % 1000 * 1_000_000) as i32,
+        })
+    };
+    let times = x::Times {
+        queued: at(900),
+        taken: at(1000),
+        fetch: at(1010),
+        fetched: at(1310),
+        start: at(1320),
+        end: at(5320),
+        store: at(5400),
+        stored: at(7900),
+    };
+    let own = ["ask_ms", "fetch_ms", "find_ms", "send_ms"];
+    let all = parts(Some(times.clone())).await;
+    let theirs = |k: &str| !own.contains(&k);
+    let theirs: Vec<_> = all.iter().filter(|(k, _)| theirs(k)).collect();
+    let theirs: Vec<_> = theirs.into_iter().map(|(k, v)| (&**k, *v)).collect();
+    let expected = [
+        ("inputs_ms", 300),
+        ("other_ms", 2000),
+        ("outputs_ms", 2500),
+        ("run_ms", 4000),
+        ("wait_ms", 100),
+    ];
+    assert_eq!(theirs, expected);
+    // A part that nobody measured is not there, which is not the same as 0.
+    let some = parts(Some(x::Times {
+        fetched: None,
+        ..times
+    }));
+    assert!(!some.await.contains_key("inputs_ms"));
+    assert!(parts(None).await.into_keys().eq(own));
+}
 /// Upload overlapping sets of files at once, as parallel compiles do.
 async fn upload_together(refuse: usize) -> (usize, Vec<Blob>, usize) {
     let (remote, peer) = connect(Peer {

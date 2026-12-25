@@ -47,6 +47,23 @@ Durations of steps that overlap can't be added up. `cargo build --timings` shows
 
 For each step, compare the time to restore it with the time to run it. A script that takes a few milliseconds can cost more to restore than to run.
 
+## Where the time of a remote compile goes
+
+The events `library_remote` and `library_remote_declined` in the [metrics file](troubleshooting.md) have these parts, in milliseconds, all rounds together. A part that the service does not report is missing.
+
+| Part | What it is |
+|---|---|
+| `find_ms` | finding the inputs and making the action |
+| `ask_ms`, `send_ms` | asking what the service lacks, and sending that |
+| `wait_ms` | waiting for a worker |
+| `inputs_ms` | the worker puts the inputs in place |
+| `run_ms` | everything that runs there. `command_ms` of it is the compiler itself |
+| `outputs_ms` | the worker stores the outputs |
+| `other_ms` | the rest of the time until the answer was here |
+| `fetch_ms` | fetching the results |
+
+`jq -s 'map(select(.phase=="library_remote")|.outputs_ms)|add' FILE` adds one part up over a build. Parts of different compiles overlap, so a sum shows how much work there was and not what the build waited for. For that, look only at the compiles in the longest chain of `cargo build --timings`.
+
 ## Try public projects
 
 `scripts/check-projects.py WORKER scripts/check-projects.toml WORKDIR` builds the pinned public projects in that list with plain Cargo and with Kiri. It prints what was restored, why anything was not, and any file, message or test verdict that differs.

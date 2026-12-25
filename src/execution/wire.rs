@@ -101,6 +101,35 @@ pub struct ActionResult {
     pub stderr_raw: Vec<u8>,
     #[prost(message, optional, tag = "8")]
     pub stderr_digest: Option<Digest>,
+    #[prost(message, optional, tag = "9")]
+    pub times: Option<Times>,
+}
+/// ExecutedActionMetadata: when each part began and ended, by the service's own clocks.
+#[derive(Clone, PartialEq, Message)]
+pub struct Times {
+    #[prost(message, optional, tag = "2")]
+    pub queued: Option<Time>,
+    #[prost(message, optional, tag = "3")]
+    pub taken: Option<Time>,
+    #[prost(message, optional, tag = "5")]
+    pub fetch: Option<Time>,
+    #[prost(message, optional, tag = "6")]
+    pub fetched: Option<Time>,
+    #[prost(message, optional, tag = "7")]
+    pub start: Option<Time>,
+    #[prost(message, optional, tag = "8")]
+    pub end: Option<Time>,
+    #[prost(message, optional, tag = "9")]
+    pub store: Option<Time>,
+    #[prost(message, optional, tag = "10")]
+    pub stored: Option<Time>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct Time {
+    #[prost(int64, tag = "1")]
+    pub seconds: i64,
+    #[prost(int32, tag = "2")]
+    pub nanos: i32,
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct ExecuteResponse {

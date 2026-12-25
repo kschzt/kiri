@@ -278,7 +278,7 @@ async fn a_server_that_hangs_is_given_up_and_a_busy_one_is_not() -> Result<()> {
         let sent = remote.unless_silent(remote.put(&files)).await;
         let took = began.elapsed();
         match limit {
-            None => sent?,
+            None => drop(sent?),
             Some(limit) => {
                 assert!(sent.unwrap_err().is::<Unreachable>());
                 assert!(took >= limit && took < limit * 2, "{call} {took:?}");
