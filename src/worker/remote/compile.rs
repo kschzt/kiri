@@ -22,6 +22,7 @@ use std::{
     fs, io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Instant,
 };
 
@@ -38,7 +39,7 @@ pub struct Job<'a> {
     /// Those that rustc reads.
     pub crates: BTreeSet<PathBuf>,
     /// Files that are in the key because a macro may read them.
-    pub covered: BTreeSet<PathBuf>,
+    pub covered: Arc<BTreeSet<PathBuf>>,
     /// Variables that the build script of the package set, `name=value`.
     pub made: Vec<&'a str>,
     pub link: Option<&'a Link>,
@@ -92,7 +93,7 @@ impl Job<'_> {
         for p in self.files(clippy.is_some(), &errand.sent.files)? {
             errand.sent.give(&p);
         }
-        for p in &self.covered {
+        for p in &*self.covered {
             errand.sent.look(p)?;
         }
         let made = u.slots.iter().map(|n| u.out.join(n).with_extension(""));
