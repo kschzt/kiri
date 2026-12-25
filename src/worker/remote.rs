@@ -71,6 +71,8 @@ const LOOKED: &str = "looked";
 const STARTED: &str = "started";
 const ASKED: &str = "asked";
 const CODE: &str = "code";
+/// How many microseconds the command took under `watch`.
+const TOOK: &str = "took";
 /// Paths about the machine that are not there; what it wrote to outside of its own memory;
 /// and what it did that `watch` cannot tell more about.
 const GONE: &str = "gone";
@@ -95,6 +97,8 @@ pub fn run<A: Action>(
         return None;
     }
     let job = action.job()?;
+    let began = Instant::now();
+    let mut parts = BTreeMap::new();
     let done = stores.block_on(async {
         let store = workers.open().await?;
         let (Store::Remote(service), Some(pool)) = (&*store, &workers.pool) else {
@@ -104,12 +108,14 @@ pub fn run<A: Action>(
         let limit = limit.map_or(USUAL, Duration::from_secs);
         let client = Client::over(service.clone(), limit, pool.clone());
         let job = job?;
-        tokio::select! {
+        let done = tokio::select! {
             done = job.run(&client, services) => done,
             () = gone => bail!("nobody waits for it any more"),
-        }
+        };
+        parts = client.took();
+        done
     });
-    let (event, run) = match done {
+    let (mut event, run) = match done {
         Ok((run, facts)) => {
             let mut event = action.event("remote");
             for (k, v) in facts.as_object().into_iter().flatten() {
@@ -132,6 +138,10 @@ pub fn run<A: Action>(
             (event, None)
         }
     };
+    event["remote_ms"] = json!(ms(began));
+    for (part, ms) in parts {
+        event[part] = json!(ms);
+    }
     services.events.note(request, event);
     run
 }
@@ -364,6 +374,7 @@ impl<'a> Errand<'a> {
     /// Run it until the worker had all files that it looked for. An error if it failed.
     async fn run(&mut self, order: &Order<'_>) -> Result<(Done, Asked)> {
         let digests = &self.services.digests;
+        let mut since = self.began;
         loop {
             // Also what others have found meanwhile.
             let needed = self
@@ -382,17 +393,22 @@ impl<'a> Errand<'a> {
             let inputs = inputs(&self.sent, digests)?;
             let size: u64 = inputs.local.keys().map(|b| b.size).sum();
             self.facts = json!({"inputs":self.sent.files.len(),"input_bytes":size,
-                "prepared_ms":ms(self.began),"rounds":self.lacked.len() + 1,"lacked":self.lacked});
+                "rounds":self.lacked.len() + 1,"lacked":self.lacked});
             let script = script(&self.sent, &self.vars, &self.request.cwd, order)?;
+            self.client.add("find", since.elapsed());
             let done = self.client.run(&script, inputs, OUT, self.tmp.path());
             let done = done.await?;
-            self.facts["remote_ms"] = json!(ms(self.began));
             started(&self.client.pool, &done)?;
             // All at once: each request takes a trip to the store.
             let heard = done.names().any(|n| n == ASKED).then_some(ASKED);
-            let files = [LOOKED, GONE, CHANGED, STRANGE, CODE, STARTED];
+            let files = [LOOKED, GONE, CHANGED, STRANGE, CODE, STARTED, TOOK];
             let files = files.into_iter().chain(heard);
+            since = Instant::now();
             let files = self.read(&done, files).await?;
+            self.client.add("fetch", since.elapsed());
+            since = Instant::now();
+            let took = std::str::from_utf8(&files[TOOK])?.parse()?;
+            self.client.add("command", Duration::from_micros(took));
             let looked = names(&files[LOOKED]);
             if self.lacks(&looked)? {
                 let lacked = &self.lacked;

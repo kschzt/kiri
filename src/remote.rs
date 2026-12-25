@@ -24,6 +24,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpStream, UnixStream},
     sync::{mpsc, watch, OnceCell, Semaphore},
+    time::Instant,
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{
@@ -668,11 +669,14 @@ impl Remote {
             .await?;
         Ok(groups.into_iter().flatten().collect())
     }
-    /// For something that is needed now: the inputs of a remote action.
-    pub async fn put(&self, files: &BTreeMap<Blob, PathBuf>) -> Result<()> {
+    /// For something that is needed now: the inputs of a remote action. Tells how long the
+    /// question took which of them are there.
+    pub async fn put(&self, files: &BTreeMap<Blob, PathBuf>) -> Result<Duration> {
         ensure!(self.writer, "reader cannot upload");
+        let began = Instant::now();
         let _urgent = self.fetches();
         let mut left = self.missing(&files.keys().cloned().collect()).await?;
+        let asked = began.elapsed();
         while !left.is_empty() {
             let (mine, others) = self.claim(std::mem::take(&mut left));
             // Before waiting, so that two callers never wait for each other.
@@ -685,7 +689,7 @@ impl Remote {
                 }
             }
         }
-        Ok(())
+        Ok(asked)
     }
     /// Divide `keys` into those that this caller now sends and those that another does.
     fn claim(&self, keys: BTreeSet<Blob>) -> (Claim<'_>, Vec<(Blob, watch::Receiver<bool>)>) {

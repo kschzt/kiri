@@ -20,8 +20,8 @@ Each line of the file is one event as JSON. New lines are added at the end, so d
 | `library_published`, `script_published` | It ran and was stored. `run_ms` is the run itself, `own_ms` what Kiri took before it, `key_ms` and `upload_ms` what it took after it, while Cargo went on. `bound` names the folders the result [depends on](cache.md#another-checkout-or-build-folder). |
 | `library_local`, `script_local` | The result was not stored, or this command never is. `reason` says why. |
 | `library_store_error` | A store failed. `reason` says how. The command ran as usual. |
-| `library_remote` | It ran on a [worker](remote-execution.md). `remote_ms` is all that took, `inputs` and `input_bytes` what it needed, `rounds` how often it ran there. |
-| `library_remote_declined` | It was meant for a worker and ran on your machine. `reason` says why. |
+| `library_remote` | It ran on a [worker](remote-execution.md). `remote_ms` is all that took, and [its parts](measuring.md#where-the-time-of-a-remote-compile-goes) are beside it. `inputs` and `input_bytes` are what it needed, `rounds` how often it ran there. |
+| `library_remote_declined` | It was meant for a worker and ran on your machine. `reason` says why. The parts tell what the attempt took. |
 | `library_crash` | The compiler crashed over a stored compiler state. It ran again without. |
 | `state_loaded`, `state_not_loaded` | A crate had to be compiled, and Kiri knew of no state for it in the target folder: whether a store had [compiler state](cache.md#incremental-builds). |
 | `state_stored`, `state_not_stored` | Whether its new state was stored. |

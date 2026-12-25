@@ -17,7 +17,7 @@ use std::{
     fs,
     future::Future,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::time::{timeout_at, Instant};
@@ -40,6 +40,7 @@ pub struct Client {
     /// How long a worker may take for one action.
     limit: Duration,
     pub pool: Arc<Pool>,
+    parts: Mutex<Parts>,
 }
 /// How far an action is.
 struct Course<'a> {
@@ -47,6 +48,37 @@ struct Course<'a> {
     running: Option<Running<'a>>,
     /// It has to be further by then.
     until: Instant,
+}
+
+/// How long each part of a command took, all rounds together.
+#[derive(Default)]
+pub struct Parts(BTreeMap<&'static str, Duration>);
+impl Parts {
+    fn add(&mut self, part: &'static str, took: Duration) {
+        *self.0.entry(part).or_default() += took;
+    }
+    /// What the service says about an action that took `whole`. Its clocks are others, so
+    /// only what is between two of its own times counts. A part that it leaves out is not 0.
+    fn service(&mut self, whole: Duration, t: &x::Times) {
+        let between = |a: &Option<x::Time>, b: &Option<x::Time>| {
+            let nanos = |t: &x::Time| t.seconds as i128 * 1_000_000_000 + t.nanos as i128;
+            let took = nanos(b.as_ref()?) - nanos(a.as_ref()?);
+            took.try_into().ok().map(Duration::from_nanos)
+        };
+        let all = between(&t.queued, &t.stored);
+        let parts = [
+            ("wait", between(&t.queued, &t.taken)),
+            ("inputs", between(&t.fetch, &t.fetched)),
+            ("run", between(&t.start, &t.end)),
+            ("outputs", between(&t.store, &t.stored)),
+            ("other", all.and_then(|all| whole.checked_sub(all))),
+        ];
+        for (part, took) in parts {
+            if let Some(took) = took {
+                self.add(part, took);
+            }
+        }
+    }
 }
 
 pub struct Done {
@@ -102,7 +134,17 @@ impl Client {
             instance,
             limit,
             pool,
+            parts: Mutex::default(),
         }
+    }
+    pub fn add(&self, part: &'static str, took: Duration) {
+        self.parts.lock().unwrap().add(part, took);
+    }
+    /// The milliseconds of each part until now.
+    pub fn took(&self) -> BTreeMap<String, u64> {
+        let parts = self.parts.lock().unwrap();
+        let ms = |(part, took): (&&str, &Duration)| (format!("{part}_ms"), took.as_millis() as u64);
+        parts.0.iter().map(ms).collect()
     }
     fn action(
         &self,
@@ -139,17 +181,26 @@ impl Client {
         output: &str,
         tmp: &Path,
     ) -> Result<Done> {
+        let began = Instant::now();
         // Found out while this one was prepared.
         if let Some(why) = self.pool.why_lost() {
             return Err(anyhow!(why).context(Unreachable));
         }
         let mut blobs = BTreeMap::new();
         let action = self.action(script, &mut inputs, output, &mut blobs)?;
+        self.add("find", began.elapsed());
         let mut again = false;
         let response = loop {
-            self.upload(inputs.local.clone(), blobs.clone(), tmp)
-                .await?;
+            let began = Instant::now();
+            let asked = self.upload(inputs.local.clone(), blobs.clone(), tmp);
+            let asked = asked.await?;
+            self.add("ask", asked);
+            self.add("send", began.elapsed() - asked);
+            let began = Instant::now();
             let response = self.execute(&action).await?;
+            if let Some(times) = response.result.as_ref().and_then(|r| r.times.as_ref()) {
+                self.parts.lock().unwrap().service(began.elapsed(), times);
+            }
             let Some(status) = response.status.as_ref().filter(|s| s.code != 0) else {
                 break response;
             };
@@ -163,14 +214,17 @@ impl Client {
             }
         };
         let result = response.result.context("no action result")?;
-        self.complete(result, tmp).await
+        let began = Instant::now();
+        let done = self.complete(result, tmp).await;
+        self.add("fetch", began.elapsed());
+        done
     }
     async fn upload(
         &self,
         mut files: BTreeMap<Blob, PathBuf>,
         blobs: BTreeMap<Blob, Vec<u8>>,
         tmp: &Path,
-    ) -> Result<()> {
+    ) -> Result<Duration> {
         let staged = tempfile::tempdir_in(tmp)?;
         for (blob, bytes) in blobs {
             let path = staged.path().join(&blob.hash);

@@ -22,6 +22,7 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 /// Where the linker lists what it read.
@@ -112,6 +113,7 @@ impl Job<'_> {
         };
         let (done, asked) = errand.run(&order).await?;
         errand.heard(&asked, &first, linkers)?;
+        let began = Instant::now();
         let made = tempfile::tempdir_in(&u.out)?;
         let debug = done.names().filter(|n| u.debug_file(n));
         let outputs: Vec<_> = u.slots.iter().map(String::as_str).chain(debug).collect();
@@ -137,6 +139,7 @@ impl Job<'_> {
             wait_for_writers(&p);
             fs::rename(p, u.out.join(n))?;
         }
+        client.add("fetch", began.elapsed());
         Ok((done.finished(), errand.facts))
     }
     /// The package, and what its build script made.

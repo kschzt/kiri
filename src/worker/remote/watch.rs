@@ -4,7 +4,7 @@
 //! The kernel stops the processes at each system call that is not in HARMLESS, before it is
 //! done, so that the lists have what is there and what is not. A call that nobody here
 //! knows is listed too: then the answer may be another one than on the user's machine.
-use super::{ASKED, CHANGED, GONE, LOOKED, STARTED, STRANGE};
+use super::{ASKED, CHANGED, GONE, LOOKED, STARTED, STRANGE, TOOK};
 use crate::worker::asked::{Listener, ENVIRONMENT, STEP, TRAP};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -19,6 +19,7 @@ use std::{
     },
     path::{Path, PathBuf},
     ptr,
+    time::Instant,
 };
 
 /// TO EXPANDED PROGRAM ARGS: the folder for the lists, the file that rustc opens when it has
@@ -36,7 +37,9 @@ pub fn run(args: &[OsString]) -> io::Result<i32> {
         }
     }
     let mut seen = Seen::default();
+    let began = Instant::now();
     let code = watch(command, expanded, &mut seen)?;
+    fs::write(to.join(TOOK), began.elapsed().as_micros().to_string())?;
     if let Some(l) = &listener {
         fs::copy(l.list(), to.join(ASKED))?;
     }
