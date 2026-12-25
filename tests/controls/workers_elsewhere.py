@@ -22,8 +22,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from remote_workspace import FILES, Workspace, crates, reasons, told
 
 worker, sdk, nativelink = (Path(p).resolve(strict=True) for p in sys.argv[1:4])
-IMAGE = ('public.ecr.aws/docker/library/debian'
-         '@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c')
+DIGEST = 'sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c'
+# A registry gives an address only so much for nothing.
+PLACES = 'public.ecr.aws/docker/library/debian', 'mirror.gcr.io/library/debian'
 NAME = f'kiri-{os.getpid()}'
 NET = '10.89.77'
 # How many seconds a loss may cost beside the limit of a compile.
@@ -34,6 +35,18 @@ def podman(*args, **more):
     done = subprocess.run(['podman', *map(str, args)], capture_output=True, text=True, **more)
     assert done.returncode == 0, (args, done.stderr)
     return done.stdout.strip()
+
+
+def image():
+    for place in PLACES:
+        pull = subprocess.run(['podman', 'pull', '-q', f'{place}@{DIGEST}'], capture_output=True, text=True)
+        if pull.returncode == 0:
+            return f'{place}@{DIGEST}'
+        print(pull.stderr.strip(), file=sys.stderr)
+    raise SystemExit('no registry has the image')
+
+
+IMAGE = image()
 
 
 def files(name, size):
