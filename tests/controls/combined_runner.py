@@ -1348,6 +1348,68 @@ def state_in_the_target():
     print(f'state in the target: passed; {c.count} cargo runs')
 
 
+def state_without_result():
+    """The result of a compile is not stored if a file changed meanwhile. Its state is, unless that file could have named one for the assembler."""
+    def make(ws, n):
+        write(ws / 'Cargo.toml', '[package]\nname="app"\nversion="0.1.0"\nedition="2021"\n[workspace]\n[dependencies]\nmakes={path="makes"}\n')
+        write(ws / 'makes/Cargo.toml', '[package]\nname="makes"\nversion="0.1.0"\nedition="2021"\n[lib]\nproc-macro=true\n')
+        write(ws / 'makes/src/lib.rs', """#[proc_macro] pub fn file(_: proc_macro::TokenStream)->proc_macro::TokenStream {
+    std::fs::write(std::env::var("OUT_DIR").unwrap() + "/made", "made").unwrap();
+    r#"include_str!(concat!(env!("OUT_DIR"), "/made"))"#.parse().unwrap()
+}
+""")
+        write(ws / 'build.rs', 'fn main() {println!("cargo::rerun-if-changed=build.rs");}\n')
+        write(ws / 'src/main.rs', 'fn main() {}\n')
+        # So that a change of one file is a small one.
+        for i in range(4):
+            write(ws / f'src/part{i}.rs', '')
+    c = Case('state-without-result', make, dict(app='app', leaf='app'), f'file://{top}/state-without-result/store')
+    write(c.root / 'home/config.toml', '')
+    main, edited, c.cmd = c.ws / 'src/main.rs', c.ws / 'src/edited.rs', 'run'
+    program = 'mod edited; mod part0; mod part1; mod part2; mod part3;\nfn main() {println!("total {} {}", %s, edited::value());}\n'
+
+    def build(what, phases, total, reason=''):
+        """On an empty target: what plain Cargo makes, and what became of the state."""
+        want, got = c.run(args=['-p', 'app']), c.run({}, args=['-p', 'app'])
+        assert want.stdout == got.stdout == f'total {total}\n', ('wrong restore', what, want.stdout, got.stdout)
+        app = [e for e in c.events if e.get('crate') == 'app']
+        said = [(e['phase'], e.get('reason')) for e in app]
+        assert [p for p, _ in said if p.startswith('state')] == phases, (what, said)
+        assert reason in ''.join(r for p, r in said if p == 'library_local'), (what, said)
+
+    def source(value, seed):
+        edited.write_text(f'pub fn value()->u64 {{{value}}}\n')
+        main.write_text(program % 'makes::file!()' + ''.join(SLOW % (f'LONG{i}', seed + i) for i in range(8)))
+    changed = 'source changed during compilation: '
+    source(1, 0)
+    build('a macro writes', ['state_not_loaded', 'state_stored'], 'made 1', changed)
+    source(2, 0)
+    build('an edit', ['state_loaded', 'state_not_stored'], 'made 2', changed)
+
+    # An edit after rustc has read the file takes the assembler's file out of it.
+    shim, during, blob = c.root / 'rustc', c.root / 'during', c.root / 'blob'
+    shim.write_text(shim.read_text().replace('os.execv', """import subprocess
+during = %r
+if 'app' in a and os.path.exists(during):
+    code = subprocess.run([RUSTC, *a]).returncode
+    os.rename(during, %r)
+    sys.exit(code)
+os.execv""".replace('RUSTC', repr(str(sdk / 'rustc'))) % (str(during), str(edited))))
+    main.write_text(program % '"none"' + ''.join(SLOW % (f'LONG{i}', 20 + i) for i in range(8)))
+    named = 'core::arch::global_asm!(".pushsection ' + RODATA + '", ".globl ' + C + 'control_blob", "' + C + 'control_blob: .incbin \\"%s\\"", ".popsection");\nextern "C" { static control_blob: u8; }\npub fn value()->u64 {(unsafe{control_blob}) as u64}\n' % blob
+    blob.write_text('A')
+    edited.write_text(named)
+    during.write_text('pub fn value()->u64 {0}\n')
+    shutil.rmtree(c.root / 'store')
+    c.run({}, args=['-p', 'app'])
+    phases = [e['phase'] for e in c.events if e.get('crate') == 'app']
+    assert 'library_local' in phases and not during.exists() and 'state_stored' not in phases, c.events
+    edited.write_text(named)
+    blob.write_text('B')
+    build('the assembler\'s file', ['state_not_loaded'], 'none 66', 'an incremental compile with assembler includes')
+    print(f'state without a result: passed; {c.count} cargo runs')
+
+
 class Line:
     """A slow line to the server at `url`: everything that comes back shares `rate` bytes per second."""
     def __init__(self, url, rate):
@@ -1665,6 +1727,7 @@ try:
     (top / 'sources').mkdir(mode=0o700)
     sources()
     state_in_the_target()
+    state_without_result()
     for kind, url in stores:
         pipeline(url)
         killed(url)

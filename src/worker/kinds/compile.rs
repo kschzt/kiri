@@ -367,6 +367,25 @@ impl Action for Compile {
     ) -> Result<()> {
         unchanged(self, reads, libraries, before, start)
     }
+    /// rustc goes on from the contents that it read, and compares them with the present ones.
+    /// Only what the assembler includes it does not compare, and whether there is any shows in
+    /// the sources and libraries. So these must be the ones that it read. In `OUT_DIR` a macro
+    /// writes before rustc reads.
+    fn keeps_alone(&self, start: Time, reads: &Inputs, libraries: &Libraries) -> bool {
+        let out = self.given.var("OUT_DIR").map(PathBuf::from);
+        let out: Vec<_> = out
+            .into_iter()
+            .flat_map(|d| [d.canonicalize().ok(), Some(d)])
+            .flatten()
+            .collect();
+        let same = |p: &PathBuf| {
+            out.iter().any(|d| p.starts_with(d))
+                || fs::metadata(p).is_ok_and(|m| newest(&m) < start)
+        };
+        self.request.watch.is_some()
+            && reads.files.iter().all(same)
+            && dependencies(self, reads, libraries, start).is_ok()
+    }
     fn teach(&self, reads: &Inputs, stage: &Stage) -> Result<()> {
         for n in &self.unit.slots[1..] {
             note(self, reads, n, &stage.describe(n)?.0);
@@ -939,7 +958,6 @@ fn unchanged(
     mut old: Listing,
     start: Time,
 ) -> Result<()> {
-    let u = &c.unit;
     let mut now = c.package();
     if inputs.macros.is_empty() {
         old.retain(|p, _| inputs.files.contains(p));
@@ -958,6 +976,11 @@ fn unchanged(
             ensure!(same, "source changed during compilation: {}", p.display());
         }
     }
+    dependencies(c, inputs, libraries, start)
+}
+/// The same for libraries, and for what an assembler or a linker read.
+fn dependencies(c: &Compile, inputs: &Inputs, libraries: &Libraries, start: Time) -> Result<()> {
+    let u = &c.unit;
     let mut built: Vec<PathBuf> = u.externs.iter().map(|(_, p)| p.clone()).collect();
     built.extend(inputs.macros.iter().cloned());
     built.extend(assembles(c, inputs)?);

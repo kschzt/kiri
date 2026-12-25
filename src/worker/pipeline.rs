@@ -109,6 +109,13 @@ pub trait Action: Send + Sync + 'static {
         after: &Self::After,
     ) -> Result<()>;
 
+    /// Whether `keep` may follow a run whose result is not stored, although `reads` is known.
+    /// Not if it read something it did not report: whoever went on from it would not notice a
+    /// change there either.
+    fn keeps_alone(&self, _: Time, _: &Self::Reads, _: &Self::After) -> bool {
+        false
+    }
+
     /// Remember what the commands that use the stored files need.
     fn teach(&self, _: &Self::Reads, _: &Stage) -> Result<()> {
         Ok(())
@@ -119,8 +126,8 @@ pub trait Action: Send + Sync + 'static {
     fn prepare(&self) -> Option<PathBuf> {
         None
     }
-    /// Only after the result was stored: keep what makes a later run quicker. `replace`:
-    /// what is stored now made the command crash.
+    /// After the result was stored, or if it `keeps_alone`: keep what makes a later run
+    /// quicker. `replace`: what is stored now made the command crash.
     fn keep(&self, _: &Cost, _replace: bool) {}
     /// The server's result was used instead of a run: so was what `keep` stored there.
     fn renew(&self) {}
@@ -331,10 +338,21 @@ impl<A: Action> Ran<A> {
     fn publish(self) {
         let (services, action, replace) = (self.services, Arc::clone(&self.action), self.replace);
         let (cost, mut times) = (self.run.cost.clone(), self.times.clone());
-        let began = Instant::now();
-        let ready = match self.key() {
+        let (began, mut alone) = (Instant::now(), false);
+        let kept = Arc::clone(&action);
+        let keep = move || {
+            let keep = move |_| kept.keep(&cost, replace);
+            services.queue.add(Step::State, None, keep);
+        };
+        let ready = match self.key(&mut alone) {
             Ok(ready) => ready,
-            Err(e) => return not_stored(services, &*action, times, &e),
+            Err(e) => {
+                not_stored(services, &*action, times, &e);
+                if alone {
+                    keep();
+                }
+                return;
+            }
         };
         times["key_ms"] = json!(ms(began));
         times["key"] = json!(ready.key.hash);
@@ -351,13 +369,11 @@ impl<A: Action> Ran<A> {
                 return not_stored(services, &*action, times, &e);
             }
             tell(services, &*action, "published", times);
-            // Not after a run that read something it did not report: whoever went on from it
-            // would not notice a change there either.
-            let keep = move |_| action.keep(&cost, replace);
-            services.queue.add(Step::State, None, keep);
+            keep();
         });
     }
-    fn key(self) -> Result<Ready> {
+    /// `alone`: whether `keep` may follow although this fails.
+    fn key(self, alone: &mut bool) -> Result<Ready> {
         let (action, stage) = (&*self.action, &self.stage);
         let (digests, out, places) = (&self.services.digests, action.out(), action.places());
         let (selector, before, start) = (&self.selector, self.before, self.start);
@@ -365,7 +381,9 @@ impl<A: Action> Ran<A> {
         let decided = (|| {
             let reads = action.reads(&self.run, stage, &self.after)?;
             // Read the inputs before looking for changes, so that none is missed.
-            let key = action.key(selector, &reads, Some(&self.after))?;
+            let key = action.key(selector, &reads, Some(&self.after));
+            *alone = action.keeps_alone(start, &reads, &self.after);
+            let key = key?;
             action.unchanged(before, start, &reads, &self.after)?;
             files::unreplaced(&self.read)?;
             ensure!(self::selector(action)? == *selector, "an input changed");

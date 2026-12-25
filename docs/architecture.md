@@ -99,7 +99,7 @@ With `CI` set the queue never waits. The machine may be gone after the build, so
 
 Making keys and filling a local store only get the processor and disk time that nobody else wants (on Linux). The exchange with a shared store has normal priority: its time limits must measure the store, not a delay of Kiri's own.
 
-Three steps of an action concern speed only. `prepare` runs just before the command and may fill a folder with what makes it quicker. `keep` runs after the result was stored and saves that for others. `renew` runs when a server's result was used instead, and tells the server that what `keep` stored there is still wanted. A compile uses them for rustc's incremental state: `prepare` loads the state made from the most similar sources, and `keep` stores one only if it is far from those that are there ([the rules](cache.md#incremental-builds)). None may change the result: if the command crashes over what `prepare` brought, it runs again without.
+Three steps of an action concern speed only. `prepare` runs just before the command and may fill a folder with what makes it quicker. `keep` runs after the result was stored, or could not be although the run is understood, and saves that for others. `renew` runs when a server's result was used instead, and tells the server that what `keep` stored there is still wanted. A compile uses them for rustc's incremental state: `prepare` loads the state made from the most similar sources, and `keep` stores one only if it is far from those that are there ([the rules](cache.md#incremental-builds)). None may change the result: if the command crashes over what `prepare` brought, it runs again without.
 
 **An action** is a command whose result can be stored. `trait Action` lists what is particular to its kind:
 
