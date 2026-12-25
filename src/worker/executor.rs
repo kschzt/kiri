@@ -117,6 +117,17 @@ impl Request {
         let first = self.args.first();
         !first.is_some_and(|a| a.as_encoded_bytes().starts_with(b"-"))
     }
+    /// The rustc that Cargo named, also after a wrapper.
+    pub fn tool(&self) -> &OsStr {
+        let first = self.args.first().filter(|_| self.wrapped());
+        first.unwrap_or(&self.program)
+    }
+    pub fn set_tool(&mut self, tool: OsString) {
+        match self.wrapped() && !self.args.is_empty() {
+            true => self.args[0] = tool,
+            false => self.program = tool,
+        }
+    }
     /// What starts the compiler: the program, after a wrapper with rustc's path.
     pub fn compiler(&self) -> Command {
         let mut c = self.start(&self.program);

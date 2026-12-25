@@ -721,7 +721,7 @@ def apple():
 
 
 def started():
-    """The same tests, started in each usual way. rustup's Cargo sets DYLD_FALLBACK_LIBRARY_PATH, the toolchain's own does not."""
+    """The same tests, started in each usual way. rustup's Cargo sets where programs find libraries, the toolchain's own does not."""
     def make(ws, n):
         write(ws / 'Cargo.toml', '[workspace]\nresolver="2"\nmembers=["*"]\nexclude=["target"]\n')
         package(ws / 'sign', 'sign', '[lib]\nproc-macro=true')
@@ -734,12 +734,21 @@ def started():
     assert rustup, 'this case needs rustup'
     # Each Cargo finds its own compiler. A script in between would lose the variable.
     base = {k: v for k, v in c.stock.items() if k != 'RUSTC'}
-    # Homebrew puts scripts before rustup's programs. Cargo then starts the one for rustc, whose
-    # contents are in the key, and nothing is shared with the toolchain's own.
-    real = Path(rustup).resolve().parent.parent / 'libexec/bin'
-    managed = dict(PATH=f'{real if real.is_dir() else Path(rustup).parent}:/usr/bin:/bin', RUSTUP_TOOLCHAIN=sdk.parent.name,
+    managed = dict(PATH=f'{Path(rustup).parent}:/usr/bin:/bin', RUSTUP_TOOLCHAIN=sdk.parent.name,
                    RUSTUP_HOME=os.environ.get('RUSTUP_HOME', str(Path.home() / '.rustup')))
-    cargos = {"rustup's Cargo": managed, "the toolchain's Cargo": dict(PATH=c.stock['PATH'])}
+    # Homebrew puts such scripts before rustup's programs. There they are what was found.
+    program = Path(rustup).resolve()
+    if (program.parent.parent / 'libexec/bin').is_dir():
+        program = program.parent.parent / 'libexec/bin/rustup'
+    for name in ('rustup', 'cargo', 'rustc', 'rustdoc'):
+        proxy, script = c.root / 'proxies' / name, c.root / 'scripts' / name
+        proxy.parent.mkdir(exist_ok=True)
+        proxy.symlink_to(program)
+        write(script, f'#!/bin/bash\nRUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS="/none.toml" exec "{proxy}"  "$@"\n')
+        script.chmod(0o755)
+    cargos = {"rustup's Cargo": managed, "the toolchain's Cargo": dict(PATH=c.stock['PATH']),
+              "Homebrew's Cargo": dict(managed, PATH=f'{c.root}/scripts:/usr/bin:/bin'),
+              'a toolchain named by its path': dict(managed, RUSTUP_TOOLCHAIN=str(sdk.parent))}
     commands = {'cargo test': (['cargo'], dict(RUSTC_WRAPPER=str(worker)))}
     if worker.name == 'kiri':
         (c.root / 'bin').mkdir()
@@ -786,6 +795,13 @@ def started():
     # rustc only warns. Neither result is the other's.
     stripped = lambda: ('warning: strip' in c.q.stderr, {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in c.target.rglob('*')
                         if p.is_file() and p.stat().st_mode & 0o100 and p.suffix in ('', '.dylib')})
+    # Here only rustc comes through rustup, which then adds what Cargo did not get. Cargo would
+    # pass over rustup if the toolchain had its name.
+    (c.root / 'half').mkdir()
+    for name in ('rustup', 'rustc'):
+        (c.root / 'half' / name).symlink_to(program)
+    half = "the toolchain's Cargo with rustup's rustc"
+    cargos[half] = dict(managed, PATH=f"{c.root}/half:{c.stock['PATH']}", RUSTUP_TOOLCHAIN=str(sdk.parent))
     for cargo in [*cargos] * 2:
         run('cargo test', cargo, on=False, args=['--release'])
         want = stripped()
@@ -793,6 +809,21 @@ def started():
             compiled = run('cargo test', cargo, args=['--release'])
             assert stripped() == want, ('wrong restore', cargo, stripped(), want)
         assert not compiled, (cargo, compiled)
+
+    # The same with a linker that looks at the variable. Only macOS has it in the key.
+    if not MAC:
+        cc = c.root / 'cc'
+        write(cc, f'#!/bin/sh\ncase ":$LD_LIBRARY_PATH:" in *:{sdk.parent}/lib:*) id=0x01;; *) id=0x02;; esac\nexec /usr/bin/cc "$@" -Wl,--build-id=$id\n')
+        cc.chmod(0o755)
+        job = dict(args=['--release'], RUSTFLAGS=f'-Clinker={cc}')
+        run('cargo test', half, on=False, **job)
+        want = stripped()
+        for _ in range(2):
+            compiled = run('cargo test', half, **job)
+            assert stripped() == want, ('not what plain Cargo builds', stripped(), want)
+        assert not compiled, compiled
+        print(f'ways to start: passed; {c.count} cargo runs')
+        return
 
     # A linker that finds a library of its own through the variable.
     probe = c.root / 'probe'
@@ -834,9 +865,10 @@ cases = dict(
     packed=lambda: debug_info('packed'),
     unpacked=lambda: debug_info('unpacked'),
     default=default_debug_info,
-    responses=responses)
+    responses=responses,
+    started=started)
 if MAC:
-    cases |= dict(apple=apple, started=started)
+    cases['apple'] = apple
 try:
     for case in sys.argv[3:] or cases:
         cases[case]()
