@@ -90,10 +90,10 @@ impl Place {
 /// Many are half the square root: 1 of 4, 5 of 100, 15 of 900. With a fixed part of the files,
 /// large crates would hardly ever store any. But one file that is used everywhere can cost as
 /// much, and the next compile from the old state would pay for it again. So it is also worth it
-/// if the old one left more than a quarter of the work. Some crates take that long after every
+/// if the old one left more than a third of the work. Some crates take that long after every
 /// edit, whatever the state, and only a compile that was much longer than the `quickest` tells.
 fn better(changed: usize, all: usize, took: u64, without: u64, quickest: Option<u64>) -> bool {
-    let much = 4 * took > without && quickest.is_none_or(|q| 2 * took > 3 * q);
+    let much = 3 * took > without && quickest.is_none_or(|q| 2 * took > 3 * q);
     changed > 0 && (4 * changed * changed >= all || much)
 }
 /// The list and `n` pieces. A store keeps files with such names as they are.
@@ -667,7 +667,7 @@ mod tests {
         let least = |all| (0..).find(|n| better(*n, all, 0, 9, None)).unwrap();
         assert_eq!([1, 4, 5, 16, 100, 900].map(least), [1, 1, 2, 2, 5, 15]);
         let much = |took, quickest| better(1, 900, took, 100, quickest);
-        assert!(much(26, None) && !much(25, None));
+        assert!(much(34, None) && !much(33, None));
         assert!(much(61, Some(40)) && !much(60, Some(40)));
         // The next compile would start from the same sources with either.
         assert!(!better(0, 900, 100, 100, None));
