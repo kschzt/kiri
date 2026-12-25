@@ -58,8 +58,8 @@ pub struct Compile {
     printed: OnceLock<String>,
     /// The files of the package, if the lookup had to find them.
     package: Mutex<Option<BTreeSet<PathBuf>>>,
-    /// Why it had no incremental state, if it could have had some.
-    without: OnceLock<Value>,
+    /// Why no store gave it incremental state, if one could have.
+    without: OnceLock<state::Without>,
     /// Where the state came from that it began with.
     loaded: OnceLock<Blob>,
     /// The sources that the compile read, and those of its libraries.
@@ -294,7 +294,7 @@ impl Action for Compile {
     /// rustc rewrites dep-info in place, so that one is copied.
     fn collect(&self, start: Time, run: &Run, stage: &mut Stage) -> Result<(Listing, Libraries)> {
         if let Some(why) = self.without.get() {
-            state::went_without(self.services, &self.given, why, run.cost.elapsed);
+            state::went_without(self.services, &self.given, why, &run.cost);
         }
         for (i, n) in self.unit.slots.iter().enumerate() {
             let from = self.unit.out.join(n);

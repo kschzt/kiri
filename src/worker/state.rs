@@ -41,6 +41,7 @@ use tokio::time::timeout;
 const LIST: &str = "state.json";
 const GONE: &str = "part of it is gone";
 const NOWHERE: &str = "no store has it";
+const THERE: &str = "already in the target";
 /// How much state a machine loads in a second. Only the order of magnitude matters.
 const LOAD: u64 = 300 << 20;
 /// How long a store takes to answer all that a load asks. A guess: with a store on the same
@@ -125,6 +126,12 @@ fn lock(session: &str) -> Option<String> {
 fn plain(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('.') && !name.contains('/')
 }
+/// Why a compile was given no state.
+pub struct Without {
+    event: Value,
+    /// The folders in which rustc may find some of its own.
+    there: Vec<String>,
+}
 /// Before a compile: if a store has state for `command` and rustc has none, put some in
 /// place, the one with the fewest changed files. Returns the folder that was filled, and the
 /// slot that the state came from. If there is none although it was looked for, `without` gets
@@ -134,7 +141,7 @@ pub fn load(
     request: &Request,
     command: &Blob,
     root: &Path,
-    without: &OnceLock<Value>,
+    without: &OnceLock<Without>,
 ) -> Option<(PathBuf, Blob)> {
     // rustc deletes a session that did not finish.
     let finished = |s: &String| !s.ends_with("-working");
@@ -220,17 +227,36 @@ pub fn load(
     missing["phase"] = json!("state_not_loaded");
     missing["ms"] = json!(passed());
     missing["key"] = short(command);
-    let _ = without.set(missing);
+    // Which folder belongs to this command shows only when rustc locks it. The name begins
+    // with that of the crate.
+    let name = request.operand("--crate-name").unwrap_or_default();
+    let name = format!("{}-", name.to_string_lossy());
+    let all = fs::read_dir(root).into_iter().flatten().flatten();
+    let all = all.filter_map(|e| e.file_name().into_string().ok());
+    let there = all.filter(|n| n.starts_with(&name) && used(n)).collect();
+    let _ = without.set(Without {
+        event: missing,
+        there,
+    });
     // This compile is one without state.
     remember(services, command, &Known::default());
     None
 }
-/// After a compile that took `elapsed`: one event that tells why it had no state. That of a
-/// quick compile is never stored, which is only known now, so it is not missing.
-pub fn went_without(services: &Services, request: &Request, why: &Value, elapsed: Duration) {
-    if why["reason"] != NOWHERE || !quick(elapsed.as_millis() as u64, 0) {
-        services.events.note(request, why.clone());
+/// After a compile: one event that tells why it had no state from a store. That of a quick
+/// compile is never stored, which is only known now, so it is not missing.
+pub fn went_without(services: &Services, request: &Request, why: &Without, cost: &Cost) {
+    let mut event = why.event.clone();
+    if event["reason"] == NOWHERE {
+        if quick(cost.elapsed.as_millis() as u64, 0) {
+            return;
+        }
+        let folder = cost.lock.as_deref().and_then(Path::parent);
+        let folder = folder.and_then(|f| name(f).ok());
+        if folder.is_some_and(|f| why.there.contains(&f)) {
+            event["reason"] = json!(THERE);
+        }
     }
+    services.events.note(request, event);
 }
 /// Wait for `files`, which put `size` bytes into `dir`, unless the rest would take longer than
 /// half of a compile `without` them. Other loads may share the store's connection and be done

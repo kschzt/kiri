@@ -21,7 +21,7 @@ Each line of the file is one event as JSON. New lines are added at the end, so d
 | `library_local`, `script_local` | The result was not stored, or this command never is. `reason` says why. |
 | `library_store_error` | A store failed. `reason` says how. The command ran as usual. |
 | `library_crash` | The compiler crashed over a stored compiler state. It ran again without. |
-| `state_loaded`, `state_not_loaded` | A crate had to be compiled with an empty target folder: whether it got [compiler state](cache.md#incremental-builds). |
+| `state_loaded`, `state_not_loaded` | A crate had to be compiled, and Kiri knew of no state for it in the target folder: whether a store had [compiler state](cache.md#incremental-builds). |
 | `state_stored`, `state_not_stored` | Whether its new state was stored. |
 | `session` | One line at the end: `served` commands, of which `restored`. |
 
@@ -80,6 +80,7 @@ State only saves time. Without it, a crate is compiled as Cargo would compile it
 | Reason | Meaning |
 |---|---|
 | `no store has it` | Nobody compiled this crate with this command and compiler at this path, or the server has dropped its state. If it comes often on a shared store, the store is [too small](shared-store.md#when-it-is-full). |
+| `already in the target` | No store has it, but the target folder already had state for this command, for example from plain Cargo. Nothing is missing. |
 | `part of it is gone` | The server dropped some of its files. The same advice. |
 | `the store takes long to answer`, `the rest would take … s, and a compile without state … s` | Loading would not have paid. The connection is slow or busy. |
 | `a store does not answer` | See [below](#kiri-prints-a-line). |
