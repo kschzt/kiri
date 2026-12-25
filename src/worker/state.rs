@@ -90,9 +90,11 @@ impl Place {
 /// Many are half the square root: 1 of 4, 5 of 100, 15 of 900. With a fixed part of the files,
 /// large crates would hardly ever store any. But one file that is used everywhere can cost as
 /// much, and the next compile from the old state would pay for it again. So it is also worth it
-/// if the old one left more than a quarter of the work.
-fn better(changed: usize, all: usize, took: u64, without: u64) -> bool {
-    changed > 0 && (4 * changed * changed >= all || 4 * took > without)
+/// if the old one left more than a quarter of the work. Some crates take that long after every
+/// edit, whatever the state, and only a compile that was much longer than the `quickest` tells.
+fn better(changed: usize, all: usize, took: u64, without: u64, quickest: Option<u64>) -> bool {
+    let much = 4 * took > without && quickest.is_none_or(|q| 2 * took > 3 * q);
+    changed > 0 && (4 * changed * changed >= all || much)
 }
 /// The list and `n` pieces. A store keeps files with such names as they are.
 fn names(n: usize) -> Vec<String> {
@@ -151,6 +153,7 @@ pub fn load(
     let used = |folder: &str| sessions(&root.join(folder)).iter().any(finished);
     // Only the entry names the folder. After an edit there is no need to ask for it again.
     let known = recall(services, command);
+    let quickest = known.as_ref().and_then(|k| k.quickest);
     if known.is_some_and(|k| used(&k.folder) || k.ms > 0 && quick(k.ms, 0)) {
         return None;
     }
@@ -185,7 +188,7 @@ pub fn load(
                 "damaged entry"
             );
             if used(&place.folder) {
-                remember(services, command, &Known::of(&place));
+                remember(services, command, &Known::of(&place, quickest));
                 return Ok(None);
             }
             let _ = fs::create_dir_all(root);
@@ -208,7 +211,7 @@ pub fn load(
             let folder = root.join(&place.folder);
             let _ = fs::remove_dir(&folder);
             fs::rename(made, &folder)?;
-            remember(services, command, &Known::of(&place));
+            remember(services, command, &Known::of(&place, quickest));
             let _ = db.used(&key);
             Ok(Some(folder))
         });
@@ -330,12 +333,16 @@ struct Known {
     folder: String,
     /// `Place::ms`
     ms: u64,
+    /// The quickest compile here, with state or without.
+    #[serde(default)]
+    quickest: Option<u64>,
 }
 impl Known {
-    fn of(place: &Place) -> Self {
+    fn of(place: &Place, quickest: Option<u64>) -> Self {
         Self {
             folder: place.folder.clone(),
             ms: place.ms,
+            quickest,
         }
     }
 }
@@ -523,6 +530,8 @@ pub fn store(
         let took = cost.elapsed.as_millis() as u64;
         known.folder = name(folder)?;
         known.ms = known.ms.max(took);
+        let quickest = known.quickest;
+        known.quickest = Some(quickest.map_or(took, |q| q.min(took)));
         // Also if nothing is stored: the next compile need not ask then.
         remember(services, command, &known);
         let session = latest(folder, lock)?;
@@ -540,7 +549,7 @@ pub fn store(
         changed = near.map(|(n, _)| n);
         let better = |n, i: usize| {
             let without = there[i].as_ref().map_or(0, |p| p.ms);
-            better(n, read.len(), took, without)
+            better(n, read.len(), took, without, quickest)
         };
         let slot = match (crashed, near) {
             (Some(slot), _) => slot,
@@ -587,7 +596,7 @@ pub fn store(
             db.file(command, slot, slot, 1)
         };
         services.stores.everywhere(send, |_, _| ())?;
-        remember(services, command, &Known::of(&place));
+        remember(services, command, &Known::of(&place, known.quickest));
         Ok(Ok((size, place.packed())))
     };
     let mut event = match sent() {
@@ -655,11 +664,13 @@ mod tests {
     }
     #[test]
     fn state_is_stored_when_the_nearest_is_far_or_left_much_to_do() {
-        let least = |all| (0..).find(|n| better(*n, all, 0, 9)).unwrap();
+        let least = |all| (0..).find(|n| better(*n, all, 0, 9, None)).unwrap();
         assert_eq!([1, 4, 5, 16, 100, 900].map(least), [1, 1, 2, 2, 5, 15]);
-        assert!(better(1, 900, 26, 100) && !better(1, 900, 25, 100));
+        let much = |took, quickest| better(1, 900, took, 100, quickest);
+        assert!(much(26, None) && !much(25, None));
+        assert!(much(61, Some(40)) && !much(60, Some(40)));
         // The next compile would start from the same sources with either.
-        assert!(!better(0, 900, 100, 100));
+        assert!(!better(0, 900, 100, 100, None));
     }
     #[test]
     fn the_state_with_the_fewest_changed_files_is_nearest() {

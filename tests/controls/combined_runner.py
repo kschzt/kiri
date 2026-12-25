@@ -1222,7 +1222,7 @@ def states(shared):
         edited.write_text(good.replace('1', '14') + long % ('EDIT', '14'))
         c.run(lost, keep=True, args=show)
         assert 'low' in c.phase('state_stored'), c.events
-        edited.write_text(good.replace('1', '15') + long % ('EDIT', '15'))
+        edited.write_text(good.replace('1', '15') + long % ('EDIT', '14'))
         c.run(lost, keep=True, args=show)
         assert 'low' not in c.phase('state_stored'), c.events
         # The list alone, without the packed pieces, is of no use.
