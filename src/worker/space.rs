@@ -1,5 +1,6 @@
 //! Files that Kiri makes itself before it can store them. They are on the disk of the store,
 //! never in TMPDIR, which can be small or in memory. A disk must not get full because of them.
+use super::services::at;
 use anyhow::{bail, Result};
 use std::{
     fmt, fs, io,
@@ -25,7 +26,7 @@ impl Space {
     /// A folder below `parent`. Those of processes that were killed go.
     pub fn new(parent: &Path) -> io::Result<Arc<Self>> {
         let all = parent.join(FOLDER);
-        fs::create_dir_all(&all)?;
+        fs::create_dir_all(&all).map_err(|e| at(&all, e))?;
         // Nobody deletes a folder that is there but not locked yet.
         let turn = fs::File::open(&all)?;
         turn.lock()?;

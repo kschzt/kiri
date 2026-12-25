@@ -13,13 +13,12 @@ use crate::{
         limit,
         queue::{self, Pace},
         serve,
-        services::{ci, folder, Services},
+        services::{at, ci, folder, Services},
         state::ask_for_states,
         toolchain::compiler,
         Host, Streams,
     },
 };
-use anyhow::Result;
 use std::{
     env,
     fs::{self, File},
@@ -42,12 +41,12 @@ use std::{
 use tokio::io::{unix::AsyncFd, Interest};
 
 /// Where the session of `owner` listens.
-fn endpoint(owner: &Process) -> Option<PathBuf> {
-    Some(folder()?.join(format!("{}-{}", owner.pid, owner.started)))
+fn endpoint(owner: &Process) -> io::Result<PathBuf> {
+    Ok(folder()?.join(format!("{}-{}", owner.pid, owner.started)))
 }
 /// Where the session of this `kiri` command will listen.
-pub(super) fn own() -> Option<PathBuf> {
-    endpoint(&Process::read(id())?)
+pub(super) fn own() -> io::Result<PathBuf> {
+    endpoint(&Process::read(id()).ok_or(io::ErrorKind::NotFound)?)
 }
 /// The owner of the session for this process, and where that listens.
 fn place() -> Option<(Process, PathBuf)> {
@@ -59,7 +58,7 @@ fn place() -> Option<(Process, PathBuf)> {
     };
     named().or_else(|| {
         let cargo = cargo()?;
-        let path = endpoint(&cargo)?;
+        let path = endpoint(&cargo).ok()?;
         Some((cargo, path))
     })
 }
@@ -114,7 +113,8 @@ fn start(owner: Process, path: &Path, cargo: Option<Process>) -> io::Result<Unix
 pub(super) fn bind(path: &Path) -> io::Result<(Option<UnixListener>, UnixStream)> {
     // Whoever cleans up temporary files may have removed it.
     path.parent().map_or(Ok(()), fs::create_dir_all)?;
-    let turn = File::create(path.with_file_name("starting"))?;
+    let turn = path.with_file_name("starting");
+    let turn = File::create(&turn).map_err(|e| at(&turn, e))?;
     turn.lock()?;
     // Someone else may have been quicker.
     if let Ok(session) = connect(path) {
@@ -138,9 +138,16 @@ fn run(
         0 => {
             detach(listener.as_raw_fd());
             queue::many_files();
-            // Without services everybody sees that the session is gone.
-            if let Ok(services) = Services::new() {
-                listen(Box::leak(Box::new(services)), listener, &owner, cargo, path);
+            match Services::new() {
+                Ok(s) => listen(Box::leak(Box::new(s)), listener, &owner, cargo, path),
+                // Everybody sees that the session is gone. The first to connect is the `kiri`
+                // command, and that reads why at the end.
+                Err(e) => {
+                    let _ = listener.set_nonblocking(true);
+                    if let Ok((mut first, _)) = listener.accept() {
+                        let _ = send(&mut first, &First::Err(e.to_string()));
+                    }
+                }
             }
             unsafe { libc::_exit(0) }
         }
@@ -158,10 +165,12 @@ fn shortly<T>(path: &Path, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result
 /// Cargo has ended, so tell its session. A machine that runs CI may be gone in a moment, so
 /// wait there until the store has everything, also from earlier builds. Elsewhere the sessions
 /// go on alone.
-pub(super) fn finish(path: &Path, started: Option<UnixStream>) {
-    let end = |mut session: UnixStream| -> Result<()> {
-        send(&mut session, &Ask::End)?;
-        let (said, left, asking): (String, usize, usize) = recv(&mut session)?;
+pub(super) fn finish(path: Option<&Path>, started: Result<UnixStream, String>) {
+    let end = |mut session: UnixStream| -> Result<(), String> {
+        // One that could not start is gone, and has told why.
+        let _ = send(&mut session, &Ask::End);
+        let first = recv::<First>(&mut session);
+        let (said, left, asking) = first.map_err(|_| "the session ended early")??;
         tell(&said);
         if ci() && left > 0 {
             // Questions about what is there already save nothing.
@@ -170,15 +179,19 @@ pub(super) fn finish(path: &Path, started: Option<UnixStream>) {
             if left > 0 {
                 tell(&format!("saving {left} result{s} to the store"));
             }
-            tell(&recv::<String>(&mut session)?);
+            let lost = |_| "the session ended before everything was saved".to_owned();
+            tell(&recv(&mut session).unwrap_or_else(lost));
         }
         Ok(())
     };
-    // The same one, except if its name was gone and a compile started another.
-    for session in [connect(path).ok(), started].into_iter().flatten() {
-        let _ = end(session);
+    // The same one, except if its name was gone and a compile started another. Then the second
+    // time nobody answers.
+    let named = path.and_then(|p| connect(p).ok()).map(end);
+    let started = started.and_then(end);
+    if let Err(why) = named.unwrap_or(Err(String::new())).or(started) {
+        tell(&format!("this build ran without the cache: {why}"));
     }
-    if ci() {
+    if let Some(path) = path.filter(|_| ci()) {
         let all = path.parent().and_then(|d| fs::read_dir(d).ok());
         let all = all.into_iter().flatten().flatten();
         let sessions = all.filter(|e| e.file_type().is_ok_and(|t| t.is_socket()));
@@ -192,6 +205,8 @@ pub(super) fn finish(path: &Path, started: Option<UnixStream>) {
         }
     }
 }
+/// What a session answers at the end of its `kiri`, or why it could not start.
+type First = Result<(String, usize, usize), String>;
 pub(super) fn tell(text: &str) {
     if !text.is_empty() {
         eprintln!("kiri: {text}");
@@ -298,7 +313,8 @@ fn listen(
             // In this order: a round may end meanwhile.
             let asking = services.used.asking();
             let left = (s.active + queue.left()).max(asking);
-            let _ = send(command, &(services.events.take_said(), left, asking));
+            let first = First::Ok((services.events.take_said(), left, asking));
+            let _ = send(command, &first);
         }
         // It keeps its name meanwhile: somebody may ask it to finish.
         loop {

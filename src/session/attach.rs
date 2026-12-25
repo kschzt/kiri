@@ -3,7 +3,7 @@ use super::{server, signals, wire::ENDPOINT};
 use std::{
     env,
     ffi::{OsStr, OsString},
-    fs,
+    fs, io,
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
     process::Command,
@@ -16,33 +16,44 @@ pub(super) struct Attached {
     /// Its socket until it runs. Cargo can be quicker than this command, and what it starts
     /// waits there.
     socket: Option<UnixListener>,
-    /// The one that this command started, also when its name is gone.
-    started: Option<UnixStream>,
+    /// The one that this command started, also when its name is gone, or why there is none.
+    /// None: nobody wanted one.
+    started: Option<Result<UnixStream, String>>,
 }
 impl Attached {
     pub(super) fn new(cargo: &mut Command, args: &[OsString]) -> Self {
         signals::end_together(cargo);
-        let path = attach(cargo, args);
-        let bound = path.as_deref().and_then(|p| server::bind(p).ok());
-        let (socket, started) = bound.map_or((None, None), |(l, s)| (l, Some(s)));
-        Self {
-            path,
-            socket,
-            started,
-        }
+        let mut new = Self {
+            path: None,
+            socket: None,
+            started: None,
+        };
+        let bound = attach(cargo, args).and_then(|path| {
+            new.path = path;
+            new.path.as_deref().map(server::bind).transpose()
+        });
+        new.started = match bound {
+            Ok(None) => None,
+            Ok(Some((socket, session))) => {
+                new.socket = socket;
+                Some(Ok(session))
+            }
+            Err(e) => Some(Err(e.to_string())),
+        };
+        new
     }
     /// Cargo runs. While this command has one thread, as it forks.
     pub(super) fn start(&mut self, cargo: u32) {
         // Closed here in any case: nobody may wait for a session that does not come.
         if let (Some(path), Some(socket)) = (&self.path, self.socket.take()) {
-            if server::start_for(cargo, path, &socket).is_err() {
-                self.started = None;
+            if let Err(e) = server::start_for(cargo, path, &socket) {
+                self.started = Some(Err(e.to_string()));
             }
         }
     }
     pub(super) fn finish(mut self) {
-        if let Some(path) = &self.path {
-            server::finish(path, self.started.take());
+        if let Some(started) = self.started.take() {
+            server::finish(self.path.as_deref(), started);
         }
     }
 }
@@ -55,18 +66,18 @@ impl Drop for Attached {
     }
 }
 /// Give Cargo a session, and this program as its compiler wrapper unless it has one.
-fn attach(cargo: &mut Command, args: &[OsString]) -> Option<PathBuf> {
+fn attach(cargo: &mut Command, args: &[OsString]) -> io::Result<Option<PathBuf>> {
     if crate::worker::off(env::var_os("KIRI").as_deref()) {
-        return None;
+        return Ok(None);
     }
     if let Some(own) = own_wrapper(args) {
         eprintln!("kiri: this build has a compiler wrapper of its own ({own}). Kiri caches what that hands on to it.");
     } else {
-        cargo.env("RUSTC_WRAPPER", env::current_exe().ok()?);
+        cargo.env("RUSTC_WRAPPER", env::current_exe()?);
     }
     let session = server::own()?;
     cargo.env(ENDPOINT, &session);
-    Some(session)
+    Ok(Some(session))
 }
 
 /// A compiler wrapper that the user or the project chose, unless it is this program.
