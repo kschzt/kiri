@@ -17,7 +17,7 @@ Each line of the file is one event as JSON. New lines are added at the end, so d
 |---|---|
 | `library_hit`, `script_hit` | Restored. `tier` says from where, `ms` how long it took. With `other_list` it was found through the [list of an earlier run](cache.md#finding-a-result). |
 | `library_miss`, `script_miss` | The store in `tier` has no result for these inputs, or a file of the result is gone. |
-| `library_published`, `script_published` | It ran and was stored. `run_ms` is the run itself, `own_ms` what Kiri took before it, `key_ms` and `upload_ms` what it took after it, while Cargo went on. `bound` names the folders the result [depends on](cache.md#another-checkout-or-build-folder). |
+| `library_published`, `script_published` | It ran and was stored. `run_ms` is the run itself, `own_ms` what Kiri took before it, `key_ms` and `upload_ms` what it took after it, while Cargo went on. `bound` names the folders the result [depends on](cache.md#another-checkout-or-build-folder), and `why` says [why it ran](#something-was-compiled-that-should-have-been-restored). |
 | `library_local`, `script_local` | The result was not stored, or this command never is. `reason` says why. |
 | `library_store_error` | A store failed. `reason` says how. The command ran as usual. |
 | `library_remote` | It ran on a [worker](remote-execution.md). `remote_ms` is all that took, and [its parts](measuring.md#where-the-time-of-a-remote-compile-goes) are beside it. `inputs` and `input_bytes` are what it needed, `output_bytes` what the service stored of it, `rounds` how often it ran there. |
@@ -35,7 +35,17 @@ jq -r 'select(.reason) | "\(.phase): \(.reason)"' /tmp/kiri.jsonl | sort | uniq 
 
 ## Something was compiled that should have been restored
 
-A miss doesn't say which input differs. That is [still to come](../ROADMAP.md). Until then:
+A miss doesn't say which input differs, but `library_published` and `script_published` do. They compare with the last time that the same command ran or was restored in this folder. `why` is one of these:
+
+| `why` | Meaning |
+|---|---|
+| `changed` | `changed` names up to ten inputs that differ, and `changes` says how many do: a path within the package, `library NAME`, `variable NAME`. |
+| `new command` | Kiri [remembers](cache.md#what-changed) no such command in this folder. Other flags, features, profiles or compilers make another command. |
+| `result gone` | Nothing changed, and no store had the result. |
+| `not known` | Something changed that has no name here, such as the C tools that a build script can find. |
+| `not kept` | `CI` is set. There Kiri doesn't remember inputs. |
+
+If that is not enough:
 
 - **On one machine, with the target folder kept,** ask Cargo: `cargo build -v` prints why a crate is `Dirty`.
 - **Between two machines,** compare the events of the same crate. If `argv_cwd_digest` differs, the command itself or its folder does: flags, features, profile, compiler path, or the place of the project. If it is the same, look at the contents: a source, a dependency that was itself compiled again, a variable the source reads, or another compiler or linker.

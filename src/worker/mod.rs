@@ -25,6 +25,7 @@ mod stage;
 pub mod state;
 mod store;
 pub mod toolchain;
+mod why;
 use executor::{propagate, Request, Run};
 use kinds::{launcher, recognise, Kind};
 use pipeline::Action;

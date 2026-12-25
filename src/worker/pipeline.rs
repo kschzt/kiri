@@ -11,6 +11,7 @@ use super::{
     space::{is_full, Full},
     stage::{Item, Stage},
     store::{Member, Restored, Store, Streams, Tier, LOOKUP},
+    why::{Memory, Seen},
 };
 use crate::{remote::within, Blob};
 use anyhow::{ensure, Result};
@@ -76,14 +77,18 @@ pub trait Action: Send + Sync + 'static {
     fn group(&self) -> Result<Blob> {
         self.selector()
     }
-    /// The full key: the present contents of what the last run read.
+    /// The command alone, whatever its inputs contain now.
+    fn command(&self) -> Result<Blob> {
+        self.group()
+    }
+    /// The full key: the present contents of what the last run read. And what is in it.
     /// `after` is there for a run that has just ended.
     fn key(
         &self,
         selector: &Blob,
         reads: &Self::Reads,
         after: Option<&Self::After>,
-    ) -> Result<Blob>;
+    ) -> Result<(Blob, Seen)>;
 
     /// What a run on another machine needs; an error if it cannot run there. None if this
     /// kind never does.
@@ -164,6 +169,7 @@ struct Way<A: Action> {
     reads: A::Reads,
     bound: Bound,
     key: Blob,
+    memory: Memory,
 }
 impl<A: Action> Way<A> {
     /// An error if a listed file is gone, for example.
@@ -171,12 +177,13 @@ impl<A: Action> Way<A> {
         let List { reads, bound } = serde_json::from_slice(&list)?;
         let places = action.places();
         let reads = places.located(reads)?;
-        let key = places.bind(&action.key(selector, &reads, None)?, &bound)?;
+        let (key, seen) = action.key(selector, &reads, None)?;
         Ok(Self {
             list,
             reads,
+            key: places.bind(&key, &bound)?,
             bound,
-            key,
+            memory: Memory { key, seen },
         })
     }
 }
@@ -282,9 +289,11 @@ pub enum Upload<A: Action> {
     Found(Found<A>),
 }
 pub struct Found<A: Action> {
+    services: &'static Services,
     action: Arc<A>,
     /// Whether a server had it.
     far: bool,
+    memory: Memory,
     /// If the nearest store does not have it.
     copy: Option<Copied<A>>,
 }
@@ -294,6 +303,7 @@ impl<A: Action> Upload<A> {
         match self {
             Self::Ran(u) => u.publish(),
             Self::Found(f) => {
+                f.memory.keep(f.services, &*f.action);
                 if f.far {
                     f.action.renew();
                 }
@@ -355,6 +365,7 @@ struct Ready {
     key: Blob,
     group: Blob,
     bound: Bound,
+    memory: Memory,
     /// When the run began.
     since: Time,
     streams: Streams,
@@ -388,6 +399,7 @@ impl<A: Action> Ran<A> {
         times["key_ms"] = json!(ms(began));
         times["key"] = json!(ready.key.hash);
         times["bound"] = json!(ready.bound);
+        ready.memory.keep(services, &*action).note(&mut times);
         let stage = ready.stage.clone();
         services.queue.add(Step::Store, Some(stage), move |room| {
             let began = Instant::now();
@@ -435,7 +447,7 @@ impl<A: Action> Ran<A> {
                 action.teach(reads, stage)?;
             }
         }
-        let (reads, key) = decided?;
+        let (reads, (key, seen)) = decided?;
         let streams = when_idle(|| {
             if !action.read_by_compiles() {
                 stage.teach(digests, out, read)?;
@@ -478,6 +490,7 @@ impl<A: Action> Ran<A> {
             group: places.bind(&action.group()?, &bound)?,
             selector: self.selector,
             bound,
+            memory: Memory { key, seen },
             since: start,
             streams,
             stage: Arc::new(self.stage),
@@ -568,6 +581,7 @@ fn lookup<A: Action>(
                 reads,
                 bound,
                 key,
+                memory,
             } = ways.swap_remove(n);
             let copy = (i > 0).then(|| -> Result<_> {
                 let mut held = Stage::new(&services.space)?;
@@ -610,17 +624,24 @@ fn lookup<A: Action>(
                 }
             }
             let streams = (places.real(&streams.0), places.real(&streams.1));
-            Ok(Some((key, streams, copy, other)))
+            Ok(Some((key, streams, copy, other, memory)))
         });
         match found {
-            Ok(Some((key, streams, copy, other))) => {
+            Ok(Some((key, streams, copy, other, memory))) => {
                 let mut more = json!({"tier":tier.name,"key":key.hash,"ms":ms(began)});
                 if other {
                     more["other_list"] = json!(true);
                 }
                 tell(services, action, "hit", more);
                 let (action, far) = (Arc::clone(owned), tier.is_server());
-                return Some((streams, Upload::Found(Found { action, far, copy })));
+                let found = Found {
+                    services,
+                    action,
+                    far,
+                    memory,
+                    copy,
+                };
+                return Some((streams, Upload::Found(found)));
             }
             Ok(None) => tell(services, action, "miss", why),
             Err(e) => failed(services, action, tier, &e),

@@ -35,6 +35,12 @@ A command that fails stores nothing. A test that fails later doesn't undo the co
 
 It doesn't matter where a command ran. A result from a remote worker has the same key as one from your own machine.
 
+## What changed
+
+For each command and folder Kiri remembers the inputs of the last time it ran or was restored: their names, and the beginning of their digests, never their contents or the values of variables. So it can [say what changed](troubleshooting.md#something-was-compiled-that-should-have-been-restored) when the command runs again. This is only for the explanation: no lookup and no key uses it. It is in Kiri's cache folder, takes a few megabytes for a project of 500 crates, and is forgotten 30 days after it last changed.
+
+With `CI` set Kiri keeps no such memory, because the machine is usually thrown away.
+
 ## Another checkout or build folder
 
 A second checkout, a Git worktree or another target directory can use what the first one stored. That works for most crates from a registry or from Git, and you don't have to set anything.

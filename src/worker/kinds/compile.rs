@@ -20,6 +20,7 @@ use crate::{
         stage::Stage,
         state,
         toolchain::{compiler, described, host, library_dirs, part_of},
+        why::Seen,
     },
     Blob,
 };
@@ -296,7 +297,12 @@ impl Action for Compile {
     fn group(&self) -> Result<Blob> {
         key(&(SELECTOR, &self.command))
     }
-    fn key(&self, selector: &Blob, reads: &Inputs, after: Option<&Libraries>) -> Result<Blob> {
+    fn key(
+        &self,
+        selector: &Blob,
+        reads: &Inputs,
+        after: Option<&Libraries>,
+    ) -> Result<(Blob, Seen)> {
         match after {
             Some(after) => {
                 if self.request.watch.is_some() {
@@ -664,7 +670,12 @@ impl Libraries {
         self.found.iter().flatten().flat_map(|(_, files)| files)
     }
 }
-fn product(c: &Compile, selector: &Blob, inputs: &Inputs, libraries: &Libraries) -> Result<Blob> {
+fn product(
+    c: &Compile,
+    selector: &Blob,
+    inputs: &Inputs,
+    libraries: &Libraries,
+) -> Result<(Blob, Seen)> {
     let (u, digests) = (&c.unit, &c.services.digests);
     ensure!(inputs.files.contains(&u.source), "wrong input list");
     let externs = u.externs.iter().map(|(_, p)| p);
@@ -710,13 +721,35 @@ fn product(c: &Compile, selector: &Blob, inputs: &Inputs, libraries: &Libraries)
     let vars: Vec<_> = names.iter().map(|k| (k, c.given.var(k))).collect();
     // An extern's metadata carries the hashes of everything below it.
     let externs: Vec<_> = u.externs.iter().map(|(n, p)| (n, p, &known[p])).collect();
-    let search = || -> Result<Vec<_>> {
+    let mut seen = Seen::default();
+    for (p, (contents, other)) in &files {
+        seen.file(&c.given, p, contents);
+        if let Some(p) = other_module(p).filter(|_| *other) {
+            seen.file(&c.given, &p, &());
+        }
+    }
+    for (p, now) in &extra {
+        match now {
+            (Some(contents), _) => seen.file(&c.given, p, contents),
+            (None, Some(real)) => seen.file(&c.given, p, real),
+            (None, None) => {}
+        }
+    }
+    vars.iter().for_each(|(k, v)| seen.variable(k, v));
+    externs.iter().for_each(|(n, _, b)| seen.library(n, b));
+    let own = |p: &&PathBuf| u.externs.iter().all(|(_, e)| e != *p);
+    let below = inputs.linked.iter().filter(own);
+    below.for_each(|p| seen.file(&c.given, p, &known[p]));
+    let search = |seen: &mut Seen| -> Result<Vec<_>> {
         let mut all = vec![];
         for ((k, d), found) in u.search.iter().zip(&libraries.found) {
             let files = match found {
                 Some((_, files)) => Some(each(files, |p| libraries.digest(digests, p))?),
                 None => None,
             };
+            for (p, b) in files.iter().flatten().filter(|(p, _)| own(p)) {
+                seen.file(&c.given, p, b);
+            }
             all.push((k, d, files));
         }
         Ok(all)
@@ -732,20 +765,26 @@ fn product(c: &Compile, selector: &Blob, inputs: &Inputs, libraries: &Libraries)
         let link = c
             .places
             .key(&(kind, selector, files, extra, vars, externs, linked))?;
-        return match u.bundles {
-            true => c.places.key(&("kiri/static-library/1", link, search()?)),
-            false => Ok(link),
+        let key = match u.bundles {
+            true => {
+                let found = search(&mut seen)?;
+                c.places.key(&("kiri/static-library/1", link, found))?
+            }
+            false => link,
         };
+        return Ok((key, seen));
     }
-    c.places.key(&(
+    let found = search(&mut seen)?;
+    let key = c.places.key(&(
         "kiri/compile/1",
         selector,
         files,
         extra,
         vars,
         externs,
-        search()?,
-    ))
+        found,
+    ))?;
+    Ok((key, seen))
 }
 /// The inputs of the compile that just finished, or an error if they may be incomplete.
 fn observed(c: &Compile, stage: &Stage, libraries: &Libraries) -> Result<Inputs> {
