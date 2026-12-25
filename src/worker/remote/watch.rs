@@ -4,7 +4,7 @@
 //! The kernel stops the processes at each system call that is not in HARMLESS, before it is
 //! done, so that the lists have what is there and what is not. A call that nobody here
 //! knows is listed too: then the answer may be another one than on the user's machine.
-use super::{ASKED, CHANGED, GONE, LOOKED, STARTED, STRANGE, TOOK};
+use super::{ASKED, CHANGED, CODE, GONE, LOOKED, SEEN, STARTED, STRANGE, TOOK};
 use crate::worker::asked::{Listener, ENVIRONMENT, STEP, TRAP};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -39,31 +39,43 @@ pub fn run(args: &[OsString]) -> io::Result<i32> {
     let mut seen = Seen::default();
     let began = Instant::now();
     let code = watch(command, expanded, &mut seen)?;
-    fs::write(to.join(TOOK), began.elapsed().as_micros().to_string())?;
-    if let Some(l) = &listener {
-        fs::copy(l.list(), to.join(ASKED))?;
-    }
+    let took = began.elapsed().as_micros();
     // What was made and is gone again changed nothing.
     let changed = seen.changed.iter();
     let changed = changed.filter(|(p, before)| **before || exists(p));
-    list(&to.join(GONE), &seen.gone)?;
-    list(&to.join(CHANGED), changed.map(|(p, _)| p))?;
-    list(&to.join(STRANGE), &seen.strange)?;
-    list(
-        &to.join(STARTED),
-        seen.started.iter().flat_map(|(p, by)| [p, by]),
+    let mut file = io::BufWriter::new(File::create(to.join(PART))?);
+    let mut part = |name: &str, all: &mut dyn Iterator<Item = &OsString>| {
+        file.write_all(name.as_bytes())?;
+        for n in all.filter(|n| !n.is_empty()) {
+            file.write_all(b"\0")?;
+            file.write_all(n.as_bytes())?;
+        }
+        file.write_all(b"\0\0")
+    };
+    part(CODE, &mut [code.to_string().into()].iter())?;
+    part(TOOK, &mut [took.to_string().into()].iter())?;
+    part(LOOKED, &mut seen.looked.iter())?;
+    part(GONE, &mut seen.gone.iter())?;
+    part(CHANGED, &mut changed.map(|(p, _)| p))?;
+    part(STRANGE, &mut seen.strange.iter())?;
+    part(
+        STARTED,
+        &mut seen.started.iter().flat_map(|(p, by)| [p, by]),
     )?;
-    list(&to.join(LOOKED), &seen.looked)?;
+    if let Some(l) = &listener {
+        let asked = fs::read(l.list())?;
+        let asked: Vec<_> = asked
+            .split(|b| *b == 0)
+            .map(|n| OsString::from_vec(n.into()))
+            .collect();
+        part(ASKED, &mut asked.iter())?;
+    }
+    file.flush()?;
+    // Whoever finds it has all of it.
+    fs::rename(to.join(PART), to.join(SEEN))?;
     Ok(code)
 }
-fn list<'a>(to: &Path, names: impl IntoIterator<Item = &'a OsString>) -> io::Result<()> {
-    let mut to = io::BufWriter::new(File::create(to)?);
-    for n in names {
-        to.write_all(n.as_bytes())?;
-        to.write_all(b"\0")?;
-    }
-    to.flush()
-}
+const PART: &str = "part";
 #[derive(Default)]
 struct Seen {
     /// Paths. One with a slash at the end was listed, `//` for the top.

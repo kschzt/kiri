@@ -5,7 +5,7 @@ if [ "$1" != inside ]; then
     "$unshare" -rm --root=/ --wd=/ true || exit 124
     exec "$unshare" -rm /bin/sh "$K/run.sh" inside
 fi
-mkdir -p "$ROOT/dev" "$ROOT/proc" "$ROOT/sys" "$ROOT/tmp" "$K/out" &&
+place && mkdir -p "$ROOT/dev" "$ROOT/proc" "$ROOT/sys" "$ROOT/tmp" "$K/out" &&
     mount --rbind /dev "$ROOT/dev" && mount --rbind /proc "$ROOT/proc" &&
     mount --rbind /sys "$ROOT/sys" || exit 124
 link() { mkdir -p "$ROOT${2%/*}"; ln -s "$1" "$ROOT$2"; }

@@ -4,9 +4,17 @@ use std::{
     collections::BTreeSet, ffi::OsStr, fs, os::unix::ffi::OsStrExt, path::Path, process::Command,
 };
 
-fn read(list: &Path) -> BTreeSet<Vec<u8>> {
-    let list = fs::read(list).unwrap();
-    list.split(|b| *b == 0).map(<[u8]>::to_vec).collect()
+/// The names in this part of what was seen.
+fn part(dir: &Path, name: &str) -> Vec<Vec<u8>> {
+    let seen = fs::read(dir.join("seen")).unwrap();
+    let mut names = seen.split(|b| *b == 0).map(<[u8]>::to_vec);
+    while let Some(part) = names.next() {
+        let all: Vec<_> = names.by_ref().take_while(|n| !n.is_empty()).collect();
+        if part == name.as_bytes() {
+            return all;
+        }
+    }
+    panic!("no part {name}")
 }
 fn watch(dir: &Path, script: &str) -> (i32, BTreeSet<Vec<u8>>) {
     let done = Command::new(env!("CARGO_BIN_EXE_kiri"))
@@ -15,7 +23,9 @@ fn watch(dir: &Path, script: &str) -> (i32, BTreeSet<Vec<u8>>) {
         .current_dir(dir.join("package"))
         .status()
         .unwrap();
-    (done.code().unwrap(), read(&dir.join("looked")))
+    let code = done.code().unwrap();
+    assert_eq!(part(dir, "code"), [code.to_string().into_bytes()]);
+    (code, part(dir, "looked").into_iter().collect())
 }
 
 #[test]
@@ -44,7 +54,6 @@ fn lists_what_a_program_looks_for() {
     assert_eq!(watch(&dir, "kill -9 $$").0, 137);
     // In this order; the first was started by whoever watches.
     watch(&dir, "/bin/cat /proc/version; :");
-    let started = fs::read(dir.join("started")).unwrap();
     let real = |p: &str| {
         fs::canonicalize(p)
             .unwrap()
@@ -53,8 +62,8 @@ fn lists_what_a_program_looks_for() {
     };
     let own = env!("CARGO_BIN_EXE_kiri").as_bytes().to_vec();
     let (sh, cat) = (real("/bin/sh"), real("/bin/cat"));
-    let expected = [&sh, &own, &cat, &sh].map(|p| [p, &b"\0"[..]].concat());
-    assert_eq!(started, expected.concat());
+    let expected = [&sh, &own, &cat, &sh].map(Vec::clone);
+    assert_eq!(part(&dir, "started"), expected);
 }
 #[test]
 fn lists_what_it_cannot_compare() {
@@ -65,9 +74,9 @@ fn lists_what_it_cannot_compare() {
     }
     fs::write(dir.join("package/here"), "").unwrap();
     let texts = |list: &str| {
-        let list = read(&dir.join(list)).into_iter();
-        let list = list.map(|n| String::from_utf8(n).unwrap());
-        list.filter(|n| !n.is_empty()).collect::<Vec<_>>()
+        let list = part(&dir, list).into_iter();
+        list.map(|n| String::from_utf8(n).unwrap())
+            .collect::<Vec<_>>()
     };
     let package = |name: &str| dir.join("package").join(name).to_str().unwrap().to_owned();
     // What is gone again changed nothing.
