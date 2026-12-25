@@ -11,6 +11,8 @@ mod attach;
 mod cargo;
 mod help;
 #[cfg(unix)]
+mod jobs;
+#[cfg(unix)]
 mod server;
 #[cfg(unix)]
 mod signals;

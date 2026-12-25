@@ -1,9 +1,14 @@
 //! With remote workers Cargo starts more commands than this machine has processors, as most of
 //! them only wait. Those that run here after all take turns.
 use crate::worker::executor::Request;
+use serde::{Deserialize, Serialize};
 use std::{
+    ffi::OsStr,
+    fs::File,
     io::{self, ErrorKind, PipeReader, PipeWriter, Read, Write},
     os::fd::{AsRawFd, RawFd},
+    path::PathBuf,
+    process::id,
     sync::Mutex,
     thread::available_parallelism,
     time::Duration,
@@ -20,14 +25,20 @@ pub struct Turns {
     back: PipeWriter,
     /// How many commands run.
     now: Mutex<usize>,
+    /// Whether Cargo's own job server allows more than there are processors, only because its
+    /// commands wait elsewhere.
+    more_jobs: bool,
 }
+/// Where another process opens the pipe.
+#[derive(Serialize, Deserialize)]
+pub struct Shared(PathBuf, PathBuf);
 /// Until this is dropped.
 pub struct Turn<'a> {
     turns: &'a Turns,
     token: Option<u8>,
 }
 impl Turns {
-    pub fn new() -> io::Result<Self> {
+    pub fn new(more_jobs: bool) -> io::Result<Self> {
         let (tokens, mut back) = io::pipe()?;
         back.write_all(&vec![b'+'; processors()])?;
         // Those who wait look for the end of their command too.
@@ -39,6 +50,7 @@ impl Turns {
             tokens,
             back,
             now: Mutex::default(),
+            more_jobs,
         })
     }
     /// Wait for one, unless `caller` goes away.
@@ -77,6 +89,44 @@ impl Turns {
         }
     }
 }
+impl Turn<'_> {
+    pub fn mark(&self, request: &mut Request) {
+        request.env.insert(TURN.into(), "1".into());
+        // Only build scripts have it.
+        if let Some(n) = request.env.get_mut(OsStr::new("NUM_JOBS")) {
+            if self.turns.more_jobs {
+                *n = processors().to_string().into();
+            }
+        }
+    }
+    /// A compiler takes a token for each further thread, so it needs these and not Cargo's.
+    pub fn shared(&self) -> Option<Shared> {
+        let at = |fd| format!("/proc/{}/fd/{fd}", id()).into();
+        let turns = self.turns;
+        let both = || Shared(at(turns.tokens.as_raw_fd()), at(turns.back.as_raw_fd()));
+        turns.more_jobs.then(both)
+    }
+}
+impl Shared {
+    /// For `request` and what it starts, while the files are open.
+    pub fn join(self, request: &mut Request) -> io::Result<(File, File)> {
+        let both = (
+            File::open(self.0)?,
+            File::options().write(true).open(self.1)?,
+        );
+        let fds = [both.0.as_raw_fd(), both.1.as_raw_fd()];
+        for fd in fds {
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        // Both names, as Cargo does: `make` changed it.
+        let [from, to] = fds;
+        let flags = format!("-j --jobserver-fds={from},{to} --jobserver-auth={from},{to}");
+        request.env.insert("CARGO_MAKEFLAGS".into(), flags.into());
+        Ok(both)
+    }
+}
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         if let Some(token) = self.token {
@@ -85,7 +135,7 @@ impl Drop for Turn<'_> {
         *self.turns.now.lock().unwrap() -= 1;
     }
 }
-fn processors() -> usize {
+pub fn processors() -> usize {
     available_parallelism().map_or(1, usize::from)
 }
 /// Whether something above this command has a turn.

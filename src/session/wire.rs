@@ -1,5 +1,8 @@
 //! What the session and the processes that Cargo starts say to each other.
-use super::server::{named, reach, tell};
+use super::{
+    server::{named, reach, tell},
+    turns::Shared,
+};
 use crate::worker::{
     executor::{local, Cost, Request},
     print, Streams,
@@ -30,8 +33,8 @@ pub enum Ask {
 }
 #[derive(Serialize, Deserialize)]
 pub enum Reply {
-    /// There is no result: run this and tell how it goes.
-    Run(Request),
+    /// There is no result: run this and tell how it goes. With a job server in place of Cargo's.
+    Run(Request, Option<Shared>),
     /// The raw exit status, what the command said if nobody has printed it yet, and Kiri's
     /// own line for the user.
     Done(i32, Option<Streams>, String),
@@ -73,7 +76,8 @@ pub fn ask(request: &Request) -> Option<ExitStatus> {
     let mut ran = None;
     loop {
         match recv(&mut session) {
-            Ok(Reply::Run(request)) => {
+            Ok(Reply::Run(mut request, shared)) => {
+                let _open = shared.and_then(|s| s.join(&mut request).ok());
                 #[derive(Deserialize)]
                 struct Artifact {
                     artifact: PathBuf,

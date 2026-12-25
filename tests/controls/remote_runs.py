@@ -7,7 +7,7 @@ Every compile must run remotely, make the bytes of a plain build and be restored
 unless a worker could give another result. Build scripts run here. URL is a service without workers. FOLDER is where the service
 keeps what it receives: no value of a user's variable may be in it. SINGLE is a service whose only
 worker takes one action at a time and has the property kind=single, FOREIGN one with a worker that
-cannot start programs of this machine. SDK_BIN holds the real rustc
+cannot start programs of this machine. `kiri` must be beside WORKER. SDK_BIN holds the real rustc
 and cargo of one toolchain. The service needs none, and no C toolchain either.
 """
 import os
@@ -256,6 +256,31 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
         there = crates(rows, 'library_remote')
         assert there | set(home) == set(names) and {'long', 'later'} <= there, reasons(rows)
         waits.append(f'busy {ws.took:.0f} s, {len(home)} of {len(names)} came home')
+
+    # `kiri` keeps more workers at work than this machine has processors.
+    for folder in kept_in:
+        only = ws.renewed(MANY)[2:]
+        for name in MANY:
+            ws.write(f'{name}/src/lib.rs', f'{slow}// {uuid.uuid4()}\n')
+        time.sleep(2.1)
+        most, ended = 0, threading.Event()
+
+        def watch():
+            global most
+            while not ended.wait(0.05):
+                most = max(most, len(os.listdir(Path(folder, 'with/actions'))))
+        watcher, processors = threading.Thread(target=watch), os.sched_getaffinity(0)
+        watcher.start()
+        os.sched_setaffinity(0, {min(processors)})
+        try:
+            code, messages, _, rows = ws.build(remote=True, only=only, kiri=worker.with_name('kiri'))
+        finally:
+            os.sched_setaffinity(0, processors)
+            ended.set()
+            watcher.join()
+        assert code == 0 and set(MANY) <= crates(rows, 'library_remote'), (messages, reasons(rows))
+        assert most >= 3, f'{most} at once for one processor'
+        waits.append(f'{most} at once for one processor')
 
     # The service chooses workers by the property, the key does not have it.
     several = ['before', *MANY]

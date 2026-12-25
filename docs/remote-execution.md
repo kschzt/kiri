@@ -29,6 +29,16 @@ Nothing about the build changes except where rustc runs. Kiri looks a compile up
 - **Your variables stay on your machine.** A worker gets the values of these only, because the service keeps them: what Cargo sets for a compile (`CARGO_PKG_*`, `CARGO_MANIFEST_*`, `OUT_DIR` and so on), `cargo::rustc-env` of the package's build script, what rustc, Clippy and the linker read (`RUSTC_*`, `CLIPPY_*`, `LIBRARY_PATH` and so on), and `CI`, `HOME`, `LANG`, `LC_*`, `LD_LIBRARY_PATH`, `PATH` and `TMPDIR`. A compile that asks for any other variable that is set runs on your machine.
 - **Interruptions are repaired.** After a dropped connection Kiri picks up the running command again. If the store has thrown an input away, Kiri sends it again.
 
+## How many at once
+
+Cargo starts as many commands at once as your machine has processors, and counts one that waits for a worker like one that runs. So with workers `kiri` tells Cargo to start more: 48, or twice your processors if that is more. If you name a number, yours counts, wherever Cargo looks for one: `-j`, `--config build.jobs=…`, `CARGO_BUILD_JOBS` or `build.jobs` in a configuration file. With many workers a higher one can help:
+
+```sh
+kiri build -j 200
+```
+
+What runs on your machine after all takes turns, so that never more run than it has processors, also when the service is down. `kiri build`, `check`, `clippy`, `test`, `run` and `bench` do this. For other commands, such as `kiri nextest run`, and with `RUSTC_WRAPPER=kiri` alone, set `CARGO_BUILD_JOBS` yourself; the turns are the same.
+
 Tests run on your machine, started by Cargo, whether or not their programs were built remotely.
 
 ## When it helps

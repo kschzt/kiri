@@ -24,7 +24,8 @@ impl Cancelled {
 /// There are no sessions on Windows yet.
 pub(super) struct Attached;
 impl Attached {
-    pub(super) fn new(_cargo: &mut Command, _args: &[OsString]) -> Self {
+    pub(super) fn new(cargo: &mut Command, args: &[OsString]) -> Self {
+        cargo.args(args);
         Self
     }
     pub(super) fn start(&mut self, _cargo: u32) {}

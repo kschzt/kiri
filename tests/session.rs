@@ -2713,3 +2713,95 @@ fn a_build_script_that_builds_does_not_wait_for_itself() {
     };
     assert!(ended, "the build stands still or fails");
 }
+
+/// With workers Cargo starts more commands than there are processors, unless the user named a
+/// number.
+#[cfg(target_os = "linux")]
+#[test]
+fn cargo_gets_more_jobs_with_workers_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = &tmp.path().join("app");
+    package(dir, "app", "");
+    write(&dir.join("src/lib.rs"), "");
+    let own = dir.join("own");
+    script(
+        &own.join("cargo"),
+        "#!/bin/sh\nfor a; do echo \"$a\"; done > arguments\n",
+    );
+    let path = std::env::var_os("PATH").unwrap();
+    let path =
+        std::env::join_paths(std::iter::once(own.clone()).chain(std::env::split_paths(&path)));
+    let path = path.unwrap();
+    let given = |change: &dyn Fn(&mut Command)| {
+        let mut c = without_workers(dir, true);
+        c.env("PATH", &path);
+        change(&mut c);
+        if c.get_args().next().is_none() {
+            c.arg("build");
+        }
+        assert!(c.status().unwrap().success());
+        fs::read_to_string(dir.join("arguments")).unwrap()
+    };
+    let ours = "--config\nbuild.jobs=48\n";
+    assert_eq!(given(&|_| ()), format!("build\n{ours}"));
+    let after = given(&|c| {
+        c.args(["-q", "clippy", "--", "-j2"]);
+    });
+    assert_eq!(after, format!("-q\nclippy\n{ours}--\n-j2\n"));
+    let no = |what: &str, change: &dyn Fn(&mut Command)| {
+        let given = given(change);
+        assert!(!given.contains(ours), "{what}: {given}");
+    };
+    no("argument", &|c| {
+        c.args(["build", "-j2"]);
+    });
+    no("setting", &|c| {
+        c.args(["build", "--config", "build.jobs=2"]);
+    });
+    no("variable", &|c| {
+        c.env("CARGO_BUILD_JOBS", "2");
+    });
+    no("documentation", &|c| {
+        c.arg("doc");
+    });
+    no("no workers", &|c| {
+        c.env_remove("KIRI_REMOTE");
+    });
+    no("a folder", &|c| {
+        c.env("KIRI_STORE_URL", "file:///tmp/none");
+    });
+    no("below a turn", &|c| {
+        c.env("KIRI_TURN", "1");
+    });
+    write(&dir.join(".cargo/config.toml"), "[build]\njobs = 2\n");
+    no("file", &|_| ());
+}
+
+/// They share the tokens of one processor, though Cargo has many.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_cargo_starts_too_much_of_shares_the_processors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = &tmp.path().join("ws");
+    let slow = slow_crates(dir, 12);
+    // Whether another token is free. This script has the only one.
+    write(
+        &dir.join("unit0/build.rs"),
+        r#"use std::{env::var, fs, process::Command};
+fn main() {
+    let flags = var("CARGO_MAKEFLAGS").unwrap();
+    let from = flags.rsplit('=').next().unwrap().split(',').next().unwrap();
+    let take = format!("timeout 1 head -c 1 <&{from} | wc -c");
+    let taken = Command::new("sh").args(["-c", &take]).output().unwrap();
+    let taken = String::from_utf8(taken.stdout).unwrap();
+    fs::write("../seen", format!("{} {}", var("NUM_JOBS").unwrap(), taken.trim())).unwrap();
+}
+"#,
+    );
+    let mut build = without_workers(dir, true);
+    let done = build.arg("build").env("RUSTC", slow).output().unwrap();
+    assert!(done.status.success(), "{done:?}");
+    // The build script is a crate too.
+    assert_eq!(at_once(dir), (13, 1));
+    assert_eq!(fs::read_to_string(dir.join("seen")).unwrap(), "1 0");
+}

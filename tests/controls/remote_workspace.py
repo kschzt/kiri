@@ -259,7 +259,7 @@ class Workspace:
 
     def build(self, remote=None, only=(), incremental=False, split='off', what=('build',), **more):
         """Build from an empty target: exit status, messages, library digests, events."""
-        at = more.pop('url', self.url)
+        at, kiri = more.pop('url', self.url), more.pop('kiri', None)
         subprocess.run(['rm', '-rf', self.root / 'target'], check=True)
         events = self.top / 'events'
         events.unlink(missing_ok=True)
@@ -270,13 +270,15 @@ class Workspace:
         if remote is not None:
             env |= {'RUSTC_WRAPPER': str(self.worker), 'KIRI_STORE_URL': at, 'KIRI_STORE_INSTANCE': self.instance,
                     'KIRI_NATIVE_METRICS': str(events), 'KIRI_REMOTE': 'on' if remote else 'off'}
+        if kiri:
+            del env['RUSTC_WRAPPER']
         built = threading.Event()
         writer = threading.Thread(target=self.meddle, args=(built,))
         writer.start()
         # `sleeps` is only built by name.
         what = (*what, '-p', 'app', '--offline') if not only or only[0] == '--' else (*what, '--offline')
         start = time.monotonic()
-        done = subprocess.run([self.sdk / 'cargo', *what, *only], cwd=self.root, env=env, capture_output=True,
+        done = subprocess.run([kiri or self.sdk / 'cargo', *what, *only], cwd=self.root, env=env, capture_output=True,
                               text=True, timeout=900)
         self.took = time.monotonic() - start
         built.set()
