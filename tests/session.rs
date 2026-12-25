@@ -1704,6 +1704,42 @@ fn a_store_whose_contents_hang_costs_seconds() {
 fn the_session_looks_at_the_compiler_before_the_first_compile() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().canonicalize().unwrap();
+    looks_at_the_compiler(&dir, &dir);
+}
+/// Cargo can be quicker than `kiri`. While others start sessions, `kiri` waits.
+#[test]
+fn a_question_before_the_session_runs_is_not_lost() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let temporary = dir.join("tmp");
+    let sessions = temporary.join(format!("kiri-runner-{}", unsafe { libc::geteuid() }));
+    fs::create_dir_all(&sessions).unwrap();
+    let turn = fs::File::create(sessions.join("starting")).unwrap();
+    turn.lock().unwrap();
+    std::thread::scope(|s| {
+        s.spawn(|| looks_at_the_compiler(&dir, &temporary));
+        // Longer than a Cargo that does not wait takes to ask.
+        sleep(Duration::from_secs(2));
+        drop(turn);
+    });
+}
+/// A socket without a session would stay.
+#[test]
+fn nothing_stays_if_cargo_does_not_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut c = kiri(tmp.path());
+    c.arg("build")
+        .env("PATH", "/nowhere")
+        .env("TMPDIR", tmp.path());
+    let out = c.output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("could not start Cargo"), "{said}");
+    let folder = format!("kiri-runner-{}", unsafe { libc::geteuid() });
+    let left = fs::read_dir(tmp.path().join(folder)).unwrap();
+    let left: Vec<_> = left.map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(left, ["starting"]);
+}
+fn looks_at_the_compiler(dir: &Path, temporary: &Path) {
     let digests = dir.join("cache/kiri/digests");
     // Asks like Cargo does when it starts, and then takes long to get ready.
     script(
@@ -1715,8 +1751,9 @@ fn the_session_looks_at_the_compiler_before_the_first_compile() {
     );
     let sysroot = Command::new("rustc").args(["--print", "sysroot"]).output();
     let sysroot = String::from_utf8(sysroot.unwrap().stdout).unwrap();
-    let mut c = kiri(&dir);
-    let mut path = vec![dir.clone()];
+    let mut c = kiri(dir);
+    c.env("TMPDIR", temporary);
+    let mut path = vec![dir.to_owned()];
     path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
     c.arg("build")
         .env("PATH", std::env::join_paths(path).unwrap());

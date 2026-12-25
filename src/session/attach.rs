@@ -4,7 +4,7 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs,
-    os::unix::net::UnixStream,
+    os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -13,23 +13,44 @@ use std::{
 pub(super) struct Attached {
     /// Where it listens.
     path: Option<PathBuf>,
+    /// Its socket until it runs. Cargo can be quicker than this command, and what it starts
+    /// waits there.
+    socket: Option<UnixListener>,
     /// The one that this command started, also when its name is gone.
     started: Option<UnixStream>,
 }
 impl Attached {
     pub(super) fn new(cargo: &mut Command, args: &[OsString]) -> Self {
         signals::end_together(cargo);
-        let (path, started) = (attach(cargo, args), None);
-        Self { path, started }
+        let path = attach(cargo, args);
+        let bound = path.as_deref().and_then(|p| server::bind(p).ok());
+        let (socket, started) = bound.map_or((None, None), |(l, s)| (l, Some(s)));
+        Self {
+            path,
+            socket,
+            started,
+        }
     }
     /// Cargo runs. While this command has one thread, as it forks.
     pub(super) fn start(&mut self, cargo: u32) {
-        let path = self.path.as_deref();
-        self.started = path.and_then(|p| server::start_for(cargo, p));
+        // Closed here in any case: nobody may wait for a session that does not come.
+        if let (Some(path), Some(socket)) = (&self.path, self.socket.take()) {
+            if server::start_for(cargo, path, &socket).is_err() {
+                self.started = None;
+            }
+        }
     }
-    pub(super) fn finish(self) {
-        if let Some(path) = self.path {
-            server::finish(&path, self.started);
+    pub(super) fn finish(mut self) {
+        if let Some(path) = &self.path {
+            server::finish(path, self.started.take());
+        }
+    }
+}
+impl Drop for Attached {
+    /// Cargo did not start.
+    fn drop(&mut self) {
+        if let (Some(path), Some(_)) = (&self.path, &self.socket) {
+            let _ = fs::remove_file(path);
         }
     }
 }
