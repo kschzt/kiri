@@ -549,7 +549,8 @@ fn copies_do_not_wait_and_are_not_in_tmpdir() {
 fn what_an_earlier_session_left_to_say_is_said_once() {
     let b = Beside::new("");
     write(&b.app.join("src/lib.rs"), "");
-    let left = b.app.with_file_name("cache").join("kiri/to-tell");
+    let user = format!("kiri-runner-{}", unsafe { libc::geteuid() });
+    let left = b.app.with_file_name(user).join("to-tell");
     write(
         &left,
         "some results were not stored: not enough free disk space",
@@ -1878,6 +1879,33 @@ fn what_is_saved_later_is_waited_for_by_kiri_finish() {
             assert_eq!(b.count("session"), 1, "it did not wait");
         }
         assert!(finish(&b).is_empty(), "{case:?}: told twice");
+    }
+}
+/// Of two builds, one ends before the next begins, or both still save at the end.
+#[test]
+fn what_two_builds_lose_is_told_for_each() {
+    for between in [true, false] {
+        let b = Beside::new("");
+        let (_rt, url) = store_whose_contents_hang();
+        let mut said = Vec::new();
+        for turn in 1..=2 {
+            write(&b.app.join("src/lib.rs"), &format!("// {turn}"));
+            let mut c = kiri(&b.app);
+            c.env("CI", "true").env("KIRI_STORE_URL", &url);
+            c.env("KIRI_SAVE", "later");
+            c.env("KIRI_NATIVE_METRICS", &b.log);
+            said.extend(told(&c.arg("build").output().unwrap().stderr));
+            if between {
+                eventually("it stays", || b.count("session") == turn);
+            }
+        }
+        said.extend(told(&kiri(&b.app).arg("finish").output().unwrap().stderr));
+        assert_eq!(b.count("session"), 2);
+        let lost = said
+            .iter()
+            .filter(|l| l.contains("1 result was not stored: "));
+        assert_eq!(lost.count(), 2, "{said:#?}");
+        println!("{said:#?}");
     }
 }
 #[test]
