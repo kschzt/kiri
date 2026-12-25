@@ -1,13 +1,18 @@
 //! The files a compile may read, and noticing when one of them changes.
-use super::{executor::Request, rustc::Unit};
+use super::{
+    digest::{settled, stamp, Stamp},
+    executor::Request,
+    rustc::Unit,
+};
 use anyhow::{ensure, Context, Result};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     env::consts::DLL_EXTENSION,
     ffi::OsStr,
     fs, io,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 #[cfg(target_os = "linux")]
@@ -38,29 +43,72 @@ pub fn printed(request: &Request) -> Option<String> {
 }
 /// What a macro may read without reporting it: the files of the package being
 /// compiled, and the files and variables its build script told Cargo to watch in `script`.
-pub fn macro_inputs(
-    request: &Request,
-    unit: &Unit,
-    script: &str,
-) -> Result<(BTreeSet<PathBuf>, BTreeSet<String>)> {
+pub fn macro_inputs(request: &Request, unit: &Unit, script: &str) -> Result<Around> {
     let root = PathBuf::from(
         request
             .var("CARGO_MANIFEST_DIR")
             .context("manifest directory")?,
     );
-    let mut files = BTreeSet::new();
-    for p in declared(script, "rerun-if-changed") {
-        walk(root.join(p), false, &mut files)?;
-    }
-    walk(root.clone(), true, &mut files)?;
+    let named = declared(script, "rerun-if-changed");
+    let mut roots: Vec<_> = named.map(|p| (root.join(p), false)).collect();
+    roots.push((root.clone(), true));
     // These only matter to tests and to a target that is in them, such as an example.
     for dir in ASIDE.map(|d| root.join(d)) {
         if unit.test || unit.source.starts_with(&dir) {
-            walk(dir, true, &mut files)?;
+            roots.push((dir, true));
         }
     }
     let vars = declared(script, "rerun-if-env-changed").map(Into::into);
-    Ok((files, vars.collect()))
+    Ok((below(roots)?, vars.collect()))
+}
+/// Files, and the names of variables.
+pub type Around = (Arc<BTreeSet<PathBuf>>, BTreeSet<String>);
+/// And whether it is a package.
+type Roots = Vec<(PathBuf, bool)>;
+/// All of `roots`, for `walk`. Every compile of a package asks for them three times. So they are
+/// walked again only after a change: whatever comes into a folder, or goes, moves its time.
+fn below(roots: Roots) -> Result<Arc<BTreeSet<PathBuf>>> {
+    static KNOWN: LazyLock<Mutex<HashMap<Roots, Arc<Walked>>>> = LazyLock::new(Mutex::default);
+    let known = KNOWN.lock().unwrap().get(&roots).cloned();
+    if let Some(known) = known.filter(|w| w.is_same()) {
+        return Ok(known.files.clone());
+    }
+    let (mut files, mut walked) = (BTreeSet::new(), Walked::default());
+    for (root, package) in &roots {
+        walk(root.clone(), *package, &mut files, &mut walked)?;
+    }
+    walked.files = Arc::new(files);
+    let files = walked.files.clone();
+    if !walked.fresh {
+        KNOWN.lock().unwrap().insert(roots, Arc::new(walked));
+    }
+    Ok(files)
+}
+/// What `walk` found, and what that depends on.
+#[derive(Default)]
+struct Walked {
+    files: Arc<BTreeSet<PathBuf>>,
+    /// The folders, and the roots and links that led to none.
+    folders: Vec<(PathBuf, Option<Stamp>)>,
+    /// Because of these a folder was left out.
+    marks: Vec<PathBuf>,
+    /// One of them has just changed, and would look the same after another change.
+    fresh: bool,
+}
+impl Walked {
+    /// Whether `p` is a folder.
+    fn note(&mut self, p: &Path) -> bool {
+        let m = fs::metadata(p).ok().filter(|m| m.is_dir());
+        self.fresh |= m.as_ref().is_some_and(|m| !settled(m));
+        self.folders.push((p.into(), m.as_ref().map(stamp)));
+        m.is_some()
+    }
+    fn is_same(&self) -> bool {
+        let now = |p| fs::metadata(p).ok().filter(|m| m.is_dir());
+        let mut folders = self.folders.iter();
+        folders.all(|(p, then)| now(p).as_ref().map(stamp) == *then)
+            && self.marks.iter().all(|p| p.exists())
+    }
 }
 /// What a build script that printed `script` told Cargo with this directive.
 pub fn declared<'a>(script: &'a str, directive: &'a str) -> impl Iterator<Item = &'a str> {
@@ -74,7 +122,7 @@ pub fn declared<'a>(script: &'a str, directive: &'a str) -> impl Iterator<Item =
 pub fn generated(request: &Request) -> Result<BTreeSet<PathBuf>> {
     let mut files = BTreeSet::new();
     if let Some(dir) = request.var("OUT_DIR") {
-        walk(dir.into(), false, &mut files)?;
+        walk(dir.into(), false, &mut files, &mut Walked::default())?;
     }
     Ok(files)
 }
@@ -86,7 +134,7 @@ pub struct Identity {
     /// Cargo links a finished file to another place.
     state: (u64, u64, u64, Time),
     /// `newest`
-    touched: Time,
+    pub touched: Time,
 }
 impl PartialEq for Identity {
     fn eq(&self, other: &Self) -> bool {
@@ -118,11 +166,8 @@ pub type Listing = BTreeMap<PathBuf, Option<Identity>>;
 /// The files of a package as they are now, so that a deleted file, a renamed directory or a
 /// retargeted link shows although no remaining file is newer.
 pub fn listing(request: &Request, unit: &Unit, script: &str) -> Listing {
-    identities(
-        macro_inputs(request, unit, script)
-            .map(|v| v.0)
-            .unwrap_or_default(),
-    )
+    let files = macro_inputs(request, unit, script).map(|v| v.0);
+    identities(files.unwrap_or_default().iter().cloned())
 }
 /// What these names lead to now. None: nothing.
 pub fn identities(names: impl IntoIterator<Item = PathBuf>) -> Listing {
@@ -175,9 +220,14 @@ pub fn entries(dir: &Path) -> Result<BTreeMap<PathBuf, Entry>> {
     at(dir, fs::read_dir(dir))?.map(|e| entry(e?)).collect()
 }
 /// Missing files are listed too. Follows links; a directory met again is listed by name.
-fn walk(root: PathBuf, package: bool, found: &mut BTreeSet<PathBuf>) -> Result<()> {
+fn walk(
+    root: PathBuf,
+    package: bool,
+    found: &mut BTreeSet<PathBuf>,
+    walked: &mut Walked,
+) -> Result<()> {
     let aside = ASIDE.map(|d| root.join(d));
-    let (mut seen, mut todo) = (BTreeSet::new(), vec![(root.is_dir(), root)]);
+    let (mut seen, mut todo) = (BTreeSet::new(), vec![(walked.note(&root), root)]);
     while let Some((dir, p)) = todo.pop() {
         if !dir || !seen.insert(at(&p, p.canonicalize())?) {
             found.insert(p);
@@ -185,23 +235,22 @@ fn walk(root: PathBuf, package: bool, found: &mut BTreeSet<PathBuf>) -> Result<(
         }
         // A package can have thousands of files, and the folder tells which ones are folders.
         let mut inside = at(&p, fs::read_dir(&p))?
-            .map(|e| {
-                let (kind, p) = e.and_then(|e| Ok((e.file_type()?, e.path())))?;
-                Ok((kind.is_dir() || kind.is_symlink() && p.is_dir(), p))
-            })
+            .map(|e| e.and_then(|e| Ok((e.path(), !e.file_type()?.is_file()))))
             .collect::<io::Result<Vec<_>>>()?;
-        inside.sort_by(|a, b| a.1.cmp(&b.1));
-        todo.extend(inside.into_iter().filter(|(dir, p)| {
-            let hidden = p
-                .file_name()
-                .is_some_and(|n| n.as_bytes().starts_with(b"."));
-            let other = package
-                && (hidden
-                    || aside.contains(p)
-                    || p.extension().is_some_and(|e| e == "md")
-                    || *dir && p.join("Cargo.toml").exists());
-            !other && !(*dir && p.join("CACHEDIR.TAG").exists())
-        }));
+        inside.sort();
+        for (p, folder) in inside {
+            let name = p.file_name().map_or(&b""[..], OsStr::as_bytes);
+            let other = name.starts_with(b".") || name.ends_with(b".md") || aside.contains(&p);
+            if package && other {
+                continue;
+            }
+            let marks = ["CACHEDIR.TAG", "Cargo.toml"].iter();
+            let mut marks = marks.take(1 + package as usize).map(|n| p.join(n));
+            match marks.find(|m| folder && m.exists()) {
+                Some(mark) => walked.marks.push(mark),
+                None => todo.push((folder && walked.note(&p), p)),
+            }
+        }
     }
     Ok(())
 }
@@ -282,6 +331,77 @@ mod writers {
 mod tests {
     use super::*;
     use std::{fs::File, thread::sleep, time::Duration};
+
+    #[test]
+    fn a_package_is_walked_again_after_any_change_to_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("package");
+        let deep = root.join("src/deep");
+        let (kept, one, two) = (
+            root.join("kept"),
+            dir.path().join("1"),
+            dir.path().join("2"),
+        );
+        for d in [&deep, &kept, &one, &two] {
+            fs::create_dir_all(d)?;
+        }
+        for f in [
+            deep.join("a"),
+            kept.join("Cargo.toml"),
+            one.join("b"),
+            two.join("c"),
+        ] {
+            fs::write(f, "")?;
+        }
+        std::os::unix::fs::symlink(&one, dir.path().join("link"))?;
+        std::os::unix::fs::symlink(dir.path().join("link"), root.join("link"))?;
+        let tick = || sleep(Duration::from_millis(50));
+        let list = || -> Result<_> {
+            tick();
+            let roots = vec![(root.clone(), true), (root.join("later"), false)];
+            let found = below(roots.clone())?;
+            assert!(Arc::ptr_eq(&found, &below(roots)?), "walked twice");
+            Ok(found)
+        };
+        let mut before = list()?;
+        let link = dir.path().join("link");
+        let changes: [(&str, &dyn Fn() -> io::Result<()>); 6] = [
+            ("a new file", &|| fs::write(deep.join("new"), "")),
+            ("a file is gone", &|| fs::remove_file(deep.join("a"))),
+            ("another name", &|| {
+                fs::rename(&deep, root.join("src/other"))
+            }),
+            ("no longer a package", &|| {
+                fs::remove_file(kept.join("Cargo.toml"))
+            }),
+            ("a link elsewhere", &|| {
+                fs::remove_file(&link)?;
+                std::os::unix::fs::symlink(&two, &link)
+            }),
+            ("a folder that was not there", &|| {
+                fs::create_dir(root.join("later"))
+            }),
+        ];
+        fs::write(kept.join("d"), "")?;
+        for (what, change) in changes {
+            change()?;
+            let now = list()?;
+            assert_ne!(now, before, "{what}");
+            before = now;
+        }
+        Ok(())
+    }
+    /// The time of the folder can be the same after the next change.
+    #[test]
+    fn a_folder_that_has_just_changed_is_walked_again() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let list = || below(vec![(dir.path().into(), true)]);
+        for n in 0..50 {
+            fs::write(dir.path().join(n.to_string()), "")?;
+            assert_eq!(list()?.len(), n + 1);
+        }
+        Ok(())
+    }
 
     #[test]
     fn only_cargo_may_move_the_time_of_metadata() -> Result<()> {

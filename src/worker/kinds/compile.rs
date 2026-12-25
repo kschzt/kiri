@@ -6,7 +6,7 @@ use crate::{
         executor::{Cost, Request, Run},
         files::{
             at, declared, generated, identities, library_files, listing, macro_inputs, modified,
-            newest, printed, unreplaced, wait_for_writers, Listing, Time,
+            newest, printed, unreplaced, wait_for_writers, Around, Listing, Time,
         },
         held::Held,
         kinds::archive::{pack, unpack},
@@ -61,7 +61,7 @@ pub struct Compile {
     printed: OnceLock<String>,
     /// The files of the package and the variables that its build script named, if the lookup had
     /// to find them. Every key that it makes needs them.
-    package: Mutex<Option<(BTreeSet<PathBuf>, BTreeSet<String>)>>,
+    package: Mutex<Option<Around>>,
     /// Why no store gave it incremental state, if one could have.
     without: OnceLock<state::Without>,
     /// Where the state came from that it began with.
@@ -344,7 +344,10 @@ impl Action for Compile {
     fn before(&self) -> Result<Listing> {
         self.metadata().for_each(|p| self.services.made.add(p));
         let known = self.package.lock().unwrap().take();
-        Ok(known.map_or_else(|| self.package(), |(files, _)| identities(files)))
+        Ok(known.map_or_else(
+            || self.package(),
+            |(files, _)| identities(files.iter().cloned()),
+        ))
     }
     /// rustc rewrites dep-info in place, so that one is copied.
     fn collect(&self, start: Time, run: &Run, stage: &mut Stage) -> Result<(Listing, Libraries)> {
@@ -707,11 +710,15 @@ fn product(
             package.clone().unwrap()
         };
         let made = assembles(c, inputs)?;
-        around.extend(read.into_iter().chain(made));
+        around.extend(read.iter().cloned().chain(made));
         let look = |p: &PathBuf| {
-            let is_file = libraries.held.contains_key(p) || p.is_file();
-            let b = is_file.then(|| libraries.digest(digests, p));
-            let dir = p.is_dir().then(|| p.canonicalize());
+            if libraries.held.contains_key(p) {
+                return Ok((Some(libraries.digest(digests, p)?), None));
+            }
+            let now = fs::metadata(p).ok();
+            let file = now.as_ref().filter(|m| m.is_file());
+            let b = file.map(|m| digests.known(p, m).map_or_else(|| digests.of(p), Ok));
+            let dir = now.filter(|m| m.is_dir()).map(|_| p.canonicalize());
             Ok((b.transpose()?, dir.transpose()?))
         };
         extra = each(&around, look)?;
@@ -1092,17 +1099,26 @@ fn unchanged(
         now.retain(|p, _| inputs.files.contains(p));
     }
     let mut all = old.keys().chain(now.keys());
-    if let Some(p) = all.find(|p| old.get(*p) != now.get(*p)) {
+    let differs = || all.find(|p| old.get(*p) != now.get(*p));
+    if let Some(p) = (old != now).then(differs).flatten() {
         bail!("package changed during compilation: {}", p.display());
     }
-    let mut sources = inputs.files.clone();
-    sources.extend(now.into_keys());
-    for p in sources.into_iter().filter(|p| p.exists()) {
-        let other = other_module(&p).filter(|p| p.exists());
-        for p in [Some(p), other].into_iter().flatten() {
-            let same = newest(&at(&p, fs::metadata(&p))?) < start;
-            ensure!(same, "source changed during compilation: {}", p.display());
-        }
+    let same = |p: &Path, touched: Time| {
+        let same = touched < start;
+        ensure!(same, "source changed during compilation: {}", p.display());
+        Ok(())
+    };
+    for (p, m) in &now {
+        m.map_or(Ok(()), |m| same(p, m.touched))?;
+    }
+    let files = inputs.files.iter().filter(|p| !now.contains_key(*p));
+    let others = now
+        .keys()
+        .chain(files.clone())
+        .filter_map(|p| other_module(p));
+    let others = others.filter(|p| !now.contains_key(p));
+    for p in files.cloned().chain(others) {
+        fs::metadata(&p).map_or(Ok(()), |m| same(&p, newest(&m)))?;
     }
     dependencies(c, inputs, libraries, start)
 }
