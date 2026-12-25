@@ -55,6 +55,15 @@ fn kiri(dir: &Path) -> Command {
     c.env("XDG_CACHE_HOME", dir.join("cache"));
     // Results wait for all builds that share this.
     c.env("TMPDIR", dir.parent().unwrap());
+    // `nohup` and a background job of a shell pass these on as ignored, and Cargo would then
+    // not end when a test interrupts it.
+    let heard = || {
+        for s in [libc::SIGINT, libc::SIGQUIT, libc::SIGHUP] {
+            unsafe { libc::signal(s, libc::SIG_DFL) };
+        }
+        Ok(())
+    };
+    unsafe { c.pre_exec(heard) };
     c
 }
 fn eventually(what: &str, mut done: impl FnMut() -> bool) {
