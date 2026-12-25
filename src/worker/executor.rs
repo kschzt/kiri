@@ -165,12 +165,15 @@ impl Request {
 }
 /// How often to look for the lock.
 const LOOK: Duration = Duration::from_millis(20);
-/// How a command ended. Cargo has already seen both streams.
+/// How a command ended.
 pub struct Run {
     pub status: ExitStatus,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
-    pub cost: Cost,
+    /// Cargo has already seen both streams.
+    pub printed: bool,
+    /// None: it ran on another machine.
+    pub cost: Option<Cost>,
 }
 /// What a run took, and what it left for a later one.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -241,11 +244,12 @@ pub fn local(request: &Request, mut ready: impl FnMut(&[u8])) -> io::Result<Run>
         status,
         stdout,
         stderr,
-        cost: Cost {
+        cost: Some(Cost {
             cpu,
             elapsed: began.elapsed(),
             lock,
-        },
+        }),
+        printed: true,
     })
 }
 /// Whether rustc names an output in this line.

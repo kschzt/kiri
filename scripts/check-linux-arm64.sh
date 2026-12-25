@@ -36,4 +36,4 @@ check_mode() {
     cargo test   --locked --offline --all-targets --target "$host" "$@"
 }
 check_mode default
-check_mode remote-execution --features remote-execution
+check_mode runner-worker --features runner-worker

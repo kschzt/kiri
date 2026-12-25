@@ -1,5 +1,6 @@
 //! Loaded into a build script, this notes the name of every variable that the script
-//! asks for. See `asked.rs`; `build.rs` compiles it.
+//! asks for. See `asked.rs`; `build.rs` compiles it, and once more with `trap`: then nobody
+//! can read all variables at once without being noticed.
 #![no_std]
 use core::{ffi::c_char, ptr};
 
@@ -21,6 +22,16 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     loop {}
 }
 
+#[cfg(trap)]
+mod trap;
+#[cfg(not(trap))]
+mod trap {
+    pub unsafe fn set() {}
+    pub unsafe fn real(environment: *mut *mut super::c_char) -> *mut *mut super::c_char {
+        environment
+    }
+}
+
 /// Before the script's own code: take both variables out again, so that neither the
 /// script nor anything that it starts sees them.
 #[used]
@@ -29,7 +40,8 @@ static START: unsafe extern "C" fn(i32, *mut *mut c_char, *mut *mut c_char) = st
 unsafe extern "C" fn start(_: i32, _: *mut *mut c_char, given: *mut *mut c_char) {
     // glibc hands over the environment, and may not have set its own variable yet.
     // musl has set that, and hands over nothing.
-    let mut from = if environ.is_null() { given } else { environ };
+    let early = environ.is_null();
+    let mut from = if early { given } else { environ };
     let mut to = from;
     while !(*from).is_null() {
         let entry = *from;
@@ -47,6 +59,9 @@ unsafe extern "C" fn start(_: i32, _: *mut *mut c_char, given: *mut *mut c_char)
         from = from.add(1);
     }
     *to = ptr::null_mut();
+    if !early {
+        trap::set();
+    }
 }
 /// The entry without this library, which is the first in the list; null if it was the
 /// only one.
@@ -90,7 +105,7 @@ unsafe fn find(name: *const c_char) -> *mut c_char {
     if !to.is_null() {
         note(to, name);
     }
-    let mut entry = environ;
+    let mut entry = trap::real(environ);
     while !name.is_empty() && !entry.is_null() && !(*entry).is_null() {
         if let Some(value) = value(*entry, name) {
             return value;

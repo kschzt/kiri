@@ -39,6 +39,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use tokio::io::{unix::AsyncFd, Interest};
 
 /// Where the session of `owner` listens.
 fn endpoint(owner: &Process) -> Option<PathBuf> {
@@ -425,17 +426,33 @@ impl Host for Asker<'_> {
                         stdout,
                         stderr,
                         cost,
+                        printed: true,
                     })
                 }
             }
         }
     }
-    fn done(&mut self, status: ExitStatus, restored: Option<Streams>) -> io::Result<()> {
-        if restored.is_some() {
+    /// It sends nothing while it waits, so all there is to read is the end.
+    async fn gone(&self) {
+        let conn = self.conn.as_ref().and_then(|c| c.try_clone().ok());
+        // Safety: the registration owns the stream, so the descriptor stays open.
+        let watch = |c| unsafe { AsyncFd::register_with_interest(c, Interest::READABLE) };
+        match conn.and_then(|c| watch(c).ok()) {
+            Some(conn) => drop(conn.readable().await),
+            None => std::future::pending().await,
+        }
+    }
+    fn done(
+        &mut self,
+        status: ExitStatus,
+        unsaid: Option<Streams>,
+        restored: bool,
+    ) -> io::Result<()> {
+        if restored {
             self.state.lock().unwrap().restored += 1;
         }
         let said = self.shown.map(Events::take_said).unwrap_or_default();
-        self.send(&Reply::Done(status.into_raw(), restored, said))?;
+        self.send(&Reply::Done(status.into_raw(), unsaid, said))?;
         self.conn.take();
         Ok(())
     }

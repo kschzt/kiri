@@ -15,8 +15,10 @@ mod pipeline;
 mod places;
 mod processor;
 pub mod queue;
+mod remote;
 mod rustc;
 mod rustup;
+mod sent;
 pub mod services;
 mod space;
 mod stage;
@@ -28,9 +30,11 @@ use kinds::{launcher, recognise, Kind};
 use pipeline::Action;
 use services::Services;
 use std::{
+    cell::RefCell,
     env,
     ffi::OsStr,
     fs,
+    future::Future,
     io::{self, Write},
     os::unix::{fs::MetadataExt, process::CommandExt},
     path::Path,
@@ -61,12 +65,18 @@ pub fn is_this(wrapper: &OsStr, cwd: &Path, path: Option<&OsStr>) -> bool {
 
 /// Started as a C tool, or in a build script's place.
 pub fn is_tool() -> bool {
-    native_tool::requested().is_some() || launcher::launched().is_some()
+    native_tool::requested().is_some()
+        || remote::watched().is_some()
+        || launcher::launched().is_some()
 }
 /// Do what Cargo or a launcher started this process for, and return its exit code.
 pub fn entry() -> io::Result<i32> {
     if let Some(args) = native_tool::requested() {
         return native_tool::run(&args);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(args) = remote::watched() {
+        return remote::watch::run(&args);
     }
     let mut request = Request::from_process()?;
     // Exactly like running the command.
@@ -97,8 +107,15 @@ pub fn entry() -> io::Result<i32> {
 pub trait Host {
     /// Run it now, as there is no result to restore.
     fn run(&mut self, request: &Request) -> io::Result<Run>;
-    /// Cargo may go on. A command that ran has already printed its output.
-    fn done(&mut self, status: ExitStatus, restored: Option<Streams>) -> io::Result<()>;
+    /// Ends when nobody waits for the command any more.
+    fn gone(&self) -> impl Future<Output = ()>;
+    /// Cargo may go on, after it has seen what is still `unsaid`.
+    fn done(
+        &mut self,
+        status: ExitStatus,
+        unsaid: Option<Streams>,
+        restored: bool,
+    ) -> io::Result<()>;
 }
 /// Reuse the command's result. False: nothing was done, as its results are not reused.
 pub fn serve(
@@ -118,7 +135,7 @@ pub fn serve(
             if status.success() {
                 launcher::place(services, request);
             }
-            host.done(status, None)?;
+            host.done(status, None, false)?;
         }
         Kind::Other => return Ok(false),
     }
@@ -130,11 +147,16 @@ fn reuse<A: Action>(
     host: &mut impl Host,
     then: impl FnOnce(),
 ) -> io::Result<()> {
-    let done = pipeline::run(services, action, |r| host.run(r))?;
+    let host = RefCell::new(host);
+    let elsewhere = || remote::run(services, &*action, host.borrow().gone());
+    let done = pipeline::run(services, Arc::clone(&action), elsewhere, |r| {
+        host.borrow_mut().run(r)
+    })?;
+    let host = host.into_inner();
     if done.status.success() {
         then();
     }
-    host.done(done.status, done.restored)?;
+    host.done(done.status, done.unsaid, done.restored)?;
     if let Some(upload) = done.upload {
         upload.publish();
     }
@@ -162,6 +184,7 @@ mod tests {
             used: Default::default(),
             made: Default::default(),
             space: space::Space::new(dir).unwrap(),
+            needed: Default::default(),
         }));
         services.queue.start();
         services.queue.pace(queue::Pace::Full);
@@ -189,8 +212,11 @@ mod tests {
             self.0 += 1;
             local(request, |_| ())
         }
+        async fn gone(&self) {
+            std::future::pending().await
+        }
         /// Cargo may go on, and so may whoever started it.
-        fn done(&mut self, status: ExitStatus, _: Option<Streams>) -> io::Result<()> {
+        fn done(&mut self, status: ExitStatus, _: Option<Streams>, _: bool) -> io::Result<()> {
             assert!(status.success());
             self.1();
             Ok(())

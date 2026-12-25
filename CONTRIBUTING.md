@@ -11,6 +11,7 @@ The most useful report is a small project where Kiri and Cargo disagree: the edi
 | A changed input is a miss. | `reads` of each kind in [`src/worker/kinds`](src/worker/kinds), and [`digest.rs`](src/worker/digest.rs) | [`combined_runner.py`](tests/controls/combined_runner.py), [`script_runs.py`](tests/controls/script_runs.py), [`host_links.py`](tests/controls/host_links.py) |
 | An entry that is missing or damaged means a normal build. | [`pipeline.rs`](src/worker/pipeline.rs), [`store.rs`](src/worker/store.rs) | [`combined_runner.py`](tests/controls/combined_runner.py) |
 | A result is findable only after its files are stored. | [`Remote::publish_files`](src/remote.rs) | [`transport_tests.rs`](src/remote/transport_tests.rs) |
+| A worker's result is what this machine would have made. | [`worker/remote.rs`](src/worker/remote.rs), [`watch.rs`](src/worker/remote/watch.rs) | [`remote_runs.py`](tests/controls/remote_runs.py), on Linux with [NativeLink](tests/controls/nativelink.sh) |
 
 ## Run the checks
 

@@ -5,15 +5,16 @@ use crate::{
         digest::{each, key, Digests},
         executor::{Cost, Request, Run},
         files::{
-            at, generated, identities, library_files, listing, macro_inputs, modified, newest,
-            printed, unreplaced, wait_for_writers, Listing, Time,
+            at, declared, generated, identities, library_files, listing, macro_inputs, modified,
+            newest, printed, unreplaced, wait_for_writers, Listing, Time,
         },
         held::Held,
         kinds::archive::{pack, unpack},
         linker,
         pipeline::Action,
         places::{Bound, Places},
-        processor,
+        processor::{self, native},
+        remote::Job,
         rustc::{parse, state_root, values, without_state_folder, Unit},
         services::Services,
         stage::Stage,
@@ -48,12 +49,11 @@ pub struct Compile {
     places: Places,
     /// The command and its tools, whatever the sources contain now.
     command: Blob,
-    /// Where the linker looks for libraries.
-    linker_dirs: Vec<PathBuf>,
+    /// The compiler, and the linker if this links.
+    tools: Blob,
+    link: Option<Link>,
     /// How long it took to identify the tools, in milliseconds.
     identified: u64,
-    /// Where the linker lists what it read.
-    linked: Option<tempfile::TempPath>,
     /// What the build script of the package printed. Later it may be gone.
     printed: OnceLock<String>,
     /// The files of the package and the variables that its build script named, if the lookup had
@@ -65,6 +65,14 @@ pub struct Compile {
     loaded: OnceLock<Blob>,
     /// The sources that the compile read, and those of its libraries.
     read: OnceLock<Result<state::Files>>,
+}
+pub struct Link {
+    /// The driver, and the linkers it can start.
+    pub programs: Vec<PathBuf>,
+    /// Where they look for libraries.
+    pub dirs: Vec<PathBuf>,
+    /// Where the linker lists what it read.
+    pub list: tempfile::TempPath,
 }
 /// None if this command cannot be stored, or there is no store. An event tells why.
 pub fn recognise(services: &'static Services, request: &Arc<Request>) -> Option<Compile> {
@@ -107,16 +115,19 @@ impl Compile {
             let alike = !unit.links || *t == host(digests, given, &tools)?;
             ensure!(alike, "argument --target {t}");
         }
-        let (mut request, mut linked, mut linker_dirs) = (Request::clone(given), None, vec![]);
+        let (mut request, mut link) = (Request::clone(given), None);
         request.watch = state_root(&given.args, &given.cwd);
         if unit.links {
-            let (programs, dirs) = linker::programs(digests, given, &sys)?;
-            linker_dirs = dirs.iter().map(|d| given.cwd.join(d)).collect();
+            let found = linker::programs(digests, given, &sys)?;
             let list = tempfile::NamedTempFile::new_in(services.space.dir())?.into_temp_path();
-            let report = linker::report(digests, given, &programs, &list)?;
+            let report = linker::report(digests, given, &found.key, &list)?;
             request.args.push(report);
-            linked = Some(list);
-            tools = key(&(tools, programs))?;
+            tools = key(&(tools, found.key))?;
+            link = Some(Link {
+                programs: found.files,
+                dirs: found.libraries.iter().map(|d| given.cwd.join(d)).collect(),
+                list,
+            });
         }
         if let (Some(root), 2..) = (&request.watch, unit.slots.len()) {
             // Without it only state is not stored.
@@ -130,9 +141,9 @@ impl Compile {
             request,
             unit,
             sys,
-            linker_dirs,
+            tools,
+            link,
             identified: began.elapsed().as_millis() as u64,
-            linked,
             printed: OnceLock::new(),
             package: Mutex::new(None),
             without: OnceLock::new(),
@@ -155,11 +166,37 @@ impl Compile {
     fn package(&self) -> Listing {
         listing(&self.given, &self.unit, self.printed())
     }
+    /// What a worker needs for it.
+    fn elsewhere(&self) -> Result<Job<'_>> {
+        // It makes this compile quicker, and a worker would start from nothing. This comes
+        // first: the rest takes time that is lost if the compile runs here.
+        ensure!(
+            !self.unit.has_state(),
+            "rustc has state from an earlier compile here"
+        );
+        let args = self.request.args.iter().filter_map(|a| a.to_str());
+        ensure!(!native(args), "asks for this machine's processor");
+        let crates = crates(self)?;
+        let covered = match crates.iter().any(|p| shared(p)) {
+            true => macro_inputs(&self.given, &self.unit, self.printed())?.0,
+            false => Default::default(),
+        };
+        Ok(Job {
+            request: &self.request,
+            unit: &self.unit,
+            sys: &self.sys,
+            tools: &self.tools,
+            crates,
+            covered,
+            made: declared(self.printed(), "rustc-env").collect(),
+            link: self.link.as_ref(),
+        })
+    }
     /// Which of these files with debug info the finished outputs name. Only asked with
     /// incremental state: elsewhere the times tell. A kept target can have thousands.
     fn named(&self, files: &BTreeSet<String>) -> Result<BTreeSet<String>> {
         let mut named = BTreeSet::new();
-        if files.is_empty() || !self.unit.incremental {
+        if files.is_empty() || self.unit.incremental.is_none() {
             return Ok(named);
         }
         let apart = self.unit.debug.apart;
@@ -287,6 +324,9 @@ impl Action for Compile {
     fn unknown(&self) {
         self.metadata().for_each(|p| self.services.made.remove(&p));
     }
+    fn job(&self) -> Option<Result<Job<'_>>> {
+        Some(self.elsewhere())
+    }
     fn before(&self) -> Result<Listing> {
         self.metadata().for_each(|p| self.services.made.add(p));
         let known = self.package.lock().unwrap().take();
@@ -294,8 +334,8 @@ impl Action for Compile {
     }
     /// rustc rewrites dep-info in place, so that one is copied.
     fn collect(&self, start: Time, run: &Run, stage: &mut Stage) -> Result<(Listing, Libraries)> {
-        if let Some(why) = self.without.get() {
-            state::went_without(self.services, &self.given, why, &run.cost);
+        if let (Some(why), Some(cost)) = (self.without.get(), &run.cost) {
+            state::went_without(self.services, &self.given, why, cost);
         }
         for (i, n) in self.unit.slots.iter().enumerate() {
             let from = self.unit.out.join(n);
@@ -332,8 +372,8 @@ impl Action for Compile {
         let mut read: Vec<_> = read.into_iter().map(|p| u.cwd.join(p)).collect();
         read.push(u.cwd.clone());
         let mut linked = (BTreeSet::new(), BTreeSet::new());
-        if let Some(list) = &self.linked {
-            linked = linker::consumed(u, &self.sys, &fs::read(list)?)?;
+        if let Some(link) = &self.link {
+            linked = linker::consumed(u, &self.sys, &fs::read(&link.list)?)?;
             fs::write(stage.join(LINKED), serde_json::to_vec(&linked)?)?;
         }
         let mut libraries = Libraries::now(self, &linked.0)?;
@@ -348,7 +388,7 @@ impl Action for Compile {
     fn reads(&self, _: &Run, stage: &Stage, libraries: &Libraries) -> Result<Inputs> {
         let mut inputs = observed(self, stage, libraries)?;
         // rustc does not notice such a file change, and would reuse what it made before.
-        let reused = self.unit.incremental && inputs.assemble();
+        let reused = self.unit.incremental.is_some() && inputs.assemble();
         ensure!(!reused, "an incremental compile with assembler includes");
         if self.unit.links {
             let list = fs::read(stage.join(LINKED))?;
@@ -447,16 +487,9 @@ fn last_change(p: &Path) -> Result<Time> {
 
 const SELECTOR: &str = "kiri/compile/selector/1";
 fn command(given: &Request, unit: &Unit, places: &Places, tools: &Blob) -> Result<Blob> {
-    // Variables rustc itself reads. Source-level env!() reads are listed in the
-    // depfile and bound by value; product() adds those a proc macro commonly reads.
-    let vars: Vec<_> = given
-        .env
-        .iter()
-        .filter(|(k, _)| {
-            k.as_bytes().starts_with(b"RUSTC_") && !k.as_bytes().ends_with(b"WRAPPER")
-                || k.as_bytes().ends_with(b"_DEPLOYMENT_TARGET")
-        })
-        .collect();
+    // Source-level env!() reads are listed in the depfile and bound by value; product()
+    // adds those a proc macro commonly reads.
+    let vars: Vec<_> = given.env.iter().filter(|(k, _)| read_by_rustc(k)).collect();
     // The width of the terminal only changes how messages are wrapped.
     let args: Vec<_> = without_state_folder(&given.args)
         .into_iter()
@@ -464,6 +497,12 @@ fn command(given: &Request, unit: &Unit, places: &Places, tools: &Blob) -> Resul
         .collect();
     let key = places.key(&(tools, args, &unit.cwd, vars))?;
     processor::bind(key, given.args.iter().filter_map(|a| a.to_str()))
+}
+/// Variables that rustc itself reads.
+pub fn read_by_rustc(name: &OsStr) -> bool {
+    let name = name.as_bytes();
+    name.starts_with(b"RUSTC_") && !name.ends_with(b"WRAPPER")
+        || name.ends_with(b"_DEPLOYMENT_TARGET")
 }
 /// What Clippy reads without reporting it.
 fn clippy(digests: &Digests, request: &Request, places: &Places) -> Result<Blob> {
@@ -479,19 +518,25 @@ fn clippy(digests: &Digests, request: &Request, places: &Places) -> Result<Blob>
         .iter()
         .filter(|(k, _)| k.to_str().is_some_and(own))
         .collect();
-    // Clippy goes up from the real folder. The first configuration file counts, so a new
-    // one matters too. A message about one names it.
+    // The first configuration file counts, so a new one matters too. A message about one
+    // names it.
+    let files = clippy_files(request)?
+        .into_iter()
+        .filter(|p| p.exists())
+        .map(|p| Ok((digests.of(&p)?, p)))
+        .collect::<Result<Vec<_>>>()?;
+    places.key(&(files, vars))
+}
+/// Where Clippy looks for its configuration: it goes up from the real folder.
+pub fn clippy_files(request: &Request) -> Result<Vec<PathBuf>> {
     let start = request
         .var("CLIPPY_CONF_DIR")
         .or_else(|| request.var("CARGO_MANIFEST_DIR"));
     let start = fs::canonicalize(request.cwd.join(start.unwrap_or_default()))?;
     let files = start
         .ancestors()
-        .flat_map(|d| [d.join(".clippy.toml"), d.join("clippy.toml")])
-        .filter(|p| p.exists())
-        .map(|p| Ok((digests.of(&p)?, p)))
-        .collect::<Result<Vec<_>>>()?;
-    places.key(&(files, vars))
+        .flat_map(|d| [d.join(".clippy.toml"), d.join("clippy.toml")]);
+    Ok(files.collect())
 }
 /// Clippy's lint group `cargo` reads the manifests of all packages.
 fn package_lints(b: &[u8]) -> Result<()> {
@@ -529,7 +574,7 @@ fn other_module(p: &Path) -> Option<PathBuf> {
         Some(p.with_extension("").join("mod.rs"))
     }
 }
-fn package_variable(k: &str) -> bool {
+pub fn package_variable(k: &str) -> bool {
     k.starts_with("CARGO_PKG_")
         || k.starts_with("CARGO_MANIFEST_")
         || matches!(k, "CARGO_CRATE_NAME" | "OUT_DIR")
@@ -587,7 +632,7 @@ impl Libraries {
             }
         }
         if u.links || u.bundles {
-            new.candidates = linker::candidates(&c.linker_dirs, linked);
+            new.candidates = linker::candidates(c.link.as_ref().map_or(&[], |l| &l.dirs), linked);
         }
         Ok(new)
     }
@@ -892,6 +937,12 @@ fn comes_with(c: &Compile, p: &Path, libraries: &Libraries) -> Result<BTreeSet<P
 /// Every crate that the finished library `p` loads, except those of the toolchain. A proc
 /// macro loads only itself: what it was made from does not reach the crates that use it.
 fn loaded(c: &Compile, p: &Path, libraries: &Libraries) -> Result<Vec<PathBuf>> {
+    let found = below(c, p, &crate_listing(c, p)?)?;
+    unreplaced(&libraries.dirs)?;
+    Ok(found)
+}
+/// What rustc says about the finished library `p`.
+fn crate_listing(c: &Compile, p: &Path) -> Result<String> {
     let o = c
         .given
         .compiler()
@@ -900,7 +951,10 @@ fn loaded(c: &Compile, p: &Path, libraries: &Libraries) -> Result<Vec<PathBuf>> 
         .arg(p)
         .output()?;
     ensure!(o.status.success(), "cannot list loaded crates");
-    let text = String::from_utf8(o.stdout)?;
+    Ok(String::from_utf8(o.stdout)?)
+}
+/// The crates that `p` loads by this listing.
+fn below(c: &Compile, p: &Path, text: &str) -> Result<Vec<PathBuf>> {
     let (about, list) = text
         .split_once("=External Dependencies=\n")
         .context("unknown crate listing")?;
@@ -935,7 +989,34 @@ fn loaded(c: &Compile, p: &Path, libraries: &Libraries) -> Result<Vec<PathBuf>> 
             None => ensure!(find(&sdk).is_some(), "loaded crate not found: {}", w[1]),
         }
     }
-    unreplaced(&libraries.dirs)?;
+    Ok(found)
+}
+/// The compiled crates that rustc needs for this unit. Others in the same directories do
+/// not belong to it, and can be half written.
+fn crates(c: &Compile) -> Result<BTreeSet<PathBuf>> {
+    let (u, digests) = (&c.unit, &c.services.digests);
+    // Many units use the same library, so its listing is kept.
+    let loaded = |p: &Path| {
+        let library = Held::new(p)?;
+        let listing = digests.once(&("crates/1", library.digest(digests)?), true, || {
+            let listing = crate_listing(c, p)?;
+            ensure!(library.is_there(), "replaced meanwhile: {}", p.display());
+            Ok(listing)
+        })?;
+        below(c, p, &listing)
+    };
+    let mut found = BTreeSet::new();
+    for (_, p) in &u.externs {
+        let alone = p.with_extension("rmeta");
+        if *p == alone || !u.externs.iter().any(|(_, p)| *p == alone) {
+            found.extend(loaded(p)?);
+        }
+        found.insert(p.clone());
+    }
+    if u.links || u.bundles {
+        let whole: Vec<_> = found.iter().map(|p| p.with_extension("rlib")).collect();
+        found.extend(whole.into_iter().filter(|p| p.is_file()));
+    }
     Ok(found)
 }
 /// The files in `dirs` by name. The first of them that has a name counts.

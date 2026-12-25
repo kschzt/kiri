@@ -34,7 +34,7 @@ You
 2. **Start Cargo once, always.** It is the project's own, unmodified Cargo with your command. After a hit it finds everything fresh, compiles nothing and starts the tests itself, with its own environment, order and output, so Kiri imitates nothing. After a miss this is the real build, not a planning run.
 3. **What Cargo finds fresh costs nothing.** Only commands that Cargo wants to run become requests.
 4. **Every request reaches the same session.** A command that uses a library need not look for that library's output again in a target folder that keeps changing. The session also holds what is slow to set up: store connections, digests already made, the identity of the compiler.
-5. **Bytes move only where they are needed.** A local command gets a stable file. A remote one gets a digest, so nothing is downloaded only to be uploaded again.
+5. **Bytes move only where they are needed.** A local command gets a stable file. A remote one gets a digest, so nothing is sent that the service has. What a worker made is downloaded, because the key needs it and Cargo looks for it.
 
 A hit on the whole request has a price and a condition. The price: Cargo calls a unit fresh only if its output files exist, so the libraries are transferred too, although nobody compiles with them. That will be measured against restoring command by command. The condition: Cargo judges by file times. The key must cover everything Cargo would check, and restored files carry the time from before the key was made, so that an edit made since then is newer and is compiled.
 
@@ -99,7 +99,7 @@ With `CI` set the queue never waits. The machine may be gone after the build, so
 
 Making keys and filling a local store only get the processor and disk time that nobody else wants (on Linux). The exchange with a shared store has normal priority: its time limits must measure the store, not a delay of Kiri's own.
 
-Three steps of an action concern speed only. `prepare` runs just before the command and may fill a folder with what makes it quicker. `keep` runs after the result was stored, or could not be although the run is understood, and saves that for others. `renew` runs when a server's result was used instead, and tells the server that what `keep` stored there is still wanted. A compile uses them for rustc's incremental state: `prepare` loads the state made from the most similar sources, and `keep` stores one only if it is far from those that are there ([the rules](cache.md#incremental-builds)). None may change the result: if the command crashes over what `prepare` brought, it runs again without.
+Three steps of an action concern speed only. `prepare` runs just before the command and may fill a folder with what makes it quicker, and then the command runs on this machine. `keep` runs only after a run on this machine, when the result was stored, or could not be although the run is understood, and saves that for others. `renew` runs when a server's result was used instead, and tells the server that what `keep` stored there is still wanted. A compile uses them for rustc's incremental state: `prepare` loads the state made from the most similar sources, and `keep` stores one only if it is far from those that are there ([the rules](cache.md#incremental-builds)). None may change the result: if the command crashes over what `prepare` brought, it runs again without.
 
 **An action** is a command whose result can be stored. `trait Action` lists what is particular to its kind:
 
@@ -110,7 +110,7 @@ Three steps of an action concern speed only. `prepare` runs just before the comm
 
 Cargo starts build scripts itself. After one was compiled or restored, `kinds/launcher.rs` puts a copy of Kiri in its place, so that the start reaches Kiri.
 
-**An executor** is a function from a `Request` to a `Run`: the exit status and both streams, which Cargo has already seen. `executor.rs` has the local one. The key does not depend on which executor ran. One that cannot do the job says so before it has shown or left anything, and the next is tried; the local one is last. Remote workers need only the standard [Remote Execution API](https://github.com/bazelbuild/remote-apis).
+**An executor** is a function from a `Request` to a `Run`: the exit status and both streams. `executor.rs` has the local one, which passes the messages on to Cargo as they come. `remote.rs` has the one for workers, whose messages Cargo gets at the end. The key does not depend on which executor ran. One that cannot do the job says so before it has shown or left anything, and the next is tried; the local one is last. Remote workers need only the standard [Remote Execution API](https://github.com/bazelbuild/remote-apis). A result from a worker counts only if the command got the answers there that this machine would have given. `watch` tells what it asked. Its files are then put where a local run would have left them, so all that follows is the same for both: `collect`, the key and the queue.
 
 **A `Request`** holds the program, arguments, directory and environment. **`Services`** holds what outlives a command. Nothing below `worker/mod.rs` looks at the process it runs in, because the session works on requests that came from other processes.
 
@@ -132,6 +132,9 @@ Cargo starts build scripts itself. After one was compiled or restored, `kinds/la
 | `toolchain.rs`, `linker.rs` | the identity of compilers, C tools and linkers; what a link read |
 | `rustc.rs`, `depinfo.rs` | reading rustc's arguments and its dep-info |
 | `processor.rs` | this machine's processor, for commands that ask for "native" code |
+| `remote.rs` | one command on a worker: what it is given, and whether its result counts. `remote/compile.rs` has what a compile needs, `remote/watch.rs` runs on the worker and lists what the command asks |
+| `sent.rs` | which files of this machine a worker gets |
+| `asked.rs` | which variables a program asks for |
 
 `native_tool.rs` is a separate, optional helper for C compilers and does not use the pipeline.
 

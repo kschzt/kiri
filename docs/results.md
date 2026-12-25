@@ -169,7 +169,7 @@ For bat's release build, both versions of Kiri were measured again in eight roun
 
 ## Remote builds with NativeLink
 
-Measured with `kiri-re`, a separate experimental program; `kiri` itself doesn't build remotely [yet](../ROADMAP.md). The `nativelink` executable, about 550 compiler and build-script actions. Every one runs on a worker; the client has one CPU and starts no compiler or linker. Client and server are on the same machine. Three runs each.
+Measured with `kiri-re`, an earlier program that is gone. It also ran build scripts on workers and had keys of its own. [Remote building](remote-execution.md) in `kiri` has not been measured yet. The `nativelink` executable, about 550 compiler and build-script actions. Every one runs on a worker; the client has one CPU and starts no compiler or linker. Client and server are on the same machine. Three runs each.
 
 | Build | Mean |
 |---|---:|
