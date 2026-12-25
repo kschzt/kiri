@@ -40,7 +40,15 @@ fn help_and_version() {
             let help = text(&out.stdout);
             assert!(help.contains("Usage: kiri <command>") && help.contains("  kiri build, "));
             let cached = cfg!(unix);
-            assert_eq!(help.contains("KIRI_STORE_URL"), cached);
+            // Where `command` has the user's cache folder.
+            for word in [
+                "KIRI_STORE_URL",
+                "/cache/kiri/store\n",
+                "at most 10 GB",
+                "KIRI=off",
+            ] {
+                assert_eq!(help.contains(word), cached, "{word}: {help}");
+            }
             assert_eq!(help.contains("Here this is plain Cargo"), !cached);
         });
     }

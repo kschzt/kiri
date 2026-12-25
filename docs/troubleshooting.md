@@ -127,6 +127,7 @@ In `state_loaded`, `changed_files` of `files` says how near the state was. If ma
 Kiri prints at most one such line for each build about its stores and workers, with the first reason. The build goes on.
 
 - **`shared store problem, compiling instead: …`** The server didn't answer in time, refused, or sent something damaged. Kiri goes on without it and asks it again in the background. Check the address, `KIRI_STORE_INSTANCE`, and that the server runs.
+- **`KIRI_STORE_URL is not used: …`** No store can have that address, so nobody is asked. The local store works as usual. In CI there is none unless you name one.
 - **`building here and not on remote workers: …`** Nothing runs on the workers for now, and the line says why: `the service has no workers`, or [another reason](#reasons-why-a-compile-stayed-here). Kiri asks again in the background, and uses them as soon as they answer.
 - **`some results were not stored: not enough free disk space`** See above. It may appear in the next build.
 - **`this build ran without the cache: …`** Kiri's [session](architecture.md) could not start, for example because a folder can't be written, or it ended early. What was compiled without it is as with plain Cargo.

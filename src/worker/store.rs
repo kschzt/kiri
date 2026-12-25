@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     execution::pool::{Pool, QUEUE},
-    remote::{is_packed, within, Copying, Remote, Unreachable, MOST, SILENT},
+    remote::{check, is_packed, within, Copying, Remote, Unreachable, MOST, SILENT},
     Blob,
 };
 use anyhow::{anyhow, ensure, Result};
@@ -47,6 +47,8 @@ pub struct Stores {
     tiers: Vec<Arc<Tier>>,
     /// Those of the shared store, which can fail while that answers.
     workers: Option<Arc<Tier>>,
+    /// Why the address of the shared store is not used, until somebody is told.
+    refused: Mutex<Option<String>>,
     /// The connections live on it.
     runtime: Runtime,
 }
@@ -71,19 +73,16 @@ impl Stores {
         let instance = set("KIRI_STORE_INSTANCE").unwrap_or_default();
         let local = set("KIRI_LOCAL_STORE").map(|d| format!("file://{d}"));
         let shared = set("KIRI_STORE_URL");
+        let refused = shared.as_deref().and_then(|url| check(url).err());
         // Without a local store of the user's, the one that Kiri keeps. In CI a copy of what
         // the shared store has would be thrown away.
-        let enough = |url: &String| ci() || url.starts_with("file://");
-        let own = || {
-            Some(format!(
-                "file://{}",
-                limit::folder()?.join("store").display()
-            ))
-        };
+        let enough = |url: &String| ci() || refused.is_none() && url.starts_with("file://");
+        let own = || Some(format!("file://{}", limit::store()?.display()));
         let local = local.or_else(|| match &shared {
             Some(url) if enough(url) => None,
             _ => own(),
         });
+        let shared = shared.filter(|_| refused.is_none());
         let served = shared.clone().filter(|u| !u.starts_with("file://"));
         // Only for tests, which cannot wait that long.
         let queue = set("KIRI_REMOTE_QUEUE").and_then(|v| v.parse().ok());
@@ -94,14 +93,28 @@ impl Stores {
         let tiers = [("local", local), ("shared", shared)];
         let tiers = tiers.into_iter().filter_map(|(n, u)| Some((n, u?)));
         let tiers = tiers.map(|(n, url)| Tier::new(n, url, &instance, None));
-        Self::new(tiers.collect(), workers)
+        let mut stores = Self::new(tiers.collect(), workers)?;
+        let more = if stores.none() {
+            ". This build has no store"
+        } else {
+            ""
+        };
+        let refused = refused.map(|e| format!("KIRI_STORE_URL is not used: {e}{more}"));
+        stores.refused = Mutex::new(refused);
+        Ok(stores)
+    }
+    /// What to say about the address of the shared store, once.
+    pub fn refused(&self) -> Option<String> {
+        self.refused.lock().unwrap().take()
     }
     fn new(tiers: Vec<Arc<Tier>>, workers: Option<Arc<Tier>>) -> io::Result<Self> {
         let mut runtime = tokio::runtime::Builder::new_multi_thread();
         let runtime = runtime.worker_threads(2).enable_all().build()?;
+        let refused = Mutex::default();
         Ok(Self {
             tiers,
             workers,
+            refused,
             runtime,
         })
     }

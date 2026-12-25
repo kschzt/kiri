@@ -749,6 +749,67 @@ fn a_build_says_why_it_had_no_cache() {
         assert_eq!(run(&[]), [""; 0]);
     }
 }
+#[test]
+fn an_address_that_cannot_work_is_told_once() {
+    let known = "; use file://, grpc://, grpcs:// or reapi+unix://";
+    let relative = "is a relative path; write it from /, as in";
+    for (url, why) in [
+        (
+            "grcp://host:1",
+            format!("unknown address \"grcp://host:1\"{known}"),
+        ),
+        ("host:1", format!("unknown address \"host:1\"{known}")),
+        (
+            "file://cache",
+            format!("\"file://cache\" {relative} file:///a/path"),
+        ),
+        ("grpc://a b", "\"grpc://a b\" is not an address".into()),
+    ] {
+        let b = Beside::new("");
+        write(&b.app.join("src/lib.rs"), "");
+        write(&b.app.join("build.rs"), "fn main() {}");
+        let line = format!("KIRI_STORE_URL is not used: {why}");
+        let build = |mut c: Command, ci: &str| {
+            let _ = fs::remove_dir_all(b.app.join("target"));
+            let _ = fs::remove_file(&b.log);
+            c.arg("build").env("KIRI_STORE_URL", url).env("CI", ci);
+            c.env("KIRI_REMOTE", "on");
+            let out = c.env("KIRI_NATIVE_METRICS", &b.log).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            eventually("the session does not end", || b.count("session") == 1);
+            // Its workers are not asked either.
+            assert_eq!(b.count("library_remote_declined"), 0);
+            told(&out.stderr)
+        };
+        for hits in [0, 2] {
+            // Everything else is as if there was no shared store.
+            assert_eq!(build(kiri(&b.app), ""), [format!("kiri: {line}")]);
+            assert_eq!(b.count("library_hit"), hits);
+            let all = events(&b.log);
+            let errors = all.iter().filter(|e| e["phase"] == "library_store_error");
+            let errors: Vec<_> = errors.map(|e| e["reason"].as_str().unwrap()).collect();
+            assert!(
+                errors.len() == 1 && errors[0].starts_with(&line),
+                "{errors:?}"
+            );
+        }
+        let none = [format!("kiri: {line}. This build has no store")];
+        assert_eq!(build(kiri(&b.app), "true"), none);
+        // Without a `kiri` command a compile tells it.
+        assert_eq!(build(with_wrapper("cargo", &b.app, &b.log), "true"), none);
+    }
+}
+/// It may be there later, so it is asked again.
+#[test]
+fn a_store_that_is_not_there_is_no_wrong_address() {
+    let b = Beside::new("");
+    write(&b.app.join("src/lib.rs"), "");
+    let mut c = kiri(&b.app);
+    c.arg("build").env("KIRI_STORE_URL", "grpc://127.0.0.1:1");
+    let said = told(&c.output().unwrap().stderr);
+    let start = "kiri: shared store problem, compiling instead: no answer: ";
+    assert!(said.len() == 1 && said[0].starts_with(start), "{said:?}");
+}
 /// It has compiled everything, and the test runs.
 #[test]
 fn a_build_says_that_its_session_ended_early() {

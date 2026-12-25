@@ -35,8 +35,8 @@ pub enum Reply {
     /// The raw exit status, what the command said if nobody has printed it yet, and Kiri's
     /// own line for the user.
     Done(i32, Option<Streams>, String),
-    /// Its results are not reused: Cargo's process runs it.
-    NotReused,
+    /// Its results are not reused: Cargo's process runs it. With Kiri's own line for the user.
+    NotReused(String),
 }
 /// About a command that runs.
 #[derive(Serialize, Deserialize)]
@@ -95,7 +95,10 @@ pub fn ask(request: &Request) -> Option<ExitStatus> {
                 tell(&said);
                 return Some(ExitStatus::from_raw(status));
             }
-            Ok(Reply::NotReused) => return None,
+            Ok(Reply::NotReused(said)) => {
+                tell(&said);
+                return None;
+            }
             Err(_) => return ran,
         }
     }

@@ -18,7 +18,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-const LIMIT: u64 = 10_000_000_000;
+/// Of the store.
+pub const LIMIT: u64 = 10_000_000_000;
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Kiri's folder in the user's cache folder.
@@ -36,6 +37,10 @@ pub fn folder() -> Option<PathBuf> {
     let caches = set("XDG_CACHE_HOME").or_else(|| Some(set("HOME")?.join(usual)))?;
     Some(caches.join("kiri"))
 }
+/// The store in it.
+pub fn store() -> Option<PathBuf> {
+    Some(folder()?.join("store"))
+}
 /// `results/NAME` in a store directory, where NAME is the entry of the result. The
 /// time of the file is when the last build that used it began.
 #[derive(Serialize, Deserialize)]
@@ -49,9 +54,9 @@ pub struct Filed {
 }
 /// Bring Kiri's own folder back to its size. For a session that has done its work.
 pub fn keep() {
-    if let Some(dir) = folder() {
+    if let (Some(dir), Some(store)) = (folder(), store()) {
         // Trim to less, so that not every build has to do it.
-        let _ = trim(&dir.join("store"), LIMIT, LIMIT / 10 * 9);
+        let _ = trim(&store, LIMIT, LIMIT / 10 * 9);
         // Digests of files are made again when they are missed.
         for (p, m) in files(&dir.join("digests")) {
             if age(&m) > 30 * DAY {
