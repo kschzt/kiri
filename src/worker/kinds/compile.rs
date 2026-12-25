@@ -52,6 +52,8 @@ pub struct Compile {
     command: Blob,
     /// The compiler, and the linker if this links.
     tools: Blob,
+    /// The compiler alone.
+    compiler: Blob,
     link: Option<Link>,
     /// How long it took to identify the tools, in milliseconds.
     identified: u64,
@@ -117,6 +119,7 @@ impl Compile {
             let alike = !unit.links || *t == host(digests, given, &tools)?;
             ensure!(alike, "argument --target {t}");
         }
+        let compiler = tools.clone();
         let (mut request, mut link) = (Request::clone(given), None);
         request.watch = state_root(&given.args, &given.cwd);
         if unit.links {
@@ -144,6 +147,7 @@ impl Compile {
             unit,
             sys,
             tools,
+            compiler,
             link,
             identified: began.elapsed().as_millis() as u64,
             printed: OnceLock::new(),
@@ -218,9 +222,11 @@ impl Compile {
         }
         Ok(named)
     }
-    /// What the state of this command is stored under. It belongs to its folders.
+    /// What the state of this command is stored under. It belongs to its folders. rustc is done
+    /// with it before it links, so what is in the linker does not count.
     fn state(&self) -> Result<Blob> {
-        let command = key(&("kiri/state/3", &self.command))?;
+        let command = command(&self.given, &self.unit, &self.places, &self.compiler)?;
+        let command = key(&("kiri/state/3", command))?;
         self.places.bind(&command, &self.places.all())
     }
 }

@@ -1690,6 +1690,50 @@ fn state_goes_before_results() {
     assert_eq!(build(5)[0], "state_loaded");
 }
 
+/// A changed linker can make another program, but rustc is done with its state before it links.
+#[test]
+fn state_does_not_depend_on_the_linker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let (app, linker, log) = (dir.join("app"), dir.join("linker"), dir.join("events"));
+    package(&app, "app", "");
+    // Seconds on any machine: that of a compile that is done in a moment is not stored.
+    let slow = "#[allow(long_running_const_eval)] const SLOW: u64 = { let (mut x, mut i) = (1, 0); while i < 1_500_000 { x = x ^ (x << 1) ^ i; i += 1; } x };";
+    let main = format!("{slow}\nfn main() {{ println!(\"{{SLOW}}\"); }}\n");
+    write(&app.join("src/main.rs"), &main);
+    let build = |comment: &str, plain: bool| {
+        script(&linker, &format!("#!/bin/sh\n# {comment}\nexec cc \"$@\""));
+        let _ = fs::remove_dir_all(app.join("target"));
+        let _ = fs::remove_file(&log);
+        let mut c = kiri(&app);
+        c.arg("build")
+            .env("CI", "true")
+            .env("CARGO_INCREMENTAL", "1");
+        c.env("RUSTFLAGS", format!("-Clinker={}", linker.display()));
+        c.env("KIRI_NATIVE_METRICS", &log);
+        // It names files of rustc on macOS, and those get other names in every build.
+        c.env("CARGO_PROFILE_DEV_DEBUG", "0");
+        if plain {
+            c.env("KIRI", "off");
+        }
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let events = if plain { vec![] } else { events(&log) };
+        let phases = events
+            .iter()
+            .map(|e| e["phase"].as_str().unwrap().to_owned());
+        let wanted = |p: &String| p.starts_with("state") || p == "library_hit";
+        let program = fs::read(app.join("target/debug/app")).unwrap();
+        (phases.filter(wanted).collect::<Vec<_>>(), program)
+    };
+    assert_eq!(build("one", false).0, ["state_not_loaded", "state_stored"]);
+    let (phases, program) = build("two", false);
+    assert_eq!(phases, ["state_loaded", "state_not_stored"]);
+    assert!(program == build("two", true).1);
+    // Each linker has its own result.
+    assert_eq!(build("one", false).0, ["library_hit"]);
+}
+
 /// Cargo compiles a crate as soon as the libraries below it have metadata, so it can be done
 /// while one of them still makes code.
 #[test]
