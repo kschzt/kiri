@@ -94,9 +94,14 @@ pub(super) fn named() -> Option<UnixStream> {
     connect(Path::new(&env::var_os(ENDPOINT)?)).ok()
 }
 /// The session for this `kiri` command, which runs `cargo` and has bound its socket.
-pub(super) fn start_for(cargo: u32, path: &Path, listener: &UnixListener) -> io::Result<()> {
+pub(super) fn start_for(
+    cargo: u32,
+    path: &Path,
+    listener: &UnixListener,
+    explain: bool,
+) -> io::Result<()> {
     let owner = Process::read(id()).ok_or(io::ErrorKind::NotFound)?;
-    run(owner, path, Process::read(cargo), listener)
+    run(owner, path, Process::read(cargo), listener, explain)
 }
 fn connect(path: &Path) -> io::Result<UnixStream> {
     shortly(path, |p| UnixStream::connect(p))
@@ -104,7 +109,7 @@ fn connect(path: &Path) -> io::Result<UnixStream> {
 fn start(owner: Process, path: &Path, cargo: Option<Process>) -> io::Result<UnixStream> {
     let (listener, session) = bind(path)?;
     if let Some(listener) = listener {
-        run(owner, path, cargo, &listener)?;
+        run(owner, path, cargo, &listener, false)?;
     }
     Ok(session)
 }
@@ -129,6 +134,7 @@ fn run(
     path: &Path,
     cargo: Option<Process>,
     listener: &UnixListener,
+    explain: bool,
 ) -> io::Result<()> {
     match unsafe { libc::fork() } {
         -1 => {
@@ -139,7 +145,12 @@ fn run(
             detach(listener.as_raw_fd());
             queue::many_files();
             match Services::new() {
-                Ok(s) => listen(Box::leak(Box::new(s)), listener, &owner, cargo, path),
+                Ok(mut s) => {
+                    if explain {
+                        s.events.explain();
+                    }
+                    listen(Box::leak(Box::new(s)), listener, &owner, cargo, path)
+                }
                 // Everybody sees that the session is gone. The first to connect is the `kiri`
                 // command, and that reads why at the end.
                 Err(e) => {
@@ -171,7 +182,7 @@ pub(super) fn finish(path: Option<&Path>, started: Result<UnixStream, String>) {
         let _ = send(&mut session, &Ask::End);
         let first = recv::<First>(&mut session);
         let (said, left, asking) = first.map_err(|_| "the session ended early")??;
-        tell(&said);
+        said.iter().for_each(|s| tell(s));
         if ci() && left > 0 {
             // Questions about what is there already save nothing.
             let left = left - asking;
@@ -206,7 +217,7 @@ pub(super) fn finish(path: Option<&Path>, started: Result<UnixStream, String>) {
     }
 }
 /// What a session answers at the end of its `kiri`, or why it could not start.
-type First = Result<(String, usize, usize), String>;
+type First = Result<(Vec<String>, usize, usize), String>;
 pub(super) fn tell(text: &str) {
     if !text.is_empty() {
         eprintln!("kiri: {text}");
@@ -309,11 +320,19 @@ fn listen(
             cargo.signal(libc::SIGKILL);
         }
         if let Some(command) = &mut command {
+            // Cargo did not wait until the last ones have their reasons. That does not take
+            // until they are stored.
+            while services.events.explains() && s.active > 0 {
+                look(&s);
+                s = changed.wait_timeout(s, LOOK).unwrap().0;
+            }
+            let mut said = services.events.take_whys();
+            said.push(services.events.take_said());
             ask_for_states(services);
             // In this order: a round may end meanwhile.
             let asking = services.used.asking();
             let left = (s.active + queue.left()).max(asking);
-            let first = First::Ok((services.events.take_said(), left, asking));
+            let first = First::Ok((said, left, asking));
             let _ = send(command, &first);
         }
         // It keeps its name meanwhile: somebody may ask it to finish.

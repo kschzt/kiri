@@ -35,7 +35,17 @@ jq -r 'select(.reason) | "\(.phase): \(.reason)"' /tmp/kiri.jsonl | sort | uniq 
 
 ## Something was compiled that should have been restored
 
-A miss doesn't say which input differs, but `library_published` and `script_published` do. They compare with the last time that the same command ran or was restored in this folder. `why` is one of these:
+Build with `-v`. At the end Kiri then names [what changed](cache.md#what-changed) for each command that ran:
+
+```
+kiri: compiled low: src/lib.rs changed
+kiri: compiled mid: library low changed
+kiri: compiled app (test): library low and 1 more changed
+```
+
+A result that was [not stored](#reasons-a-result-was-not-stored) has that reason instead. With `CI` set Kiri doesn't remember inputs, and one line says so.
+
+The events have the same. A miss doesn't say which input differs, but `library_published` and `script_published` do. They compare with the last time that the same command ran or was restored in this folder. `why` is one of these:
 
 | `why` | Meaning |
 |---|---|
@@ -134,7 +144,7 @@ In `state_loaded`, `changed_files` of `files` says how near the state was. If ma
 
 ## Kiri prints a line
 
-Kiri prints at most one such line for each build about its stores and workers, with the first reason. The build goes on.
+Kiri prints at most one such line for each build about its stores and workers, with the first reason. The build goes on. With `-v` there are also those that say [why something was compiled](#something-was-compiled-that-should-have-been-restored).
 
 - **`shared store problem, compiling instead: …`** The server didn't answer in time, refused, or sent something damaged. Kiri goes on without it and asks it again in the background. Check the address, `KIRI_STORE_INSTANCE`, and that the server runs.
 - **`KIRI_STORE_URL is not used: …`** No store can have that address, so nobody is asked. The local store works as usual. In CI there is none unless you name one.

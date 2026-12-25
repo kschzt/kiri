@@ -37,9 +37,16 @@ It doesn't matter where a command ran. A result from a remote worker has the sam
 
 ## What changed
 
-For each command and folder Kiri remembers the inputs of the last time it ran or was restored: their names, and the beginning of their digests, never their contents or the values of variables. So it can [say what changed](troubleshooting.md#something-was-compiled-that-should-have-been-restored) when the command runs again. This is only for the explanation: no lookup and no key uses it. It is in Kiri's cache folder, takes a few megabytes for a project of 500 crates, and is forgotten 30 days after it last changed.
+For each command and folder Kiri remembers the inputs of the last time it ran or was restored: their names, and the beginning of their digests, never their contents or the values of variables. So `kiri build -v` can say what changed when the command runs again:
 
-With `CI` set Kiri keeps no such memory, because the machine is usually thrown away.
+```
+kiri: compiled low: src/lib.rs changed
+kiri: compiled app: library low changed
+```
+
+[When something is built again](troubleshooting.md#something-was-compiled-that-should-have-been-restored) has the other answers. This is only for the explanation: no lookup and no key uses it. It is in Kiri's cache folder, takes a few megabytes for a project of 500 crates, and is forgotten 30 days after it last changed.
+
+With `CI` set Kiri keeps no such memory, because the machine is usually thrown away. With `-v` it then says that it can't tell why something was compiled.
 
 ## Another checkout or build folder
 

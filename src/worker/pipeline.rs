@@ -227,7 +227,7 @@ pub fn run<A: Action>(
         Some(run) => (run, false),
         None => here(services, &*action, filled, &mut execute)?,
     };
-    let status = run.status;
+    let (status, ended) = (run.status, Instant::now());
     let unsaid = (!run.printed).then(|| (run.stdout.clone(), run.stderr.clone()));
     let times = json!({"run_ms":ms(began),"own_ms":looked});
     let upload = status.success().then(|| {
@@ -243,14 +243,19 @@ pub fn run<A: Action>(
             after,
             start,
             run,
+            ended,
             replace,
             stage,
             times: times.clone(),
         }))
     });
     let upload = upload.and_then(|u| {
-        u.map_err(|e| not_stored(services, &*action, times, &e))
-            .ok()
+        let failed = |e| {
+            let events = &services.events;
+            events.ran_unstored(action.request(), ended, &e);
+            not_stored(services, &*action, times, &e);
+        };
+        u.map_err(failed).ok()
     });
     if upload.is_none() {
         action.unknown();
@@ -354,6 +359,7 @@ pub struct Ran<A: Action> {
     after: A::After,
     start: Time,
     run: Run,
+    ended: Instant,
     replace: bool,
     stage: Stage,
     times: Value,
@@ -386,9 +392,11 @@ impl<A: Action> Ran<A> {
                 services.queue.add(Step::State, None, keep);
             }
         };
+        let (events, ended) = (&services.events, self.ended);
         let ready = match self.key(&mut alone) {
             Ok(ready) => ready,
             Err(e) => {
+                events.ran_unstored(action.request(), ended, &e);
                 not_stored(services, &*action, times, &e);
                 if alone {
                     keep();
@@ -399,7 +407,9 @@ impl<A: Action> Ran<A> {
         times["key_ms"] = json!(ms(began));
         times["key"] = json!(ready.key.hash);
         times["bound"] = json!(ready.bound);
-        ready.memory.keep(services, &*action).note(&mut times);
+        let why = ready.memory.keep(services, &*action);
+        events.ran(action.request(), ended, &why);
+        why.note(&mut times);
         let stage = ready.stage.clone();
         services.queue.add(Step::Store, Some(stage), move |room| {
             let began = Instant::now();

@@ -2097,3 +2097,91 @@ fn an_event_tells_why_nothing_was_restored() {
     let seen = |b: Vec<u8>| String::from_utf8_lossy(&b).contains("\"seen\"");
     assert!(!kept.into_iter().any(seen));
 }
+
+/// `app` uses `mid`, and that uses `low`.
+fn chain() -> Again {
+    let a = Again::new("[dependencies]\nmid = { path = 'mid' }");
+    for (name, more) in [
+        ("low", ""),
+        ("mid", "[dependencies]\nlow = { path = '../low' }"),
+    ] {
+        let text = format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n{more}");
+        a.write(&format!("{name}/Cargo.toml"), &text);
+    }
+    a.write("low/src/lib.rs", "pub fn f() -> u32 { 1 }");
+    a.write("mid/src/lib.rs", "pub fn f() -> u32 { low::f() }");
+    let app = "pub fn f() -> u32 { mid::f() } #[test] fn t() { assert!(f() > 0) }";
+    a.write("src/lib.rs", app);
+    a
+}
+/// What Kiri says, and stdout. The target stays, as people have it.
+fn says(a: &Again, args: &[&str]) -> (Vec<String>, String) {
+    let mut c = kiri(&a.b.app);
+    c.args(args).envs(a.env.iter().map(|(k, v)| (k, v)));
+    c.env("XDG_CACHE_HOME", a.b.app.with_file_name("cache"));
+    let out = c.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    (told(&out.stderr), String::from_utf8(out.stdout).unwrap())
+}
+#[test]
+fn a_verbose_build_tells_why_each_crate_was_compiled() {
+    let a = chain();
+    let new = |name| format!("kiri: compiled {name}: new command in this folder");
+    assert_eq!(says(&a, &["build", "-v"]).0, ["low", "mid", "app"].map(new));
+    let edit = |n: u32| {
+        // Cargo compares times.
+        sleep(Duration::from_millis(1100));
+        a.write("low/src/lib.rs", &format!("pub fn f() -> u32 {{ {n} }}"));
+    };
+    let mut changed = vec![
+        "kiri: compiled low: src/lib.rs changed",
+        "kiri: compiled mid: library low changed",
+        "kiri: compiled app: library mid changed",
+    ];
+    edit(2);
+    let (said, stdout) = says(&a, &["build", "--verbose"]);
+    assert_eq!(
+        (said, &*stdout),
+        (changed.iter().map(|s| s.to_string()).collect(), "")
+    );
+    assert!(says(&a, &["build", "-v"]).0.is_empty());
+    says(&a, &["test", "--lib"]);
+    edit(3);
+    // A test program holds what is below its libraries too.
+    changed[2] = "kiri: compiled app (test): library low and 1 more changed";
+    assert_eq!(says(&a, &["test", "-v", "--lib"]).0, changed);
+}
+#[test]
+fn nobody_is_told_why_without_asking() {
+    let a = chain();
+    let more =
+        "[dependencies]\nmid = { path = 'mid' }\n[[test]]\nname='t'\npath='t.rs'\nharness=false\n";
+    package(&a.b.app, "app", more);
+    a.write(
+        "t.rs",
+        "fn main() { println!(\"{:?}\", std::env::args().nth(1)) }",
+    );
+    assert!(says(&a, &["build"]).0.is_empty());
+    // This one is for the test.
+    let (said, stdout) = says(&a, &["test", "--test", "t", "--", "-v"]);
+    assert!(said.is_empty(), "{said:?}");
+    assert!(stdout.contains("Some(\"-v\")"), "{stdout}");
+}
+#[test]
+fn a_verbose_build_tells_what_is_not_known_or_not_stored() {
+    let mut a = chain();
+    a.set("RUSTFLAGS", "-Csave-temps");
+    let why = |name| format!("kiri: compiled {name}: not stored: argument -Csave-temps");
+    assert_eq!(says(&a, &["build", "-v"]).0, ["low", "mid", "app"].map(why));
+    a.set("RUSTFLAGS", "");
+    a.set("CI", "true");
+    let store = a.b.app.with_file_name("store").display().to_string();
+    a.set("KIRI_LOCAL_STORE", &store);
+    let (said, _) = says(&a, &["build", "-v"]);
+    let line = "kiri: with CI set, Kiri does not remember inputs, so it cannot say why something was compiled";
+    let said: Vec<_> = said
+        .iter()
+        .filter(|l| !l.contains(" to the store"))
+        .collect();
+    assert_eq!(said, [line]);
+}
