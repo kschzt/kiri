@@ -1331,13 +1331,14 @@ def states_check(shared):
     """Checking has state of its own. A warning in code that did not change comes from it."""
     c, crates = Chain('states-check-' + shared.split(':')[0], shared), Chain.crates
     c.cmd, warnings = 'check', lambda q: sorted(re.findall('^warning.*', q.stderr, re.M))
-    # Then one file of each crate changes, which is a small change only for the lowest.
-    for value, loaded, stored in ('12', set(), crates), ('13', crates, crates - {'low'}):
+    # Then one file of each crate changes. That is a small change for the lowest, but it takes as
+    # long as without state, and this machine doesn't know that the crate always does.
+    for value, loaded in ('12', set()), ('13', crates):
         c.slow(int(value))
         want = c.run(args=['-p', 'app'])
         got = c.run({}, args=['-p', 'app'])
         assert warnings(got) == warnings(want) and len(warnings(want)) > 4, (warnings(want), warnings(got))
-        assert c.loaded_for(loaded) and c.phase('state_stored') == stored, c.events
+        assert c.loaded_for(loaded) and c.phase('state_stored') == crates, c.events
     print(f'{c.root.name}: passed; {c.count} cargo runs')
 
 
