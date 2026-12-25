@@ -87,7 +87,9 @@ impl Stores {
         let served = shared.clone().filter(|u| !u.starts_with("file://"));
         // Only for tests, which cannot wait that long.
         let queue = set("KIRI_REMOTE_QUEUE").and_then(|v| v.parse().ok());
-        let pool = || Pool::new(queue.map_or(QUEUE, Duration::from_secs));
+        let queue = queue.map_or(QUEUE, Duration::from_secs);
+        let platform = set("KIRI_REMOTE_PLATFORM").unwrap_or_default();
+        let pool = || Pool::new(queue, &platform);
         let workers = served.map(|url| Tier::new("workers", url, &instance, Some(pool())));
         let tiers = [("local", local), ("shared", shared)];
         let tiers = tiers.into_iter().filter_map(|(n, u)| Some((n, u?)));
@@ -230,6 +232,9 @@ impl Tier {
     }
     /// With `ask`, only a store that also answers a question counts.
     async fn connect(&self, ask: bool) -> Result<Arc<Store>, String> {
+        if let Some(pool) = &self.pool {
+            pool.platform()?;
+        }
         let store = within(LOOKUP, async {
             let store = Store::new(&self.url, &self.instance).await?;
             if self.pool.is_some() {
@@ -242,7 +247,7 @@ impl Tier {
         let asks = async {
             let store = store.await?;
             if let (Some(pool), true, Store::Remote(r)) = (&self.pool, ask, &*store) {
-                remote::ask(r.clone(), pool.queue).await?;
+                remote::ask(r.clone(), pool).await?;
             }
             Ok(store)
         };

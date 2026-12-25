@@ -10,7 +10,7 @@ use crate::{
     remote::{Remote, Unreachable},
     Blob,
 };
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Error, Result};
 use prost::Message;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -39,7 +39,7 @@ pub struct Client {
     instance: String,
     /// How long a worker may take for one action.
     limit: Duration,
-    pool: Arc<Pool>,
+    pub pool: Arc<Pool>,
 }
 /// How far an action is.
 struct Course<'a> {
@@ -77,9 +77,6 @@ impl Done {
     }
 }
 
-fn text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).trim().to_owned()
-}
 async fn open<I: Message + Send + Sync + 'static>(
     channel: &Channel,
     path: &'static str,
@@ -107,16 +104,6 @@ impl Client {
             pool,
         }
     }
-    /// Whether a worker takes this script now, and it ends well.
-    pub async fn ask(&self, script: &str, tmp: &Path) -> Result<()> {
-        let mut blobs = BTreeMap::new();
-        let action = self.action(script, &mut Inputs::default(), ".kiri/out", &mut blobs)?;
-        self.upload(BTreeMap::new(), blobs, tmp).await?;
-        let response = self.execute(&action).await?;
-        let result = response.result.context("no action result")?;
-        ensure!(result.exit_code == 0, "{}", text(&result.stderr_raw));
-        Ok(())
-    }
     fn action(
         &self,
         script: &str,
@@ -127,8 +114,10 @@ impl Client {
         let blob = insert(blobs, script.as_bytes().to_vec());
         inputs.put(Path::new(SCRIPT), blob, true)?;
         let root = inputs.encode(blobs);
+        let platform = self.pool.platform().map_err(Error::msg)?;
         let command = x::Command {
             arguments: vec!["/bin/sh".into(), SCRIPT.into()],
+            platform: platform.clone(),
             output_paths: vec![output.into()],
         };
         let command = insert(blobs, command.encode_to_vec());
@@ -138,6 +127,7 @@ impl Client {
             timeout: Some(x::Duration {
                 seconds: self.limit.as_secs() as i64,
             }),
+            platform,
         };
         Ok(insert(blobs, action.encode_to_vec()))
     }
@@ -149,6 +139,10 @@ impl Client {
         output: &str,
         tmp: &Path,
     ) -> Result<Done> {
+        // Found out while this one was prepared.
+        if let Some(why) = self.pool.why_lost() {
+            return Err(anyhow!(why).context(Unreachable));
+        }
         let mut blobs = BTreeMap::new();
         let action = self.action(script, &mut inputs, output, &mut blobs)?;
         let mut again = false;
@@ -159,14 +153,14 @@ impl Client {
             let Some(status) = response.status.as_ref().filter(|s| s.code != 0) else {
                 break response;
             };
-            // An input was evicted after we asked for it. Uploading sends what is gone.
-            ensure!(
-                status.code == Code::FailedPrecondition as i32 && !again,
-                "remote execution error {}: {}",
-                status.code,
-                status.message
-            );
-            again = true;
+            let why = format!("remote execution error {}: {}", status.code, status.message);
+            match Code::from(status.code) {
+                // An input was evicted after we asked for it. Uploading sends what is gone.
+                Code::FailedPrecondition if !again => again = true,
+                // This one takes too long.
+                Code::DeadlineExceeded => bail!(why),
+                _ => return Err(self.refused(why)),
+            }
         };
         let result = response.result.context("no action result")?;
         self.complete(result, tmp).await
@@ -223,6 +217,7 @@ impl Client {
             running: None,
             until: Instant::now() + self.pool.queue,
         };
+        let mut said = String::new();
         for attempt in 0..ATTEMPTS {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(250 << attempt)).await;
@@ -251,17 +246,30 @@ impl Client {
                         return Ok(done);
                     }
                 }
-                Err(e) => match e.downcast_ref::<Status>().map(Status::code) {
-                    Some(Code::Unavailable) => {}
-                    // The service restarted and forgot the operation.
-                    Some(Code::NotFound) if resumed => {
-                        at.operation = None;
+                Err(e) => {
+                    let s: Status = e.downcast()?;
+                    match s.code() {
+                        Code::Unavailable => said = format!(": {}", s.message()),
+                        // The service restarted and forgot the operation.
+                        Code::NotFound if resumed => at.operation = None,
+                        code => {
+                            let why = format!("the service refuses: {code:?}: {}", s.message());
+                            return Err(self.refused(why));
+                        }
                     }
-                    _ => return Err(e).context("start remote action"),
-                },
+                }
             }
         }
-        Err(anyhow!("lost contact after {ATTEMPTS} attempts").context(Unreachable))
+        Err(anyhow!("lost contact after {ATTEMPTS} attempts{said}").context(Unreachable))
+    }
+    /// The service does not run an action. That can be due to the action, or to what all of
+    /// them have in common.
+    fn refused(&self, why: String) -> Error {
+        let e = anyhow!(why);
+        match self.pool.has_completed() {
+            true => e,
+            false => e.context(Unreachable),
+        }
     }
     /// What the service says next, unless it is silent for too long.
     async fn in_time<T>(&self, at: &Course<'_>, next: impl Future<Output = T>) -> Result<T> {

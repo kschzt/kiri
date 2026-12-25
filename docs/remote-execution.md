@@ -10,6 +10,14 @@ kiri test
 
 The service has to speak the standard [Remote Execution API](https://github.com/bazelbuild/remote-apis) with both a cache and workers, as [NativeLink](https://github.com/TraceMachina/nativelink) and [Buildbarn](https://github.com/buildbarn) do. Kiri uses nothing that belongs to one of them. Set `KIRI_STORE_INSTANCE` if the service has a named instance.
 
+A service can have several kinds of workers and choose them by platform properties. Their names and values are the service's own, so ask whoever runs it, and name them all:
+
+```sh
+export KIRI_REMOTE_PLATFORM=OSFamily=linux,cpu=x86_64
+```
+
+They only say where a compile runs. They are in no key, so everybody shares the results.
+
 ## What happens
 
 Nothing about the build changes except where rustc runs. Kiri looks a compile up as always. If it isn't stored, the command and its inputs go to a worker, and the result is stored under **the same key as a local run**. So what a worker built, a laptop without remote building restores, and the reverse. That holds for libraries, proc macros, programs, tests and Clippy.

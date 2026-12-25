@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Start NativeLink in DIR for remote_runs.py: on port 50051 with a worker, on 50061 without, and
-# on 50071 with one that takes a single action at a time.
+# Start NativeLink in DIR for remote_runs.py: on port 50051 with a worker, on 50061 without, on
+# 50071 with one that takes a single action at a time and is of the kind `single`, and on 50081
+# with one of another architecture.
 set -euo pipefail
 mkdir -p "$1"; cd "$1"
 version=1.10.3
@@ -23,7 +24,7 @@ start() { # NAME PORT WORKERS
     { name: 'files', fast_slow: {
         fast: { filesystem: { content_path: '$PWD/$1/fast', temp_path: '$PWD/$1/fast-tmp', eviction_policy: { max_bytes: 5000000000 } } },
         slow: { ref_store: { name: 'cas' } } } } ],
-  schedulers: [ { name: 's', simple: {} } ],
+  schedulers: [ { name: 's', simple: { supported_platform_properties: { kind: 'exact' } } } ],
   workers: [ $3 ],
   servers: [
     { name: 'clients', listener: { http: { socket_address: '127.0.0.1:$2', tcp_nodelay: true } }, services: {
@@ -40,11 +41,24 @@ X
   done
   cat "$1.log"; exit 1
 }
-worker() { # NAME PORT MOST
+worker() { # NAME PORT MOST [ENTRYPOINT]
   echo "{ local: { worker_api_endpoint: { uri: 'grpc://127.0.0.1:$(($2 + 1))' }, cas_fast_slow_store: 'files',
-    upload_action_result: { ac_store: 'ac' }, work_directory: '$PWD/$1/actions', platform_properties: {},
-    max_inflight_tasks: $3 } }"
+    upload_action_result: { ac_store: 'ac' }, work_directory: '$PWD/$1/actions', platform_properties: { kind: { values: ['$1'] } },
+    max_inflight_tasks: $3, entrypoint: '${4:-}' } }"
 }
 start with 50051 "$(worker with 50051 0)"
 start without 50061 ''
 start single 50071 "$(worker single 50071 1)"
+# There the programs of this machine are those of a processor that does not exist. With
+# foreign.once only for the first action.
+cat > foreign.sh <<'X'
+#!/bin/sh
+me=${0%.sh}
+echo >> "$me.actions"
+[ -e "$me.once" ] && [ "$(wc -l < "$me.actions")" -gt 1 ] && exec "$@"
+cp .kiri/kiri .kiri/other && chmod u+w .kiri/other && printf '\377\377' | dd of=.kiri/other bs=1 seek=18 conv=notrunc 2>/dev/null
+mv -f .kiri/other .kiri/kiri
+exec "$@"
+X
+chmod +x foreign.sh
+start foreign 50081 "$(worker foreign 50081 0 "$PWD/foreign.sh")"

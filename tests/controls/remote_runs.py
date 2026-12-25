@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Build a small workspace on a REAPI service and compare it with plain Cargo.
 
-    remote_runs.py WORKER SDK_BIN grpc://HOST:PORT INSTANCE [URL [FOLDER [SINGLE]]]
+    remote_runs.py WORKER SDK_BIN grpc://HOST:PORT INSTANCE [URL [FOLDER [SINGLE [FOREIGN]]]]
 
 Every compile must run remotely, make the bytes of a plain build and be restored by a local build,
 unless a worker could give another result. Build scripts run here. URL is a service without workers. FOLDER is where the service
 keeps what it receives: no value of a user's variable may be in it. SINGLE is a service whose only
-worker takes one action at a time. SDK_BIN holds the real rustc
+worker takes one action at a time and has the property kind=single, FOREIGN one with a worker that
+cannot start programs of this machine. SDK_BIN holds the real rustc
 and cargo of one toolchain. The service needs none, and no C toolchain either.
 """
 import hashlib
@@ -27,7 +28,7 @@ from pathlib import Path
 
 worker, sdk = (Path(p).resolve(strict=True) for p in sys.argv[1:3])
 url, instance = sys.argv[3:5]
-idle, kept_in, single = sys.argv[5:6], sys.argv[6:7], sys.argv[7:8]
+idle, kept_in, single, foreign = (sys.argv[n:n + 1] for n in range(5, 9))
 LIBRARIES = {'plain', 'exports', 'expands', 'generated', 'placed', 'outside', 'assembled', 'native',
              'asks', 'traces', 'away', 'relays', 'flagged'}
 TOKEN = uuid.uuid4().hex
@@ -575,22 +576,65 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
         took, said, line = alone('silence', relay.url, KIRI_REMOTE_TIMEOUT='20')
         assert relay.silent and took < 140 and said and len(line) == 1, (relay.silent, took, said, line)
 
-    # A busy service is no dead one: who waited too long comes home alone.
-    for at in single:
-        names = ['long', 'before', *MANY, 'after', 'later']
+    def renewed(names):
         for name in names:
             ws.write(f'{name}/src/lib.rs', FILES[f'{name}/src/lib.rs'] + f'// {uuid.uuid4()}\n')
         time.sleep(2.1)
-        only = ('-j', '12', *(w for n in names for w in ('-p', n)))
+        return ('-j', '12', *(w for n in names for w in ('-p', n)))
+
+    # A busy service is no dead one: who waited too long comes home alone.
+    for at in single:
+        names = ['long', 'before', *MANY, 'after', 'later']
+        only = renewed(names)
         code, messages, plain, _ = ws.build(only=only)
         assert code == 0, messages
-        code, remote_messages, remote, rows = ws.build(remote=True, only=only, url=at, KIRI_REMOTE_QUEUE='5')
+        code, remote_messages, remote, rows = ws.build(remote=True, only=only, url=at, KIRI_REMOTE_QUEUE='5',
+                                                     KIRI_REMOTE_PLATFORM='kind=single')
         assert code == 0 and remote_messages == messages and remote == plain, (remote_messages, reasons(rows))
         home = {r['crate']: r['reason'] for r in rows if r.get('phase') == 'library_remote_declined'}
         assert home and set(home.values()) == {'every worker was busy for 5 s'}, home
         there = crates(rows, 'library_remote')
         assert there | set(home) == set(names) and {'long', 'later'} <= there, reasons(rows)
         waits.append(f'busy {ws.took:.0f} s, {len(home)} of {len(names)} came home')
+
+    # The service chooses workers by the property, the key does not have it.
+    several = ['before', *MANY]
+    for at in single:
+        for platform, line in (
+                ('kind=single', None),
+                ('kind=other', 'the service has no workers'),
+                ('kind', 'KIRI_REMOTE_PLATFORM needs name=value, and has `kind`')):
+            only = renewed(several)
+            code, messages, plain, _ = ws.build(only=only)
+            assert code == 0, messages
+            code, remote_messages, remote, rows = ws.build(
+                remote=True, only=only, url=at, KIRI_REMOTE_QUEUE='30' if line is None else '5',
+                KIRI_REMOTE_PLATFORM=platform)
+            assert code == 0 and remote == plain, (remote_messages, reasons(rows))
+            assert crates(rows, 'library_remote') == (set() if line else set(several)), reasons(rows)
+            said = told(remote_messages)
+            assert len(said) == bool(line) and (not line or line in said[0]), said
+            assert [l for l in remote_messages if l not in said] == messages, remote_messages
+            code, messages, local, rows = ws.build(remote=False, only=only, url=at)
+            assert code == 0 and local == plain and crates(rows, 'library_hit') == set(several), reasons(rows)
+
+    # Workers of another architecture get only what is under way when that is found out.
+    for at in foreign:
+        only = renewed(several)
+        code, messages, _, rows = ws.build(remote=True, only=('-j', '2', *only[2:]), url=at)
+        assert code == 0, messages
+        assert len(told(messages)) == 1 and 'cannot start programs of this machine' in told(messages)[0], (told(messages), reasons(rows))
+        sent = crates(rows, 'library_remote_declined')
+        assert 0 < len(sent) <= 2 and not crates(rows, 'library_remote'), reasons(rows)
+        waits.append(f'{len(sent)} of {len(several)} sent to a wrong worker')
+        # Once the service has a right one, it is used.
+        once = Path(kept_in[0], 'foreign.once')
+        once.with_suffix('.actions').unlink()
+        once.touch()
+        code, messages, _, rows = ws.build(remote=True, only=renewed(['long', 'after']), url=at)
+        once.unlink()
+        assert code == 0 and crates(rows, 'library_remote_declined') == {'long'}, (messages, reasons(rows))
+        assert crates(rows, 'library_remote') == {'after'}, reasons(rows)
 
 print(f'remote runs: {len(expected)} compiles run remotely (late at first: {sorted(late)}) and restored locally, '
       f'bytes equal plain Cargo; {len(ASKS) - len(HERE)} of {len(ASKS)} macros too; {waits}')

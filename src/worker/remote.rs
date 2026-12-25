@@ -11,7 +11,7 @@ pub mod watch;
 
 use super::{
     asked,
-    digest::each,
+    digest::{each, Digests},
     executor::{Request, Run},
     kinds::compile::{package_variable, read_by_rustc},
     linker::VARIABLES,
@@ -29,7 +29,7 @@ use crate::{
     remote::{Remote, Unreachable},
     Blob,
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 pub use compile::Job;
 use serde_json::{json, Value};
 use std::{
@@ -54,6 +54,8 @@ const OUT: &str = ".kiri/out";
 const ENTER: &str = include_str!("enter.sh");
 /// The exit code of ENTER where the worker cannot offer the client's paths.
 const NO_START: i32 = 124;
+/// The exit code of a run where `watch` left no list: it did not start, or was killed.
+const NO_LIST: i32 = 125;
 /// Kiri itself, on the worker.
 const KIRI: &str = "/.kiri/kiri";
 /// The argument that starts this program as `watch`.
@@ -133,12 +135,119 @@ pub fn run<A: Action>(
     services.events.note(request, event);
     run
 }
-/// Whether a worker takes an action now and can run commands like those of this machine.
-pub async fn ask(service: Arc<Remote>, queue: Duration) -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    // Its own pool: the workers count as lost until this ends well.
-    let client = Client::over(service, USUAL, Pool::new(queue).into());
-    client.ask(&format!("{ENTER}exit 0\n"), tmp.path()).await
+/// Whether a worker takes an action now and can run commands like those of this machine. It
+/// watches Kiri itself, which ends at once without anything to watch.
+pub async fn ask(service: Arc<Remote>, pool: &Pool) -> Result<()> {
+    // The workers count as lost until this ends well.
+    let client = Client::over(service, USUAL, pool.apart().into());
+    let (tmp, digests) = (tempfile::tempdir()?, Digests::new(None));
+    let request = Request {
+        program: env::current_exe()?.into(),
+        args: vec![],
+        cwd: "/".into(),
+        env: env::vars_os().collect(),
+        script: false,
+        id: String::new(),
+        watch: None,
+        announced: false,
+    };
+    let mut sent = Sent::default();
+    // A static program loads nothing.
+    let loaded = loaded(&digests, &request, &[env::current_exe()?]);
+    for p in loaded.unwrap_or_default() {
+        sent.look(&p)?;
+    }
+    let order = Order {
+        words: vec![KIRI.into(), WATCH.into()],
+        out: Path::new("/"),
+        expanded: Path::new("/"),
+        after: "",
+    };
+    let script = script(&sent, &environment(&request, &[]), &request.cwd, &order)?;
+    let inputs = inputs(&sent, &digests)?;
+    let done = client.run(&script, inputs, OUT, tmp.path()).await?;
+    started(&client.pool, &done)
+}
+/// An error if the worker did not get as far as to run the command.
+fn started(pool: &Pool, done: &Done) -> Result<()> {
+    let error = String::from_utf8_lossy(&done.stderr);
+    let error = error.trim();
+    let none = match done.exit {
+        0 => {
+            pool.complete();
+            return Ok(());
+        }
+        NO_START => format!("the worker has no namespaces: {error}"),
+        // One that was killed says nothing about workers that have done their work before.
+        NO_LIST if done.names().all(|n| n == CODE) && !pool.has_completed() => {
+            let last = error.lines().last().unwrap_or_default();
+            format!(
+                "the workers cannot start programs of this machine ({}): {last}",
+                env::consts::ARCH
+            )
+        }
+        _ => bail!("the worker cannot run it: {error}"),
+    };
+    Err(anyhow!(none).context(Unreachable))
+}
+/// What these programs need to start.
+fn loaded(digests: &Digests, request: &Request, programs: &[PathBuf]) -> Result<BTreeSet<PathBuf>> {
+    let mut all = shared(digests, request, programs)?;
+    // Where the loader looks for libraries first.
+    all.insert("/etc/ld.so.cache".into());
+    Ok(all)
+}
+/// The action's input tree: these files, and Kiri.
+fn inputs(sent: &Sent, digests: &Digests) -> Result<Inputs> {
+    let mut inputs = Inputs::default();
+    for dir in &sent.folders {
+        inputs.dir(dir)?;
+    }
+    for p in &sent.names {
+        inputs.empty(p)?;
+    }
+    for (p, blob) in each(&sent.files, |p| digests.of(p))? {
+        let mode = fs::metadata(p)?.permissions().mode();
+        inputs.put(p, blob.clone(), mode & 0o111 != 0)?;
+        inputs.local.insert(blob, p.into());
+    }
+    let kiri = env::current_exe()?;
+    let digest = digests.of(&kiri)?;
+    inputs.put(Path::new(KIRI), digest.clone(), true)?;
+    inputs.local.insert(digest, kiri);
+    Ok(inputs)
+}
+/// Everything is in files of the output, as not every service keeps the output of a
+/// command that fails.
+fn script(
+    sent: &Sent,
+    vars: &BTreeMap<String, String>,
+    cwd: &Path,
+    order: &Order,
+) -> Result<String> {
+    let path = |p: &Path| p.to_str().map(quote).context("non-UTF-8 path");
+    let mut enter = ENTER.to_owned();
+    for (at, to) in &sent.links {
+        enter += &format!("link {} {}\n", path(to)?, path(at)?);
+    }
+    let vars = vars.iter().map(|(k, v)| quote(&format!("{k}={v}")));
+    let (user, group) = unsafe { (libc::geteuid(), libc::getegid()) };
+    Ok(format!(
+        "{enter}\
+         O=$K/out; made=$ROOT{out}\n\
+         env -i {trap}=1 {vars} \
+         \"$unshare\" --map-user={user} --map-group={group} --root=\"$ROOT\" --wd={cwd} \
+         {KIRI} {WATCH} /{OUT} {expanded} {words} </dev/null\n\
+         echo $? >\"$O/{CODE}\"; [ -e \"$O/{LOOKED}\" ] || exit {NO_LIST}\n\
+         {after}\nexit 0\n",
+        out = path(order.out)?,
+        trap = asked::WANTED,
+        expanded = path(order.expanded)?,
+        vars = vars.collect::<Vec<_>>().join(" "),
+        cwd = path(cwd)?,
+        words = order.words.join(" "),
+        after = order.after,
+    ))
 }
 
 /// Each run finds what the one before could not get to, and costs a whole run. After one
@@ -219,10 +328,8 @@ impl<'a> Errand<'a> {
                 None => {
                     tools.push(env::current_exe()?);
                     let mut all = more();
-                    let libraries = shared(&services.digests, request, &tools)?;
+                    let libraries = loaded(&services.digests, request, &tools)?;
                     all.extend(libraries.into_iter().chain(tools).map(Into::into));
-                    // Where the loader looks for libraries first.
-                    all.insert("/etc/ld.so.cache".into());
                     all
                 }
             };
@@ -257,8 +364,6 @@ impl<'a> Errand<'a> {
     /// Run it until the worker had all files that it looked for. An error if it failed.
     async fn run(&mut self, order: &Order<'_>) -> Result<(Done, Asked)> {
         let digests = &self.services.digests;
-        let kiri = env::current_exe()?;
-        let digest = digests.of(&kiri)?;
         loop {
             // Also what others have found meanwhile.
             let needed = self
@@ -274,22 +379,15 @@ impl<'a> Errand<'a> {
             }
             self.sent.look(&self.request.cwd)?;
             self.sent.look(order.out)?;
-            let mut inputs = self.inputs()?;
-            inputs.put(Path::new(KIRI), digest.clone(), true)?;
-            inputs.local.insert(digest.clone(), kiri.clone());
+            let inputs = inputs(&self.sent, digests)?;
             let size: u64 = inputs.local.keys().map(|b| b.size).sum();
             self.facts = json!({"inputs":self.sent.files.len(),"input_bytes":size,
                 "prepared_ms":ms(self.began),"rounds":self.lacked.len() + 1,"lacked":self.lacked});
-            let script = self.script(order)?;
+            let script = script(&self.sent, &self.vars, &self.request.cwd, order)?;
             let done = self.client.run(&script, inputs, OUT, self.tmp.path());
             let done = done.await?;
             self.facts["remote_ms"] = json!(ms(self.began));
-            let error = || String::from_utf8_lossy(&done.stderr).trim().to_owned();
-            if done.exit == NO_START {
-                let e = anyhow::anyhow!("the worker has no namespaces: {}", error());
-                return Err(e.context(Unreachable));
-            }
-            ensure!(done.exit == 0, "the worker cannot run it: {}", error());
+            started(&self.client.pool, &done)?;
             // All at once: each request takes a trip to the store.
             let heard = done.names().any(|n| n == ASKED).then_some(ASKED);
             let files = [LOOKED, GONE, CHANGED, STRANGE, CODE, STARTED];
@@ -309,7 +407,8 @@ impl<'a> Errand<'a> {
                 bail!("{}", what.display());
             }
             // It may be the lack of something, which a program can report in any words.
-            ensure!(files[CODE] == b"0\n", "it failed there: {}", error());
+            let error = String::from_utf8_lossy(&done.stderr);
+            ensure!(files[CODE] == b"0\n", "it failed there: {}", error.trim());
             let gone = names(&files[GONE]);
             for p in &looked {
                 let at = self.sent.real(Path::new(p));
@@ -412,49 +511,6 @@ impl<'a> Errand<'a> {
             parts.extend((p != compiler).then_some(p));
         }
         Ok(())
-    }
-    /// The action's input tree.
-    fn inputs(&self) -> Result<Inputs> {
-        let mut inputs = Inputs::default();
-        for dir in &self.sent.folders {
-            inputs.dir(dir)?;
-        }
-        for p in &self.sent.names {
-            inputs.empty(p)?;
-        }
-        for (p, blob) in each(&self.sent.files, |p| self.services.digests.of(p))? {
-            let mode = fs::metadata(p)?.permissions().mode();
-            inputs.put(p, blob.clone(), mode & 0o111 != 0)?;
-            inputs.local.insert(blob, p.into());
-        }
-        Ok(inputs)
-    }
-    /// Everything is in files of the output, as not every service keeps the output of a
-    /// command that fails.
-    fn script(&self, order: &Order) -> Result<String> {
-        let path = |p: &Path| p.to_str().map(quote).context("non-UTF-8 path");
-        let mut enter = ENTER.to_owned();
-        for (at, to) in &self.sent.links {
-            enter += &format!("link {} {}\n", path(to)?, path(at)?);
-        }
-        let vars = self.vars.iter().map(|(k, v)| quote(&format!("{k}={v}")));
-        let (user, group) = unsafe { (libc::geteuid(), libc::getegid()) };
-        Ok(format!(
-            "{enter}\
-             O=$K/out; made=$ROOT{out}\n\
-             env -i {trap}=1 {vars} \
-             \"$unshare\" --map-user={user} --map-group={group} --root=\"$ROOT\" --wd={cwd} \
-             {KIRI} {WATCH} /{OUT} {expanded} {words} </dev/null\n\
-             echo $? >\"$O/{CODE}\"; [ -e \"$O/{LOOKED}\" ] || exit 125\n\
-             {after}\nexit 0\n",
-            out = path(order.out)?,
-            trap = asked::WANTED,
-            expanded = path(order.expanded)?,
-            vars = vars.collect::<Vec<_>>().join(" "),
-            cwd = path(&self.request.cwd)?,
-            words = order.words.join(" "),
-            after = order.after,
-        ))
     }
     /// The contents of these files of the output.
     async fn read<'n>(
@@ -588,4 +644,30 @@ fn ordinary(k: &str) -> bool {
         || VARIABLES.contains(&k)
         || package_variable(k)
         || read_by_rustc(OsStr::new(k))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_killed_run_says_nothing_about_workers_that_did_their_work() {
+        let pool = Pool::new(USUAL, "");
+        let ended = |exit| {
+            let done = Done {
+                exit,
+                stdout: vec![],
+                stderr: b"first\nExec format error\n".into(),
+                tree: Default::default(),
+            };
+            started(&pool, &done).map_err(|e| (e.is::<Unreachable>(), e.root_cause().to_string()))
+        };
+        let arch = env::consts::ARCH;
+        let why = format!(
+            "the workers cannot start programs of this machine ({arch}): Exec format error"
+        );
+        assert_eq!(ended(NO_LIST), Err((true, why)));
+        assert_eq!(ended(0), Ok(()));
+        assert!(matches!(ended(NO_LIST), Err((false, _))));
+    }
 }

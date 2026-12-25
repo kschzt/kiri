@@ -6,6 +6,9 @@ use prost::Message;
 pub struct Command {
     #[prost(string, repeated, tag = "1")]
     pub arguments: Vec<String>,
+    /// The place for services that are older than the one in `Action`.
+    #[prost(message, optional, tag = "5")]
+    pub platform: Option<Platform>,
     #[prost(string, repeated, tag = "7")]
     pub output_paths: Vec<String>,
 }
@@ -17,6 +20,21 @@ pub struct Action {
     pub input_root_digest: Option<Digest>,
     #[prost(message, optional, tag = "6")]
     pub timeout: Option<Duration>,
+    #[prost(message, optional, tag = "10")]
+    pub platform: Option<Platform>,
+}
+/// Which workers may run it. The protocol wants them sorted by name, then by value.
+#[derive(Clone, PartialEq, Message)]
+pub struct Platform {
+    #[prost(message, repeated, tag = "1")]
+    pub properties: Vec<Property>,
+}
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Message)]
+pub struct Property {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, tag = "2")]
+    pub value: String,
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Duration {
