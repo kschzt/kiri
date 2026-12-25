@@ -190,6 +190,7 @@ impl Compile {
             covered,
             made: declared(self.printed(), "rustc-env").collect(),
             link: self.link.as_ref(),
+            split: !self.read_by_compiles(),
         })
     }
     /// Which of these files with debug info the finished outputs name. Only asked with

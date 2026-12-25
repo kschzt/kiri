@@ -65,18 +65,15 @@ pub fn is_this(wrapper: &OsStr, cwd: &Path, path: Option<&OsStr>) -> bool {
 
 /// Started as a C tool, or in a build script's place.
 pub fn is_tool() -> bool {
-    native_tool::requested().is_some()
-        || remote::watched().is_some()
-        || launcher::launched().is_some()
+    native_tool::requested().is_some() || remote::is_on_worker() || launcher::launched().is_some()
 }
 /// Do what Cargo or a launcher started this process for, and return its exit code.
 pub fn entry() -> io::Result<i32> {
     if let Some(args) = native_tool::requested() {
         return native_tool::run(&args);
     }
-    #[cfg(target_os = "linux")]
-    if let Some(args) = remote::watched() {
-        return remote::watch::run(&args);
+    if remote::is_on_worker() {
+        return remote::on_worker();
     }
     let mut request = Request::from_process()?;
     // Exactly like running the command.

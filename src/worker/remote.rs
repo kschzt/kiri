@@ -15,6 +15,7 @@ use super::{
     executor::{Request, Run},
     kinds::compile::{package_variable, read_by_rustc},
     linker::VARIABLES,
+    pieces,
     pipeline::Action,
     sent::{is_special, shared, Sent},
     services::Services,
@@ -38,6 +39,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     future::Future,
+    io,
     os::unix::{ffi::OsStrExt, fs::PermissionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
     process::ExitStatus,
@@ -60,9 +62,27 @@ const NO_LIST: i32 = 125;
 const KIRI: &str = "/.kiri/kiri";
 /// The argument that starts this program as `watch`.
 const WATCH: &str = "--watch";
-pub fn watched() -> Option<Vec<OsString>> {
-    let mut args = env::args_os().skip(1);
-    (args.next()? == WATCH).then(|| args.collect())
+/// The argument that starts it to put pieces of the files after it into the output, in place of
+/// those that are large. A service takes one stream for each file, which can be slow.
+const SPLIT: &str = "--split";
+pub fn is_on_worker() -> bool {
+    env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == WATCH || a == SPLIT)
+}
+/// What this program was started for on a worker.
+pub fn on_worker() -> io::Result<i32> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if args[0] == WATCH {
+        return watch::run(&args[1..]);
+    }
+    let split = |f| pieces::split(Path::new(f), &Path::new("/").join(OUT));
+    args[1..]
+        .iter()
+        .try_for_each(split)
+        .map_err(io::Error::other)?;
+    Ok(0)
 }
 /// Files that `watch` writes: paths looked for; programs started, each before the one that
 /// started it; and variables asked for, unless the command could not be heard. The script
@@ -171,6 +191,7 @@ pub async fn ask(service: Arc<Remote>, pool: &Pool) -> Result<()> {
         words: vec![KIRI.into(), WATCH.into()],
         out: Path::new("/"),
         expanded: Path::new("/"),
+        split: vec![],
         after: "",
     };
     let script = script(&sent, &environment(&request, &[]), &request.cwd, &order)?;
@@ -242,20 +263,33 @@ fn script(
     }
     let vars = vars.iter().map(|(k, v)| quote(&format!("{k}={v}")));
     let (user, group) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let vars = vars.collect::<Vec<_>>().join(" ");
+    let cwd = path(cwd)?;
+    let inside = |vars: &str, args: &str| {
+        format!(
+            "env -i {vars} \"$unshare\" --map-user={user} --map-group={group} --root=\"$ROOT\" \
+             --wd={cwd} {KIRI} {args} </dev/null"
+        )
+    };
+    let trap = asked::WANTED;
+    let expanded = path(order.expanded)?;
+    let words = order.words.join(" ");
+    let run = inside(
+        &format!("{trap}=1 {vars}"),
+        &format!("{WATCH} /{OUT} {expanded} {words}"),
+    );
+    // What it cannot split is moved whole.
+    let split = match order.split.is_empty() {
+        true => String::new(),
+        false => inside("", &format!("{SPLIT} {}", order.split.join(" "))) + " 2>/dev/null\n",
+    };
     Ok(format!(
         "{enter}\
          O=$K/out; made=$ROOT{out}\n\
-         env -i {trap}=1 {vars} \
-         \"$unshare\" --map-user={user} --map-group={group} --root=\"$ROOT\" --wd={cwd} \
-         {KIRI} {WATCH} /{OUT} {expanded} {words} </dev/null\n\
+         {run}\n\
          echo $? >\"$O/{CODE}\"; [ -e \"$O/{LOOKED}\" ] || exit {NO_LIST}\n\
-         {after}\nexit 0\n",
+         {split}{after}\nexit 0\n",
         out = path(order.out)?,
-        trap = asked::WANTED,
-        expanded = path(order.expanded)?,
-        vars = vars.collect::<Vec<_>>().join(" "),
-        cwd = path(cwd)?,
-        words = order.words.join(" "),
         after = order.after,
     ))
 }
@@ -294,6 +328,8 @@ struct Order<'a> {
     out: &'a Path,
     /// The file that rustc opens after it has run all macros.
     expanded: &'a Path,
+    /// What it may put into the output in pieces.
+    split: Vec<String>,
     after: &'a str,
 }
 /// What a run asked for that the worker may have had otherwise.
@@ -398,6 +434,7 @@ impl<'a> Errand<'a> {
             self.client.add("find", since.elapsed());
             let done = self.client.run(&script, inputs, OUT, self.tmp.path());
             let done = done.await?;
+            self.facts["output_bytes"] = json!(done.size());
             started(&self.client.pool, &done)?;
             // All at once: each request takes a trip to the store.
             let heard = done.names().any(|n| n == ASKED).then_some(ASKED);

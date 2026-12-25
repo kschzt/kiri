@@ -1,9 +1,9 @@
 //! A long stream as pieces that several threads pack and unpack. Each piece is an object of
 //! its own in a store, and packed already, so that no store has to.
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use std::{
-    collections::VecDeque,
-    fs::File,
+    collections::{BTreeSet, VecDeque},
+    fs::{self, File},
     io::{self, BufRead, Cursor, Read, Write},
     mem,
     panic::resume_unwind,
@@ -16,6 +16,8 @@ use tempfile::NamedTempFile;
 /// Of the contents.
 const SIZE: usize = 32 << 20;
 const THREADS: usize = 4;
+/// Below this, packing a file saves no time.
+const LARGE: u64 = 4 << 20;
 
 /// Work on a few things at once, with the results in order.
 struct Ahead<'s, 'e, T> {
@@ -40,6 +42,33 @@ impl<'s, 'e, T: Send + 's> Ahead<'s, 'e, T> {
     }
 }
 
+/// The nth piece of the file `name`.
+fn piece(name: &str, n: usize) -> String {
+    format!("{name}.{n}.zst")
+}
+/// The pieces of the file `name` that are among `there`, in order. None if it is there itself:
+/// then something kept `split` from finishing.
+pub fn of(name: &str, there: &BTreeSet<&str>) -> Vec<String> {
+    let all = (0..).map(|n| piece(name, n));
+    let all = all.take_while(|p| !there.contains(name) && there.contains(&**p));
+    all.collect()
+}
+/// Put pieces into `to` in place of a file that is large. They can be executed if it can.
+pub fn split(file: &Path, to: &Path) -> Result<()> {
+    let (mut from, name) = (File::open(file)?, file.file_name().context("no name")?);
+    let (m, name) = (from.metadata()?, name.to_str().context("non-UTF-8 name")?);
+    if m.len() < LARGE {
+        return Ok(());
+    }
+    for (n, p) in pack(to, |to| Ok(io::copy(&mut from, to).map(drop)?))?
+        .into_iter()
+        .enumerate()
+    {
+        p.as_file().set_permissions(m.permissions())?;
+        p.persist(to.join(piece(name, n)))?;
+    }
+    Ok(fs::remove_file(file)?)
+}
 /// Pack what `fill` writes into files in `dir`.
 pub fn pack(
     dir: &Path,
@@ -149,6 +178,30 @@ impl Read for Unpacking<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn a_large_file_is_split_and_a_small_one_stays() -> Result<()> {
+        let (dir, to) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let data: Vec<u8> = (0..SIZE + 9).map(|i| (i >> 9) as u8).collect();
+        for (name, data) in [("large", &data[..]), ("small", b"x")] {
+            fs::write(dir.path().join(name), data)?;
+            let mode = PermissionsExt::from_mode(0o755);
+            fs::set_permissions(dir.path().join(name), mode)?;
+            split(&dir.path().join(name), to.path())?;
+        }
+        assert!(dir.path().join("small").exists() && !dir.path().join("large").exists());
+        let there = ["large.0.zst", "large.1.zst", "small"].into();
+        assert_eq!(of("small", &there), [""; 0]);
+        assert_eq!(of("large", &["large", "large.0.zst"].into()), [""; 0]);
+        let pieces = of("large", &there).into_iter().map(|n| to.path().join(n));
+        let pieces: Vec<_> = pieces.collect();
+        assert_eq!(fs::read_dir(to.path())?.count(), pieces.len());
+        assert!(fs::metadata(&pieces[1])?.permissions().mode() & 0o111 != 0);
+        let mut back = Vec::new();
+        unpack(pieces, |r| Ok(r.read_to_end(&mut back).map(drop)?))?;
+        assert!(back == data);
+        Ok(())
+    }
     #[test]
     fn pieces_come_back_in_order() -> Result<()> {
         let dir = tempfile::tempdir()?;
