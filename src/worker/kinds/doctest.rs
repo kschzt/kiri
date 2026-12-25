@@ -11,6 +11,7 @@ use crate::{
         executor::Request,
         limit,
         rustc::{self, codegen, Unit},
+        rustup,
         toolchain::{by_default, executable, own},
     },
     Blob,
@@ -122,7 +123,9 @@ pub fn ours(request: &Request, compiled: &BTreeSet<String>) -> Result<Request> {
     ensure!(new.is_none(), "a library was compiled in this build");
     let target = |a: &OsString| a.as_encoded_bytes().starts_with(b"--target");
     ensure!(!request.args.iter().any(target), "argument --target");
-    let rustdoc = executable(request, &request.program)?;
+    // Cargo does not see through Homebrew's script for it.
+    let rustdoc = rustup::started(request, &request.program, "rustdoc");
+    let rustdoc = rustdoc.map_or_else(|| executable(request, &request.program), Ok)?;
     let sys = own(&rustdoc).context("rustdoc is a script")?;
     let mut ours = request.clone();
     start(&mut ours, &alike(&sys)?)?;
