@@ -27,6 +27,7 @@ mod store;
 pub mod toolchain;
 mod why;
 use executor::{propagate, Request, Run};
+pub use kinds::doctest;
 use kinds::{launcher, recognise, Kind};
 use pipeline::Action;
 use services::Services;
@@ -66,7 +67,11 @@ pub fn is_this(wrapper: &OsStr, cwd: &Path, path: Option<&OsStr>) -> bool {
 
 /// Started as a C tool, or in a build script's place.
 pub fn is_tool() -> bool {
-    native_tool::requested().is_some() || remote::is_on_worker() || launcher::launched().is_some()
+    native_tool::requested().is_some()
+        || remote::is_on_worker()
+        || launcher::launched().is_some()
+        || doctest::is_rustdoc()
+        || doctest::compiler().is_some()
 }
 /// Do what Cargo or a launcher started this process for, and return its exit code.
 pub fn entry() -> io::Result<i32> {
@@ -77,6 +82,10 @@ pub fn entry() -> io::Result<i32> {
         return remote::on_worker();
     }
     let mut request = Request::from_process()?;
+    doctest::hide(&mut request);
+    if doctest::is_rustdoc() {
+        return Err(doctest::become_rustdoc(request));
+    }
     // Exactly like running the command.
     if off(request.var(SWITCH)) {
         return Err(request.command().exec());
@@ -91,7 +100,8 @@ pub fn entry() -> io::Result<i32> {
         request.set_tool(rustc.into());
     }
     // Cargo's questions about the compiler are not worth a session's time.
-    let compiles = request.script || request.operand("--out-dir").is_some();
+    let compiles =
+        request.script || request.doctest.is_some() || request.operand("--out-dir").is_some();
     if request.args.last().is_some_and(|a| a == "-vV") {
         crate::session::announce(&request);
     }
@@ -203,6 +213,7 @@ mod tests {
             cwd: cwd.into(),
             env,
             script: false,
+            doctest: None,
             id: String::new(),
             watch: None,
             announced: false,

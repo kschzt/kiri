@@ -24,6 +24,9 @@ pub enum Ask {
     /// Cargo has just started and asks this compiler for its version. Nobody waits for an
     /// answer.
     Compiler(Request),
+    /// Cargo starts rustdoc for doctests. The answer is what to start so that Kiri sees their
+    /// compiles, or None.
+    Rustdoc(Request),
     /// The build has ended. The answer is what to tell the user and how many results are not
     /// stored yet, or why there was no session, and when they are, what else to tell.
     End,
@@ -67,6 +70,12 @@ pub fn announce(request: &Request) {
     if let Some(mut session) = named() {
         let _ = send(&mut session, &Ask::Compiler(request.clone()));
     }
+}
+/// What to start in place of this rustdoc, so that the session sees what it compiles.
+pub fn rustdoc(request: &Request) -> Option<Request> {
+    let mut session = reach()?;
+    send(&mut session, &Ask::Rustdoc(request.clone())).ok()?;
+    recv(&mut session).ok()?
 }
 /// Let the session do `request`. None: run it as it is. There is no session, it went away
 /// before anything ran, or it does not reuse the results of such commands.

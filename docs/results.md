@@ -99,6 +99,19 @@ In ruff's leaf edit plain Cargo varied so much that only the size of the gain ca
 
 **Kiri is still slower here:** by about a second with nothing stored, and by 1.6 s after an edit with four threads, where its work and the compiles share the processors. After the edit it goes on for 0.7 to 1.4 s to compress and store, and for about 3 s with nothing stored before (5 to 12 s in the version before).
 
+### Doctests
+
+25 December 2026. The same four packages of tokio on the same machine, with Rust 1.94.0: 930 doctests, of which 924 compile and are stored. Every run had the same verdicts as plain Cargo. Time of the doctests alone, unless the row says otherwise; medians, three rounds with 24 threads and two with 4 (whole `cargo test`: two).
+
+| Run | 24: Plain Cargo | 24: Kiri | 4: Plain Cargo | 4: Kiri |
+|---|---:|---:|---:|---:|
+| Same source again | 18.1 s | 11.4 s | 47.6 s | 19.6 s |
+| Edit in `tokio`, or in `tokio-util` | 18.0 s | 18.1 s | 47.4 s | 47.4 s |
+| First run after that without another edit (one round) | 18.1 s | 20.1 s | 47.4 s | 53.8 s |
+| Whole `cargo test`, empty target folder | 61.9 s | 37.3 s | 141.6 s | 56.8 s |
+
+**Kiri is slower once for each version of a library:** in the first run that finds it unchanged, which stores the doctests. That took 2 to 6 s here. After an edit Kiri leaves them to rustdoc, so an edit costs nothing.
+
 ## In production
 
 A private Rust workspace, about 10 crates of its own, several hundred builds an hour, on ARM64 Linux machines that mostly start with an empty target folder. Median time of a run, and the time that nine out of ten stay under. Before: 24 hours in December 2026 without Kiri. After: 6 hours with it.
@@ -152,7 +165,7 @@ The first build fills the store. The same build then runs again with an empty ta
 
 - **What is restored:** every compile and build script, with two exceptions. One small Clippy run in ruff reads files that Kiri doesn't follow. In embassy only what runs on the host was restored: this version did not yet store checks and libraries for another `--target`, as Kiri does now.
 - **The files are the same.** We compared what `build` and `build --release` leave behind with a plain Cargo build at the same path, without incremental compilation. No file differed, leaving out the few that also differ between two plain builds. embassy's release build is not part of this: our script had given the two builds different settings.
-- **Tests gain less,** because the tests themselves still run and documentation tests are not stored yet: `cargo test` took 86.1 → 53.5 s in tokio, 96.7 → 24.7 s in bevy and 70.5 → 6.5 s in ruff.
+- **Tests gain less,** because the tests themselves still run, and this version did not store doctests yet: `cargo test` took 86.1 → 53.5 s in tokio, 96.7 → 24.7 s in bevy and 70.5 → 6.5 s in ruff.
 
 ## A second worktree
 

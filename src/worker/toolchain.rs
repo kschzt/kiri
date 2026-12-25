@@ -35,6 +35,21 @@ pub fn find(tool: &OsStr, cwd: &Path, path: Option<&OsStr>) -> Result<PathBuf> {
         })
         .context("compiler not found")
 }
+/// What Cargo starts as `tool` if nobody chose another: behind rustup, the toolchain's own.
+pub fn by_default(request: &Request, tool: &str) -> PathBuf {
+    let behind_rustup = || -> Option<PathBuf> {
+        let toolchain = request.var("RUSTUP_TOOLCHAIN")?;
+        let size = |t: &str| Some(executable(request, t.as_ref()).ok()?.metadata().ok()?.len());
+        if size(tool)? != size("rustup")? {
+            return None;
+        }
+        let home = request.var("RUSTUP_HOME").map(PathBuf::from);
+        let home = home.or_else(|| Some(Path::new(request.var("HOME")?).join(".rustup")))?;
+        let bin = home.join("toolchains").join(toolchain).join("bin");
+        Some(bin.join(tool)).filter(|p| p.exists())
+    };
+    behind_rustup().unwrap_or_else(|| tool.into())
+}
 /// The host libraries of a toolchain, then those of each installed target.
 pub fn library_dirs(sys: &Path) -> io::Result<Vec<PathBuf>> {
     let mut dirs = vec![sys.join("lib")];
@@ -351,6 +366,7 @@ mod tests {
             cwd: cwd.into(),
             env: env.into_iter().collect(),
             script: false,
+            doctest: None,
             id: String::new(),
             watch: None,
             announced: false,

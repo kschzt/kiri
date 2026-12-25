@@ -248,11 +248,11 @@ pub fn consumed(
     let (read, absent) = system::read(list)?;
     let (real, out) = (sys.canonicalize()?, at(&u.out, u.out.canonicalize())?);
     // What this compile made itself and leaves there for debuggers. The linker lists paths
-    // as they were given, which can lead through a link.
+    // as they were given, which can lead through a link. A doctest has nothing else there.
     let own = |p: &Path| {
         let name = p.file_name().and_then(OsStr::to_str);
         let here = || p.parent()?.canonicalize().ok();
-        name.is_some_and(|n| u.debug_file(n)) && here().as_ref() == Some(&out)
+        (u.alone || name.is_some_and(|n| u.debug_file(n))) && here().as_ref() == Some(&out)
     };
     let mut found = BTreeSet::new();
     for p in read {

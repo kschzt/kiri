@@ -1,5 +1,6 @@
 //! The session that a Cargo run has, and which commands are for it.
 use super::{jobs, server, signals, wire::ENDPOINT};
+use crate::worker::doctest;
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -101,6 +102,13 @@ fn attach(cargo: &mut Command, args: &[OsString]) -> io::Result<Option<PathBuf>>
     }
     let session = server::own()?;
     cargo.env(ENDPOINT, &session);
+    let cwd = env::current_dir()?;
+    if env::var_os("RUSTDOC").is_none() && setting("rustdoc", args, &cwd).is_none() {
+        // Without it doctests compile as they do without Kiri.
+        if let Ok(link) = doctest::link() {
+            cargo.env("CARGO_BUILD_RUSTDOC", link);
+        }
+    }
     Ok(Some(session))
 }
 

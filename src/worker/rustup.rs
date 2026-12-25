@@ -114,6 +114,7 @@ mod tests {
                 cwd: "/".into(),
                 env: vars.map(|(k, v)| (k.into(), v)).into(),
                 script: false,
+                doctest: None,
                 id: String::new(),
                 watch: None,
                 announced: false,

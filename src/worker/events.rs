@@ -69,11 +69,18 @@ impl Events {
     pub fn ran_unstored(&self, request: &Request, ended: Instant, e: &anyhow::Error) {
         self.because(ended, || format!("{}: not stored: {e:#}", title(request)));
     }
+    /// rustdoc compiles the doctests of `request` by itself.
+    pub fn left_to_rustdoc(&self, request: &Request, e: &anyhow::Error) {
+        self.because(Instant::now(), || {
+            format!("{}: not stored: {e:#}", doctests(request))
+        });
+    }
     fn because(&self, ended: Instant, text: impl FnOnce() -> String) {
         if let Some(whys) = &self.whys {
             let (mut whys, text) = (whys.lock().unwrap(), text());
-            // This one is about all.
-            if text != NOT_KEPT || !whys.iter().any(|(_, t)| *t == text) {
+            // These are about more than one command.
+            let many = text == NOT_KEPT || text.starts_with(DOCTESTS);
+            if !many || !whys.iter().any(|(_, t)| *t == text) {
                 whys.push((ended, text));
             }
         }
@@ -147,12 +154,20 @@ impl Events {
 }
 const NOT_KEPT: &str =
     "with CI set, Kiri does not remember inputs, so it cannot say why something was compiled";
+const DOCTESTS: &str = "compiled the doctests of";
+fn doctests(request: &Request) -> String {
+    let package = request.var("CARGO_PKG_NAME").unwrap_or_default();
+    format!("{DOCTESTS} {}", package.to_string_lossy())
+}
 /// What `request` did, for people.
 fn title(request: &Request) -> String {
     let package = request.var("CARGO_PKG_NAME").unwrap_or_default();
     let package = package.to_string_lossy();
     if request.script {
         return format!("ran the build script of {package}");
+    }
+    if request.doctest.is_some() {
+        return doctests(request);
     }
     if launcher::program(request).is_some() {
         return format!("compiled {package} (build script)");

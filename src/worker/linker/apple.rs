@@ -153,6 +153,7 @@ mod tests {
                 cwd: "/".into(),
                 env: [("PATH".into(), path.into())].into(),
                 script: false,
+                doctest: None,
                 id: String::new(),
                 watch: None,
                 announced: false,

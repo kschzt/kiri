@@ -2885,3 +2885,60 @@ fn main() {
     assert_eq!(at_once(dir), (13, 1));
     assert_eq!(fs::read_to_string(dir.join("seen")).unwrap(), "1 0");
 }
+
+/// An edit moves the lines of all doctests below it, and rustdoc tells only the line.
+#[test]
+fn doctests_of_the_last_build_stay_in_a_small_store() {
+    use cargo_kiri::worker::limit::trim;
+    // Kiri makes links to the toolchain, which is not on the disk of temporary files everywhere.
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let app = tmp.path().canonicalize().unwrap().join("app");
+    package(&app, "app", "");
+    let store = app.join("cache/kiri/store");
+    let doctests = "/// ```\n/// assert_eq!(1, 1);\n/// ```\npub fn a() {}\n\
+                    /// ```\n/// assert_eq!(2, 2);\n/// ```\npub fn b() {}\n";
+    // How many doctests are restored, and how many are stored.
+    let test = || {
+        let log = app.join("events");
+        let _ = fs::remove_file(&log);
+        let mut test = kiri(&app);
+        test.args(["test", "--doc"]).env("CI", "true");
+        let out = test.env("KIRI_NATIVE_METRICS", &log).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("2 passed"), "{out:?}");
+        let all = events(&log);
+        ["library_hit", "library_published"].map(|phase| {
+            let doctest = |e: &&serde_json::Value| e["crate"] == "rust_out" && e["phase"] == phase;
+            all.iter().filter(doctest).count()
+        })
+    };
+    // They begin on line `n`.
+    let edit = |n: usize| {
+        sleep(Duration::from_millis(1100)); // Cargo compares times.
+        write(
+            &app.join("src/lib.rs"),
+            &format!("{}{doctests}", "\n".repeat(n)),
+        );
+    };
+    let size = || -> u64 {
+        let files = fs::read_dir(store.join("objects")).unwrap();
+        files.map(|f| f.unwrap().metadata().unwrap().len()).sum()
+    };
+    let mut first = 0;
+    for n in 0..=3 {
+        edit(n);
+        assert_eq!(test(), [0, 0], "line {n}, just compiled");
+        assert_eq!(test(), [0, 2], "line {n}");
+        if n == 0 {
+            first = size();
+        }
+    }
+    let limit = first + first / 2;
+    assert!(size() > limit, "{} is small enough already", size());
+    trim(&store, limit, limit).unwrap();
+    edit(3);
+    assert_eq!(test(), [2, 0]);
+    edit(0);
+    test();
+    assert_eq!(test(), [0, 2], "an old one is still there");
+}

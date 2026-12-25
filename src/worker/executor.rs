@@ -1,5 +1,8 @@
 //! Running a command and handing its outcome to Cargo.
-use super::{kinds::launcher, rustc::operand};
+use super::{
+    kinds::{doctest, launcher},
+    rustc::operand,
+};
 use crate::process::Process;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -29,6 +32,8 @@ pub struct Request {
     pub env: BTreeMap<OsString, OsString>,
     /// The program is a build script.
     pub script: bool,
+    /// rustdoc asked for it, to compile a doctest. With what the compiler reads from stdin.
+    pub doctest: Option<String>,
     /// Marks the events of one command.
     pub id: String,
     /// Find out which lock the command holds in a folder in here.
@@ -89,14 +94,20 @@ impl Request {
         let mut args = env::args_os().skip(1);
         let script = launcher::launched();
         let missing = || io::Error::other("expected command");
-        let program = script.clone().map(PathBuf::into_os_string);
+        let (compiler, rustdoc) = (doctest::compiler(), doctest::is_rustdoc());
+        let program = script.as_ref().or(compiler.as_ref());
+        let program = program.map(|p| p.clone().into_os_string());
+        let program = program.or_else(|| rustdoc.then(|| "rustdoc".into()));
         let program = program.or_else(|| args.next()).ok_or_else(missing)?;
+        let args: Vec<_> = args.collect();
+        let source = || doctest::source(&args);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
         Ok(Self {
             program,
-            args: args.collect(),
+            doctest: compiler.map(|_| source()).transpose()?,
+            args,
             script: script.is_some(),
             cwd: env::current_dir()?,
             env: env::vars_os().collect(),

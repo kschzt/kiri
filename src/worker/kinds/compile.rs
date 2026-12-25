@@ -1,4 +1,5 @@
 //! Compiling a library, a proc macro, a program or a test with rustc.
+use super::doctest;
 use crate::{
     worker::{
         depinfo::{self, exports_unreported, unreported},
@@ -55,6 +56,7 @@ pub struct Compile {
     /// The compiler alone.
     compiler: Blob,
     link: Option<Link>,
+    doctest: Option<doctest::Names>,
     /// How long it took to identify the tools, in milliseconds.
     identified: u64,
     /// What the build script of the package printed. Later it may be gone.
@@ -80,8 +82,9 @@ pub struct Link {
 /// None if this command cannot be stored, or there is no store. An event tells why.
 pub fn recognise(services: &'static Services, request: &Arc<Request>) -> Option<Compile> {
     // Not a compile: Cargo asks the compiler what it can do.
-    let name = request.operand("--crate-name")?;
-    if name == "___" || services.stores.none() {
+    let name = request.operand("--crate-name");
+    let compiles = request.doctest.is_some() || name.is_some_and(|n| n != "___");
+    if !compiles || services.stores.none() {
         return None;
     }
     let failed = |e: &anyhow::Error| {
@@ -90,14 +93,23 @@ pub fn recognise(services: &'static Services, request: &Arc<Request>) -> Option<
         services.events.ran_unstored(request, Instant::now(), e);
     };
     let compile = || {
+        if request.doctest.is_some() {
+            let d = doctest::parse(&services.digests, request)?;
+            return Compile::new(services, &Arc::new(d.request), d.unit, Some(d.names));
+        }
         let after = request.wrapped() as usize;
         let unit = parse(&request.args[after..], &request.cwd)?;
-        Compile::new(services, request, unit)
+        Compile::new(services, request, unit, None)
     };
     compile().inspect_err(failed).ok()
 }
 impl Compile {
-    fn new(services: &'static Services, given: &Arc<Request>, unit: Unit) -> Result<Self> {
+    fn new(
+        services: &'static Services,
+        given: &Arc<Request>,
+        unit: Unit,
+        doctest: Option<doctest::Names>,
+    ) -> Result<Self> {
         let (began, digests) = (Instant::now(), &services.digests);
         let (sys, mut tools) = compiler(digests, given, &given.program)?;
         let places = Places::new(given, &unit.out, &sys);
@@ -139,7 +151,10 @@ impl Compile {
             let _ = Own::write(root, &unit);
         }
         Ok(Self {
-            command: command(given, &unit, &places, &tools)?,
+            command: match &doctest {
+                Some(d) => key(&(command(given, &unit, &places, &tools)?, &d.key))?,
+                None => command(given, &unit, &places, &tools)?,
+            },
             places,
             services,
             given: given.clone(),
@@ -149,6 +164,7 @@ impl Compile {
             tools,
             compiler,
             link,
+            doctest,
             identified: began.elapsed().as_millis() as u64,
             printed: OnceLock::new(),
             package: Mutex::new(None),
@@ -301,12 +317,24 @@ impl Action for Compile {
         Ok(())
     }
     fn selector(&self) -> Result<Blob> {
+        if self.doctest.is_some() {
+            return key(&(SELECTOR, &self.command));
+        }
         // Branches differ in which files they have; each gets its own input list.
         let source = self.services.digests.of(&self.unit.source)?;
         key(&(SELECTOR, &self.command, source))
     }
     fn group(&self) -> Result<Blob> {
-        key(&(SELECTOR, &self.command))
+        match &self.doctest {
+            Some(d) => {
+                let command = command(&self.given, &self.unit, &self.places, &self.tools)?;
+                key(&(SELECTOR, command, &d.group))
+            }
+            None => key(&(SELECTOR, &self.command)),
+        }
+    }
+    fn command(&self) -> Result<Blob> {
+        Ok(self.command.clone())
     }
     fn key(
         &self,
@@ -343,7 +371,7 @@ impl Action for Compile {
         self.metadata().for_each(|p| self.services.made.remove(&p));
     }
     fn job(&self) -> Option<Result<Job<'_>>> {
-        Some(self.elsewhere())
+        self.doctest.is_none().then(|| self.elsewhere())
     }
     fn before(&self) -> Result<Listing> {
         self.metadata().for_each(|p| self.services.made.add(p));
@@ -511,8 +539,10 @@ fn command(given: &Request, unit: &Unit, places: &Places, tools: &Blob) -> Resul
     // Source-level env!() reads are listed in the depfile and bound by value; product()
     // adds those a proc macro commonly reads.
     let vars: Vec<_> = given.env.iter().filter(|(k, _)| read_by_rustc(k)).collect();
+    // Those of a doctest name the folder that is for it alone; see doctest::Names.
+    let args = if unit.alone { &[][..] } else { &given.args };
     // The width of the terminal only changes how messages are wrapped.
-    let args: Vec<_> = without_state_folder(&given.args)
+    let args: Vec<_> = without_state_folder(args)
         .into_iter()
         .filter(|a| !a.as_bytes().starts_with(b"--diagnostic-width="))
         .collect();
@@ -691,7 +721,8 @@ fn product(
     libraries: &Libraries,
 ) -> Result<(Blob, Seen)> {
     let (u, digests) = (&c.unit, &c.services.digests);
-    ensure!(inputs.files.contains(&u.source), "wrong input list");
+    let own = c.doctest.is_some() || inputs.files.contains(&u.source);
+    ensure!(own, "wrong input list");
     let externs = u.externs.iter().map(|(_, p)| p);
     let all = inputs.files.iter().chain(externs).chain(&inputs.linked);
     let known = each(all, |p| libraries.digest(digests, p))?;
@@ -814,7 +845,10 @@ fn observed(c: &Compile, stage: &Stage, libraries: &Libraries) -> Result<Inputs>
         "unexpected compiler outputs"
     );
     let mut inputs = Inputs {
-        files: d.files.into_iter().map(|p| u.cwd.join(p)).collect(),
+        files: (d.files.into_iter().map(|p| u.cwd.join(p)))
+            // The key of a doctest has these.
+            .filter(|p| !u.alone || !p.starts_with(&u.out))
+            .collect(),
         env: d.env.into_keys().collect(),
         macros: BTreeSet::new(),
         linked: BTreeSet::new(),
