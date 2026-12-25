@@ -1,5 +1,5 @@
 //! What the worker tells people and tools: the metrics file, and one line per session.
-use super::{executor::Request, kinds::launcher, limit, why::Why};
+use super::{executor::Request, kinds::launcher, services::folder, why::Why};
 use crate::Blob;
 use serde_json::{json, Value};
 use std::{
@@ -24,16 +24,22 @@ pub struct Events {
     /// Why each command ran, by when it ended, if the user asked.
     whys: Option<Mutex<Vec<(Instant, String)>>>,
 }
-/// What the last session had left to tell.
+/// The file with what earlier sessions had left to tell.
 fn later() -> Option<PathBuf> {
-    Some(limit::folder()?.join("to-tell"))
+    Some(folder().ok()?.join("to-tell"))
+}
+/// What they had left. Whoever takes it tells it.
+pub fn take_left() -> Option<String> {
+    let path = later()?;
+    let text = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(path);
+    Some(text)
 }
 impl Events {
     pub fn from_env() -> Self {
-        let left = later().and_then(|p| Some((fs::read_to_string(&p).ok()?, fs::remove_file(p))));
         Self {
             metrics: env::var_os("KIRI_NATIVE_METRICS").map(Into::into),
-            said: Mutex::new(left.map(|(text, _)| text)),
+            said: Mutex::new(take_left()),
             later: AtomicBool::new(false),
             lost: Mutex::default(),
             whys: None,
@@ -96,11 +102,13 @@ impl Events {
         let said = Some(self.take_said()).filter(|s| !s.is_empty());
         said.into_iter().chain(lost).collect()
     }
-    /// For the end of a session.
-    pub fn leave(&self) {
-        let text = self.take_said();
-        if self.later.load(Relaxed) && !text.is_empty() {
-            let _ = later().map(|p| fs::write(p, text));
+    /// For the end of a session: nobody was there to hear this. `all`: somebody will ask.
+    pub fn leave(&self, last: &[String], all: bool) {
+        if all || self.later.load(Relaxed) {
+            let file = |p| File::options().append(true).create(true).open(p).ok();
+            if let Some(mut f) = later().and_then(file) {
+                let _ = f.write((last.join("\n") + "\n").as_bytes());
+            }
         }
     }
     /// What nobody has told the user yet.

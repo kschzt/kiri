@@ -8,7 +8,7 @@ use super::wire::{recv, send, Ask, Reply, Told, ENDPOINT};
 use crate::{
     process::{briefly, Process},
     worker::{
-        events::Events,
+        events::{take_left, Events},
         executor::{when_idle, Request, Run},
         limit,
         queue::{self, Pace},
@@ -223,15 +223,13 @@ const DIED: &str = "the session ended before everything was saved";
 /// Wait until the sessions of all builds that have ended, except the one at `own`, have stored
 /// everything, and tell what was lost. The answer is how many builds still run.
 pub(super) fn finish_all(own: Option<&Path>) -> usize {
-    let all = || {
-        let all = folder().and_then(fs::read_dir).into_iter().flatten();
-        all.flatten().map(|e| e.path())
-    };
+    let all = folder().and_then(fs::read_dir).into_iter().flatten();
+    let all = all.flatten().map(|e| e.path());
     let is_socket = |p: &PathBuf| {
         p.symlink_metadata()
             .is_ok_and(|m| m.file_type().is_socket())
     };
-    let asked = all().filter(|p| is_socket(p) && own != Some(p));
+    let asked = all.filter(|p| is_socket(p) && own != Some(p));
     // All of them first, so that they hurry at the same time.
     let asked = asked.map(|path| {
         let session = connect(&path).and_then(|mut s| send(&mut s, &Ask::Finish).map(|()| s));
@@ -247,21 +245,14 @@ pub(super) fn finish_all(own: Option<&Path>) -> usize {
             Err(_) => {}
         }
     }
-    for left in all().filter(|p| p.extension().is_some_and(|e| e == LEFT)) {
-        let text = fs::read_to_string(&left).unwrap_or_default();
-        text.lines().for_each(tell);
-        let _ = fs::remove_file(left);
-    }
+    // Of those that ended before anyone asked.
+    tell(&take_left().unwrap_or_default());
     running
 }
-/// The file in which a session leaves what it could tell nobody.
-const LEFT: &str = "left";
 /// What a session answers at the end of its `kiri`, or why it could not start.
 type First = Result<(Vec<String>, usize, usize), String>;
 pub(super) fn tell(text: &str) {
-    if !text.is_empty() {
-        eprintln!("kiri: {text}");
-    }
+    text.lines().for_each(|l| eprintln!("kiri: {l}"));
 }
 
 /// Keep nothing of the caller's: a pipe, a lock or a directory it waits for.
@@ -297,6 +288,7 @@ struct State {
     command: Option<UnixStream>,
     /// Somebody waits until everything is stored.
     hurry: bool,
+    /// `kiri finish`, or later builds in CI, that wait for that.
     waiting: Vec<UnixStream>,
 }
 /// How often to look whether the owner still runs.
@@ -414,10 +406,9 @@ fn listen(
             let last = Some(if heard { Vec::new() } else { last.clone() });
             heard |= send(&mut asked, &last).is_ok();
         }
-        if !heard && later() && !last.is_empty() {
-            let _ = fs::write(path.with_extension(LEFT), last.join("\n"));
+        if !heard && !last.is_empty() {
+            services.events.leave(&last, later());
         }
-        services.events.leave();
         services.space.end();
         when_idle(limit::keep);
         let _ = fs::remove_file(path);
