@@ -584,7 +584,11 @@ def sources():
     if way is not None:
         q = subprocess.run([*way, *command], cwd=c.ws, env=env, capture_output=True, text=True)
         if MAC:
-            subprocess.run(['hdiutil', 'detach', '-quiet', '-force', full], check=True)
+            # Something else on the machine may still look at the new volume.
+            until = time.monotonic() + 10
+            while (done := subprocess.run(['hdiutil', 'detach', '-quiet', '-force', full])).returncode and time.monotonic() < until:
+                time.sleep(.5)
+            done.check_returncode()
         assert q.returncode == 0 and 'verdict ... ok' in q.stdout and c.libraries() == stock, q.stderr
     print(f'{c.root.name}: passed')
 
