@@ -121,6 +121,13 @@ jobs:
             grpc://127.0.0.1:50051 main grpc://127.0.0.1:50061 "$RUNNER_TEMP/nativelink" \
             grpc://127.0.0.1:50071 grpc://127.0.0.1:50081
           python3 -I tests/controls/two_folders.py "$CARGO_TARGET_DIR/release/kiri" "$RUST_BIN" --remote grpc://127.0.0.1:50051 main
+      - name: Lose workers that are on another machine
+        if: runner.arch == 'X64' && matrix.toolchain == 'pinned'
+        run: |
+          # For the delay on the line. Without it the control says so and does the rest.
+          sudo modprobe sch_netem || sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
+          python3 -I tests/controls/workers_elsewhere.py "$CARGO_TARGET_DIR/release/kiri-build-worker" "$RUST_BIN" \
+            "$RUNNER_TEMP/nativelink/nativelink"
   macos:
     if: github.event.repository.private == false
     strategy:

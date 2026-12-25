@@ -18,7 +18,7 @@ Like `kiri build`, it keeps a [local store](cache.md#local-and-shared-stores) in
 | `KIRI_STORE_URL` | Shared store, read and filled by every job that names it: `grpc://host:port`, `grpcs://host:port` (encrypted, checked against the certificates the machine trusts), `reapi+unix:///absolute/socket` or `file:///absolute/directory`. |
 | `KIRI_STORE_INSTANCE` | REAPI instance name. Default: empty. |
 | `KIRI_REMOTE` | `on` runs what no store has on the workers of `KIRI_STORE_URL`. Default: off. See [below](#remote-workers). |
-| `KIRI_REMOTE_TIMEOUT` | How many seconds one command may take on a worker. Default: 600. The service must allow that much. |
+| `KIRI_REMOTE_TIMEOUT` | How many seconds one command may take on a worker. Default: 600. The service must allow that much. NativeLink runs a command that took too long once more, with the same limit, before Kiri hears of it. |
 | `KIRI_REMOTE_PLATFORM` | The [platform properties](remote-execution.md) that the service chooses workers by: `name=value`, with commas between them. A value cannot have a comma. Default: none. |
 | `KIRI_LOCAL_STORE` | Directory on the runner, asked before the shared store and filled from its hits. Kiri never deletes anything from it. |
 | `KIRI_NATIVE_METRICS` | Full path of a file. Kiri adds one line of JSON for each thing it did; [what the events mean](troubleshooting.md). |
@@ -65,7 +65,7 @@ To check a build, run `python3 -I tests/controls/combined_runner.py WORKER SDK_B
 
 With `KIRI_REMOTE=on`, a compile, link or Clippy run that no store has runs on a worker behind `KIRI_STORE_URL`, and its result is stored under the same key as a local one. Build scripts run on your machine. The workers need only the standard [Remote Execution API](https://github.com/bazelbuild/remote-apis) and no Rust or C toolchain: Kiri sends the files of yours that are used. They must have your processor architecture; there is no cross-compilation. If the service also has others, [choose the right ones](remote-execution.md). What a worker can't do runs on your machine.
 
-- **The workers must allow unprivileged user namespaces.** The work then happens at your own paths and gives the same files as a local build. At other paths a library gets another crate hash, so on workers without namespaces nothing runs. They also need `unshare` from util-linux 2.35 or later.
+- **The workers must allow unprivileged user namespaces.** The work then happens at your own paths and gives the same files as a local build. At other paths a library gets another crate hash, so on workers without namespaces nothing runs. See [what a worker must have](#what-a-worker-must-have).
 - **A compile gets two attempts.** Kiri watches which files it looks for, sends the missing ones and starts it once more. If it then still lacks something, it runs on your machine. Kiri remembers which parts of the toolchain and the system were missing, with the digests in its cache folder, and later compiles with the same tools send them at once. So mostly the first build on a machine pays for this.
 - **Your own variables stay on your machine.** A worker gets only [these](remote-execution.md#what-happens). If a compile asks for another one that is set, such as a token, it runs on your machine. That includes a macro that reads `DATABASE_URL`, also when the build script declares it, `option_env!` of such a variable, and variables from `[env]` in Cargo's settings.
 - **A result counts only if Kiri understood every question.** It knows the system calls whose answer is the same everywhere, and compares paths and listed folders with your machine. What asks anything else runs on your machine: a macro that starts a program, reads all variables at once, talks to a socket, asks for the groups of the user or the version of the kernel, reads `/proc/cpuinfo`, or writes a file and leaves it there.
@@ -74,3 +74,20 @@ With `KIRI_REMOTE=on`, a compile, link or Clippy run that no store has runs on a
 - **A service that fails is left alone.** If it runs nothing at all for a minute while a command waits, goes silent, refuses the first commands, or has workers on which Kiri does not start, Kiri says so in one line, builds on your machine and asks again now and then until it can run something.
 - **These always run on your machine:** build scripts, code for the `native` processor, and incremental compiles for which there is earlier state, in the target directory or in a store, because they are quicker there.
 - **Known limits.** A macro can still see that it runs elsewhere: all files belong to you there and are read-only, names in a folder that is listed without sorting can have another order, and the number of processors, the free memory and the control group (`/proc/self/cgroup`) are the worker's.
+
+### What a worker must have
+
+- Linux on a processor of the same type as yours. The distribution and the kernel can be others.
+- `/bin/sh`, `env`, `mkdir`, `mv` and `ln`, `mount`, and `unshare` from util-linux 2.35 or later. A plain Debian or Ubuntu image has all of them.
+- Permission to make user namespaces and to mount in them. Some systems forbid that to ordinary programs, for example Ubuntu 24.04 with its default settings, but not in the containers of Podman:
+
+| Worker in a container | What it takes |
+|---|---|
+| Podman, also without root | nothing |
+| Docker | `--security-opt seccomp=unconfined --security-opt apparmor=unconfined` |
+
+It needs no Rust, no C compiler, and none of your files, users or folders. If namespaces are missing, Kiri says so in one line and builds on your machine.
+
+### When a worker or the service is lost
+
+The build goes on and its result is the same; only time is lost. If a worker goes away during a compile and there is another one, the service gives the compile to that. Without another one, Kiri waits a minute for a worker and then compiles on your machine. If the service restarts, Kiri sends the compile again.
