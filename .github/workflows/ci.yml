@@ -124,9 +124,21 @@ jobs:
             grpc://127.0.0.1:50051 main grpc://127.0.0.1:50061 "$RUNNER_TEMP/nativelink" \
             grpc://127.0.0.1:50071 grpc://127.0.0.1:50081
           python3 -I tests/controls/two_folders.py "$CARGO_TARGET_DIR/release/kiri" "$RUST_BIN" --remote grpc://127.0.0.1:50051 main
+  elsewhere:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - *checkout
+      - *prepare
       - name: Lose workers that are on another machine
-        if: runner.arch == 'X64' && matrix.toolchain == 'pinned'
         run: |
+          cargo build --locked --offline --release --features runner-worker --bin kiri-build-worker
+          # The containers and NativeLink's own program need namespaces.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bash tests/controls/nativelink.sh "$RUNNER_TEMP/nativelink"
           # For the delay on the line. Without it the control says so and does the rest.
           sudo modprobe sch_netem || sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" || true
           python3 -I tests/controls/workers_elsewhere.py "$CARGO_TARGET_DIR/release/kiri-build-worker" "$RUST_BIN" \
