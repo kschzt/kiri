@@ -303,7 +303,7 @@ impl Store {
     async fn new(url: &str, instance: &str) -> Result<Self> {
         let Some(dir) = url.strip_prefix("file://").map(PathBuf::from) else {
             let mut r = Remote::connect(url, instance, true).await?;
-            r.fetching = folder().map(|d| d.join("fetching"));
+            r.fetching = folder().ok().map(|d| d.join("fetching"));
             return Ok(Self::Remote(Arc::new(r)));
         };
         for n in ["objects", "entries", "results"] {

@@ -223,7 +223,7 @@ fn files() -> libc::rlimit {
 }
 /// Everyone who compiles for this user on this machine holds it, in any session.
 fn lock() -> Option<File> {
-    File::create(folder()?.join("compiling")).ok()
+    File::create(folder().ok()?.join("compiling")).ok()
 }
 /// Somebody compiles until the file is dropped, also by the end of this process.
 pub fn compiling() -> Option<File> {

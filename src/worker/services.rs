@@ -14,7 +14,7 @@ use std::{
     env,
     ffi::OsString,
     fs, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -38,7 +38,7 @@ impl Services {
         let stores = Stores::from_env()?;
         let space = stores.folder().or_else(limit::folder);
         Ok(Self {
-            digests: Digests::new(digests.or_else(folder)),
+            digests: Digests::new(digests.or_else(|| folder().ok())),
             space: Space::new(&space.unwrap_or_else(env::temp_dir))?,
             stores,
             events: Events::from_env(),
@@ -54,8 +54,13 @@ pub fn ci() -> bool {
     env::var_os("CI").is_some_and(|v| !v.is_empty() && v != "false")
 }
 /// What the processes of one user on this machine share.
-pub fn folder() -> Option<PathBuf> {
+pub fn folder() -> io::Result<PathBuf> {
     let uid = unsafe { libc::geteuid() };
     let dir = env::temp_dir().join(format!("kiri-runner-{uid}"));
-    fs::create_dir_all(&dir).ok().map(|()| dir)
+    fs::create_dir_all(&dir).map_err(|e| at(&dir, e))?;
+    Ok(dir)
+}
+/// The same error, which then names the file.
+pub fn at(file: &Path, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{}: {e}", file.display()))
 }

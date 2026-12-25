@@ -709,6 +709,79 @@ fn a_build_needs_no_session() {
     assert!(!log.exists());
 }
 
+/// Kiri's own lines for the user.
+fn told(stderr: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(stderr);
+    let all = text.lines().filter(|l| l.starts_with("kiri: "));
+    all.map(str::to_owned).collect()
+}
+#[test]
+fn a_build_says_why_it_had_no_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let app = dir.join("app");
+    package(&app, "app", "");
+    write(&app.join("src/lib.rs"), "");
+    // Nothing can be made below a file: a store, and what `kiri` shares with the session.
+    let file = dir.join(format!("tmp/kiri-runner-{}", unsafe { libc::geteuid() }));
+    write(&file, "");
+    let store = file.join("store");
+    let run = |more: &[(&str, &Path)]| {
+        let out = kiri(&app).arg("build").envs(more.to_vec()).output();
+        let out = out.unwrap();
+        assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");
+        told(&out.stderr)
+    };
+    for (more, path) in [
+        (("KIRI_LOCAL_STORE", &*store), &*store),
+        (("TMPDIR", file.parent().unwrap()), &*file),
+    ] {
+        let _ = fs::remove_dir_all(app.join("target"));
+        let said = run(&[more]);
+        assert_eq!(said.len(), 1, "{said:?}");
+        let start = "kiri: this build ran without the cache: ";
+        let why = said[0].strip_prefix(start).expect("why");
+        assert!(why.starts_with(path.to_str().unwrap()), "{why}");
+        assert!(run(&[more, ("KIRI", Path::new("off"))]).is_empty());
+    }
+    // One that works, also if everything is fresh.
+    for _ in 0..2 {
+        assert_eq!(run(&[]), [""; 0]);
+    }
+}
+/// It has compiled everything, and the test runs.
+#[test]
+fn a_build_says_that_its_session_ended_early() {
+    let b = Beside::new("[[test]]\nname='t'\npath='t.rs'\nharness=false\n");
+    let main = "fn main() {
+        std::fs::write(\"runs\", \"\").unwrap();
+        while std::path::Path::new(\"runs\").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }";
+    write(&b.app.join("t.rs"), main);
+    let runs = b.app.join("runs");
+    for killed in [false, true] {
+        let mut c = kiri(&b.app);
+        let child = c
+            .args(["test", "--test", "t"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        eventually("it does not run", || runs.exists());
+        if killed {
+            let session = child_of(&child, false).expect("it runs");
+            kill(&[session.parse().unwrap()], libc::SIGKILL);
+            eventually("the session stays", || !alive(&session));
+        }
+        fs::remove_file(&runs).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let line = "kiri: this build ran without the cache: the session ended early";
+        assert_eq!(told(&out.stderr), if killed { vec![line] } else { vec![] });
+    }
+}
+
 #[test]
 fn one_session_serves_the_whole_build_and_then_ends() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1652,26 +1725,16 @@ fn an_event_names_the_file_that_changed() {
     assert!(reason.contains("/out/made"), "{reason}");
 }
 
-/// Also in CI, where `kiri` waits until everything is stored.
-#[test]
-fn a_store_whose_contents_hang_costs_seconds() {
+/// It has no results, and never answers whoever asks for contents.
+fn store_whose_contents_hang() -> (tokio::runtime::Runtime, String) {
     use hyper::{service::service_fn, Response};
     use hyper_util::rt::{TokioExecutor, TokioIo};
-    let b = Beside::new("members=['l*']\n");
-    for n in 0..8 {
-        let toml = format!("[package]\nname='l{n}'\nversion='0.1.0'\nedition='2021'\n");
-        write(&b.app.join(format!("l{n}/Cargo.toml")), &toml);
-        let text = format!("pub fn f() -> u8 {{ {n} }}");
-        write(&b.app.join(format!("l{n}/src/lib.rs")), &text);
-    }
-    write(&b.app.join("src/lib.rs"), "");
     let rt = tokio::runtime::Runtime::new().unwrap();
     let server = tokio::net::TcpListener::bind("127.0.0.1:0");
     let server = rt.block_on(server).unwrap();
     let url = format!("grpc://{}", server.local_addr().unwrap());
     rt.spawn(async move {
         while let Ok((line, _)) = server.accept().await {
-            // No result is known. Whoever asks for contents gets no answer.
             let answer = service_fn(|q: hyper::Request<hyper::body::Incoming>| async move {
                 if !q.uri().path().ends_with("/GetActionResult") {
                     std::future::pending::<()>().await;
@@ -1685,6 +1748,38 @@ fn a_store_whose_contents_hang_costs_seconds() {
             tokio::spawn(serve.serve_connection(TokioIo::new(line), answer));
         }
     });
+    (rt, url)
+}
+#[test]
+fn a_session_that_is_lost_while_it_saves_is_told() {
+    let b = Beside::new("");
+    write(&b.app.join("src/lib.rs"), "");
+    let (_rt, url) = store_whose_contents_hang();
+    let mut c = kiri(&b.app);
+    c.arg("build").env("CI", "true").env("KIRI_STORE_URL", url);
+    let mut child = c.stderr(Stdio::piped()).spawn().unwrap();
+    let said = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut said = said.map(|l| l.unwrap()).filter(|l| l.starts_with("kiri: "));
+    assert_eq!(said.next().unwrap(), "kiri: saving 1 result to the store");
+    let session = child_of(&child, false).expect("it saves");
+    kill(&[session.parse().unwrap()], libc::SIGKILL);
+    let rest: Vec<_> = said.collect();
+    let line = "kiri: the session ended before everything was saved";
+    assert_eq!(rest, [line]);
+    assert!(child.wait().unwrap().success());
+}
+/// Also in CI, where `kiri` waits until everything is stored.
+#[test]
+fn a_store_whose_contents_hang_costs_seconds() {
+    let b = Beside::new("members=['l*']\n");
+    for n in 0..8 {
+        let toml = format!("[package]\nname='l{n}'\nversion='0.1.0'\nedition='2021'\n");
+        write(&b.app.join(format!("l{n}/Cargo.toml")), &toml);
+        let text = format!("pub fn f() -> u8 {{ {n} }}");
+        write(&b.app.join(format!("l{n}/src/lib.rs")), &text);
+    }
+    write(&b.app.join("src/lib.rs"), "");
+    let (_rt, url) = store_whose_contents_hang();
     let mut c = kiri(&b.app);
     c.args(["build", "--workspace"]).env("CI", "true");
     c.env("KIRI_STORE_URL", url)
