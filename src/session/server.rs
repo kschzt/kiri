@@ -22,7 +22,7 @@ use crate::{
 use std::{
     env,
     fs::{self, File},
-    io::{self, Read},
+    io,
     os::{
         fd::{AsRawFd, RawFd},
         unix::{
@@ -154,6 +154,7 @@ fn run(
                 // Everybody sees that the session is gone. The first to connect is the `kiri`
                 // command, and that reads why at the end.
                 Err(e) => {
+                    let _ = fs::remove_file(path);
                     let _ = listener.set_nonblocking(true);
                     if let Ok((mut first, _)) = listener.accept() {
                         let _ = send(&mut first, &First::Err(e.to_string()));
@@ -173,9 +174,13 @@ fn shortly<T>(path: &Path, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result
     briefly(folder, |short| f(&short.join(name)))
 }
 
+/// Whether the user waits with `kiri finish`, and not at the end of each build.
+fn later() -> bool {
+    env::var_os("KIRI_SAVE").is_some_and(|v| v == "later")
+}
 /// Cargo has ended, so tell its session. A machine that runs CI may be gone in a moment, so
-/// wait there until the store has everything, also from earlier builds. Elsewhere the sessions
-/// go on alone.
+/// wait there until the store has everything, also from earlier builds. Elsewhere, and if the
+/// user waits later, the sessions go on alone.
 pub(super) fn finish(path: Option<&Path>, started: Result<UnixStream, String>) {
     let end = |mut session: UnixStream| -> Result<(), String> {
         // One that could not start is gone, and has told why.
@@ -187,11 +192,19 @@ pub(super) fn finish(path: Option<&Path>, started: Result<UnixStream, String>) {
             // Questions about what is there already save nothing.
             let left = left - asking;
             let s = if left == 1 { "" } else { "s" };
+            let how = if later() {
+                "; `kiri finish` waits for that"
+            } else {
+                ""
+            };
             if left > 0 {
-                tell(&format!("saving {left} result{s} to the store"));
+                tell(&format!("saving {left} result{s} to the store{how}"));
             }
-            let lost = |_| "the session ended before everything was saved".to_owned();
-            tell(&recv(&mut session).unwrap_or_else(lost));
+            if !later() {
+                let last = recv::<Vec<String>>(&mut session);
+                let last = last.unwrap_or_else(|_| vec![DIED.into()]);
+                last.iter().for_each(|s| tell(s));
+            }
         }
         Ok(())
     };
@@ -202,20 +215,47 @@ pub(super) fn finish(path: Option<&Path>, started: Result<UnixStream, String>) {
     if let Err(why) = named.unwrap_or(Err(String::new())).or(started) {
         tell(&format!("this build ran without the cache: {why}"));
     }
-    if let Some(path) = path.filter(|_| ci()) {
-        let all = path.parent().and_then(|d| fs::read_dir(d).ok());
-        let all = all.into_iter().flatten().flatten();
-        let sessions = all.filter(|e| e.file_type().is_ok_and(|t| t.is_socket()));
-        let asked = sessions.filter(|e| e.path() != path).filter_map(|e| {
-            let mut session = connect(&e.path()).ok()?;
-            send(&mut session, &Ask::Finish).ok()?;
-            Some(session)
-        });
-        for mut session in asked.collect::<Vec<_>>() {
-            let _ = session.read(&mut [0]);
-        }
+    if path.is_some() && ci() && !later() {
+        finish_all(path);
     }
 }
+const DIED: &str = "the session ended before everything was saved";
+/// Wait until the sessions of all builds that have ended, except the one at `own`, have stored
+/// everything, and tell what was lost. The answer is how many builds still run.
+pub(super) fn finish_all(own: Option<&Path>) -> usize {
+    let all = || {
+        let all = folder().and_then(fs::read_dir).into_iter().flatten();
+        all.flatten().map(|e| e.path())
+    };
+    let is_socket = |p: &PathBuf| {
+        p.symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_socket())
+    };
+    let asked = all().filter(|p| is_socket(p) && own != Some(p));
+    // All of them first, so that they hurry at the same time.
+    let asked = asked.map(|path| {
+        let session = connect(&path).and_then(|mut s| send(&mut s, &Ask::Finish).map(|()| s));
+        (path, session)
+    });
+    let mut running = 0;
+    for (path, session) in asked.collect::<Vec<_>>() {
+        match session.and_then(|mut s| recv::<Option<Vec<String>>>(&mut s)) {
+            Ok(None) => running += 1,
+            Ok(Some(last)) => last.iter().for_each(|s| tell(s)),
+            // One that ends as it should takes its name away first.
+            Err(_) if fs::remove_file(&path).is_ok() => tell(DIED),
+            Err(_) => {}
+        }
+    }
+    for left in all().filter(|p| p.extension().is_some_and(|e| e == LEFT)) {
+        let text = fs::read_to_string(&left).unwrap_or_default();
+        text.lines().for_each(tell);
+        let _ = fs::remove_file(left);
+    }
+    running
+}
+/// The file in which a session leaves what it could tell nobody.
+const LEFT: &str = "left";
 /// What a session answers at the end of its `kiri`, or why it could not start.
 type First = Result<(Vec<String>, usize, usize), String>;
 pub(super) fn tell(text: &str) {
@@ -257,6 +297,7 @@ struct State {
     command: Option<UnixStream>,
     /// Somebody waits until everything is stored.
     hurry: bool,
+    waiting: Vec<UnixStream>,
 }
 /// How often to look whether the owner still runs.
 const LOOK: Duration = Duration::from_millis(100);
@@ -352,16 +393,30 @@ fn listen(
         }
         if s.served == 0 {
             // Everything was fresh.
+            let _ = fs::remove_file(path);
+            for mut asked in std::mem::take(&mut s.waiting) {
+                let _ = send(&mut asked, &Some(services.events.take_last()));
+            }
             unsafe { libc::_exit(0) }
         }
         let (used, whole) = services.used.count();
         let event = serde_json::json!({"phase":"session","pid":id(),"served":s.served,"restored":s.restored,"states_asked":used,"states_whole":whole});
         services.events.note_session(event);
+        let waiting = std::mem::take(&mut s.waiting);
         drop(s);
-        if let Some(command) = &mut command {
-            let _ = send(command, &services.events.take_said());
+        let last = services.events.take_last();
+        let mut heard = false;
+        if let Some(mut command) = command.filter(|_| !later()) {
+            heard = send(&mut command, &last).is_ok();
         }
-        drop(command);
+        for mut asked in waiting {
+            // One of them tells it.
+            let last = Some(if heard { Vec::new() } else { last.clone() });
+            heard |= send(&mut asked, &last).is_ok();
+        }
+        if !heard && later() && !last.is_empty() {
+            let _ = fs::write(path.with_extension(LEFT), last.join("\n"));
+        }
         services.events.leave();
         services.space.end();
         when_idle(limit::keep);
@@ -394,9 +449,12 @@ fn answer(
             return;
         }
         Ok(Ask::Finish) => {
-            if !owner.runs() {
-                state.lock().unwrap().hurry = true;
-                while !services.queue.wait(LOOK) {}
+            if owner.runs() {
+                let _ = send(&mut conn, &None::<Vec<String>>);
+            } else {
+                let mut s = state.lock().unwrap();
+                s.hurry = true;
+                s.waiting.push(conn);
             }
             return;
         }

@@ -29,6 +29,17 @@ Ctrl-C loses nothing that was compiled: it is stored afterwards. But if Kiri's b
 
 If the disk is nearly full, Kiri gives up storing some results to leave space for the build, and says so once. On a disk that only just fits the build this may not be enough, and the build can fail for lack of space.
 
+If your CI job builds first and then tests, it need not wait in between. Set `KIRI_SAVE=later`: Kiri still stores beside the build, but `kiri` ends with Cargo, and the rest is stored while your tests run. End the job with `kiri finish`. It waits for all builds before it on this machine, and tells what was lost:
+
+```sh
+export CI=true KIRI_SAVE=later
+kiri test --no-run
+./run-the-tests
+kiri finish
+```
+
+Run `kiri finish` also when a test fails, and in the same container: when that ends, Kiri's background process ends too. Without `kiri finish` nobody tells you what was lost. It succeeds in any case, because a lost result is only compiled again. A build that still runs is not waited for.
+
 A container that ends with its command, and in which `CI=true` is not set, can end before anything is stored. Set it there.
 
 A command that fails stores nothing. A test that fails later doesn't undo the compiles before it: those succeeded.
