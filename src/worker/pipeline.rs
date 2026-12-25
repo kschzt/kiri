@@ -537,7 +537,10 @@ impl<A: Action> Decided<A> {
         let bound = Mutex::new(self.bound);
         let read = |file: &File| places.read(file, &mut bound.lock().unwrap());
         let streams = when_idle(|| {
-            if !action.read_by_compiles() {
+            // Nobody asks for the digest of a program that is left alone.
+            if action.left_alone() {
+                stage.settle();
+            } else if !action.read_by_compiles() {
                 stage.teach(digests, out, read)?;
             }
             action.used(reads, &mut bound.lock().unwrap())?;

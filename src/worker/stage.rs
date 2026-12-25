@@ -1,6 +1,6 @@
 //! The files of one result, on their way between a build's folders and a store.
 use super::{
-    digest::{stamp, Digests, Stamp, STEP},
+    digest::{settled, stamp, Digests, Stamp, STEP},
     files::{identity, same},
     held::Held,
     space::{free, Space, Taken},
@@ -155,7 +155,15 @@ impl Stage {
     /// Change a file that is not held.
     pub fn rewrite(&self, name: &str, change: impl FnOnce(&[u8]) -> Vec<u8>) -> io::Result<()> {
         let path = self.join(name);
-        fs::write(&path, change(&fs::read(&path)?))
+        let (new, mode) = (
+            change(&fs::read(&path)?),
+            fs::metadata(&path)?.permissions(),
+        );
+        // ext4 writes a file that was emptied to the disk as soon as it is closed. After a large
+        // build that takes seconds.
+        fs::remove_file(&path)?;
+        fs::write(&path, new)?;
+        fs::set_permissions(&path, mode)
     }
     /// Make the digest of `name` with `read`, which can look at the contents meanwhile.
     pub fn read(&self, name: &str, read: impl FnOnce(&File) -> Result<Blob>) -> Result<()> {
@@ -187,6 +195,12 @@ impl Stage {
     pub fn is_read(&self, name: &str) -> bool {
         self.known.lock().unwrap().contains_key(name)
     }
+    /// Wait until any further change to the held files shows in their times.
+    pub fn settle(&self) {
+        if !self.held.values().all(|h| settled(&h.finished)) {
+            thread::sleep(STEP);
+        }
+    }
     /// Read the held files, and tell `digests` what they contain, for the commands that
     /// need it next. `dir` is where the build has them. One that was replaced is left out.
     pub fn teach(
@@ -195,8 +209,7 @@ impl Stage {
         dir: &Path,
         read: impl Fn(&File) -> Result<Blob>,
     ) -> Result<()> {
-        // A change from now on shows in the files' times.
-        thread::sleep(STEP);
+        self.settle();
         for (name, held) in &self.held {
             self.read(name, &read)?;
             let contents = self.describe(name)?.0;
