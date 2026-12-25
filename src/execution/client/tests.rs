@@ -161,7 +161,7 @@ fn connect(peer: Peer) -> (Arc<Remote>, Arc<Mutex<Peer>>) {
     (Arc::new(Remote::from_channel(channel, "test", true)), peer)
 }
 fn pool() -> Arc<Pool> {
-    Pool::new(QUEUE).into()
+    Pool::new(QUEUE, "").into()
 }
 async fn run(peer: Peer) -> (Result<Done>, Vec<(&'static str, bool)>) {
     let (remote, peer) = connect(peer);
@@ -205,11 +205,14 @@ fn finished(status: Option<x::Status>) -> Updates {
         ..Default::default()
     })]
 }
-fn evicted() -> Updates {
+fn ended(code: Code) -> Updates {
     finished(Some(x::Status {
-        code: Code::FailedPrecondition as i32,
+        code: code as i32,
         message: "missing".into(),
     }))
+}
+fn evicted() -> Updates {
+    ended(Code::FailedPrecondition)
 }
 
 #[tokio::test]
@@ -336,6 +339,7 @@ async fn a_silent_service_is_given_up() {
 /// The actions of one session at a service that answers the nth one after `takes[n]`.
 struct Session {
     client: Client,
+    peer: Arc<Mutex<Peer>>,
     pool: Arc<Pool>,
     tmp: tempfile::TempDir,
 }
@@ -343,7 +347,7 @@ impl Session {
     fn new(answers: Vec<(Updates, u64)>) -> Self {
         let (script, takes): (Vec<_>, Vec<_>) = answers.into_iter().unzip();
         let takes = takes.into_iter().map(Duration::from_secs);
-        let (remote, _) = connect(Peer {
+        let (remote, peer) = connect(Peer {
             script: script.into_iter().map(Ok).collect(),
             takes: takes.collect::<Vec<_>>().into_iter(),
             silent: true,
@@ -352,6 +356,7 @@ impl Session {
         let pool = pool();
         Self {
             client: Client::over(remote, Duration::from_secs(600), pool.clone()),
+            peer,
             pool,
             tmp: tempfile::tempdir().unwrap(),
         }
@@ -410,4 +415,69 @@ async fn without_workers_all_come_home_together() {
     let none = "no answer: the service has no workers";
     assert_eq!([why(one), why(two)], [none; 2]);
     assert!(start.elapsed() < Duration::from_secs(69));
+}
+#[tokio::test]
+async fn a_refusal_is_about_all_until_a_worker_has_done_something() {
+    let no: Result<Updates, _> = Err(Status::failed_precondition("no such property"));
+    for script in [vec![no; 2], vec![Ok(evicted()); 4]] {
+        let (remote, _) = connect(Peer {
+            script,
+            ..Default::default()
+        });
+        let client = Client::over(remote, Duration::from_secs(600), pool());
+        let tmp = tempfile::tempdir().unwrap();
+        let run = || client.run("true", Inputs::default(), "out", tmp.path());
+        assert!(run().await.err().unwrap().is::<Unreachable>());
+        client.pool.complete();
+        assert!(!run().await.err().unwrap().is::<Unreachable>());
+    }
+}
+#[tokio::test]
+async fn the_platform_is_sorted_and_in_both_messages() {
+    let sent = |platform: &str| {
+        let pool = Pool::new(QUEUE, platform);
+        let (remote, _) = connect(Peer::default());
+        let client = Client::over(remote, Duration::from_secs(600), pool.into());
+        let mut blobs = BTreeMap::new();
+        let action = client.action("true", &mut Inputs::default(), "out", &mut blobs);
+        let action = action.unwrap();
+        let decoded = x::Action::decode(blobs[&action].as_slice()).unwrap();
+        let command = Digest::parse(decoded.command_digest).unwrap();
+        let command = x::Command::decode(blobs[&command].as_slice()).unwrap();
+        (action, decoded.platform, command.platform)
+    };
+    let (_, one, other) = sent("os=linux, cpu=x86=64,cpu=arm");
+    let pairs = one.clone().unwrap().properties.into_iter();
+    let pairs: Vec<_> = pairs.map(|p| (p.name, p.value)).collect();
+    let wanted = [("cpu", "arm"), ("cpu", "x86=64"), ("os", "linux")];
+    assert_eq!(pairs, wanted.map(|(n, v)| (n.into(), v.into())));
+    assert_eq!(one, other);
+
+    let (action, none, _) = sent("");
+    assert!(none.is_none());
+    // As it was before there were properties.
+    assert_eq!(
+        action.hash,
+        "4620e8daae5c268ae182183c4942b663a0ec41f6df73e4cf057b29b61af87b75"
+    );
+    assert!(Pool::new(QUEUE, "linux").platform().is_err());
+}
+#[tokio::test]
+async fn a_refusal_in_the_answer_counts_too() {
+    let sent = |s: &Session| s.peer.lock().unwrap().calls.len();
+    let refused = || (ended(Code::InvalidArgument), 0);
+    let s = Session::new(vec![refused(), refused()]);
+    for _ in 0..2 {
+        assert!(s.run(0).await.err().unwrap().is::<Unreachable>());
+    }
+    assert_eq!(sent(&s), 1);
+
+    let s = Session::new(vec![refused(), (finished(None), 0)]);
+    s.pool.complete();
+    assert!(!s.run(0).await.err().unwrap().is::<Unreachable>());
+    assert_eq!(s.run(0).await.unwrap().exit, 1);
+
+    // That is about the one action.
+    let s = Session::new(vec![(ended(Code::DeadlineExceeded), 0)]);
+    assert!(!s.run(0).await.err().unwrap().is::<Unreachable>());
 }

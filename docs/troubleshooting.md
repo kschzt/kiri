@@ -87,7 +87,10 @@ With `KIRI_REMOTE=on`, `library_remote_declined` has one of these. The compile t
 | `it failed there: …` | An error counts only when the compiler on your machine reports it too. |
 | `the worker has no namespaces: …`, `the worker cannot run it: …` | The workers lack [something they need](runner-rollout.md#remote-workers). |
 | `every worker was busy for 60 s` | Others got a worker meanwhile and this one did not, so it ran here. The next ones still go to the service. If it comes often, the service needs more workers. |
-| `no answer: the service has no workers` | Nothing of this build ran on a worker for a minute while this one waited. The rest of the build runs on your machine until the service answers again. |
+| `no answer: the service has no workers` | Nothing of this build ran on a worker for a minute while this one waited. With `KIRI_REMOTE_PLATFORM`, no worker may have those properties. The rest of the build runs on your machine until the service answers again. |
+| `no answer: the workers cannot start programs of this machine (x86_64): …` | They have another processor, or something else keeps Kiri from starting there. The same follows. [Choose others](remote-execution.md), if the service has them. |
+| `no answer: KIRI_REMOTE_PLATFORM needs name=value, …` | Correct the setting. The same follows. |
+| `the service refuses: …`, `remote execution error …` | The service did not accept the command, and says why. If it has not run anything of this build yet, the reason begins with `no answer`, and the same follows: it may refuse properties that it does not know, or a `KIRI_REMOTE_TIMEOUT` that is too long. |
 | `no answer: …` | The service stopped answering. The same follows. |
 
 ## Reasons about compiler state

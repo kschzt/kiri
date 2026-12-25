@@ -1,5 +1,13 @@
 //! What the actions of one session know together about the workers of a service.
-use std::{future::pending, sync::Mutex, time::Duration};
+use super::wire as x;
+use std::{
+    future::pending,
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Mutex,
+    },
+    time::Duration,
+};
 use tokio::{sync::watch, time::Instant};
 
 /// How long an action may wait for a worker, and an answer may be late.
@@ -7,9 +15,12 @@ pub const QUEUE: Duration = Duration::from_secs(60);
 
 pub struct Pool {
     pub queue: Duration,
+    /// Which workers the user wants, or why nobody can tell.
+    platform: Result<Option<x::Platform>, String>,
     /// Why nobody can use them now.
     lost: watch::Sender<Option<String>>,
     ran: Mutex<Ran>,
+    completed: AtomicBool,
 }
 #[derive(Default)]
 struct Ran {
@@ -26,18 +37,42 @@ impl Drop for Running<'_> {
     }
 }
 impl Pool {
-    pub fn new(queue: Duration) -> Self {
+    /// `platform`: pairs `name=value` with commas between them.
+    pub fn new(queue: Duration, platform: &str) -> Self {
+        Self::with(queue, properties(platform))
+    }
+    fn with(queue: Duration, platform: Result<Option<x::Platform>, String>) -> Self {
         Self {
             queue,
+            platform,
             lost: watch::Sender::new(None),
             ran: Mutex::default(),
+            completed: AtomicBool::new(false),
         }
+    }
+    /// The same workers for somebody who asks whether they are back.
+    pub fn apart(&self) -> Self {
+        Self::with(self.queue, self.platform.clone())
+    }
+    pub fn platform(&self) -> Result<Option<x::Platform>, String> {
+        self.platform.clone()
+    }
+    /// A worker has done what it was asked to.
+    pub fn complete(&self) {
+        self.completed.store(true, Relaxed);
+    }
+    /// Whether one has. Then what goes wrong with an action says nothing about the others.
+    pub fn has_completed(&self) -> bool {
+        self.completed.load(Relaxed)
     }
     pub fn lose(&self, why: String) {
         self.lost.send_replace(Some(why));
     }
     pub fn regain(&self) {
         self.lost.send_replace(None);
+    }
+    pub fn why_lost(&self) -> Option<String> {
+        self.lost.borrow().clone()
     }
     /// Ends with the reason when somebody finds that there are none.
     pub async fn lost(&self) -> String {
@@ -64,4 +99,19 @@ impl Pool {
         let ran = self.ran.lock().unwrap();
         ran.now > 0 || ran.last.is_some_and(|last| last > then)
     }
+}
+fn properties(text: &str) -> Result<Option<x::Platform>, String> {
+    let pairs = text.split(',').map(str::trim).filter(|p| !p.is_empty());
+    let property = |pair: &str| match pair.split_once('=') {
+        Some((name, value)) if !name.is_empty() => Ok(x::Property {
+            name: name.into(),
+            value: value.into(),
+        }),
+        _ => Err(format!(
+            "KIRI_REMOTE_PLATFORM needs name=value, and has `{pair}`"
+        )),
+    };
+    let mut properties: Vec<_> = pairs.map(property).collect::<Result<_, _>>()?;
+    properties.sort();
+    Ok((!properties.is_empty()).then_some(x::Platform { properties }))
 }
