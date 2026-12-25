@@ -81,7 +81,7 @@ These come with `library_local` and `script_local`. The build is not affected; t
 | `package changed during compilation: FILE` | The same for a file that a macro could have read, or one that came or went. | Let tests and scripts write to `OUT_DIR` or the target folder, not into the package. |
 | `dependency changed during compilation: FILE` | A library was replaced meanwhile. | Don't let two different builds write to one target folder. |
 | `an input changed` | The main source file or a tool changed before the key was made. | Nothing. |
-| `gone before it was read: FILE`, `a later build replaced the outputs`, and others with `replaced` or `written` | Something deleted or wrote into a finished file before Kiri had looked at it. | Nothing, unless it happens every time. |
+| `gone before it was read: FILE`, `a later build replaced the outputs`, and others with `replaced`, `written` or `touched` | Something deleted or wrote into a finished file before Kiri had looked at it. | Nothing, unless it happens every time. |
 | `not enough free disk space` | Waiting results would have taken more than a quarter of the free space. | Free some space. |
 | `argument …` | An option that Kiri doesn't know, or a program linked for another `--target`. It always runs. | If it is a common option, [report it](../CONTRIBUTING.md). |
 | `a workspace wrapper` | Another tool than Clippy stands between Cargo and rustc. | Kiri can't see what it reads. |

@@ -172,6 +172,18 @@ impl Stage {
         self.note(name, &blob, Some(&now));
         Ok(())
     }
+    /// An error if a held file may have been written since it was finished, also if it has its old
+    /// length and time again. A link that is made or deleted moves only its ctime; a write that
+    /// forges the old time and comes with one is not noticed.
+    pub fn untouched(&self) -> Result<()> {
+        for (name, h) in &self.held {
+            let (then, now) = (&h.finished, h.file.metadata()?);
+            let linked = then.nlink() != now.nlink();
+            let same = linked || stamp(then) == stamp(&now);
+            ensure!(same, "touched before it was read: {name}");
+        }
+        Ok(())
+    }
     pub fn is_read(&self, name: &str) -> bool {
         self.known.lock().unwrap().contains_key(name)
     }

@@ -86,6 +86,19 @@ As on a new machine, or in a new checkout at the same path, but with a change no
 
 In ruff's leaf edit plain Cargo varied so much that only the size of the gain can be trusted.
 
+### Many test programs
+
+25 December 2026. `cargo test --no-run` for the four main packages of tokio (commit `5215cd56`) with all features, on the same machine with Rust 1.94.0: 346 compiles, most of them test programs. The edit adds a line to a function of `tokio` itself, and 259 compiles run again. "Before" is version [`49bf780`](https://github.com/kschzt/kiri/commit/49bf780). Since then Kiri lists the files of a package only after a change to its folders, and reads test programs after the compiles. Medians, with the fastest and the slowest round.
+
+| Build | Threads | Rounds | Plain Cargo | Kiri before | Kiri |
+|---|---:|---:|---:|---:|---:|
+| Nothing stored, digests known | 24 | 5 | 18.9 s (18.5–20.3) | 20.9 s (19.8–21.8) | 19.8 s (19.1–20.0) |
+| Edit, target folder kept | 4 | 3 | 18.3 s (18.2–21.4) | 20.9 s (20.7–21.3) | 19.9 s (19.7–19.9) |
+| Edit, target folder kept | 24 | 3 | 7.1 s (7.0–7.1) | 7.0 s (6.6–8.1) | 7.1 s (5.5–7.1) |
+| Same source, empty target folder | 4 | 2 and 3 | | 4.6 s (4.3–4.9) | 4.1 s (4.1–4.8) |
+
+**Kiri is still slower here:** by about a second with nothing stored, and by 1.6 s after an edit with four threads, where its work and the compiles share the processors. After the edit it goes on for 2 to 3 s to compress and store, and for 6 to 25 s with nothing stored before (5 to 12 s in the version before).
+
 ## In production
 
 A private Rust workspace, about 10 crates of its own, several hundred builds an hour, on ARM64 Linux machines that mostly start with an empty target folder. Median time of a run, and the time that nine out of ten stay under. Before: 24 hours in December 2026 without Kiri. After: 6 hours with it.

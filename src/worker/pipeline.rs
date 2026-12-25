@@ -127,6 +127,11 @@ pub trait Action: Send + Sync + 'static {
         false
     }
 
+    /// Whether nobody touches the outputs before the next build: no compile reads them, and Cargo
+    /// does not link them to another place. Then they can be read later, and any change shows.
+    fn left_alone(&self) -> bool {
+        false
+    }
     /// Remember what the commands that use the stored files need.
     fn teach(&self, _: &Self::Reads, _: &Stage) -> Result<()> {
         Ok(())
@@ -368,6 +373,18 @@ pub struct Ran<A: Action> {
     stage: Stage,
     times: Value,
 }
+/// Its inputs are as they were. What it made is held, and is still to be read.
+struct Decided<A: Action> {
+    services: &'static Services,
+    action: Arc<A>,
+    selector: Blob,
+    reads: A::Reads,
+    memory: Memory,
+    bound: Bound,
+    since: Time,
+    run: Run,
+    stage: Arc<Stage>,
+}
 /// A result that needs only packing and sending. Nothing that happens to the build's files
 /// can change it any more.
 struct Ready {
@@ -375,7 +392,6 @@ struct Ready {
     key: Blob,
     group: Blob,
     bound: Bound,
-    memory: Memory,
     /// When the run began.
     since: Time,
     streams: Streams,
@@ -397,8 +413,8 @@ impl<A: Action> Ran<A> {
             }
         };
         let (events, ended) = (&services.events, self.ended);
-        let ready = match self.key(&mut alone) {
-            Ok(ready) => ready,
+        let decided = match self.decide(&mut alone) {
+            Ok(decided) => decided,
             Err(e) => {
                 events.ran_unstored(action.request(), ended, &e);
                 not_stored(services, &*action, times, &e);
@@ -408,33 +424,66 @@ impl<A: Action> Ran<A> {
                 return;
             }
         };
-        times["key_ms"] = json!(ms(began));
-        times["key"] = json!(ready.key.hash);
-        times["bound"] = json!(ready.bound);
-        let why = ready.memory.keep(services, &*action);
+        let why = decided.memory.keep(services, &*action);
         events.ran(action.request(), ended, &why);
         why.note(&mut times);
-        let stage = ready.stage.clone();
-        services.queue.add(Step::Store, Some(stage), move |room| {
+        let later = action.left_alone();
+        let stage = decided.stage.clone();
+        let store = move |ready: Result<Ready>, took: u64| {
+            times["key_ms"] = json!(took);
+            let ready = match ready {
+                Ok(ready) => ready,
+                Err(e) => {
+                    match later {
+                        // For lack of space there is a line already.
+                        true if is_full(&e) => (),
+                        true => events.lose(&e),
+                        false => events.ran_unstored(action.request(), ended, &e),
+                    }
+                    not_stored(services, &*action, times, &e);
+                    if alone {
+                        keep();
+                    }
+                    return;
+                }
+            };
+            times["key"] = json!(ready.key.hash);
+            times["bound"] = json!(ready.bound);
+            let stage = ready.stage.clone();
+            services.queue.add(Step::Store, Some(stage), move |room| {
+                let began = Instant::now();
+                let stored = match room {
+                    true => ready.store(services, &*action),
+                    false => Err(Full.into()),
+                };
+                times["upload_ms"] = json!(ms(began));
+                if let Err(e) = stored {
+                    // For lack of space there is a line already.
+                    if !is_full(&e) {
+                        events.lose(&e);
+                    }
+                    return not_stored(services, &*action, times, &e);
+                }
+                tell(services, &*action, "published", times);
+                keep();
+            });
+        };
+        if !later {
+            let ready = decided.ready();
+            return store(ready, ms(began));
+        }
+        let took = ms(began);
+        services.queue.add(Step::Read, Some(stage), move |room| {
             let began = Instant::now();
-            let stored = match room {
-                true => ready.store(services, &*action),
+            let ready = match room {
+                true => decided.ready(),
                 false => Err(Full.into()),
             };
-            times["upload_ms"] = json!(ms(began));
-            if let Err(e) = stored {
-                // For lack of space there is a line already.
-                if !is_full(&e) {
-                    services.events.lose(&e);
-                }
-                return not_stored(services, &*action, times, &e);
-            }
-            tell(services, &*action, "published", times);
-            keep();
+            store(ready, took + ms(began));
         });
     }
     /// `alone`: whether `keep` may follow although this fails.
-    fn key(self, alone: &mut bool) -> Result<Ready> {
+    fn decide(self, alone: &mut bool) -> Result<Decided<A>> {
         let (action, stage) = (&*self.action, &self.stage);
         let (digests, out, places) = (&self.services.digests, action.out(), action.places());
         let (selector, before, start) = (&self.selector, self.before, self.start);
@@ -466,16 +515,40 @@ impl<A: Action> Ran<A> {
             }
         }
         let (reads, (key, seen)) = decided?;
+        let bound = bound.into_inner().unwrap();
+        Ok(Decided {
+            services: self.services,
+            selector: self.selector,
+            reads,
+            memory: Memory { key, seen },
+            bound,
+            since: start,
+            run: self.run,
+            stage: Arc::new(self.stage),
+            action: self.action,
+        })
+    }
+}
+impl<A: Action> Decided<A> {
+    /// Read what it made.
+    fn ready(self) -> Result<Ready> {
+        let (action, stage, reads) = (&*self.action, &*self.stage, &self.reads);
+        let (digests, out, places) = (&self.services.digests, action.out(), action.places());
+        let bound = Mutex::new(self.bound);
+        let read = |file: &File| places.read(file, &mut bound.lock().unwrap());
         let streams = when_idle(|| {
             if !action.read_by_compiles() {
                 stage.teach(digests, out, read)?;
             }
-            action.used(&reads, &mut bound.lock().unwrap())?;
+            action.used(reads, &mut bound.lock().unwrap())?;
             for n in action.text() {
                 stage.rewrite(n, |text| places.name(text))?;
             }
             for n in stored(action, stage)?.iter().filter(|n| !stage.is_read(n)) {
                 stage.read(n, read)?;
+            }
+            if action.left_alone() {
+                stage.untouched()?;
             }
             let (stdout, stderr) = (&self.run.stdout, &self.run.stderr);
             // Only the lines about outputs. In another one, a path can come from a source or a
@@ -496,7 +569,7 @@ impl<A: Action> Ran<A> {
                 places.search(text, &mut bound);
             }
             let list = List {
-                reads: places.named(&reads)?,
+                reads: places.named(reads)?,
                 bound: bound.clone(),
             };
             fs::write(stage.join(A::LIST), serde_json::to_vec(&list)?)?;
@@ -504,14 +577,13 @@ impl<A: Action> Ran<A> {
         })?;
         let bound = bound.into_inner().unwrap();
         Ok(Ready {
-            key: places.bind(&key, &bound)?,
+            key: places.bind(&self.memory.key, &bound)?,
             group: places.bind(&action.group()?, &bound)?,
             selector: self.selector,
             bound,
-            memory: Memory { key, seen },
-            since: start,
+            since: self.since,
             streams,
-            stage: Arc::new(self.stage),
+            stage: self.stage,
         })
     }
 }
