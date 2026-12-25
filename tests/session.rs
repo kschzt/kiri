@@ -1250,7 +1250,11 @@ fn a_session_without_a_name_is_replaced() {
     write(&app.join("src/lib.rs"), "");
     let clean = "fn main() {
         let session = std::env::var(\"KIRI_SESSION\").unwrap();
-        std::fs::remove_dir_all(std::path::Path::new(&session).parent().unwrap()).unwrap();
+        let all = std::path::Path::new(&session).parent().unwrap();
+        // Again, if Kiri has put something new into it meanwhile.
+        while all.exists() {
+            let _ = std::fs::remove_dir_all(all);
+        }
     }";
     write(&app.join("build.rs"), clean);
     let temporary = dir.join("tmp");
@@ -2252,7 +2256,10 @@ fn an_event_names_a_file_that_a_macro_can_read() {
     assert_eq!(a.build(&["build"]), is([("app", "page")]));
     a.write("another", "");
     assert_eq!(a.build(&["build"]), is([("app", "another")]));
-    a.write("makes/src/lib.rs", &format!("{makes} // edited"));
+    // With another comment rustc can make the same macro, and then `app` is restored.
+    let more =
+        "#[proc_macro] pub fn more(t: proc_macro::TokenStream) -> proc_macro::TokenStream { t }";
+    a.write("makes/src/lib.rs", &format!("{makes} {more}"));
     let both = is([("app", "library makes"), ("makes", "src/lib.rs")]);
     assert_eq!(a.build(&["build"]), both);
 }
@@ -2302,6 +2309,8 @@ fn chain() -> Again {
 fn says(a: &Again, args: &[&str]) -> (Vec<String>, String) {
     let mut c = kiri(&a.b.app);
     c.args(args).envs(a.env.iter().map(|(k, v)| (k, v)));
+    // Otherwise a crate can end before those that it uses: it only waits for their metadata.
+    c.env("CARGO_BUILD_JOBS", "1");
     c.env("XDG_CACHE_HOME", a.b.app.with_file_name("cache"));
     let out = c.output().unwrap();
     assert!(out.status.success(), "{out:?}");
