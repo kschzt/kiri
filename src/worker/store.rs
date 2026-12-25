@@ -355,9 +355,18 @@ impl Store {
         let done = match self {
             Self::Directory(d) => objects.iter().try_for_each(|(b, to)| {
                 b.validate()?;
-                let made = Blob::read(Copying(open(d, b)?, File::create(to)?))?;
-                ensure!(made == *b, "corrupt object");
-                Ok(())
+                let mut to = File::create(to)?;
+                let made = open(d, b).map_err(Into::into);
+                let made = made.and_then(|f| Blob::read(Copying(f, &mut to)));
+                if made.as_ref().is_ok_and(|made| made == b) {
+                    return Ok(());
+                }
+                // But perhaps only `to` has no space.
+                if open(d, b).is_ok_and(|f| !is(f, b)) {
+                    DAMAGED.lock().unwrap().insert(d.clone());
+                    let _ = fs::remove_file(object(d, b));
+                }
+                made.and_then(|_| Err(anyhow!("corrupt object")))
             }),
             Self::Remote(r) => r.fetch(objects).await,
         };
@@ -726,9 +735,19 @@ fn open(store: &Path, b: &Blob) -> io::Result<Box<dyn io::Read>> {
         f => Ok(Box::new(f?)),
     }
 }
+/// The stores in which this process has read something damaged. There is usually more.
+static DAMAGED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+/// What is there is good, as long as nothing damaged was read: whoever reads it finds out. To
+/// read it here would take longer than to store all that is new.
 fn holds(store: &Path, b: &Blob) -> bool {
-    let read = || Blob::read(open(store, b)?);
-    read().is_ok_and(|x| x == *b)
+    let damaged = DAMAGED.lock().unwrap().contains(store);
+    match damaged {
+        false => object(store, b).exists(),
+        true => open(store, b).is_ok_and(|f| is(f, b)),
+    }
+}
+fn is(f: impl io::Read, b: &Blob) -> bool {
+    Blob::read(f).is_ok_and(|x| x == *b)
 }
 /// JSON with sorted object keys, which every version writes alike.
 fn sorted(v: &impl Serialize) -> Result<Vec<u8>> {
@@ -876,28 +895,48 @@ mod tests {
         assert!(waited < LOOKUP + LOOKUP / 2, "{waited:?}");
     }
     #[test]
-    fn a_damaged_object_is_replaced() -> Result<()> {
+    fn damaged_objects_are_deleted_when_read_and_all_made_again() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = dir.path().join("store");
         let stores = Stores::at(&format!("file://{}", store.display()));
-        let packed = zstd::encode_all(&b"packed"[..], 1)?;
-        for good in [b"good".to_vec(), packed] {
-            let (path, contents) = (dir.path().join("out"), Blob::bytes(&good));
-            fs::write(&path, &good)?;
-            let items = [Item {
-                name: "0".into(),
+        let good = [b"good".to_vec(), zstd::encode_all(&b"packed"[..], 1)?];
+        let names = ["0", "1"].map(String::from);
+        let item = |(n, good): (&String, &Vec<u8>)| -> Result<Item> {
+            fs::write(dir.path().join(n), good)?;
+            Ok(Item {
+                name: n.clone(),
                 mode: 0o600,
-                contents: contents.clone(),
-                path,
-            }];
-            let none = Streams::default();
-            let send = async |db: &Store| db.publish(&contents, &items, &none, dir.path()).await;
-            stores.everywhere(send, |_, e| panic!("{e:#}"))?;
-            fs::write(object(&store, &contents), "damaged")?;
-            assert!(!holds(&store, &contents));
-            stores.everywhere(send, |_, e| panic!("{e:#}"))?;
-            assert!(holds(&store, &contents));
-        }
+                contents: Blob::bytes(good),
+                path: dir.path().join(n),
+            })
+        };
+        let items: Vec<_> = names.iter().zip(&good).map(item).collect::<Result<_>>()?;
+        let (key, none) = (Blob::bytes(b"key"), Streams::default());
+        let send = async |db: &Store| db.publish(&key, &items, &none, dir.path()).await;
+        let send = || stores.everywhere(send, |_, e| panic!("{e:#}"));
+        let get = || -> Result<Vec<Vec<u8>>> {
+            let to = tempfile::tempdir()?;
+            let _ = stores.block_on(async {
+                let db = stores.tiers()[0].open().await?;
+                db.restore(&key, &names, |_| true, to.path()).await
+            })?;
+            let read = |n| Ok(fs::read(to.path().join(n))?);
+            names.iter().map(read).collect()
+        };
+        let there = || items.iter().map(|i| object(&store, &i.contents));
+        send()?;
+        // Until something is read, what is there is not looked at.
+        there().try_for_each(|p| fs::write(p, "damaged"))?;
+        send()?;
+        assert!(get().is_err());
+        assert_eq!(there().filter(|p| p.exists()).count(), 1);
+        send()?;
+        assert_eq!(get()?, good);
+        // As a crash can leave them.
+        there().try_for_each(|p| fs::write(p, ""))?;
+        assert!(get().is_err());
+        send()?;
+        assert_eq!(get()?, good);
         Ok(())
     }
     /// Compiler state can be gigabytes, and Kiri packs it on the disk of the store.

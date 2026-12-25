@@ -20,7 +20,7 @@ Like `kiri build`, it keeps a [local store](cache.md#local-and-shared-stores) in
 | `KIRI_REMOTE` | `on` runs what no store has on the workers of `KIRI_STORE_URL`. Default: off. See [below](#remote-workers). |
 | `KIRI_REMOTE_TIMEOUT` | How many seconds one command may take on a worker. Default: 600. The service must allow that much. NativeLink runs a command that took too long once more, with the same limit, before Kiri hears of it. |
 | `KIRI_REMOTE_PLATFORM` | The [platform properties](remote-execution.md) that the service chooses workers by: `name=value`, with commas between them. A value cannot have a comma. Default: none. |
-| `KIRI_LOCAL_STORE` | Directory on the runner, asked before the shared store and filled from its hits. Kiri never deletes anything from it. |
+| `KIRI_LOCAL_STORE` | Directory on the runner, asked before the shared store and filled from its hits. Kiri deletes nothing from it but damaged files. |
 | `KIRI_SAVE` | `later`: with `CI` set, a build doesn't wait until its results are stored, and the job ends with [`kiri finish`](cache.md#storing-a-result). Default: each build waits. |
 | `KIRI_NATIVE_METRICS` | Full path of a file. Kiri adds one line of JSON for each thing it did; [what the events mean](troubleshooting.md). |
 
