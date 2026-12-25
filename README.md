@@ -99,8 +99,9 @@ When something is built again and you don't see why, look at [troubleshooting](d
 | bevy, the same | 82.2 s | **63.4 s** |
 | helix, first build, nothing stored | 24.5 s | 25.0 s |
 | helix, deep edit, target folder kept | 3.99 s | 4.13 s |
+| NativeLink, first build on one processor, with remote workers | 242 s | **138 s** |
 
-Medians of three to nine rounds on 24 December 2026, with development versions.
+Medians of three to nine rounds on 24 December 2026, with development versions. The last row is a single run a day later; its 24 worker slots are on another machine.
 
 The [results page](docs/results.md) has the ranges and more: remote builds, other projects, an older comparison with Bazel, and where Kiri is slower.
 
