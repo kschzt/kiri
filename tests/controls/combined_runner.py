@@ -1311,6 +1311,43 @@ def states(shared):
     print(f'{c.root.name}: passed; {c.count} cargo runs')
 
 
+def state_in_the_target():
+    """What rustc finds in the target is not missing, although no store has it and Kiri never saw it."""
+    c = Case('state-in-the-target', chain, dict(app='app', leaf='low'), f'file://{top}/state-in-the-target/store')
+    write(c.root / 'home/config.toml', '')
+    libs = [c.ws / n / 'src/lib.rs' for n in ('low', 'mid', 'high', 'app')]
+    source, args = [p.read_text() for p in libs], ['-p', 'app']
+
+    def edit(start):
+        """Every compile takes a moment again. Of a quicker one Kiri says nothing."""
+        for p, text in zip(libs, source):
+            p.write_text(text + ''.join(SLOW % (f'LONG{i}', start + i) for i in range(5)))
+
+    def unfinished():
+        sessions = [p for p in c.target.glob('debug/incremental/*/s-*') if p.is_dir()]
+        assert len(sessions) >= 5, sessions
+        for p in sessions:
+            p.rename(p.with_name(p.name.rsplit('-', 1)[0] + '-working'))
+    cases = [('its own', {}, lambda: None, 'already in the target'),
+             ('of another profile', dict(CARGO_PROFILE_DEV_OPT_LEVEL='1'), lambda: None, 'no store has it'),
+             ('not finished', {}, unfinished, 'no store has it')]
+    for i, (what, profile, change, reason) in enumerate(cases):
+        edit(20 * i)
+        c.stock.update(profile)
+        c.run(args=args)
+        for k in profile:
+            del c.stock[k]
+        change()
+        edit(20 * i + 10)
+        shutil.rmtree(c.root / 'store', ignore_errors=True)
+        empty_own_store(c.root)
+        c.run({}, keep=True, args=args)
+        # The library and the test of `app` each have their own.
+        reasons = [e['reason'] for e in c.events if e['phase'] == 'state_not_loaded']
+        assert reasons == [reason] * 5 and not c.phase('state_loaded'), (what, reasons, c.events)
+    print(f'state in the target: passed; {c.count} cargo runs')
+
+
 class Line:
     """A slow line to the server at `url`: everything that comes back shares `rate` bytes per second."""
     def __init__(self, url, rate):
@@ -1627,6 +1664,7 @@ try:
     (top / 'shared').mkdir(mode=0o700)
     (top / 'sources').mkdir(mode=0o700)
     sources()
+    state_in_the_target()
     for kind, url in stores:
         pipeline(url)
         killed(url)
