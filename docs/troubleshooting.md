@@ -51,7 +51,7 @@ Usual causes:
 
 ## Reasons a result was not stored
 
-These come with `library_local` and `script_local`. The build is not affected; the next one just can't reuse this result.
+These come with `library_local` and `script_local`. The build is not affected; the next one just can't reuse this result. It may still find the [compiler state](cache.md#incremental-builds).
 
 | Reason | Meaning | What to do |
 |---|---|---|
