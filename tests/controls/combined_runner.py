@@ -1178,7 +1178,7 @@ def states(shared):
     # Another branch has a large change, so its state is stored too. Whoever does not have that
     # change goes on from the first state, although it is older.
     def low(phase):
-        return next((e['changed_files'], e['files']) for e in c.events if e.get('crate') == 'low' and e['phase'] == phase)
+        return next(((e['changed_files'], e['files']) for e in c.events if e.get('crate') == 'low' and e['phase'] == phase), None)
     parts = [c.ws / f'low/src/part{i}.rs' for i in range(4)]
     part = [f'#[derive(Clone, Debug, PartialEq)] pub struct Part{i}(pub Vec<u64>);\n' for i in range(4)]
     for p, text in zip(parts, part):
@@ -1277,7 +1277,8 @@ def states(shared):
         assert not c.phase('library_crash')
     # Of two states that are as near, the one that made it crash goes, not the other.
     edited.write_text(good.replace('1', '9'))
-    parts[0].write_text(part[0])
+    # The constant is in a file that changes anyway.
+    parts[0].write_text(part[0] + SLOW % ('EDIT', '9'))
     parts[1].write_text(part[1])
     build('two states', crates)
     assert low('state_stored') == (2, 7), c.events
