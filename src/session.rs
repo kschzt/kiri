@@ -18,6 +18,8 @@ mod signals;
 #[path = "session/console.rs"]
 mod signals;
 #[cfg(unix)]
+mod turns;
+#[cfg(unix)]
 mod wire;
 #[cfg(unix)]
 use attach::Attached;

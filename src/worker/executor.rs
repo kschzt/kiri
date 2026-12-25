@@ -180,6 +180,8 @@ pub struct Run {
 pub struct Cost {
     pub cpu: Duration,
     pub elapsed: Duration,
+    /// For its turn, before that.
+    pub waited: Duration,
     /// The lock that `Request::watch` asks for.
     pub lock: Option<PathBuf>,
 }
@@ -247,6 +249,7 @@ pub fn local(request: &Request, mut ready: impl FnMut(&[u8])) -> io::Result<Run>
         cost: Some(Cost {
             cpu,
             elapsed: began.elapsed(),
+            waited: Duration::ZERO,
             lock,
         }),
         printed: true,

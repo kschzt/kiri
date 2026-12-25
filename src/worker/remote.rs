@@ -27,7 +27,7 @@ use crate::{
         pool::Pool,
         tree::Inputs,
     },
-    remote::{Remote, Unreachable},
+    remote::{check, Remote, Unreachable},
     Blob,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -112,6 +112,12 @@ fn parts(seen: &[u8]) -> Parts {
     parts
 }
 
+/// Whether this process is asked to use workers, and there can be some.
+pub fn wanted() -> bool {
+    let on = env::var_os(SWITCH).is_some_and(|v| v == "on");
+    let url = env::var("KIRI_STORE_URL").unwrap_or_default();
+    cfg!(target_os = "linux") && on && !url.starts_with("file://") && check(&url).is_ok()
+}
 /// None: run it here. Nothing has been installed then.
 pub fn run<A: Action>(
     services: &Services,
