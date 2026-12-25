@@ -93,26 +93,42 @@ pub(super) fn reach() -> Option<UnixStream> {
 pub(super) fn named() -> Option<UnixStream> {
     connect(Path::new(&env::var_os(ENDPOINT)?)).ok()
 }
-/// The session for this `kiri` command, which runs `cargo`.
-pub(super) fn start_for(cargo: u32, path: &Path) -> Option<UnixStream> {
-    start(Process::read(id())?, path, Process::read(cargo)).ok()
+/// The session for this `kiri` command, which runs `cargo` and has bound its socket.
+pub(super) fn start_for(cargo: u32, path: &Path, listener: &UnixListener) -> io::Result<()> {
+    let owner = Process::read(id()).ok_or(io::ErrorKind::NotFound)?;
+    run(owner, path, Process::read(cargo), listener)
 }
 fn connect(path: &Path) -> io::Result<UnixStream> {
     shortly(path, |p| UnixStream::connect(p))
 }
 fn start(owner: Process, path: &Path, cargo: Option<Process>) -> io::Result<UnixStream> {
+    let (listener, session) = bind(path)?;
+    if let Some(listener) = listener {
+        run(owner, path, cargo, &listener)?;
+    }
+    Ok(session)
+}
+/// Connect to the session that listens at `path`. If there is none, also the socket for a new
+/// one. Whoever connects before that runs waits for it.
+pub(super) fn bind(path: &Path) -> io::Result<(Option<UnixListener>, UnixStream)> {
     // Whoever cleans up temporary files may have removed it.
     path.parent().map_or(Ok(()), fs::create_dir_all)?;
     let turn = File::create(path.with_file_name("starting"))?;
     turn.lock()?;
     // Someone else may have been quicker.
     if let Ok(session) = connect(path) {
-        return Ok(session);
+        return Ok((None, session));
     }
     let _ = fs::remove_file(path); // Of a session that was killed.
     let listener = shortly(path, |p| UnixListener::bind(p))?;
-    let session = connect(path)?;
-    drop(turn);
+    Ok((Some(listener), connect(path)?))
+}
+fn run(
+    owner: Process,
+    path: &Path,
+    cargo: Option<Process>,
+    listener: &UnixListener,
+) -> io::Result<()> {
     match unsafe { libc::fork() } {
         -1 => {
             let _ = fs::remove_file(path);
@@ -123,17 +139,11 @@ fn start(owner: Process, path: &Path, cargo: Option<Process>) -> io::Result<Unix
             queue::many_files();
             // Without services everybody sees that the session is gone.
             if let Ok(services) = Services::new() {
-                listen(
-                    Box::leak(Box::new(services)),
-                    &listener,
-                    &owner,
-                    cargo,
-                    path,
-                );
+                listen(Box::leak(Box::new(services)), listener, &owner, cargo, path);
             }
             unsafe { libc::_exit(0) }
         }
-        _ => Ok(session),
+        _ => Ok(()),
     }
 }
 fn shortly<T>(path: &Path, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
