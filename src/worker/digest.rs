@@ -192,7 +192,8 @@ pub fn each<K: Ord + Copy + Send + Sync, T: Send>(
     let (next, found) = (AtomicUsize::new(0), Mutex::new(BTreeMap::new()));
     let work = || -> Result<()> {
         while let Some(k) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
-            let made = make(*k)?;
+            // After an error nobody needs the others.
+            let made = make(*k).inspect_err(|_| next.store(all.len(), Ordering::Relaxed))?;
             found.lock().unwrap().insert(*k, made);
         }
         Ok(())

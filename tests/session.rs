@@ -1327,6 +1327,37 @@ fn users_of_a_new_library_are_not_looked_up() {
     drop(other);
     assert_eq!(check(one, "true"), (None, None));
 }
+/// What one branch fetches from the shared store does not replace what leads to the other's.
+#[test]
+fn copies_of_two_branches_stay_together() {
+    let b = Beside::new("");
+    write(&b.app.join("src/lib.rs"), "mod outer;");
+    let build = |branch: &str, local: &str| {
+        let _ = fs::remove_dir_all(b.app.join("target"));
+        let _ = fs::remove_dir_all(b.app.join("src/outer"));
+        let _ = fs::remove_file(&b.log);
+        write(&b.app.join("src/outer.rs"), &format!("mod {branch};"));
+        write(&b.app.join(format!("src/outer/{branch}.rs")), "");
+        let at = |name: &str| format!("file://{}", b.app.with_file_name(name).display());
+        let mut c = kiri(&b.app);
+        c.arg("build").env("CI", "true");
+        c.env("KIRI_NATIVE_METRICS", &b.log)
+            .env("KIRI_LOCAL_STORE", b.app.with_file_name(local))
+            .env("KIRI_STORE_URL", at("shared"));
+        assert!(c.status().unwrap().success());
+        let hit = |e: &serde_json::Value| {
+            let tier = e["tier"].as_str().unwrap_or_default().to_owned();
+            (e["phase"] == "library_hit").then(|| (tier, e["other_list"] == true))
+        };
+        events(&b.log).iter().find_map(hit)
+    };
+    let from = |tier: &str, other| Some((tier.to_owned(), other));
+    assert_eq!((build("one", "first"), build("two", "first")), (None, None));
+    assert_eq!(build("one", "second"), from("shared", true));
+    assert_eq!(build("two", "second"), from("shared", false));
+    assert_eq!(build("one", "second"), from("local", true));
+    assert_eq!(build("two", "second"), from("local", false));
+}
 /// With nothing set, results are kept in the user's cache folder, up to a size.
 #[test]
 fn edits_do_not_push_out_the_dependencies() {

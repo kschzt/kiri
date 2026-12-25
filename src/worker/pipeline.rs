@@ -1,6 +1,7 @@
 //! The one way a result is reused: key, lookup and restore, or run and publish.
 //! See docs/architecture.md.
 use super::{
+    digest::{self, each},
     executor::{announces, crashed, is_artifact, when_idle, Cost, Request, Run},
     files::{self, Listing, Time},
     places::{Bound, Places},
@@ -8,11 +9,11 @@ use super::{
     services::Services,
     space::{is_full, Full},
     stage::{Item, Stage},
-    store::{within, Store, Streams, Tier, LOOKUP},
+    store::{within, Member, Restored, Store, Streams, Tier, LOOKUP},
 };
 use crate::Blob;
 use anyhow::{ensure, Result};
-use futures_util::future::{select, Either};
+use futures_util::future::{join, select, Either};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -134,6 +135,36 @@ pub trait Action: Send + Sync + 'static {
 struct List {
     reads: Value,
     bound: Bound,
+}
+/// How many lists of one selector are kept. Branches of a project differ in which files a crate
+/// has. A miss makes a key from each list.
+pub const LISTS: usize = 32;
+/// What leads to all of them once there are several, the newest first. Under the selector itself
+/// is only that of the last run.
+fn lists(selector: &Blob) -> Result<Blob> {
+    digest::key(&("kiri/lists/1", selector))
+}
+/// Where a list leads now.
+struct Way<A: Action> {
+    list: Vec<u8>,
+    reads: A::Reads,
+    bound: Bound,
+    key: Blob,
+}
+impl<A: Action> Way<A> {
+    /// An error if a listed file is gone, for example.
+    fn new(action: &A, selector: &Blob, list: Vec<u8>) -> Result<Self> {
+        let List { reads, bound } = serde_json::from_slice(&list)?;
+        let places = action.places();
+        let reads = places.located(reads)?;
+        let key = places.bind(&action.key(selector, &reads, None)?, &bound)?;
+        Ok(Self {
+            list,
+            reads,
+            bound,
+            key,
+        })
+    }
 }
 /// What became of an action.
 pub struct Done<A: Action> {
@@ -456,21 +487,42 @@ fn lookup<A: Action>(
             if !known || !listed {
                 return Ok(None);
             }
-            let list: List = serde_json::from_slice(&fs::read(dir.join(A::LIST))?)?;
             let places = action.places();
-            let reads = places.located(list.reads)?;
-            // A listed file may simply be gone now.
-            let Ok(key) = action.key(selector, &reads, None) else {
+            let first = fs::read(dir.join(A::LIST))?;
+            let latest = Blob::bytes(&first);
+            let mut ways = Vec::from_iter(Way::new(action, selector, first).ok());
+            let mut hit = restore(&db, action, &ways, dir).await?;
+            let other = hit.is_none();
+            if other {
+                // Asked only now, so that what is found at once costs nothing more.
+                let lists = lists(selector)?;
+                let others = within(LOOKUP, async {
+                    let mut others = db.members(&lists, dir).await?;
+                    others.retain(|l| l.contents != latest);
+                    Ok(db.contents(&others, dir).await)
+                });
+                let others = others.await?;
+                // Most of them name a file that is not in this branch.
+                let way = |l: &Vec<u8>| Way::new(action, selector, l.clone()).ok();
+                let made = each(0..others.len(), |n| Ok(way(&others[n])))?;
+                ways = made.into_values().flatten().collect();
+                hit = restore(&db, action, &ways, dir).await?;
+                if hit.is_some() {
+                    let _ = db.used(&lists);
+                }
+            }
+            let Some((n, (streams, mut files))) = hit else {
                 return Ok(None);
             };
-            let key = places.bind(&key, &list.bound)?;
-            let hit = db.restore(&key, action.names(), |n| action.may_add(n), dir);
-            let Ok((streams, mut files)) = db.unless_silent(hit).await? else {
-                return Ok(None);
-            };
+            let Way {
+                list,
+                reads,
+                bound,
+                key,
+            } = ways.swap_remove(n);
             let copy = (i > 0).then(|| -> Result<_> {
                 let mut held = Stage::new(&services.space)?;
-                fs::copy(dir.join(A::LIST), held.join(A::LIST))?;
+                fs::write(held.join(A::LIST), &list)?;
                 for (n, b) in &files {
                     held.hold(n, &dir.join(n))?;
                     held.know(n, b);
@@ -480,7 +532,7 @@ fn lookup<A: Action>(
                     action: Arc::clone(owned),
                     selector: selector.clone(),
                     key: key.clone(),
-                    group: places.bind(&action.group()?, &list.bound)?,
+                    group: places.bind(&action.group()?, &bound)?,
                     since: files::now()?,
                     streams: streams.clone(),
                     stage: Arc::new(held),
@@ -509,11 +561,14 @@ fn lookup<A: Action>(
                 }
             }
             let streams = (places.real(&streams.0), places.real(&streams.1));
-            Ok(Some((key, streams, copy)))
+            Ok(Some((key, streams, copy, other)))
         });
         match found {
-            Ok(Some((key, streams, copy))) => {
-                let more = json!({"tier":tier.name,"key":key.hash,"ms":ms(began)});
+            Ok(Some((key, streams, copy, other))) => {
+                let mut more = json!({"tier":tier.name,"key":key.hash,"ms":ms(began)});
+                if other {
+                    more["other_list"] = json!(true);
+                }
                 tell(services, action, "hit", more);
                 let (action, far) = (Arc::clone(owned), tier.is_server());
                 return Some((streams, Upload::Found(Found { action, far, copy })));
@@ -523,6 +578,18 @@ fn lookup<A: Action>(
         }
     }
     None
+}
+/// Put the first result there is into `dir`, and tell which of `ways` led to it.
+async fn restore<A: Action>(
+    db: &Store,
+    action: &A,
+    ways: &[Way<A>],
+    dir: &Path,
+) -> Result<Option<(usize, Restored)>> {
+    let keys: Vec<_> = ways.iter().map(|w| w.key.clone()).collect();
+    let also = |n: &str| action.may_add(n);
+    db.unless_silent(db.restore_first(&keys, action.names(), also, dir))
+        .await
 }
 /// What is stored for one run: its files, and the list that leads to them.
 struct Parcel<'a> {
@@ -557,16 +624,29 @@ impl<'a> Parcel<'a> {
     async fn publish(&self, services: &Services, db: &Store) -> Result<()> {
         let (selector, key, group) = self.keys;
         db.file(group, key, selector, 0)?;
-        let there = db.whole(std::slice::from_ref(key), self.dir).await;
+        let (digests, newest) = (&services.digests, ("list/1", selector));
+        let seen = digests.recall::<Time>(&newest);
+        // At the same time, so that what is stored for the first time takes no longer.
+        let whole = db.whole(std::slice::from_ref(key), self.dir);
+        let (there, more) = join(whole, self.more_lists(db)).await;
         if !there.is_ok_and(|w| w == [true]) {
             db.publish(key, &self.files, self.streams, self.dir).await?;
         }
+        let _turn = digests.turn(&format!("list-{}", &selector.hash[..2]));
+        let last = digests.recall::<Time>(&newest);
+        // Asked again now that no other process here changes it.
+        if last != seen || more?.is_some() {
+            if let Some(more) = self.more_lists(db).await? {
+                let (lists, none) = (lists(selector)?, Streams::default());
+                db.file(&self::lists(group)?, &lists, selector, 0)?;
+                db.publish_with(&lists, &self.list, more, &none, self.dir)
+                    .await?;
+            }
+        }
         // Two builds can have stored results of the same command at the same time. The list of
         // the later run leads to the present files.
-        let (digests, newest) = (&services.digests, ("list/1", selector));
-        let _turn = digests.turn(&format!("list-{}", &selector.hash[..2]));
         // One from the future is from a clock that was wrong.
-        let (now, last) = (files::now()?, digests.recall::<Time>(&newest));
+        let now = files::now()?;
         if last.is_some_and(|t| t > self.since && t <= now) {
             return Ok(());
         }
@@ -574,6 +654,34 @@ impl<'a> Parcel<'a> {
             .await?;
         digests.remember(&newest, &self.since);
         Ok(())
+    }
+    /// The list under the selector may be about to be replaced by another one. Then both belong
+    /// into the second entry: this tells what to store there with this list. None if they are
+    /// there, or if there is only this one. Of two machines that store there at once one may lose
+    /// its list, and stores it again after its next run.
+    async fn more_lists(&self, db: &Store) -> Result<Option<Vec<Member>>> {
+        let (selector, ..) = self.keys;
+        let lists = lists(selector)?;
+        let (last, kept) = join(db.members(selector, self.dir), db.members(&lists, self.dir)).await;
+        let has = |all: &[Member], m: &Member| all.iter().any(|a| a.contents == m.contents);
+        // One that is damaged is written again.
+        let damaged = kept.is_err();
+        let kept = kept.unwrap_or_default();
+        let (mut all, mut new) = (vec![], damaged);
+        let own = self.list.iter().map(Member::of);
+        for m in own.chain(last.unwrap_or_default()) {
+            if !has(&all, &m) {
+                new |= !has(&kept, &m);
+                all.push(m);
+            }
+        }
+        let single = all.len() == 1 && kept.is_empty() && !damaged;
+        if !new || single {
+            return Ok(None);
+        }
+        let others = kept.into_iter().filter(|m| !has(&all, m));
+        let others: Vec<_> = all[1..].iter().cloned().chain(others).collect();
+        Ok(Some(others.into_iter().take(LISTS - 1).collect()))
     }
 }
 /// The names of all files that belong to the result.

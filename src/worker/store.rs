@@ -11,7 +11,7 @@ use crate::{
     Blob,
 };
 use anyhow::{anyhow, ensure, Context, Result};
-use futures_util::{stream, StreamExt, TryStreamExt};
+use futures_util::{future::join_all, stream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -36,6 +36,8 @@ pub const LOOKUP: Duration = SILENT;
 const PAUSE: Duration = Duration::from_secs(1);
 /// What a command wrote to stdout and stderr.
 pub type Streams = (Vec<u8>, Vec<u8>);
+/// That, and every file with its digest.
+pub type Restored = (Streams, Vec<(String, Blob)>);
 
 /// The configured stores.
 pub struct Stores {
@@ -220,12 +222,21 @@ struct Record {
     stderr: Blob,
     files: Vec<Member>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Member {
+pub struct Member {
     name: String,
     mode: u32,
-    contents: Blob,
+    pub contents: Blob,
+}
+impl Member {
+    pub fn of(i: &Item) -> Self {
+        Self {
+            name: i.name.clone(),
+            mode: i.mode,
+            contents: i.contents.clone(),
+        }
+    }
 }
 impl Record {
     /// All that a restore needs.
@@ -399,6 +410,55 @@ impl Store {
         };
         Ok(records.into_iter().map(text).collect())
     }
+    /// The names and digests of the files under `key`, if there are any. Their contents may be
+    /// gone.
+    pub async fn members(&self, key: &Blob, dir: &Path) -> Result<Vec<Member>> {
+        let found = self.records(std::slice::from_ref(key), dir).await?.pop();
+        Ok(found.and_then(Result::ok).map_or(vec![], |r| r.files))
+    }
+    /// The contents of each of `files`, unless they are gone or damaged.
+    pub async fn contents(&self, files: &[Member], dir: &Path) -> Vec<Vec<u8>> {
+        let all: BTreeSet<_> = files.iter().map(|f| f.contents.clone()).collect();
+        let mut read = match self.read(&all, dir).await {
+            Ok(read) => read,
+            // One that is damaged spoils only itself.
+            Err(_) => {
+                let alone = all.iter().map(|b| BTreeSet::from([b.clone()]));
+                let alone = alone.map(async |b| self.read(&b, dir).await);
+                let read = join_all(alone).await.into_iter().flatten();
+                read.flatten().collect()
+            }
+        };
+        let files = files.iter();
+        files.filter_map(|f| read.remove(&f.contents)).collect()
+    }
+    /// Like `restore`, for the first of `keys` under which something whole is stored. Tells which
+    /// one that is.
+    pub async fn restore_first(
+        &self,
+        keys: &[Blob],
+        names: &[String],
+        also: impl Fn(&str) -> bool,
+        dir: &Path,
+    ) -> Result<Option<(usize, Restored)>> {
+        let asked = keys.iter().map(std::slice::from_ref);
+        let found = join_all(asked.map(|k| self.records(k, dir))).await;
+        let mut failed = None;
+        for (i, found) in found.into_iter().enumerate() {
+            let put = async {
+                match found?.pop() {
+                    Some(Ok(r)) => self.put(r, names, &also, dir).await,
+                    _ => Ok(None),
+                }
+            };
+            match put.await {
+                Ok(Some(files)) => return Ok(Some((i, files))),
+                Ok(None) => (),
+                Err(e) => failed = Some(e),
+            }
+        }
+        failed.map_or(Ok(None), Err)
+    }
     /// Put the files stored under `key` into `dir`: all of them or, without a result, some.
     /// They must be `names`, and then only those that `also` allows.
     /// Returns every file with its digest too, which this has checked.
@@ -408,18 +468,25 @@ impl Store {
         names: &[String],
         also: impl Fn(&str) -> bool,
         dir: &Path,
-    ) -> Result<Result<(Streams, Vec<(String, Blob)>), Missing>> {
+    ) -> Result<Result<Restored, Missing>> {
+        let found = self.records(std::slice::from_ref(key), dir).await?.pop();
+        let r = match found.unwrap_or(Err(Missing::All)) {
+            Ok(r) => r,
+            Err(missing) => return Ok(Err(missing)),
+        };
+        let put = self.put(r, names, also, dir).await?;
+        Ok(put.ok_or(Missing::Part))
+    }
+    /// None if some of it is gone.
+    async fn put(
+        &self,
+        r: Record,
+        names: &[String],
+        also: impl Fn(&str) -> bool,
+        dir: &Path,
+    ) -> Result<Option<Restored>> {
         let other = tempfile::tempdir_in(dir)?;
         let at = |b: &Blob| other.path().join(name(b));
-        let r = match self
-            .records(std::slice::from_ref(key), other.path())
-            .await?
-            .pop()
-        {
-            Some(Ok(r)) => r,
-            Some(Err(missing)) => return Ok(Err(missing)),
-            None => return Ok(Err(Missing::All)),
-        };
         let (first, rest) = r.files.split_at(names.len().min(r.files.len()));
         let same = first.iter().map(|f| &f.name).eq(names.iter());
         ensure!(
@@ -435,8 +502,13 @@ impl Store {
         for b in [&r.stdout, &r.stderr] {
             objects.entry(b.clone()).or_insert(at(b));
         }
-        if !self.fetch(&objects).await? {
-            return Ok(Err(Missing::Part));
+        let there = self.fetch(&objects).await;
+        if !matches!(there, Ok(true)) {
+            // Something else may be put there next.
+            for to in objects.values() {
+                let _ = fs::remove_file(to);
+            }
+            return there.map(|_| None);
         }
         for f in &r.files {
             // Separate files, also where the contents agree.
@@ -449,7 +521,7 @@ impl Store {
         let read = |b| fs::read(&objects[b]);
         let streams = (read(&r.stdout)?, read(&r.stderr)?);
         let files = r.files.into_iter().map(|f| (f.name, f.contents)).collect();
-        Ok(Ok((streams, files)))
+        Ok(Some((streams, files)))
     }
     /// Store `items` under `key`. The entry is written last. `dir` is for small files.
     pub async fn publish(
@@ -459,18 +531,24 @@ impl Store {
         streams: &Streams,
         dir: &Path,
     ) -> Result<()> {
+        self.publish_with(key, items, vec![], streams, dir).await
+    }
+    /// The same with `more` files, which were stored before.
+    pub async fn publish_with(
+        &self,
+        key: &Blob,
+        items: &[Item],
+        more: Vec<Member>,
+        streams: &Streams,
+        dir: &Path,
+    ) -> Result<()> {
         let entry = entry(key)?;
         let copies = tempfile::tempdir_in(dir)?;
         let mut objects = BTreeMap::new();
-        let mut files = Vec::new();
         for i in items {
-            files.push(Member {
-                name: i.name.clone(),
-                mode: i.mode,
-                contents: i.contents.clone(),
-            });
             objects.insert(i.contents.clone(), i.path.clone());
         }
+        let files = items.iter().map(Member::of).chain(more).collect();
         let mut add = |bytes: &[u8]| -> Result<Blob> {
             let b = Blob::bytes(bytes);
             let f = copies.path().join(name(&b));

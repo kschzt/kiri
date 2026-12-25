@@ -15,7 +15,7 @@ Each line of the file is one event as JSON. New lines are added at the end, so d
 
 | Event | Meaning |
 |---|---|
-| `library_hit`, `script_hit` | Restored. `tier` says from where, `ms` how long it took. |
+| `library_hit`, `script_hit` | Restored. `tier` says from where, `ms` how long it took. With `other_list` it was found through the [list of an earlier run](cache.md#finding-a-result). |
 | `library_miss`, `script_miss` | The store in `tier` has no result for these inputs, or a file of the result is gone. |
 | `library_published`, `script_published` | It ran and was stored. `run_ms` is the run itself, `own_ms` what Kiri took before it, `key_ms` and `upload_ms` what it took after it, while Cargo went on. `bound` names the folders the result [depends on](cache.md#another-checkout-or-build-folder). |
 | `library_local`, `script_local` | The result was not stored, or this command never is. `reason` says why. |

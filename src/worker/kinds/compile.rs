@@ -56,8 +56,9 @@ pub struct Compile {
     linked: Option<tempfile::TempPath>,
     /// What the build script of the package printed. Later it may be gone.
     printed: OnceLock<String>,
-    /// The files of the package, if the lookup had to find them.
-    package: Mutex<Option<BTreeSet<PathBuf>>>,
+    /// The files of the package and the variables that its build script named, if the lookup had
+    /// to find them. Every key that it makes needs them.
+    package: Mutex<Option<(BTreeSet<PathBuf>, BTreeSet<String>)>>,
     /// Why no store gave it incremental state, if one could have.
     without: OnceLock<state::Without>,
     /// Where the state came from that it began with.
@@ -289,7 +290,7 @@ impl Action for Compile {
     fn before(&self) -> Result<Listing> {
         self.metadata().for_each(|p| self.services.made.add(p));
         let known = self.package.lock().unwrap().take();
-        Ok(known.map_or_else(|| self.package(), identities))
+        Ok(known.map_or_else(|| self.package(), |(files, _)| identities(files)))
     }
     /// rustc rewrites dep-info in place, so that one is copied.
     fn collect(&self, start: Time, run: &Run, stage: &mut Stage) -> Result<(Listing, Libraries)> {
@@ -615,8 +616,13 @@ fn product(c: &Compile, selector: &Blob, inputs: &Inputs, libraries: &Libraries)
     let mut names = inputs.env.clone();
     let (mut around, mut extra) = (inputs.macros.clone(), BTreeMap::new());
     if !inputs.macros.is_empty() {
-        let (read, vars) = macro_inputs(&c.given, u, c.printed())?;
-        *c.package.lock().unwrap() = Some(read.clone());
+        let (read, vars) = {
+            let mut package = c.package.lock().unwrap();
+            if package.is_none() {
+                *package = Some(macro_inputs(&c.given, u, c.printed())?);
+            }
+            package.clone().unwrap()
+        };
         let made = assembles(c, inputs)?;
         around.extend(read.into_iter().chain(made));
         let look = |p: &PathBuf| {

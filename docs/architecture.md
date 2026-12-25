@@ -60,6 +60,7 @@ Every request goes through one sequence, written once in `src/worker/pipeline.rs
 
 ```text
 selector ─ look up what the last run read ─ key ─ look up the result ─ install ─┐
+   │        (not found: the same with what the runs before it read)              │
    │ no answer from the local store, then the shared one                        │
    ▼                                                                            │
  before ─ run ─ collect ─────────────────────────────────── Cargo goes on ◄─────┘
@@ -69,6 +70,10 @@ selector ─ look up what the last run read ─ key ─ look up the result ─ i
 ```
 
 There are two keys because the inputs are known only after a run. The **selector** covers what is known before: command, tools, working directory and, for a compile, the main source file. It leads to the names of what the last run **read**. The **key** covers the present contents of those names.
+
+One entry under the selector would not be enough. Builds of several branches share a selector, and each run would replace the list that leads to the results of the others. So there is a second entry with up to 32 lists, the newest first. It appears when a run replaces a list with a different one, and holds both. Only a miss with the first list asks for it. The keys from all its lists are then looked up in one round. A hit never changes either entry, because builds that take turns would keep writing.
+
+Each list is an object of its own, so to add one sends no other, and one that is damaged or gone spoils only itself. Two machines that add a list at the same moment can lose one of them. The next run that needs it stores it again. The first entry is as it always was, so older and newer versions of Kiri can use one store.
 
 After an edit in a crate that many use, the crates above it are compiled one after another, and to make each key would only delay the compiler. So the session remembers which libraries it compiled itself. For a crate that uses one, it asks a store for that library's metadata, together with the list. If the store doesn't have it, nobody has stored a result made with that library, and the compile starts at once. An edit such as a new comment can leave the metadata as it was. Then the store has it, and the lookup goes on. The answer is not remembered, because the library may still be on its way.
 
@@ -88,7 +93,7 @@ What waits must not fill a disk or use up the open files:
 
 The end of Cargo, also by Ctrl-C or a kill, does not stop the session: it stores what waits. If the session itself is killed, or the machine goes down, everything that still waits is lost. After a long build without a pause that can be nearly all of it. The next build compiles it again.
 
-Two builds can wait with results for the same selector. The list of what was read is then that of the later compile, whichever is stored first.
+Two builds can wait with results for the same selector. The list under the selector is then that of the later compile, whichever is stored first. The other one stays in the second entry.
 
 With `CI` set the queue never waits. The machine may be gone after the build, so what is stored beside it need not be waited for at the end. For the same reason `kiri` then also asks sessions of earlier builds to finish, and waits for them.
 

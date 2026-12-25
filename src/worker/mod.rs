@@ -384,4 +384,124 @@ mod tests {
         assert_eq!(build(), [1, 1]);
         assert_eq!(build(), [1, 0]);
     }
+    /// Checks of one crate in a folder that changes between branches. They have the same main
+    /// source file, and each has a module that no other one has.
+    struct Branches {
+        dir: std::path::PathBuf,
+        _tmp: tempfile::TempDir,
+    }
+    impl Branches {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().canonicalize().unwrap();
+            fs::write(dir.join("lib.rs"), "mod outer;").unwrap();
+            Self { dir, _tmp: tmp }
+        }
+        /// How often the compiler ran.
+        fn build(&self, branch: usize, more: &str, var: Option<&str>) -> u32 {
+            let _ = fs::remove_dir_all(self.dir.join("outer"));
+            let _ = fs::remove_dir_all(self.dir.join("out"));
+            fs::create_dir(self.dir.join("outer")).unwrap();
+            fs::create_dir(self.dir.join("out")).unwrap();
+            let mut outer = format!("mod m{branch};");
+            if var.is_some() {
+                outer += "pub const V: Option<&str> = option_env!(\"BRANCH\");";
+            }
+            fs::write(self.dir.join("outer.rs"), outer).unwrap();
+            fs::write(self.dir.join(format!("outer/m{branch}.rs")), more).unwrap();
+            // A file that was written just before a compile might be written during it too.
+            thread::sleep(2 * digest::STEP);
+            let args = "--crate-name app --edition=2021 lib.rs --crate-type lib \
+                        --emit=dep-info,metadata --out-dir";
+            let args = format!("{args} {}", self.dir.join("out").display());
+            let mut request = request(Path::new("rustc"), &args, &self.dir);
+            request.env.extend(var.map(|v| ("BRANCH".into(), v.into())));
+            // As on a machine that knows nothing yet.
+            let services = services(&self.dir);
+            let mut host = Counting(0, || ());
+            assert!(serve(services, request, &mut host).unwrap());
+            assert!(services.queue.wait(Duration::from_secs(60)));
+            host.0
+        }
+        fn plain(&self, branch: usize) -> u32 {
+            self.build(branch, "", None)
+        }
+        /// The entry with several lists, and its objects.
+        fn lists(&self) -> Option<(std::path::PathBuf, Vec<std::path::PathBuf>)> {
+            let store = self.dir.join("store");
+            let entries = fs::read_dir(store.join("entries")).unwrap();
+            entries.flatten().find_map(|e| {
+                let needs = store::needs(&store, &e.file_name()).ok()?;
+                let list = |p: &std::path::PathBuf| {
+                    let text = zstd::decode_all(fs::File::open(p).unwrap()).unwrap();
+                    text.starts_with(b"{\"reads\"")
+                };
+                let lists: Vec<_> = needs.into_iter().filter(list).collect();
+                (lists.len() > 1).then(|| (e.path(), lists))
+            })
+        }
+    }
+    #[test]
+    fn branches_that_take_turns_are_compiled_once() {
+        let b = Branches::new();
+        for n in 0..3 {
+            assert_eq!(b.plain(n), 1);
+        }
+        // Only this one reads a variable.
+        assert_eq!(b.build(0, "", Some("a")), 1);
+        for n in [0, 1, 2, 1, 0, 2, 2, 0] {
+            assert_eq!(b.plain(n), 0, "branch {n}");
+            assert_eq!(b.build(0, "", Some("a")), 0);
+        }
+        // What none of them has seen is compiled, whichever list leads to it.
+        assert_eq!(b.build(0, "", Some("b")), 1);
+        assert_eq!(b.build(1, "// An edit.", None), 1);
+        assert_eq!(b.build(1, "// Another.", None), 1);
+        assert_eq!(b.build(1, "// An edit.", None), 0);
+        assert_eq!((b.plain(1), b.build(0, "", Some("a"))), (0, 0));
+    }
+    #[test]
+    fn the_oldest_list_goes_first() {
+        let b = Branches::new();
+        let most = pipeline::LISTS;
+        for n in 0..most + 1 {
+            assert_eq!(b.plain(n), 1);
+        }
+        assert_eq!(b.lists().unwrap().1.len(), most);
+        assert_eq!((b.plain(1), b.plain(most)), (0, 0));
+        assert_eq!((b.plain(0), b.plain(0)), (1, 0));
+        assert_eq!((b.plain(1), b.plain(3)), (1, 0));
+    }
+    /// An older Kiri keeps only the list of the last run.
+    #[test]
+    fn lists_are_shared_with_older_versions() {
+        let b = Branches::new();
+        assert_eq!((b.plain(0), b.plain(1)), (1, 1));
+        let (entry, _) = b.lists().unwrap();
+        let before = fs::read(&entry).unwrap();
+        assert_eq!(b.plain(2), 1);
+        // As if the older one had compiled this branch, and then as if all of them.
+        fs::write(&entry, before).unwrap();
+        assert_eq!((b.plain(2), b.plain(1), b.plain(0)), (0, 0, 0));
+        assert_eq!(b.plain(3), 1);
+        assert_eq!(b.plain(2), 0, "its list was replaced");
+        fs::remove_file(&entry).unwrap();
+        assert_eq!((b.plain(3), b.plain(2)), (0, 1));
+        assert_eq!((b.plain(3), b.plain(2)), (0, 0));
+    }
+    #[test]
+    fn a_damaged_list_spoils_only_itself() {
+        let b = Branches::new();
+        for n in 0..4 {
+            assert_eq!(b.plain(n), 1);
+        }
+        let (entry, lists) = b.lists().unwrap();
+        fs::write(&lists[2], "damaged").unwrap();
+        let ran: Vec<_> = (0..4).map(|n| b.plain(n)).collect();
+        assert_eq!(ran, [0, 1, 0, 0]);
+        // Without the lists, only the last run is found. Then they are made again.
+        fs::write(&entry, "damaged").unwrap();
+        assert_eq!((b.plain(1), b.plain(3)), (0, 1));
+        assert_eq!((b.plain(1), b.plain(3)), (0, 0));
+    }
 }
