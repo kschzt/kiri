@@ -1829,6 +1829,88 @@ fn a_session_that_is_lost_while_it_saves_is_told() {
     assert_eq!(rest, [line]);
     assert!(child.wait().unwrap().success());
 }
+/// The build is over at once, and whatever happens to its results, `kiri finish` tells it once.
+#[test]
+fn what_is_saved_later_is_waited_for_by_kiri_finish() {
+    #[derive(PartialEq, Debug)]
+    enum Meanwhile {
+        Nothing,
+        Ended,
+        Killed,
+    }
+    let finish = |b: &Beside| {
+        let out = kiri(&b.app).arg("finish").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        told(&out.stderr)
+    };
+    for case in [Meanwhile::Nothing, Meanwhile::Ended, Meanwhile::Killed] {
+        let b = Beside::new("");
+        write(&b.app.join("src/lib.rs"), "");
+        let (_rt, url) = store_whose_contents_hang();
+        let mut c = kiri(&b.app);
+        c.arg("build").env("CI", "true").env("KIRI_STORE_URL", url);
+        c.env("KIRI_SAVE", "later")
+            .env("KIRI_NATIVE_METRICS", &b.log);
+        let mut child = c.stderr(Stdio::piped()).spawn().unwrap();
+        let mut session = None;
+        eventually("no session", || {
+            session = child_of(&child, false);
+            session.is_some()
+        });
+        let mut said = Vec::new();
+        child.stderr.take().unwrap().read_to_end(&mut said).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(b.count("session"), 0, "it waited");
+        let line = "kiri: saving 1 result to the store; `kiri finish` waits for that";
+        assert_eq!(told(&said), [line]);
+        match case {
+            Meanwhile::Nothing => {}
+            Meanwhile::Ended => eventually("it stays", || !alive(session.as_ref().unwrap())),
+            Meanwhile::Killed => kill(&[session.unwrap().parse().unwrap()], libc::SIGKILL),
+        }
+        let last = finish(&b);
+        if case == Meanwhile::Killed {
+            let line = "kiri: the session ended before everything was saved";
+            assert_eq!(last, [line]);
+        } else {
+            let lost = |l: &String| l.starts_with("kiri: 1 result was not stored: ");
+            assert!(last.iter().any(lost), "{case:?}: {last:?}");
+            assert_eq!(b.count("session"), 1, "it did not wait");
+        }
+        assert!(finish(&b).is_empty(), "{case:?}: told twice");
+    }
+}
+#[test]
+fn after_kiri_finish_everything_is_in_the_store() {
+    let b = Beside::new("");
+    write(&b.app.join("src/lib.rs"), "pub fn f() {}");
+    let run = |args: &[&str]| {
+        let mut c = kiri(&b.app);
+        c.args(args).env("CI", "true").env("KIRI_SAVE", "later");
+        c.env("KIRI_LOCAL_STORE", b.app.with_file_name("store"));
+        let out = c.env("KIRI_NATIVE_METRICS", &b.log).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        told(&out.stderr)
+    };
+    run(&["build"]);
+    assert!(run(&["finish"]).is_empty());
+    assert_eq!(b.count("library_published"), 1);
+    fs::remove_dir_all(b.app.join("target")).unwrap();
+    run(&["build"]);
+    assert!(run(&["finish"]).is_empty());
+    assert_eq!(b.count("library_hit"), 1);
+}
+#[test]
+fn kiri_finish_does_not_wait_for_a_build_that_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("app");
+    let (mut child, ids) = long_test(&dir);
+    let out = kiri(&dir).arg("finish").output().unwrap();
+    let line = "kiri: a build still runs, and its results are not waited for";
+    assert_eq!(told(&out.stderr), [line]);
+    kill(&ids, libc::SIGKILL);
+    child.wait().unwrap();
+}
 /// Also in CI, where `kiri` waits until everything is stored.
 #[test]
 fn a_store_whose_contents_hang_costs_seconds() {

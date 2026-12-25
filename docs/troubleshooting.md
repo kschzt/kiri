@@ -151,8 +151,10 @@ Kiri prints at most one such line for each build about its stores and workers, w
 - **`building here and not on remote workers: …`** Nothing runs on the workers for now, and the line says why: `the service has no workers`, or [another reason](#reasons-why-a-compile-stayed-here). Kiri asks again in the background, and uses them as soon as they answer.
 - **`some results were not stored: not enough free disk space`** See above. It may appear in the next build.
 - **`this build ran without the cache: …`** Kiri's [session](architecture.md) could not start, for example because a folder can't be written, or it ended early. What was compiled without it is as with plain Cargo.
-- **`the session ended before everything was saved`** Only with `CI` set. Later builds compile what is missing.
-- **`saving 12 results to the store`** Only with `CI` set: the build is over and Kiri waits for its uploads.
+- **`the session ended before everything was saved`** Only with `CI` set, or from `kiri finish`. Later builds compile what is missing.
+- **`saving 12 results to the store`** Only with `CI` set: the build is over and Kiri waits for its uploads. With `KIRI_SAVE=later` it doesn't, and [`kiri finish`](cache.md#storing-a-result) does.
+- **`2 results were not stored: …`** Only with `CI` set, or from `kiri finish`: the store did not take them, for the reason given for the first. Later builds compile them again.
+- **`a build still runs, and its results are not waited for`** From `kiri finish`. Run it after the builds of the job.
 - **`this build has a compiler wrapper of its own (…)`** Cargo has room for one wrapper, and yours stays. Kiri caches what it hands on.
 
 To rule Kiri out, run the same command with `KIRI=off`. If a build differs from plain Cargo's, please [report it](../CONTRIBUTING.md).

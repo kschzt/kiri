@@ -72,5 +72,13 @@ pub fn run() -> ExitCode {
     if let Some(code) = help::answer(&args) {
         return code;
     }
+    #[cfg(unix)]
+    if args.iter().eq(["finish"]) {
+        // What is lost is compiled again some day. That is no failure.
+        if server::finish_all(None) > 0 {
+            server::tell("a build still runs, and its results are not waited for");
+        }
+        return ExitCode::SUCCESS;
+    }
     finish(cargo::run(&args))
 }

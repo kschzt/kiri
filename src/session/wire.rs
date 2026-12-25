@@ -24,8 +24,8 @@ pub enum Ask {
     /// The build has ended. The answer is what to tell the user and how many results are not
     /// stored yet, or why there was no session, and when they are, what else to tell.
     End,
-    /// This machine may be gone soon. If the build has ended, store everything now, and hang up
-    /// after that.
+    /// This machine may be gone soon. Store everything now, and then answer what else to tell.
+    /// None at once: the build has not ended.
     Finish,
 }
 #[derive(Serialize, Deserialize)]

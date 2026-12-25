@@ -19,6 +19,8 @@ pub struct Events {
     /// The first thing to tell the user. Empty when it was told.
     said: Mutex<Option<String>>,
     later: AtomicBool,
+    /// How many results could not be stored, and why the first one.
+    lost: Mutex<Option<(usize, String)>>,
     /// Why each command ran, by when it ended, if the user asked.
     whys: Option<Mutex<Vec<(Instant, String)>>>,
 }
@@ -33,6 +35,7 @@ impl Events {
             metrics: env::var_os("KIRI_NATIVE_METRICS").map(Into::into),
             said: Mutex::new(left.map(|(text, _)| text)),
             later: AtomicBool::new(false),
+            lost: Mutex::default(),
             whys: None,
         }
     }
@@ -78,6 +81,20 @@ impl Events {
     pub fn say_sometime(&self, reason: String) {
         self.say(reason);
         self.later.store(true, Relaxed);
+    }
+    /// A result that was to be stored is not.
+    pub fn lose(&self, e: &anyhow::Error) {
+        let mut lost = self.lost.lock().unwrap();
+        lost.get_or_insert_with(|| (0, format!("{e:#}"))).0 += 1;
+    }
+    /// What is left to tell when everything is stored that can be.
+    pub fn take_last(&self) -> Vec<String> {
+        let lost = self.lost.lock().unwrap().take().map(|(n, why)| {
+            let results = if n == 1 { "result was" } else { "results were" };
+            format!("{n} {results} not stored: {why}")
+        });
+        let said = Some(self.take_said()).filter(|s| !s.is_empty());
+        said.into_iter().chain(lost).collect()
     }
     /// For the end of a session.
     pub fn leave(&self) {

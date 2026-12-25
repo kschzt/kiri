@@ -95,7 +95,7 @@ The end of Cargo, also by Ctrl-C or a kill, does not stop the session: it stores
 
 Two builds can wait with results for the same selector. The list under the selector is then that of the later compile, whichever is stored first. The other one stays in the second entry.
 
-With `CI` set the queue never waits. The machine may be gone after the build, so what is stored beside it need not be waited for at the end. For the same reason `kiri` then also asks sessions of earlier builds to finish, and waits for them.
+With `CI` set the queue never waits. The machine may be gone after the build, so what is stored beside it need not be waited for at the end. For the same reason `kiri` then also asks sessions of earlier builds to finish, and waits for them. A job that goes on after its builds can wait once, at its end: with `KIRI_SAVE=later` only [`kiri finish`](cache.md#storing-a-result) does this. A session that ends before that leaves a file there with what was lost.
 
 Making keys and filling a local store only get the processor and disk time that nobody else wants (on Linux). The exchange with a shared store has normal priority: its time limits must measure the store, not a delay of Kiri's own.
 
