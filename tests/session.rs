@@ -2093,7 +2093,6 @@ fn what_two_builds_lose_is_told_for_each() {
             .iter()
             .filter(|l| l.contains("1 result was not stored: "));
         assert_eq!(lost.count(), 2, "{said:#?}");
-        println!("{said:#?}");
     }
 }
 #[test]
@@ -2115,6 +2114,67 @@ fn after_kiri_finish_everything_is_in_the_store() {
     run(&["build"]);
     assert!(run(&["finish"]).is_empty());
     assert_eq!(b.count("library_hit"), 1);
+}
+/// A session that has stored everything may still tidy Kiri's own store.
+#[test]
+fn kiri_finish_does_not_wait_for_a_session_that_tidies_up() {
+    let b = Beside::new("");
+    write(&b.app.join("src/lib.rs"), "");
+    // Too large, and whoever takes this lock waits until somebody reads it.
+    let own = b.app.with_file_name("cache/kiri/store");
+    write(&own.join("objects/large"), "");
+    let large = fs::File::options()
+        .write(true)
+        .open(own.join("objects/large"));
+    large.unwrap().set_len(20_000_000_000).unwrap();
+    let lock = own.join("lock");
+    let made = Command::new("mkfifo").arg(&lock).status();
+    assert!(made.unwrap().success());
+    let run = |arg| {
+        let mut c = kiri(&b.app);
+        c.arg(arg).env("CI", "true").env("KIRI_SAVE", "later");
+        c.env("XDG_CACHE_HOME", b.app.with_file_name("cache"));
+        c.env("KIRI_LOCAL_STORE", b.app.with_file_name("store"));
+        c.env("KIRI_NATIVE_METRICS", &b.log).stderr(Stdio::piped());
+        c.spawn().unwrap()
+    };
+    assert!(run("build").wait().unwrap().success());
+    eventually("it is not stored", || b.count("session") == 1);
+    let mut finish = run("finish");
+    let start = Instant::now();
+    let mut ended = false;
+    while !ended && start.elapsed() < Duration::from_secs(20) {
+        sleep(Duration::from_millis(20));
+        ended = finish.try_wait().unwrap().is_some();
+    }
+    // Lets the session end, which was still there.
+    fs::read(&lock).unwrap();
+    let out = finish.wait_with_output().unwrap();
+    assert!(ended && told(&out.stderr).is_empty(), "{ended} {out:?}");
+}
+/// Also if nothing is left to save when Cargo ends.
+#[test]
+fn what_is_lost_before_the_end_is_told_in_ci() {
+    let b = Beside::new("");
+    let test = "#[test] fn t() {
+        while !std::path::Path::new(\"../go\").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }";
+    write(&b.app.join("src/lib.rs"), test);
+    let (_rt, url) = store_whose_contents_hang();
+    let mut c = kiri(&b.app);
+    c.args(["test", "--lib"]).env("CI", "true");
+    c.env("KIRI_STORE_URL", url)
+        .env("KIRI_NATIVE_METRICS", &b.log);
+    let child = c.stdout(Stdio::null()).stderr(Stdio::piped()).spawn();
+    eventually("it is not lost", || !b.reasons().is_empty());
+    write(&b.app.with_file_name("go"), "");
+    let out = child.unwrap().wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let said = told(&out.stderr);
+    let lost = |l: &&String| l.starts_with("kiri: 1 result was not stored: ");
+    assert_eq!(said.iter().filter(lost).count(), 1, "{said:#?}");
 }
 #[test]
 fn kiri_finish_does_not_wait_for_a_build_that_runs() {

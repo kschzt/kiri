@@ -188,7 +188,7 @@ pub(super) fn finish(path: Option<&Path>, started: Result<UnixStream, String>) {
         let first = recv::<First>(&mut session);
         let (said, left, asking) = first.map_err(|_| "the session ended early")??;
         said.iter().for_each(|s| tell(s));
-        if ci() && left > 0 {
+        if ci() {
             // Questions about what is there already save nothing.
             let left = left - asking;
             let s = if left == 1 { "" } else { "s" };
@@ -200,6 +200,7 @@ pub(super) fn finish(path: Option<&Path>, started: Result<UnixStream, String>) {
             if left > 0 {
                 tell(&format!("saving {left} result{s} to the store{how}"));
             }
+            // Something may be lost already, though nothing is left to save.
             if !later() {
                 let last = recv::<Vec<String>>(&mut session);
                 let last = last.unwrap_or_else(|_| vec![DIED.into()]);
@@ -383,25 +384,17 @@ fn listen(
                 break;
             }
         }
-        if s.served == 0 {
-            // Everything was fresh.
-            let _ = fs::remove_file(path);
-            for mut asked in std::mem::take(&mut s.waiting) {
-                let _ = send(&mut asked, &Some(services.events.take_last()));
-            }
-            unsafe { libc::_exit(0) }
+        if s.served > 0 {
+            let (used, whole) = services.used.count();
+            let event = serde_json::json!({"phase":"session","pid":id(),"served":s.served,"restored":s.restored,"states_asked":used,"states_whole":whole});
+            services.events.note_session(event);
         }
-        let (used, whole) = services.used.count();
-        let event = serde_json::json!({"phase":"session","pid":id(),"served":s.served,"restored":s.restored,"states_asked":used,"states_whole":whole});
-        services.events.note_session(event);
-        let waiting = std::mem::take(&mut s.waiting);
-        drop(s);
         let last = services.events.take_last();
         let mut heard = false;
         if let Some(mut command) = command.filter(|_| !later()) {
             heard = send(&mut command, &last).is_ok();
         }
-        for mut asked in waiting {
+        for mut asked in std::mem::take(&mut s.waiting) {
             // One of them tells it.
             let last = Some(if heard { Vec::new() } else { last.clone() });
             heard |= send(&mut asked, &last).is_ok();
@@ -409,9 +402,15 @@ fn listen(
         if !heard && !last.is_empty() {
             services.events.leave(&last, later());
         }
-        services.space.end();
-        when_idle(limit::keep);
+        // Before anyone else can ask, who would wait until all is tidy.
         let _ = fs::remove_file(path);
+        let served = s.served;
+        drop(s);
+        // Otherwise everything was fresh.
+        if served > 0 {
+            services.space.end();
+            when_idle(limit::keep);
+        }
         // The listener still waits. Whoever connects now finds no session.
         unsafe { libc::_exit(0) }
     });
