@@ -38,7 +38,7 @@ kiri test --no-run
 kiri finish
 ```
 
-Run `kiri finish` also when a test fails, and in the same container: when that ends, Kiri's background process ends too. Without `kiri finish` nobody tells you what was lost. It succeeds in any case, because a lost result is only compiled again. A build that still runs is not waited for.
+Run `kiri finish` also when a test fails, as the same user, with the same `TMPDIR` and in the same container: when that ends, Kiri's background process ends too. Without `kiri finish` nobody tells you what was lost. It succeeds in any case, because a lost result is only compiled again. A build that still runs is not waited for.
 
 A container that ends with its command, and in which `CI=true` is not set, can end before anything is stored. Set it there.
 
