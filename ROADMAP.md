@@ -4,12 +4,11 @@ Kiri should make any Rust project build faster, with no setup: on one laptop, wi
 
 ## Before 1.0
 
-The main branch has the build session, a local store that needs no configuration, a shared store, compiler state from the most similar sources, and reuse of checks, Clippy runs, libraries, macros, programs, tests and build-script runs, on Linux and macOS. The other pages already describe these too, but they are still to come:
+The main branch has the build session, a local store that needs no configuration, a shared store, compiler state from the most similar sources, and reuse of checks, Clippy runs, libraries, macros, programs, tests and build-script runs, on Linux and macOS. [Remote building](docs/remote-execution.md) is there too, on Linux and off by default: `KIRI_REMOTE=on` runs compiles, links and Clippy on a REAPI service, under the same keys as local runs. The other pages already describe the following as well, but it is still to come:
 
 1. **Documentation tests** from the cache.
-2. **The rest of remote building.** `KIRI_REMOTE=on` [runs compiles, links and Clippy](docs/remote-execution.md) on a REAPI service, on Linux, under the same keys as local runs. Still missing: build scripts on workers.
-3. **The whole request first.** A build that is already known is restored at once, and Cargo runs its tests.
-4. **A release.** There is no version number, package or ready-made program yet; you install from source.
+2. **The whole request first.** A build that is already known is restored at once, and Cargo runs its tests.
+3. **A release.** There is no version number, package or ready-made program yet; you install from source.
 
 ## What 1.0 has to show
 
@@ -21,6 +20,9 @@ The main branch has the build session, a local store that needs no configuration
 
 ## After 1.0
 
-Programs linked for another platform, and the cache on Windows. Until then `kiri` runs plain Cargo on Windows.
+- **Build scripts on workers.** Until then they run on your machine.
+- **Signing in to a remote service.**
+- **Programs linked for another platform.**
+- **The cache on Windows.** Until then `kiri` runs plain Cargo there.
 
 To help, see [Contributing](CONTRIBUTING.md).

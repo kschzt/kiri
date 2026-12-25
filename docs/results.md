@@ -217,7 +217,7 @@ The same project from empty, NativeLink 1.10.3, now with two workers of 12 slots
 | 24 threads | 43–50 s | 95 s | 103 s |
 | Received from the service | | 1.13 GB | 3.77 GB |
 
-- **Workers help the small client and not the large one.** A machine that can compile everything at once only gets the cost of sending things around.
+- **Workers help the small client and slow the strong one down.** With 24 threads of its own, the client needs about 100 s with workers and 43 to 50 s without. Leave `KIRI_REMOTE` off on such a machine.
 - The 95 s are from a version of a few hours earlier, with `-j 24`.
 - **On one processor the build scripts wait for each other.** The one of `aws-lc-sys` compiles C for 35 s, and the one of `ring` waited 44 s for its [turn](remote-execution.md#how-many-at-once). An earlier version without turns took 108 s with `-j 48`, and 427 s with `-j 1`. Without turns, all of them would compile there at once when the service fails.
 - The client itself used 44 s of processor time, against 219 s with plain Cargo.
