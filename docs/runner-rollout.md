@@ -77,7 +77,7 @@ With `KIRI_REMOTE=on`, a compile, link or Clippy run that no store has runs on a
 - **Private files stay on your machine.** A file outside the workspace and the target folder that only you can read, or that is in a folder closed to others, is not sent, and one in a `.git` directory never. A macro that opens one runs on your machine.
 - **A busy service is used further.** A command that finds no free worker within a minute runs on your machine. The others still go to the service, as long as it runs something of this build.
 - **A service that fails is left alone.** If it runs nothing at all for a minute while a command waits, goes silent, refuses the first commands, or has workers on which Kiri does not start, Kiri says so in one line, builds on your machine and asks again now and then until it can run something.
-- **These always run on your machine:** build scripts, code for the `native` processor, and incremental compiles for which there is earlier state, in the target directory or in a store, because they are quicker there.
+- **These always run on your machine:** build scripts, code for the `native` processor, whatever links with a linker that is a script, and incremental compiles for which there is earlier state, in the target directory or in a store, because they are quicker there.
 - **Known limits.** A macro can still see that it runs elsewhere: all files belong to you there and are read-only, names in a folder that is listed without sorting can have another order, and the number of processors, the free memory and the control group (`/proc/self/cgroup`) are the worker's.
 
 ### What a worker must have

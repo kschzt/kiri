@@ -187,6 +187,21 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
         assert code == 0 and local == split_remote, (messages, reasons(rows))
         assert 'plain' in crates(rows, 'library_hit'), reasons(rows)
 
+    # A linker that is a script may read a variable that stays here. Nothing that links is even tried.
+    script = ws.top / 'linker'
+    script.write_text('#!/bin/sh\nexec cc "$@"\n')
+    script.chmod(0o755)
+    flags = {'RUSTFLAGS': f'-Clinker={script}'}
+    code, messages, plain, _ = ws.build(**flags)
+    assert code == 0, messages
+    code, remote_messages, remote, rows = ws.build(remote=True, **flags)
+    assert code == 0 and remote_messages == messages and remote == plain, (remote_messages, reasons(rows))
+    assert crates(rows, 'library_remote') == LIBRARIES, reasons(rows)
+    home = {r['crate']: r['reason'] for r in rows if r.get('phase') == 'library_remote_declined'}
+    assert home == dict.fromkeys(LINKS, 'the linker is a script, which may read any variable'), home
+    code, _, local, rows = ws.build(remote=False, **flags)
+    assert code == 0 and local == plain and crates(rows, 'library_hit') == expected, reasons(rows)
+
     # Clippy, with a setting that decides what it reports.
     ws.write('derives/src/lib.rs', FILES['derives/src/lib.rs'])
     ws.write('clippy.toml', 'too-many-arguments-threshold = 2\n')
