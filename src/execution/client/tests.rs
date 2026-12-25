@@ -1,6 +1,6 @@
 //! What a service may lose while a build runs. The real client over a memory pipe.
 use super::*;
-use crate::{proto as p, remote::unary_fixture::Unary};
+use crate::{execution::pool::QUEUE, proto as p, remote::unary_fixture::Unary};
 use futures_util::stream::{self, BoxStream, StreamExt};
 use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -20,6 +20,8 @@ struct Peer {
     evict: bool,
     /// Say nothing after these answers, and keep the stream open.
     silent: bool,
+    /// How long the answers to each Execute take, in order.
+    takes: std::vec::IntoIter<Duration>,
     /// Fail this many uploads.
     refuse: usize,
     /// Every object received.
@@ -27,18 +29,30 @@ struct Peer {
     /// The name of each call, and whether an Execute refused a cached answer.
     calls: Vec<(&'static str, bool)>,
 }
-struct Reply(Option<Result<Updates, Status>>, bool);
+#[derive(Default)]
+struct Reply {
+    updates: Option<Result<Updates, Status>>,
+    silent: bool,
+    takes: Duration,
+}
 impl<I> server::ServerStreamingService<I> for Reply {
     type Response = x::Operation;
     type ResponseStream = BoxStream<'static, Result<x::Operation, Status>>;
     type Future = Ready<Result<Response<Self::ResponseStream>, Status>>;
     fn call(&mut self, _: Request<I>) -> Self::Future {
-        let (reply, silent) = (self.0.take().unwrap(), self.1);
+        let (reply, silent, takes) = (self.updates.take().unwrap(), self.silent, self.takes);
         let more = move || match silent {
             true => stream::pending().boxed(),
             false => stream::empty().boxed(),
         };
-        ready(reply.map(|updates| Response::new(stream::iter(updates).chain(more()).boxed())))
+        // The last answer is the late one.
+        let late = move |mut updates: Updates| {
+            let last = updates.pop();
+            let last = stream::once(tokio::time::sleep(takes))
+                .flat_map(move |()| stream::iter(last.clone()));
+            Response::new(stream::iter(updates).chain(last).chain(more()).boxed())
+        };
+        ready(reply.map(late))
     }
 }
 struct Execute(Arc<Mutex<Peer>>);
@@ -55,7 +69,13 @@ impl server::ServerStreamingService<x::Execute> for Execute {
             let action = q.get_ref().action_digest.clone();
             assert!(peer.stored.contains(&Digest::parse(action).unwrap()));
         }
-        Reply(Some(peer.script.remove(0)), peer.silent).call(q)
+        let takes = peer.takes.next().unwrap_or_default();
+        let mut reply = Reply {
+            updates: Some(peer.script.remove(0)),
+            silent: peer.silent,
+            takes,
+        };
+        reply.call(q)
     }
 }
 async fn dispatch(
@@ -110,7 +130,11 @@ async fn dispatch(
             let reply = {
                 let mut peer = peer.lock().unwrap();
                 peer.calls.push(("wait", false));
-                Reply(Some(peer.script.remove(0)), peer.silent)
+                Reply {
+                    updates: Some(peer.script.remove(0)),
+                    silent: peer.silent,
+                    ..Default::default()
+                }
             };
             let mut grpc = server::Grpc::new(ProstCodec::<x::Operation, x::Wait>::default());
             grpc.server_streaming(reply, req).await
@@ -136,9 +160,12 @@ fn connect(peer: Peer) -> (Arc<Remote>, Arc<Mutex<Peer>>) {
         .connect_with_connector_lazy(connector);
     (Arc::new(Remote::from_channel(channel, "test", true)), peer)
 }
+fn pool() -> Arc<Pool> {
+    Pool::new(QUEUE).into()
+}
 async fn run(peer: Peer) -> (Result<Done>, Vec<(&'static str, bool)>) {
     let (remote, peer) = connect(peer);
-    let client = Client::over(remote, Duration::from_secs(600), watch::channel(false).1);
+    let client = Client::over(remote, Duration::from_secs(600), pool());
     let tmp = tempfile::tempdir().unwrap();
     let done = client.run("true", Inputs::default(), "out", tmp.path());
     let done = done.await;
@@ -150,6 +177,16 @@ fn started() -> Updates {
         name: "one".into(),
         ..Default::default()
     })]
+}
+/// An action that is so far.
+fn at(stage: i32) -> Updates {
+    let mut at = started();
+    let stage = x::Stage { stage };
+    at[0].as_mut().unwrap().metadata = Some(x::Any {
+        type_url: String::new(),
+        value: stage.encode_to_vec(),
+    });
+    at
 }
 /// A finished action. Exit 1, because that needs no output directory.
 fn finished(status: Option<x::Status>) -> Updates {
@@ -261,39 +298,116 @@ async fn whoever_waited_for_a_failed_upload_sends_it() {
     assert_eq!((failed, writes.len(), distinct), (1, 60, 60));
 }
 /// What `run` says when the service goes silent after `updates`, and how long that took.
-async fn silent(updates: Updates, down: bool) -> (anyhow::Error, Duration) {
+async fn silent(updates: Updates, lost: bool) -> (anyhow::Error, Duration) {
     let (remote, _) = connect(Peer {
         script: vec![Ok(updates)],
         silent: true,
         ..Default::default()
     });
     let limit = Duration::from_secs(600);
-    let down = watch::Sender::new(down);
-    let client = Client::over(remote, limit, down.subscribe());
+    let pool = pool();
+    if lost {
+        pool.lose("others found out".into());
+    }
+    let client = Client::over(remote, limit, pool);
     let (tmp, start) = (tempfile::tempdir().unwrap(), Instant::now());
     let done = client.run("true", Inputs::default(), "out", tmp.path());
     (done.await.err().unwrap(), start.elapsed())
 }
 #[tokio::test(start_paused = true)]
 async fn a_silent_service_is_given_up() {
-    let mut running = started();
-    let stage = x::Stage { stage: EXECUTING };
-    running[0].as_mut().unwrap().metadata = Some(x::Any {
-        type_url: String::new(),
-        value: stage.encode_to_vec(),
-    });
     let minutes = |n: u64| Duration::from_secs(60 * n)..Duration::from_secs(60 * n + 9);
-    for (updates, down, time) in [
+    for (updates, lost, time) in [
         (started(), false, minutes(1)),
         // Others have found out already.
         (started(), true, minutes(0)),
         // One more than the action has.
-        (running, false, minutes(11)),
+        (at(EXECUTING), false, minutes(11)),
+        // The worker went away, and there is no other.
+        ([at(EXECUTING), at(QUEUED)].concat(), false, minutes(1)),
     ] {
-        let (e, took) = silent(updates, down).await;
+        let (e, took) = silent(updates, lost).await;
         assert!(
             e.is::<Unreachable>() && time.contains(&took),
             "{e:#} {took:?}"
         );
     }
+}
+/// The actions of one session at a service that answers the nth one after `takes[n]`.
+struct Session {
+    client: Client,
+    pool: Arc<Pool>,
+    tmp: tempfile::TempDir,
+}
+impl Session {
+    fn new(answers: Vec<(Updates, u64)>) -> Self {
+        let (script, takes): (Vec<_>, Vec<_>) = answers.into_iter().unzip();
+        let takes = takes.into_iter().map(Duration::from_secs);
+        let (remote, _) = connect(Peer {
+            script: script.into_iter().map(Ok).collect(),
+            takes: takes.collect::<Vec<_>>().into_iter(),
+            silent: true,
+            ..Default::default()
+        });
+        let pool = pool();
+        Self {
+            client: Client::over(remote, Duration::from_secs(600), pool.clone()),
+            pool,
+            tmp: tempfile::tempdir().unwrap(),
+        }
+    }
+    /// Submitted after so many seconds. As the build does it: whoever finds that there are no
+    /// workers says so to all.
+    async fn run(&self, after: u64) -> Result<Done> {
+        tokio::time::sleep(Duration::from_secs(after)).await;
+        let done = self
+            .client
+            .run("true", Inputs::default(), "out", self.tmp.path());
+        let done = done.await;
+        if let Some(e) = done.as_ref().err().filter(|e| e.is::<Unreachable>()) {
+            self.pool.lose(e.root_cause().to_string());
+        }
+        done
+    }
+}
+fn why(done: Result<Done>) -> String {
+    format!("{:#}", done.err().unwrap())
+}
+#[tokio::test(start_paused = true)]
+async fn one_that_waits_too_long_comes_home_alone() {
+    let ends = |n| (finished(None), n);
+    // The service says nothing before an action ends.
+    let s = Session::new(vec![
+        ends(70),
+        ends(20),
+        ends(20),
+        ends(20),
+        ends(20),
+        ends(1),
+    ]);
+    let others = async {
+        for _ in 0..4 {
+            s.run(1).await.unwrap();
+        }
+    };
+    let (waiting, ()) = tokio::join!(s.run(0), others);
+    assert_eq!(why(waiting), "every worker was busy for 60 s");
+    assert_eq!(s.run(0).await.unwrap().exit, 1);
+
+    // One long action has the only worker.
+    let long = at(EXECUTING).into_iter().chain(finished(None)).collect();
+    let s = Session::new(vec![(long, 300), ends(400), ends(1)]);
+    let (long, waiting) = tokio::join!(s.run(0), s.run(100));
+    assert_eq!(why(waiting), "every worker was busy for 60 s");
+    assert_eq!(long.unwrap().exit, 1);
+    assert_eq!(s.run(0).await.unwrap().exit, 1);
+}
+#[tokio::test(start_paused = true)]
+async fn without_workers_all_come_home_together() {
+    let s = Session::new(vec![(started(), 0), (started(), 0)]);
+    let start = Instant::now();
+    let (one, two) = tokio::join!(s.run(0), s.run(30));
+    let none = "no answer: the service has no workers";
+    assert_eq!([why(one), why(two)], [none; 2]);
+    assert!(start.elapsed() < Duration::from_secs(69));
 }

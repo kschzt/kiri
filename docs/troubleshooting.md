@@ -86,7 +86,9 @@ With `KIRI_REMOTE=on`, `library_remote_declined` has one of these. The compile t
 | `asks for this machine's processor` | The command compiles for the `native` processor. |
 | `it failed there: …` | An error counts only when the compiler on your machine reports it too. |
 | `the worker has no namespaces: …`, `the worker cannot run it: …` | The workers lack [something they need](runner-rollout.md#remote-workers). |
-| `no answer: …` | No worker took it within a minute, or the service stopped answering. The rest of the build runs on your machine until it answers again. |
+| `every worker was busy for 60 s` | Others got a worker meanwhile and this one did not, so it ran here. The next ones still go to the service. If it comes often, the service needs more workers. |
+| `no answer: the service has no workers` | Nothing of this build ran on a worker for a minute while this one waited. The rest of the build runs on your machine until the service answers again. |
+| `no answer: …` | The service stopped answering. The same follows. |
 
 ## Reasons about compiler state
 
@@ -119,9 +121,10 @@ In `state_loaded`, `changed_files` of `files` says how near the state was. If ma
 
 ## Kiri prints a line
 
-Kiri prints at most one such line for each build about its stores, with the first reason. The build goes on.
+Kiri prints at most one such line for each build about its stores and workers, with the first reason. The build goes on.
 
 - **`shared store problem, compiling instead: …`** The server didn't answer in time, refused, or sent something damaged. Kiri goes on without it and asks it again in the background. Check the address, `KIRI_STORE_INSTANCE`, and that the server runs.
+- **`building here and not on remote workers: …`** Nothing runs on the workers for now, and the line says why: `the service has no workers`, or [another reason](#reasons-why-a-compile-stayed-here). Kiri asks again in the background, and uses them as soon as they answer.
 - **`some results were not stored: not enough free disk space`** See above. It may appear in the next build.
 - **`saving 12 results to the store`** Only with `CI` set: the build is over and Kiri waits for its uploads.
 - **`this build has a compiler wrapper of its own (…)`** Cargo has room for one wrapper, and yours stays. Kiri caches what it hands on.
