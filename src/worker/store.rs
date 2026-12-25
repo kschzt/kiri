@@ -134,9 +134,11 @@ impl Stores {
     pub fn tiers(&self) -> Vec<&Arc<Tier>> {
         self.tiers.iter().filter(|t| t.up()).collect()
     }
-    /// If they answer.
+    /// If they answer. While the shared store does not, nobody finds that out a second time.
     pub fn workers(&self) -> Option<&Arc<Tier>> {
-        self.workers.as_ref().filter(|t| t.up())
+        let silent = || self.tiers.iter().any(|t| t.is_server() && !t.up());
+        let workers = self.workers.as_ref();
+        workers.filter(|t| t.up() && (t.first.initialized() || !silent()))
     }
     /// Whether one of them does not answer.
     pub fn down(&self) -> bool {
@@ -830,6 +832,22 @@ mod tests {
         server.set_nonblocking(true).unwrap();
         let _second = server.accept().unwrap();
         assert!(server.accept().is_err());
+    }
+    /// They are at the same address.
+    #[test]
+    fn a_silent_store_has_no_workers_unless_they_answered() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("grpc://{}", server.local_addr().unwrap());
+        let shared = Tier::new("shared", url.clone(), "", None);
+        let workers = Tier::new("workers", url, "", None);
+        let stores = Stores::new(vec![shared], Some(workers)).unwrap();
+        assert!(stores.workers().is_some());
+        stores.block_on(stores.tiers()[0].open()).unwrap();
+        stores.failed(stores.tiers()[0], &anyhow!(Unreachable));
+        assert!(stores.workers().is_none());
+        let workers = stores.workers.as_ref().unwrap();
+        stores.block_on(workers.open()).unwrap();
+        assert!(stores.workers().is_some());
     }
     /// Every compile asks for it, 32 at a time.
     #[test]
