@@ -546,7 +546,7 @@ fn copies_do_not_wait_and_are_not_in_tmpdir() {
     let kept = || fs::read_dir(&waiting).map_or(0, |d| d.count());
     assert_eq!(kept(), 1);
     kill(&[session], libc::SIGKILL);
-    // It keeps its lock until it is gone, and a session looks only once for what others left.
+    // `ps` calls it gone a little before its lock is. So the next session looks again at its end.
     eventually("it goes on after a kill", || !alive(&session.to_string()));
     write(&b.app.join("src/lib.rs"), "pub fn f() {}");
     b.run(&["build"]);

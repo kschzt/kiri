@@ -30,11 +30,7 @@ impl Space {
         // Nobody deletes a folder that is there but not locked yet.
         let turn = fs::File::open(&all)?;
         turn.lock()?;
-        for e in fs::read_dir(&all)?.flatten() {
-            if fs::File::open(e.path()).is_ok_and(|f| f.try_lock().is_ok()) {
-                let _ = fs::remove_dir_all(e.path());
-            }
-        }
+        clean(&all)?;
         let dir = tempfile::tempdir_in(&all)?;
         let lock = fs::File::open(dir.path())?;
         lock.lock()?;
@@ -50,6 +46,11 @@ impl Space {
     /// For the end of this process, which drops nothing.
     pub fn end(&self) {
         let _ = fs::remove_dir_all(self.dir());
+        // A process that was killed just before this one started may still have had its lock.
+        if let Some(all) = self.dir().parent() {
+            let turn = fs::File::open(all).and_then(|t| t.lock().map(|()| t));
+            let _ = turn.map(|_turn| clean(all));
+        }
     }
     /// Room for a copy of so many bytes until `Taken` is dropped.
     pub fn take(self: &Arc<Self>, bytes: u64) -> Result<Taken> {
@@ -58,6 +59,15 @@ impl Space {
         fits(self.dir(), before + bytes, before)?;
         Ok(taken)
     }
+}
+/// Delete the folders of processes that are gone.
+fn clean(all: &Path) -> io::Result<()> {
+    for e in fs::read_dir(all)?.flatten() {
+        if fs::File::open(e.path()).is_ok_and(|f| f.try_lock().is_ok()) {
+            let _ = fs::remove_dir_all(e.path());
+        }
+    }
+    Ok(())
 }
 pub struct Taken(Arc<Space>, u64);
 impl Drop for Taken {
@@ -110,6 +120,19 @@ pub fn made(parent: &Path, p: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn what_a_process_left_goes_also_if_it_ended_a_little_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join(FOLDER).join("left");
+        fs::create_dir_all(&left).unwrap();
+        let ending = fs::File::open(&left).unwrap();
+        ending.lock().unwrap();
+        let (one, two) = (Space::new(dir.path()), Space::new(dir.path()));
+        assert!(left.exists());
+        drop(ending);
+        one.unwrap().end();
+        assert!(!left.exists() && two.unwrap().dir().exists());
+    }
     #[test]
     fn what_a_killed_process_left_goes_and_a_disk_stays_usable() {
         let dir = tempfile::tempdir().unwrap();
