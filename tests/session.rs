@@ -523,9 +523,14 @@ fn copies_do_not_wait_and_are_not_in_tmpdir() {
                 sleep(Duration::from_millis(20));
             }
         });
-        session = b.build();
-        eventually("it waits", || b.count("script_published") == 1);
+        // Also after a failure, or the other thread would never end.
+        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let session = b.build();
+            eventually("it waits", || b.count("script_published") == 1);
+            session
+        }));
         done.store(true, std::sync::atomic::Ordering::Relaxed);
+        session = built.unwrap();
     });
     // The rest still waits. A session that is killed leaves it to the next one.
     let waiting = parent.join("cache/kiri/store/waiting");
