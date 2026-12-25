@@ -247,6 +247,23 @@ async fn a_dropped_stream_is_resumed() {
     assert_eq!(calls, [("execute", true), ("wait", false)]);
 }
 #[tokio::test]
+async fn a_service_that_restarts_is_asked_again() {
+    let (done, calls) = run(Peer {
+        script: vec![
+            Ok(started()),
+            Err(Status::unknown("transport error")),
+            Err(Status::unavailable("not yet")),
+            Err(Status::not_found("")),
+            Ok(finished(None)),
+        ],
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(done.unwrap().exit, 1);
+    let names: Vec<_> = calls.iter().map(|c| c.0).collect();
+    assert_eq!(names, ["execute", "wait", "wait", "wait", "execute"]);
+}
+#[tokio::test]
 async fn a_forgotten_operation_is_started_again() {
     let (done, calls) = run(Peer {
         script: vec![
