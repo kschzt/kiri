@@ -122,6 +122,8 @@ FILES = {
     ),
     # libm is no part of what rustc links by itself on every target.
     'app/src/main.rs': (
+        # A large program, so that it comes in pieces.
+        '#[used]\nstatic ROOM: [u8; 9 << 20] = [7; 9 << 20];\n'
         '#[link(name = "m")]\nextern "C" {\n    fn cbrt(x: f64) -> f64;\n}\n'
         'fn main() {\n    println!("{} {} {} {} {} {} {} {} {}", plain::plain(), expands::expanded(),\n'
         '        generated::G, placed::place(), outside::NOTE, derives::five!(),\n'
@@ -414,6 +416,10 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
     assert got == expected, (got ^ expected, reasons(rows))
     differ = sorted(n for n in plain | remote if plain.get(n) != remote.get(n))
     assert not differ, f'other bytes than plain Cargo: {differ}'
+    # Packed: the service takes one slow stream for each file.
+    [stored] = [r['output_bytes'] for r in rows
+                if r['phase'] == 'library_remote' and r['crate'] == 'app']
+    assert stored < 9 << 20, stored
 
     code, local_messages, local, rows = ws.build(remote=False)
     assert code == 0 and crates(rows, 'library_hit') == expected, reasons(rows)

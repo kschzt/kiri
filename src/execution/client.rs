@@ -100,6 +100,11 @@ impl Done {
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.files().map(|f| &*f.name)
     }
+    /// Of all these files.
+    pub fn size(&self) -> i64 {
+        let digests = self.files().filter_map(|f| f.digest.as_ref());
+        digests.map(|d| d.size).sum()
+    }
     fn files(&self) -> impl Iterator<Item = &x::FileNode> {
         self.tree.root.iter().flat_map(|d| &d.files)
     }

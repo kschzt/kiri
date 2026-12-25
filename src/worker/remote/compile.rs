@@ -7,7 +7,7 @@ use crate::{
         executor::{Request, Run},
         files::{library_files, wait_for_writers},
         kinds::compile::{clippy_files, Link},
-        linker,
+        linker, pieces,
         rustc::{codegen, Unit},
         services::Services,
         toolchain::{self, executable},
@@ -19,7 +19,7 @@ use serde_json::Value;
 use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
-    fs,
+    fs, io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::Instant,
@@ -42,6 +42,9 @@ pub struct Job<'a> {
     /// Variables that the build script of the package set, `name=value`.
     pub made: Vec<&'a str>,
     pub link: Option<&'a Link>,
+    /// Whether large outputs may come in pieces. Not what other workers read: they need it whole,
+    /// and the service has it then.
+    pub split: bool,
 }
 impl Job<'_> {
     pub async fn run(&self, client: &Client, services: &Services) -> Result<(Run, Value)> {
@@ -109,6 +112,13 @@ impl Job<'_> {
             words: self.words(clippy.into_iter().chain([rustc]))?,
             out: &u.out,
             expanded: &u.out.join(&u.slots[0]),
+            split: match self.split {
+                true => u.slots[1..]
+                    .iter()
+                    .map(|n| quoted(&u.out.join(n)))
+                    .collect::<Result<_>>()?,
+                false => vec![],
+            },
             after: &self.after(),
         };
         let (done, asked) = errand.run(&order).await?;
@@ -117,8 +127,14 @@ impl Job<'_> {
         let made = tempfile::tempdir_in(&u.out)?;
         let debug = done.names().filter(|n| u.debug_file(n));
         let outputs: Vec<_> = u.slots.iter().map(String::as_str).chain(debug).collect();
+        let there: BTreeSet<_> = done.names().collect();
+        let split = outputs.iter().map(|n| (*n, pieces::of(n, &there)));
+        let split: BTreeMap<_, _> = split.filter(|(_, p)| !p.is_empty()).collect();
+        let whole = outputs.iter().filter(|n| !split.contains_key(**n));
+        let names = split.values().flatten().map(String::as_str);
+        let names = names.chain(whole.copied()).chain(u.links.then_some(LINKED));
         let (mut fetch, mut copies) = (BTreeMap::new(), vec![]);
-        for n in outputs.iter().copied().chain(u.links.then_some(LINKED)) {
+        for n in names {
             let to = made.path().join(n);
             match fetch.entry(done.output(n)?) {
                 Entry::Vacant(e) => drop(e.insert(to)),
@@ -129,12 +145,22 @@ impl Job<'_> {
         for (from, to) in copies {
             fs::copy(from, to)?;
         }
+        for (n, pieces) in &split {
+            let pieces = pieces.iter().map(|p| made.path().join(p)).collect();
+            let mut to = fs::File::create(made.path().join(n))?;
+            pieces::unpack(pieces, |from| Ok(io::copy(from, &mut to).map(drop)?))?;
+        }
         if let Some(link) = self.link {
             fs::copy(made.path().join(LINKED), &link.list)?;
         }
         for n in outputs {
             let p = made.path().join(n);
-            let mode = if done.executable(n)? { 0o755 } else { 0o644 };
+            let as_there = split.get(n).map_or(n, |p| &p[0]);
+            let mode = if done.executable(as_there)? {
+                0o755
+            } else {
+                0o644
+            };
             fs::set_permissions(&p, fs::Permissions::from_mode(mode))?;
             wait_for_writers(&p);
             fs::rename(p, u.out.join(n))?;
@@ -240,4 +266,7 @@ fn sources(library: &Path, cwd: &Path) -> Option<Vec<PathBuf>> {
     let list = fs::read(library.with_file_name(format!("{name}.d"))).ok()?;
     let files = depinfo::parse(&list).ok()?.files.into_iter();
     Some(files.map(|p| cwd.join(p)).filter(|p| p.is_file()).collect())
+}
+fn quoted(p: &Path) -> Result<String> {
+    p.to_str().map(quote).context("non-UTF-8 path")
 }

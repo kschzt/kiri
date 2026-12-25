@@ -169,7 +169,7 @@ For bat's release build, both versions of Kiri were measured again in eight roun
 
 ## Remote builds with NativeLink
 
-Measured with `kiri-re`, an earlier program that is gone. It also ran build scripts on workers and had keys of its own. [Remote building](remote-execution.md) in `kiri` has not been measured yet. The `nativelink` executable, about 550 compiler and build-script actions. Every one runs on a worker; the client has one CPU and starts no compiler or linker. Client and server are on the same machine. Three runs each.
+Measured with `kiri-re`, an earlier program that is gone. It also ran build scripts on workers and had keys of its own. What `kiri` takes is [below](#what-a-remote-compile-costs-besides-compiling). The `nativelink` executable, about 550 compiler and build-script actions. Every one runs on a worker; the client has one CPU and starts no compiler or linker. Client and server are on the same machine. Three runs each.
 
 | Build | Mean |
 |---|---:|
@@ -181,6 +181,29 @@ Measured with `kiri-re`, an earlier program that is gone. It also ran build scri
 The build from scratch can't get much faster by adding workers. Its longest chain is 19 actions, each waiting for the one before.
 
 The last three rows use NativeLink's `tcp_nodelay` setting, which the [guide](remote-execution.md) recommends.
+
+### What a remote compile costs besides compiling
+
+`cargo build` of the NativeLink project from empty with Rust 1.100.1, 484 compiles on one worker. The worker, the service and the client share one machine with 32 processors, so there is nothing to gain, and all that is above plain Cargo is cost. One round each.
+
+| | Service on a disk | Service in memory |
+|---|---|---|
+| Plain Cargo | 46 s | 46 s |
+| Kiri without workers | 47 s | |
+| With workers | 145 s | 120 s |
+| The same, large programs in packed pieces | 120 s | 100 s |
+
+The machine is idle for three quarters of the time in all of them, so what counts is the longest chain of compiles that wait for each other. With the service on a disk and packed programs, its 120 s are:
+
+| Part | Time |
+|---|---|
+| The compiler | 64 s |
+| The worker stores the outputs | 26 s |
+| Kiri fetches them | 8 s |
+| The worker puts the inputs in place | 6 s |
+| All else | 16 s |
+
+Plain Cargo itself takes 59 s if it hears of the metadata of a crate only when the whole compile has ended, as it does here.
 
 ## Compressed transfer
 
