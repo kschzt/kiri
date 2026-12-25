@@ -734,7 +734,10 @@ def started():
     assert rustup, 'this case needs rustup'
     # Each Cargo finds its own compiler. A script in between would lose the variable.
     base = {k: v for k, v in c.stock.items() if k != 'RUSTC'}
-    managed = dict(PATH=f'{Path(rustup).parent}:/usr/bin:/bin', RUSTUP_TOOLCHAIN=sdk.parent.name,
+    # Homebrew puts scripts before rustup's programs. Cargo then starts the one for rustc, whose
+    # contents are in the key, and nothing is shared with the toolchain's own.
+    real = Path(rustup).resolve().parent.parent / 'libexec/bin'
+    managed = dict(PATH=f'{real if real.is_dir() else Path(rustup).parent}:/usr/bin:/bin', RUSTUP_TOOLCHAIN=sdk.parent.name,
                    RUSTUP_HOME=os.environ.get('RUSTUP_HOME', str(Path.home() / '.rustup')))
     cargos = {"rustup's Cargo": managed, "the toolchain's Cargo": dict(PATH=c.stock['PATH'])}
     commands = {'cargo test': (['cargo'], dict(RUSTC_WRAPPER=str(worker)))}
