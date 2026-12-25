@@ -288,6 +288,8 @@ struct State {
     served: u32,
     restored: u32,
     active: usize,
+    /// Of those, whose command has ended.
+    ending: usize,
     ended: bool,
     /// The `kiri` command, once its Cargo has ended.
     command: Option<UnixStream>,
@@ -363,9 +365,10 @@ fn listen(
             cargo.signal(libc::SIGKILL);
         }
         if let Some(command) = &mut command {
-            // Cargo did not wait until the last ones have their reasons. That does not take
-            // until they are stored.
-            while services.events.explains() && s.active > 0 {
+            // Cargo did not wait until the last ones have their keys and reasons. That does not
+            // take until they are stored. In CI the next step may change an input, and then a
+            // result without a key would be lost.
+            while (ci() || services.events.explains()) && s.ending > 0 {
                 look(&s);
                 s = changed.wait_timeout(s, LOOK).unwrap().0;
             }
@@ -568,8 +571,16 @@ impl Host for Asker<'_> {
             self.state.lock().unwrap().restored += 1;
         }
         let said = self.said();
-        self.send(&Reply::Done(status.into_raw(), unsaid, said))?;
-        self.conn.take();
-        Ok(())
+        let mut conn = self.conn.take().ok_or(io::ErrorKind::NotConnected)?;
+        // First this: then Cargo may end.
+        self.state.lock().unwrap().ending += 1;
+        send(&mut conn, &Reply::Done(status.into_raw(), unsaid, said))
+    }
+}
+impl Drop for Asker<'_> {
+    fn drop(&mut self) {
+        if self.conn.is_none() {
+            self.state.lock().unwrap().ending -= 1;
+        }
     }
 }

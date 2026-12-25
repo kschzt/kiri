@@ -2141,6 +2141,39 @@ fn what_two_builds_lose_is_told_for_each() {
         assert_eq!(lost.count(), 2, "{said:#?}");
     }
 }
+/// In CI the next step may write into the sources at once.
+#[test]
+fn what_changes_after_a_build_in_ci_does_not_lose_its_results() {
+    let b = Beside::new("");
+    // Kiri needs a moment to read this one, of which only the compiler tells.
+    let input = b.app.join("input");
+    let large = fs::File::create(&input).unwrap();
+    large.set_len(2_000_000_000).unwrap();
+    write(&b.app.join("src/lib.rs"), "");
+    let rustc = Command::new("rustup").args(["which", "rustc"]).output();
+    let rustc = rustc.ok().filter(|o| o.status.success());
+    let rustc = rustc.map(|o| String::from_utf8(o.stdout).unwrap());
+    let rustc = rustc.unwrap_or("rustc".into());
+    let tells = b.app.with_file_name("tells");
+    let text = format!(
+        "#!/bin/sh\n'{}' \"$@\" || exit\nfor d; do case $d in */deps|*/out) \
+         for f in \"$d\"/app-*.d; do [ -e \"$f\" ] && sed 's#: src/lib.rs#: src/lib.rs input#' \"$f\" > \"$f.new\" && echo input: >> \"$f.new\" && mv \"$f.new\" \"$f\"; done;; esac; done\nexit 0\n",
+        rustc.trim()
+    );
+    script(&tells, &text);
+    let run = |arg| {
+        let mut c = kiri(&b.app);
+        c.arg(arg).env("CI", "true").env("KIRI_SAVE", "later");
+        c.env("KIRI_LOCAL_STORE", b.app.with_file_name("store"));
+        c.env("RUSTC", &tells);
+        let out = c.env("KIRI_NATIVE_METRICS", &b.log).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    run("build");
+    write(&input, "new");
+    run("finish");
+    assert_eq!(b.count("library_published"), 1, "{:?}", events(&b.log));
+}
 #[test]
 fn after_kiri_finish_everything_is_in_the_store() {
     let b = Beside::new("");
