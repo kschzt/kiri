@@ -85,6 +85,7 @@ pub fn recognise(services: &'static Services, request: &Arc<Request>) -> Option<
     let failed = |e: &anyhow::Error| {
         let event = json!({"phase":"library_local","reason":format!("{e:#}")});
         services.events.note(request, event);
+        services.events.ran_unstored(request, Instant::now(), e);
     };
     let compile = || {
         let after = request.wrapped() as usize;

@@ -26,6 +26,7 @@ use std::{
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Instant,
 };
 
 /// None if there is no store, or this run cannot be stored.
@@ -37,6 +38,7 @@ pub fn recognise(services: &'static Services, request: &Arc<Request>) -> Option<
     let failed = |e: &anyhow::Error| {
         let event = json!({"phase":"script_local","reason":format!("{e:#}")});
         services.events.note(request, event);
+        services.events.ran_unstored(request, Instant::now(), e);
     };
     script.inspect_err(failed).ok()
 }

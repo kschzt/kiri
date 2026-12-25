@@ -42,6 +42,7 @@ fn help_and_version() {
             let cached = cfg!(unix);
             // Where `command` has the user's cache folder.
             for word in [
+                "With -v Kiri also tells why",
                 "KIRI_STORE_URL",
                 "/cache/kiri/store\n",
                 "at most 10 GB",

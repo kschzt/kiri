@@ -19,6 +19,8 @@ fn store() -> String {
     let place = store().map_or("your cache folder".into(), |p| p.display().to_string());
     format!(
         "
+  With -v Kiri also tells why each crate was compiled: which input changed.
+
   Kiri keeps results on this computer, without any setting: at most {} GB, in
       {place}
   KIRI_STORE_URL adds a shared store: grpc://host:port, grpcs://host:port

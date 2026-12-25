@@ -19,6 +19,8 @@ pub(super) struct Attached {
     /// The one that this command started, also when its name is gone, or why there is none.
     /// None: nobody wanted one.
     started: Option<Result<UnixStream, String>>,
+    /// Whether to tell why each command ran.
+    explain: bool,
 }
 impl Attached {
     pub(super) fn new(cargo: &mut Command, args: &[OsString]) -> Self {
@@ -27,6 +29,7 @@ impl Attached {
             path: None,
             socket: None,
             started: None,
+            explain: verbose(args),
         };
         let bound = attach(cargo, args).and_then(|path| {
             new.path = path;
@@ -46,7 +49,7 @@ impl Attached {
     pub(super) fn start(&mut self, cargo: u32) {
         // Closed here in any case: nobody may wait for a session that does not come.
         if let (Some(path), Some(socket)) = (&self.path, self.socket.take()) {
-            if let Err(e) = server::start_for(cargo, path, &socket) {
+            if let Err(e) = server::start_for(cargo, path, &socket, self.explain) {
                 self.started = Some(Err(e.to_string()));
             }
         }
@@ -64,6 +67,11 @@ impl Drop for Attached {
             let _ = fs::remove_file(path);
         }
     }
+}
+/// Whether Cargo is asked to say more.
+fn verbose(args: &[OsString]) -> bool {
+    let mut own = args.iter().take_while(|a| *a != "--");
+    own.any(|a| ["-v", "-vv", "--verbose"].iter().any(|v| a == v))
 }
 /// Give Cargo a session, and this program as its compiler wrapper unless it has one.
 fn attach(cargo: &mut Command, args: &[OsString]) -> io::Result<Option<PathBuf>> {
