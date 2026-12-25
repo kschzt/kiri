@@ -205,6 +205,8 @@ The machine is idle for three quarters of the time in all of them, so what count
 
 Plain Cargo itself takes 59 s if it hears of the metadata of a crate only when the whole compile has ended, as it does here.
 
+The table is from before Kiri sent workers fewer files. A small part of the project, 252 compiles, now stores 7,022 files with the service and not 8,028. With the service in memory that makes little difference: on another machine, with 24 threads, the project took 65.4 and 65.9 s, and 66.6 and 66.5 s before. With the service on a disk it was not measured by itself.
+
 ## Compressed transfer
 
 A shared store can send objects over 512 KiB compressed, if the [server offers it](cache.md). Restoring Kiri's own debug build then takes 164 MB instead of 626 MB. NativeLink 1.9.5 on the same ARM64 machine; a small proxy limits the connection, without added delay. Other tests ran on that machine at the same time, so a few tenths of a second mean little. Restored twice.

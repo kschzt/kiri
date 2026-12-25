@@ -84,20 +84,33 @@ pub fn on_worker() -> io::Result<i32> {
         .map_err(io::Error::other)?;
     Ok(0)
 }
-/// Files that `watch` writes: paths looked for; programs started, each before the one that
-/// started it; and variables asked for, unless the command could not be heard. The script
-/// adds the exit code.
+/// The file that `watch` writes. One for all, because a service stores each file for itself. It
+/// has these parts, each with its name first and an empty name at its end: how the command ended,
+/// and how many microseconds it took under `watch`;
+const SEEN: &str = "seen";
+const CODE: &str = "code";
+const TOOK: &str = "took";
+/// paths looked for; programs started, each before the one that started it; and variables asked
+/// for, unless the command could not be heard;
 const LOOKED: &str = "looked";
 const STARTED: &str = "started";
 const ASKED: &str = "asked";
-const CODE: &str = "code";
-/// How many microseconds the command took under `watch`.
-const TOOK: &str = "took";
-/// Paths about the machine that are not there; what it wrote to outside of its own memory;
-/// and what it did that `watch` cannot tell more about.
+/// paths about the machine that are not there; what it wrote to outside of its own memory; and
+/// what it did that `watch` cannot tell more about.
 const GONE: &str = "gone";
 const CHANGED: &str = "changed";
 const STRANGE: &str = "strange";
+type Parts = BTreeMap<String, Vec<OsString>>;
+fn parts(seen: &[u8]) -> Parts {
+    let mut parts = Parts::new();
+    let mut names = seen.split(|b| *b == 0);
+    while let Some(part) = names.next().filter(|n| !n.is_empty()) {
+        let all = names.by_ref().take_while(|n| !n.is_empty());
+        let all = all.map(|n| OsStr::from_bytes(n).to_owned()).collect();
+        parts.insert(String::from_utf8_lossy(part).into_owned(), all);
+    }
+    parts
+}
 
 /// None: run it here. Nothing has been installed then.
 pub fn run<A: Action>(
@@ -194,8 +207,9 @@ pub async fn ask(service: Arc<Remote>, pool: &Pool) -> Result<()> {
         split: vec![],
         after: "",
     };
-    let script = script(&sent, &environment(&request, &[]), &request.cwd, &order)?;
-    let inputs = inputs(&sent, &digests)?;
+    let (inputs, folders) = inputs(&sent, &digests)?;
+    let vars = environment(&request, &[]);
+    let script = script(&sent, &folders, &vars, &request.cwd, &order)?;
     let done = client.run(&script, inputs, OUT, tmp.path()).await?;
     started(&client.pool, &done)
 }
@@ -210,7 +224,7 @@ fn started(pool: &Pool, done: &Done) -> Result<()> {
         }
         NO_START => format!("the worker has no namespaces: {error}"),
         // One that was killed says nothing about workers that have done their work before.
-        NO_LIST if done.names().all(|n| n == CODE) && !pool.has_completed() => {
+        NO_LIST if done.names().next().is_none() && !pool.has_completed() => {
             let last = error.lines().last().unwrap_or_default();
             format!(
                 "the workers cannot start programs of this machine ({}): {last}",
@@ -228,8 +242,8 @@ fn loaded(digests: &Digests, request: &Request, programs: &[PathBuf]) -> Result<
     all.insert("/etc/ld.so.cache".into());
     Ok(all)
 }
-/// The action's input tree: these files, and Kiri.
-fn inputs(sent: &Sent, digests: &Digests) -> Result<Inputs> {
+/// The action's input tree: these files, and Kiri. `script` puts the folders where they belong.
+fn inputs(sent: &Sent, digests: &Digests) -> Result<(Inputs, Vec<String>)> {
     let mut inputs = Inputs::default();
     for dir in &sent.folders {
         inputs.dir(dir)?;
@@ -242,22 +256,33 @@ fn inputs(sent: &Sent, digests: &Digests) -> Result<Inputs> {
         inputs.put(p, blob.clone(), mode & 0o111 != 0)?;
         inputs.local.insert(blob, p.into());
     }
+    let (mut inputs, folders) = inputs.gathered(".kiri");
     let kiri = env::current_exe()?;
     let digest = digests.of(&kiri)?;
     inputs.put(Path::new(KIRI), digest.clone(), true)?;
     inputs.local.insert(digest, kiri);
-    Ok(inputs)
+    Ok((inputs, folders))
 }
 /// Everything is in files of the output, as not every service keeps the output of a
 /// command that fails.
 fn script(
     sent: &Sent,
+    folders: &[String],
     vars: &BTreeMap<String, String>,
     cwd: &Path,
     order: &Order,
 ) -> Result<String> {
     let path = |p: &Path| p.to_str().map(quote).context("non-UTF-8 path");
-    let mut enter = ENTER.to_owned();
+    // Before anything else is made: what is there already would take a folder into itself.
+    let above = folders
+        .iter()
+        .map(|p| quote(&format!(".{}", &p[..p.rfind('/').unwrap_or(0)])));
+    let above: BTreeSet<_> = above.collect();
+    let moves = folders.iter().enumerate();
+    let moves = moves.map(|(n, p)| format!(" &&\n    mv .kiri/{n} {}", quote(&format!(".{p}"))));
+    let above = above.into_iter().collect::<Vec<_>>().join(" ");
+    let moves: String = moves.collect();
+    let mut enter = format!("place() {{\n    mkdir -p {above}{moves}\n}}\n{ENTER}");
     for (at, to) in &sent.links {
         enter += &format!("link {} {}\n", path(to)?, path(at)?);
     }
@@ -287,7 +312,7 @@ fn script(
         "{enter}\
          O=$K/out; made=$ROOT{out}\n\
          {run}\n\
-         echo $? >\"$O/{CODE}\"; [ -e \"$O/{LOOKED}\" ] || exit {NO_LIST}\n\
+         [ -e \"$O/{SEEN}\" ] || exit {NO_LIST}\n\
          {split}{after}\nexit 0\n",
         out = path(order.out)?,
         after = order.after,
@@ -426,27 +451,29 @@ impl<'a> Errand<'a> {
             }
             self.sent.look(&self.request.cwd)?;
             self.sent.look(order.out)?;
-            let inputs = inputs(&self.sent, digests)?;
+            let (inputs, folders) = inputs(&self.sent, digests)?;
             let size: u64 = inputs.local.keys().map(|b| b.size).sum();
             self.facts = json!({"inputs":self.sent.files.len(),"input_bytes":size,
                 "rounds":self.lacked.len() + 1,"lacked":self.lacked});
-            let script = script(&self.sent, &self.vars, &self.request.cwd, order)?;
+            let script = script(&self.sent, &folders, &self.vars, &self.request.cwd, order)?;
             self.client.add("find", since.elapsed());
             let done = self.client.run(&script, inputs, OUT, self.tmp.path());
             let done = done.await?;
             self.facts["output_bytes"] = json!(done.size());
             started(&self.client.pool, &done)?;
-            // All at once: each request takes a trip to the store.
-            let heard = done.names().any(|n| n == ASKED).then_some(ASKED);
-            let files = [LOOKED, GONE, CHANGED, STRANGE, CODE, STARTED, TOOK];
-            let files = files.into_iter().chain(heard);
             since = Instant::now();
-            let files = self.read(&done, files).await?;
+            let mut seen = parts(&self.read(&done, [SEEN]).await?[SEEN]);
             self.client.add("fetch", since.elapsed());
             since = Instant::now();
-            let took = std::str::from_utf8(&files[TOOK])?.parse()?;
+            let mut part = |name| seen.remove(name);
+            let number = |part: Option<Vec<OsString>>| -> Result<u64> {
+                let part = part.context("the list is not whole")?;
+                let number = part.first().context("the list is not whole")?;
+                Ok(number.to_string_lossy().parse()?)
+            };
+            let took = number(part(TOOK))?;
             self.client.add("command", Duration::from_micros(took));
-            let looked = names(&files[LOOKED]);
+            let looked = part(LOOKED).context("the list is not whole")?;
             if self.lacks(&looked)? {
                 let lacked = &self.lacked;
                 let rounds = lacked.len() as u32;
@@ -456,13 +483,17 @@ impl<'a> Errand<'a> {
                 );
                 continue;
             }
-            if let Some(what) = names(&files[STRANGE]).first() {
+            if let Some(what) = part(STRANGE).unwrap_or_default().first() {
                 bail!("{}", what.display());
             }
             // It may be the lack of something, which a program can report in any words.
             let error = String::from_utf8_lossy(&done.stderr);
-            ensure!(files[CODE] == b"0\n", "it failed there: {}", error.trim());
-            let gone = names(&files[GONE]);
+            ensure!(
+                number(part(CODE))? == 0,
+                "it failed there: {}",
+                error.trim()
+            );
+            let gone = part(GONE).unwrap_or_default();
             for p in &looked {
                 let at = self.sent.real(Path::new(p));
                 let same = || gone.contains(p) && fs::symlink_metadata(&at).is_err();
@@ -474,7 +505,8 @@ impl<'a> Errand<'a> {
             }
             // A linker asks whether it may write there. What it makes in it is gone again.
             let temporary = self.request.var("TMPDIR").unwrap_or("/tmp".as_ref());
-            for p in names(&files[CHANGED])
+            for p in part(CHANGED)
+                .unwrap_or_default()
                 .into_iter()
                 .filter(|p| p != temporary)
             {
@@ -485,15 +517,14 @@ impl<'a> Errand<'a> {
                 };
                 ensure!(fine, "it writes to {}, which would stay there", p.display());
             }
-            let started = names(&files[STARTED]);
+            let started = part(STARTED).unwrap_or_default();
             let started = started.chunks(2).filter_map(|c| match c {
                 [program, by] => Some((program.into(), by.into())),
                 _ => None,
             });
             let text = |n: OsString| n.to_string_lossy().into_owned();
-            let asked = files.get(ASKED).map(|all| names(all));
             let asked = Asked {
-                names: asked.map(|n| n.into_iter().map(text).collect()),
+                names: part(ASKED).map(|n| n.into_iter().map(text).collect()),
                 started: started.collect(),
             };
             return Ok((done, asked));
@@ -579,11 +610,6 @@ impl<'a> Errand<'a> {
         Ok(blobs.into_iter().map(|(n, b)| (n, read(b))).collect())
     }
 }
-/// The names that a file of `watch` lists.
-fn names(file: &[u8]) -> Vec<OsString> {
-    let names = file.split(|b| *b == 0).filter(|n| !n.is_empty());
-    names.map(|n| OsStr::from_bytes(n).to_owned()).collect()
-}
 impl Done {
     fn finished(self) -> Run {
         Run {
@@ -648,13 +674,12 @@ fn tried(
         .current_dir(dir.path())
         .output()?;
     // Where a process may not be watched, the runs find these one by one.
-    let looked = fs::read(at(LOOKED)).unwrap_or_default();
-    let looked = looked.split(|b| *b == 0).map(OsStr::from_bytes);
-    let here = |p: &&OsStr| {
+    let looked = parts(&fs::read(at(SEEN)).unwrap_or_default()).remove(LOOKED);
+    let here = |p: &OsString| {
         let p = Path::new(p);
         p.is_absolute() && !is_special(p) && p.exists() && !p.starts_with(dir.path())
     };
-    Ok(looked.filter(here).map(Into::into).collect())
+    Ok(looked.into_iter().flatten().filter(here).collect())
 }
 fn ms(since: Instant) -> u64 {
     since.elapsed().as_millis() as u64
