@@ -166,6 +166,11 @@ def doctests(events, what):
     return [e for e in events if e.get('phase') == f'library_{what}' and ('rust_out' in e.get('crate', '') or 'doctest_' in e.get('crate', ''))]
 
 
+def places(events, what):
+    """Which doctests: package, file and line. Several in one program have only the package."""
+    return [(e['crate'], e.get('package'), e.get('input'), e.get('line')) for e in doctests(events, what)]
+
+
 def same(got, want, what):
     if got[:3] != want[:3]:
         for g, w in zip(got[1:3], want[1:3]):
@@ -191,7 +196,7 @@ try:
     assert len(stored) > 10, second[3]
     again = run(True)
     same(again, stock, 'restored')
-    assert len(doctests(again[3], 'hit')) == len(stored) and not doctests(again[3], 'published'), again[3]
+    assert len(doctests(again[3], 'hit')) == len(stored) and not doctests(again[3], 'published'), dict(stored=places(again[3], 'published'), restored=places(again[3], 'hit'))
     assert any(e['crate'] == 'doctest_bundle_2024' for e in doctests(again[3], 'hit')), again[3]
     # A change shows in the doctests of that crate, and those of the others are restored.
     library(2021, 2)
@@ -199,7 +204,7 @@ try:
     assert want[1] != stock[1]
     got = run(True)
     same(got, want, 'changed')
-    assert 0 < len(doctests(got[3], 'hit')) < len(stored) and not doctests(got[3], 'published'), got[3]
+    assert 0 < len(doctests(got[3], 'hit')) < len(stored) and not doctests(got[3], 'published'), dict(stored=places(got[3], 'published'), restored=places(got[3], 'hit'))
     got = run(True)
     same(got, want, 'changed, second run')
     assert 0 < len(doctests(got[3], 'published')) < len(stored), got[3]

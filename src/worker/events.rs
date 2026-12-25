@@ -180,7 +180,17 @@ fn title(request: &Request) -> String {
 fn describe(request: &Request) -> Value {
     let arg = |k| request.operand(k).and_then(|v| v.to_str());
     let Some(name) = arg("--crate-name") else {
-        return Value::Null;
+        if request.doctest.is_none() {
+            return Value::Null;
+        }
+        // Several in one program have no line.
+        let [package, file, line] = [
+            "CARGO_PKG_NAME",
+            "UNSTABLE_RUSTDOC_TEST_PATH",
+            "UNSTABLE_RUSTDOC_TEST_LINE",
+        ]
+        .map(|k| request.var(k).and_then(|v| v.to_str()));
+        return json!({"package": package, "input": file, "line": line});
     };
     let args = &request.args;
     let source = args

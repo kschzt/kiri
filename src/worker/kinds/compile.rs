@@ -679,7 +679,7 @@ impl Libraries {
                 new.found.push(files.transpose()?);
             }
             if u.links || u.bundles {
-                new.names.push(linker::names(dir));
+                new.names.push(linker::names(dir, linked));
             }
         }
         if u.links || u.bundles {
