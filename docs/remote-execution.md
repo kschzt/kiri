@@ -43,7 +43,7 @@ Tests run on your machine, started by Cargo, whether or not their programs were 
 
 ## When it helps
 
-Remote workers help when there is more to compile at once than your machine has cores for: a first build, a change to a library that many crates use, or a small client. They don't make a single large crate compile faster, and an edit in one crate may finish sooner locally. The [results](results.md) have both cases.
+Remote workers help when there is more to compile at once than your machine has cores for: a first build, a change to a library that many crates use, or a small client. They don't make a single large crate compile faster, and an edit in one crate may finish sooner locally. The [results](results.md#a-small-client-with-workers-on-another-machine) have both cases.
 
 With NativeLink, set `tcp_nodelay: true` on the listener that clients connect to. It is off by default, and small reads can then wait about 40 ms each.
 

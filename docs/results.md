@@ -207,6 +207,21 @@ Plain Cargo itself takes 59 s if it hears of the metadata of a crate only when t
 
 The table is from before Kiri sent workers fewer files. A small part of the project, 252 compiles, now stores 7,022 files with the service and not 8,028. With the service in memory that makes little difference: on another machine, with 24 threads, the project took 65.4 and 65.9 s, and 66.6 and 66.5 s before. With the service on a disk it was not measured by itself.
 
+### A small client with workers on another machine
+
+The same project from empty, NativeLink 1.10.3, now with two workers of 12 slots each. They and the service are on a second x86-64 machine in the same local network, and compile everything but the build scripts. Kiri got no `-j`, so Cargo started 48 commands at once. 25 December 2026, single runs.
+
+| Client | Plain Cargo | With workers | The same, transfer not compressed |
+|---|---:|---:|---:|
+| One processor | 242 s | **138 s** | 144 s |
+| 24 threads | 43–50 s | 95 s | 103 s |
+| Received from the service | | 1.13 GB | 3.77 GB |
+
+- **Workers help the small client and not the large one.** A machine that can compile everything at once only gets the cost of sending things around.
+- The 95 s are from a version of a few hours earlier, with `-j 24`.
+- **On one processor the build scripts wait for each other.** The one of `aws-lc-sys` compiles C for 35 s, and the one of `ring` waited 44 s for its [turn](remote-execution.md#how-many-at-once). An earlier version without turns took 108 s with `-j 48`, and 427 s with `-j 1`. Without turns, all of them would compile there at once when the service fails.
+- The client itself used 44 s of processor time, against 219 s with plain Cargo.
+
 ## Compressed transfer
 
 A shared store can send objects over 512 KiB compressed, if the [server offers it](cache.md). Restoring Kiri's own debug build then takes 164 MB instead of 626 MB. NativeLink 1.9.5 on the same ARM64 machine; a small proxy limits the connection, without added delay. Other tests ran on that machine at the same time, so a few tenths of a second mean little. Restored twice.
