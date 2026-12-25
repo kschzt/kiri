@@ -11,6 +11,8 @@ What a compile reads is known only after it has run once. So there are two looku
 
 Change one of those files and the key changes, so the command runs again. An edit that makes it read a different set of files does too. Both keys cover contents, not file times.
 
+Branches of one project often share a selector and still read different files: one of them has a module more, for example. So a store keeps the lists of earlier runs as well, up to 32 for each selector. If the newest list leads to no result, Kiri makes a key from each of the others and asks for all of them at once. It doesn't matter which list leads to a result, because every key covers the present contents of everything on its own list. A lookup that succeeds with the newest list never asks for the others.
+
 ## Using a result
 
 Every file is checked against its digest and size while it is read. All of them must be there before any reaches Cargo. If something is missing, damaged or too slow, that is a miss, and the command runs as usual.
