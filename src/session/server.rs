@@ -4,7 +4,10 @@
 //! It belongs to a process: to the `kiri` command, which starts it, or, if something else
 //! started Cargo, to that Cargo, and then the first compile starts it. It is a process of its
 //! own, because uploads may go on after the build has ended.
-use super::wire::{recv, send, Ask, Reply, Told, ENDPOINT};
+use super::{
+    turns::{self, Turns},
+    wire::{recv, send, Ask, Reply, Told, ENDPOINT},
+};
 use crate::{
     process::{briefly, Process},
     worker::{
@@ -12,7 +15,7 @@ use crate::{
         executor::{when_idle, Request, Run},
         limit,
         queue::{self, Pace},
-        serve,
+        remote, serve,
         services::{at, ci, folder, Services},
         state::ask_for_states,
         toolchain::compiler,
@@ -308,6 +311,8 @@ fn listen(
 ) {
     let (state, changed) = (&Mutex::new(State::default()), &Condvar::new());
     let (command, queue) = (cargo.is_some(), &services.queue);
+    let turns = remote::wanted().then(Turns::new).and_then(Result::ok);
+    let turns = turns.as_ref();
     queue.start();
     // Only `kiri` can wait at the end, and what is done by then need not be waited for.
     state.lock().unwrap().hurry = ci();
@@ -316,7 +321,7 @@ fn listen(
             for conn in listener.incoming() {
                 let Ok(conn) = conn else { continue };
                 scope.spawn(move || {
-                    answer(services, conn, state, command, owner);
+                    answer(services, conn, state, command, owner, turns);
                     changed.notify_all();
                 });
             }
@@ -422,6 +427,7 @@ fn answer(
     state: &Mutex<State>,
     command: bool,
     owner: &Process,
+    turns: Option<&Turns>,
 ) {
     let request = match recv(&mut conn) {
         Ok(Ask::Do(request)) => request,
@@ -460,6 +466,7 @@ fn answer(
         state,
         // Cargo hides what a build script prints.
         shown: (!command && !request.script).then_some(&services.events),
+        turns: turns.filter(|_| !turns::has_one(&request)),
     };
     {
         let mut s = state.lock().unwrap();
@@ -468,7 +475,12 @@ fn answer(
     }
     // Whatever goes wrong, Cargo's process sees the end of the stream and does the work itself.
     let _ = catch_unwind(AssertUnwindSafe(move || {
+        let as_it_is = asker.turns.map(|_| request.clone());
         if !serve(services, request, &mut asker)? {
+            if let Some(request) = as_it_is {
+                let status = asker.run(&request)?.status;
+                return asker.done(status, None, false);
+            }
             let said = asker.said();
             asker.send(&Reply::NotReused(said))?;
         }
@@ -483,6 +495,8 @@ struct Asker<'a> {
     state: &'a Mutex<State>,
     /// If the user sees what it prints: what to tell.
     shown: Option<&'a Events>,
+    /// If it has to wait for one before it runs here.
+    turns: Option<&'a Turns>,
 }
 impl Asker<'_> {
     fn conn(&mut self) -> io::Result<&mut UnixStream> {
@@ -499,7 +513,14 @@ impl Host for Asker<'_> {
     /// It owns the terminal, the signals and Cargo's job tokens, so it starts the
     /// compiler. If it goes away, so does this run.
     fn run(&mut self, request: &Request) -> io::Result<Run> {
-        self.send(&Reply::Run(request.clone()))?;
+        let (mut request, began) = (request.clone(), Instant::now());
+        let turn = self.turns.map(|t| t.take(self.conn()?.as_raw_fd()));
+        let turn = turn.transpose()?;
+        let waited = began.elapsed();
+        if turn.is_some() {
+            request.env.insert(turns::TURN.into(), "1".into());
+        }
+        self.send(&Reply::Run(request))?;
         loop {
             match recv(self.conn()?)? {
                 // Whoever uses it asks for its digest in a few milliseconds.
@@ -507,14 +528,17 @@ impl Host for Asker<'_> {
                     let made = &self.services.made;
                     thread::spawn(move || made.digest(&path));
                 }
-                Told::Ended(status, stdout, stderr, cost) => {
+                Told::Ended(status, stdout, stderr, mut cost) => {
+                    if let Some(cost) = &mut cost {
+                        cost.waited = waited;
+                    }
                     return Ok(Run {
                         status: ExitStatus::from_raw(status),
                         stdout,
                         stderr,
                         cost,
                         printed: true,
-                    })
+                    });
                 }
             }
         }

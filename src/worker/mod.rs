@@ -15,7 +15,7 @@ mod pipeline;
 mod places;
 mod processor;
 pub mod queue;
-mod remote;
+pub mod remote;
 mod rustc;
 mod rustup;
 mod sent;

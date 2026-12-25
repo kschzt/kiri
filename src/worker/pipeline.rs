@@ -229,7 +229,11 @@ pub fn run<A: Action>(
     };
     let (status, ended) = (run.status, Instant::now());
     let unsaid = (!run.printed).then(|| (run.stdout.clone(), run.stderr.clone()));
-    let times = json!({"run_ms":ms(began),"own_ms":looked});
+    let waited = run.cost.as_ref().map_or(0, |c| c.waited.as_millis() as u64);
+    let mut times = json!({"run_ms":ms(began).saturating_sub(waited),"own_ms":looked});
+    if waited > 0 {
+        times["turn_ms"] = json!(waited);
+    }
     let upload = status.success().then(|| {
         let (selector, before, start) = ready?;
         let mut stage = Stage::new(&services.space)?;

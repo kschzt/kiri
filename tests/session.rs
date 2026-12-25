@@ -2592,3 +2592,124 @@ fn a_verbose_build_tells_what_is_not_known_or_not_stored() {
         .collect();
     assert_eq!(said, [line]);
 }
+
+/// Cargo with workers that are not there, and one processor if `alone`.
+#[cfg(target_os = "linux")]
+fn without_workers(dir: &Path, alone: bool) -> Command {
+    let mut c = kiri(dir);
+    c.env("KIRI_STORE_URL", "grpc://127.0.0.1:1")
+        .env("KIRI_NATIVE_METRICS", dir.join("events"))
+        .env("KIRI_REMOTE", "on");
+    if alone {
+        let first = || unsafe {
+            let mut all: libc::cpu_set_t = std::mem::zeroed();
+            let size = std::mem::size_of_val(&all);
+            libc::sched_getaffinity(0, size, &mut all);
+            let cpu = (0..libc::CPU_SETSIZE as usize).find(|n| libc::CPU_ISSET(*n, &all));
+            let mut one: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(cpu.unwrap(), &mut one);
+            match libc::sched_setaffinity(0, size, &one) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        };
+        unsafe { c.pre_exec(first) };
+    }
+    c
+}
+/// A workspace of this many crates, and a compiler that notes when it starts and ends.
+#[cfg(target_os = "linux")]
+fn slow_crates(dir: &Path, crates: usize) -> PathBuf {
+    write(
+        &dir.join("Cargo.toml"),
+        "[workspace]\nmembers=['unit*']\nresolver='2'\n",
+    );
+    for n in 0..crates {
+        let text = format!("[package]\nname='unit{n}'\nversion='0.1.0'\nedition='2021'\n");
+        write(&dir.join(format!("unit{n}/Cargo.toml")), &text);
+        write(&dir.join(format!("unit{n}/src/lib.rs")), "");
+    }
+    let rustc = Command::new("rustup").args(["which", "rustc"]).output();
+    let rustc = rustc.ok().filter(|o| o.status.success());
+    let rustc = rustc.map(|o| String::from_utf8(o.stdout).unwrap());
+    let (rustc, log) = (rustc.unwrap_or("rustc".into()), dir.join("log"));
+    let slow = dir.join("slow");
+    let text = format!(
+        "#!/bin/sh\ncase \" $* \" in *' --out-dir '*) ;; *) exec '{0}' \"$@\";; esac\n\
+         echo + >> '{1}'\nsleep 0.3\n'{0}' \"$@\"\ncode=$?\necho - >> '{1}'\nexit $code\n",
+        rustc.trim(),
+        log.display()
+    );
+    script(&slow, &text);
+    slow
+}
+/// How many ran, and how many at once.
+#[cfg(target_os = "linux")]
+fn at_once(dir: &Path) -> (usize, usize) {
+    let (mut all, mut now, mut most) = (0, 0, 0);
+    for l in fs::read_to_string(dir.join("log")).unwrap().lines() {
+        match l {
+            "+" => (all, now) = (all + 1, now + 1),
+            _ => now -= 1,
+        }
+        most = most.max(now);
+    }
+    (all, most)
+}
+
+/// Cargo counts a command that waits for a worker as one that runs, so it is told to start more
+/// than there are processors.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_runs_here_with_workers_takes_turns() {
+    let processors = std::thread::available_parallelism().unwrap().get();
+    let jobs = 32.max(2 * processors);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = &tmp.path().join("ws");
+    let slow = slow_crates(dir, jobs);
+    let mut build = without_workers(dir, false);
+    build.args(["build", "-j", &jobs.to_string()]);
+    let done = build.env("RUSTC", slow).output().unwrap();
+    assert!(done.status.success(), "{done:?}");
+    let (all, most) = at_once(dir);
+    assert!(
+        all == jobs && most <= processors,
+        "{all} ran, {most} at once"
+    );
+}
+
+/// It has the only turn, and its own compiles need none.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_script_that_builds_does_not_wait_for_itself() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = &tmp.path().join("outer");
+    package(dir, "outer", "exclude=['inner']\n");
+    write(&dir.join("src/lib.rs"), "");
+    package(&dir.join("inner"), "inner", "");
+    write(&dir.join("inner/src/lib.rs"), "");
+    write(
+        &dir.join("build.rs"),
+        "fn main() {\n    let cargo = std::env::var(\"CARGO\").unwrap();\n    \
+         let out = std::env::var(\"OUT_DIR\").unwrap();\n    \
+         let done = std::process::Command::new(cargo).arg(\"build\").current_dir(\"inner\")\
+         .env(\"CARGO_TARGET_DIR\", out).status();\n    assert!(done.unwrap().success());\n}\n",
+    );
+    let mut build = without_workers(dir, true);
+    std::os::unix::process::CommandExt::process_group(&mut build, 0);
+    let mut build = build.arg("build").spawn().unwrap();
+    let start = Instant::now();
+    let ended = loop {
+        match build.try_wait().unwrap() {
+            Some(status) => break status.success(),
+            None if start.elapsed() > Duration::from_secs(60) => {
+                // Also what the build script started.
+                unsafe { libc::kill(-(build.id() as i32), libc::SIGKILL) };
+                build.wait().unwrap();
+                break false;
+            }
+            None => sleep(Duration::from_millis(50)),
+        }
+    };
+    assert!(ended, "the build stands still or fails");
+}
