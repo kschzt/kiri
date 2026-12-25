@@ -124,6 +124,11 @@ pub fn serve(
     host: &mut impl Host,
 ) -> io::Result<bool> {
     let request = &Arc::new(request);
+    if let Some(why) = services.stores.refused() {
+        let event = serde_json::json!({"phase":"library_store_error","tier":"shared","reason":why});
+        services.events.note(request, event);
+        services.events.say(why);
+    }
     match recognise(services, request) {
         // After a compile or a restore alike.
         Kind::Compile(action) => reuse(services, action, host, || {

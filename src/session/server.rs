@@ -402,7 +402,8 @@ fn answer(
     // Whatever goes wrong, Cargo's process sees the end of the stream and does the work itself.
     let _ = catch_unwind(AssertUnwindSafe(move || {
         if !serve(services, request, &mut asker)? {
-            asker.send(&Reply::NotReused)?;
+            let said = asker.said();
+            asker.send(&Reply::NotReused(said))?;
         }
         io::Result::Ok(())
     }));
@@ -419,6 +420,9 @@ struct Asker<'a> {
 impl Asker<'_> {
     fn conn(&mut self) -> io::Result<&mut UnixStream> {
         Ok(self.conn.as_mut().ok_or(io::ErrorKind::NotConnected)?)
+    }
+    fn said(&self) -> String {
+        self.shown.map(Events::take_said).unwrap_or_default()
     }
     fn send(&mut self, reply: &Reply) -> io::Result<()> {
         send(self.conn()?, reply)
@@ -467,7 +471,7 @@ impl Host for Asker<'_> {
         if restored {
             self.state.lock().unwrap().restored += 1;
         }
-        let said = self.shown.map(Events::take_said).unwrap_or_default();
+        let said = self.said();
         self.send(&Reply::Done(status.into_raw(), unsaid, said))?;
         self.conn.take();
         Ok(())

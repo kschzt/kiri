@@ -269,6 +269,33 @@ async fn attach(socket: &Path) -> io::Result<UnixStream> {
         }
     }
 }
+/// The server at a `grpc://` or `grpcs://` address.
+fn endpoint(url: &str) -> Result<Endpoint> {
+    let (scheme, host) = if let Some(host) = url.strip_prefix("grpcs://") {
+        ("https", host)
+    } else {
+        let host = url.strip_prefix("grpc://").with_context(|| {
+            format!("unknown address {url:?}; use file://, grpc://, grpcs:// or reapi+unix://")
+        })?;
+        ("http", host)
+    };
+    let endpoint = Endpoint::from_shared(format!("{scheme}://{host}"));
+    endpoint.with_context(|| format!("{url:?} is not an address"))
+}
+/// Whether there can be a store at `url`, without looking for it.
+pub fn check(url: &str) -> Result<()> {
+    for kind in ["file://", "reapi+unix://"] {
+        if let Some(path) = url.strip_prefix(kind) {
+            // It would start from the folder of the session.
+            ensure!(
+                path.starts_with('/'),
+                "{url:?} is a relative path; write it from /, as in {kind}/a/path"
+            );
+            return Ok(());
+        }
+    }
+    endpoint(url).map(drop)
+}
 /// Connect to `reapi+unix:///socket`, `grpc://host:port`, or `grpcs://host:port`,
 /// which is encrypted and checked against the certificates this machine trusts. `moved` counts
 /// the bytes.
@@ -285,15 +312,10 @@ async fn channel(url: &str, moved: Arc<AtomicU64>) -> Result<Channel> {
         let endpoint = Endpoint::from_static("http://localhost");
         return Ok(wide(endpoint).connect_with_connector(connector).await?);
     }
-    let endpoint = if let Some(host) = url.strip_prefix("grpcs://") {
-        Endpoint::from_shared(format!("https://{host}"))?
-            .tls_config(ClientTlsConfig::new().with_native_roots())?
-    } else {
-        let host = url.strip_prefix("grpc://").with_context(|| {
-            format!("unknown address {url}; use file://, grpc://, grpcs:// or reapi+unix://")
-        })?;
-        Endpoint::from_shared(format!("http://{host}"))?
-    };
+    let mut endpoint = endpoint(url)?;
+    if url.starts_with("grpcs://") {
+        endpoint = endpoint.tls_config(ClientTlsConfig::new().with_native_roots())?;
+    }
     let mut tcp = HttpConnector::new();
     tcp.enforce_http(false);
     tcp.set_nodelay(true);

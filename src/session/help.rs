@@ -13,14 +13,27 @@ const CARGO: &str = "
       does the same.
 ";
 
-const STORE: &str = if cfg!(unix) {
-    "      Set KIRI_STORE_URL to a shared store, or to file:///a/directory, and the
-      results of compiles are restored from there and saved there.
-"
-} else {
+#[cfg(unix)]
+fn store() -> String {
+    use crate::worker::limit::{store, LIMIT};
+    let place = store().map_or("your cache folder".into(), |p| p.display().to_string());
+    format!(
+        "
+  Kiri keeps results on this computer, without any setting: at most {} GB, in
+      {place}
+  KIRI_STORE_URL adds a shared store: grpc://host:port, grpcs://host:port
+  (encrypted), reapi+unix:///a/socket or file:///a/directory.
+  KIRI=off runs plain Cargo.
+",
+        LIMIT / 1_000_000_000
+    )
+}
+#[cfg(not(unix))]
+fn store() -> String {
     "      The cache works on Linux and macOS for now. Here this is plain Cargo.
 "
-};
+    .into()
+}
 
 const OPTIONS: &str = "
 Options:
@@ -31,7 +44,7 @@ Guide: https://github.com/kschzt/kiri#readme
 ";
 
 fn help() -> String {
-    [INTRO, CARGO, STORE, OPTIONS].concat()
+    [INTRO, CARGO, &store(), OPTIONS].concat()
 }
 
 /// `None` means that there is a command for Cargo.
