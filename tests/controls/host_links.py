@@ -870,8 +870,7 @@ cases = dict(
 if MAC:
     cases['apple'] = apple
 try:
-    for case in sys.argv[3:] or cases:
-        cases[case]()
+    side_by_side({case: cases[case] for case in sys.argv[3:] or cases})
 except BaseException:
     print('kept', top, file=sys.stderr)
     raise

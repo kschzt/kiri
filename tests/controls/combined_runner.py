@@ -1,12 +1,13 @@
 """Combined runner mode, on Linux or macOS with a C compiler:
 
-    python3 -I combined_runner.py WORKER SDK_BIN [reapi+unix:///SOCKET INSTANCE]
+    python3 -I combined_runner.py WORKER SDK_BIN [reapi+unix:///SOCKET INSTANCE] [CASE...]
 
 Three generated workspaces (a virtual one, a renamed copy, and an unrelated
 single-root one) run with the same worker and the same environment. An
 independent rustc shim records every compiler start.
 """
 import contextlib
+from functools import partial
 import hashlib
 import json
 import os
@@ -27,7 +28,7 @@ from machine import *
 worker, sdk = (Path(a).resolve(strict=True) for a in sys.argv[1:3])
 # `kiri` starts Cargo itself; any other name is only the compiler wrapper.
 front = worker if worker.name == 'kiri' else sdk / 'cargo'
-remote, instance = sys.argv[3:5] if len(sys.argv) > 3 else (None, '')
+remote, instance, *chosen = sys.argv[3:] if '://' in ''.join(sys.argv[3:4]) else (None, '', *sys.argv[3:])
 top = Path(tempfile.mkdtemp(prefix='combined-runner.', dir=TEMPORARY)).resolve()
 
 SHIM = '''#!/usr/bin/python3 -I
@@ -1117,45 +1118,60 @@ def selections(shared):
 SLOW = '#[allow(long_running_const_eval)] pub const %s: u64 = {let (mut x, mut i) = (%s, 0u64); while i < 300_000 {x = x ^ (x << 1) ^ i; i += 1;} x};\n'
 
 
-def states(shared):
-    """A machine with an empty target goes on from the state that another one stored."""
-    c = Case('states-' + shared.split(':')[0], chain, dict(app='app', leaf='low'), shared)
-    write(c.root / 'home/config.toml', '')
-    edited, show, state = c.ws / 'low/src/edited.rs', ['-p', 'app', '--', '--nocapture'], c.target / 'debug/incremental'
-    good, crates = edited.read_text(), {'low', 'mid', 'high', 'app'}
-    # Large enough that loading its state is quicker, however busy the machine is.
-    libs = {n: c.ws / n / 'src/lib.rs' for n in crates}
-    source = {n: p.read_text() for n, p in libs.items()}
+class Chain(Case):
+    """Crates that take long enough to compile for their state to be stored."""
+    crates = {'low', 'mid', 'high', 'app'}
+    show = ['-p', 'app', '--', '--nocapture']
+    part = [f'#[derive(Clone, Debug, PartialEq)] pub struct Part{i}(pub Vec<u64>);\n' for i in range(4)]
 
-    def slow(start):
+    def __init__(self, label, shared):
+        super().__init__(label, chain, dict(app='app', leaf='low'), shared)
+        write(self.root / 'home/config.toml', '')
+        self.edited, self.state = self.ws / 'low/src/edited.rs', self.target / 'debug/incremental'
+        self.parts = [self.ws / f'low/src/part{i}.rs' for i in range(4)]
+        self.good = self.edited.read_text()
+        self.libs = {n: self.ws / n / 'src/lib.rs' for n in self.crates}
+        self.source = {n: p.read_text() for n, p in self.libs.items()}
+        self.slow(0)
+
+    def slow(self, start):
         """State of a compile that is done in a moment would not be stored."""
-        for n, p in libs.items():
-            p.write_text(source[n] + ''.join(SLOW % (f'LONG{i}', start + i) for i in range(5)))
-    slow(0)
+        for n, p in self.libs.items():
+            p.write_text(self.source[n] + ''.join(SLOW % (f'LONG{i}', start + i) for i in range(5)))
 
-    def loaded_for(wanted):
+    def loaded_for(self, wanted):
         """On a busy machine Kiri may find that compiling a crate is as quick, but not for `low`."""
-        found, why = c.phase('state_loaded'), ('a compile without state', 'takes long to answer')
-        quick = {e['crate'] for e in c.events if e['phase'] == 'state_not_loaded' and any(w in e['reason'] for w in why)}
+        found, why = self.phase('state_loaded'), ('a compile without state', 'takes long to answer')
+        quick = {e['crate'] for e in self.events if e['phase'] == 'state_not_loaded' and any(w in e['reason'] for w in why)}
         return found <= wanted <= found | quick and wanted & {'low'} <= found
 
-    def build(what, loaded, rc=0, **extra):
-        """On an empty target: what plain Cargo says, and state loaded for these crates."""
-        want = c.run(rc=rc, args=show)
-        got = c.run(extra, rc, args=show)
+    def build(self, what, loaded, rc=0, fresh=False):
+        """On an empty target: what plain Cargo says on the one it keeps, or on a fresh one, and state loaded for these crates."""
+        self.use('cargo')
+        want = self.run(rc=rc, keep=not fresh, args=self.show)
+        self.use('kiri')
+        got = self.run({}, rc, args=self.show)
         assert re.findall('^total .*', got.stdout, re.M) == re.findall('^total .*', want.stdout, re.M), what
-        assert not notices(got) and (loaded is None or loaded_for(loaded)), (what, c.events)
-        return got
+        assert not notices(got) and (loaded is None or self.loaded_for(loaded)), (what, self.events)
 
-    def missing():
+    def missing(self):
         """Why each compile had no state."""
-        return [e['reason'] for e in c.events if e['phase'] == 'state_not_loaded']
-    build('first build', set())
-    assert c.phase('state_stored') == crates and missing() == ['no store has it'] * 5, c.events
+        return [e['reason'] for e in self.events if e['phase'] == 'state_not_loaded']
+
+    def low(self, phase):
+        return next(((e['changed_files'], e['files']) for e in self.events if e.get('crate') == 'low' and e['phase'] == phase), None)
+
+
+def states(shared):
+    """A machine with an empty target goes on from the state that another one stored."""
+    c = Chain('states-' + shared.split(':')[0], shared)
+    edited, good, crates, show, state = c.edited, c.good, c.crates, c.show, c.state
+    c.build('first build', set())
+    assert c.phase('state_stored') == crates and c.missing() == ['no store has it'] * 5, c.events
     # The library and the test of `app` each have their own.
     stored = [e for e in c.events if e['phase'] == 'state_stored']
     assert len(stored) == 5 and all(e['bytes'] and e['compile_cpu_ms'] for e in stored), stored
-    build('nothing changed', set())
+    c.build('nothing changed', set())
     assert not c.argv
     if not shared.startswith('file:'):
         # The server's results are used, so their state counts as used too.
@@ -1164,7 +1180,7 @@ def states(shared):
     for value in '23':
         # The constant takes `low` a moment. Kiri may not see the state of a compile without that.
         edited.write_text(good.replace('1', value) + SLOW % ('EDIT', value))
-        build('edit', crates)
+        c.build('edit', crates)
         assert set(c.compiled(False)) == crates and c.harnesses() == 1
         # The library and the test of `app` each ask.
         assert sum(e['phase'] in ('state_loaded', 'state_not_loaded') for e in c.events) == 5
@@ -1177,29 +1193,25 @@ def states(shared):
         assert all(e['key'] == keys['low'] for e in c.events if e.get('crate') == 'low' and e['phase'].startswith('state')), c.events
     # Another branch has a large change, so its state is stored too. Whoever does not have that
     # change goes on from the first state, although it is older.
-    def low(phase):
-        return next(((e['changed_files'], e['files']) for e in c.events if e.get('crate') == 'low' and e['phase'] == phase), None)
-    parts = [c.ws / f'low/src/part{i}.rs' for i in range(4)]
-    part = [f'#[derive(Clone, Debug, PartialEq)] pub struct Part{i}(pub Vec<u64>);\n' for i in range(4)]
-    for p, text in zip(parts, part):
+    for p, text in zip(c.parts, c.part):
         p.write_text(text)
     edited.write_text(good.replace('1', '21') + SLOW % ('EDIT', '21'))
-    build('another branch', crates)
-    assert low('state_loaded') == low('state_stored') == (5, 7), c.events
+    c.build('another branch', crates)
+    assert c.low('state_loaded') == c.low('state_stored') == (5, 7), c.events
     edited.write_text(good.replace('1', '22') + SLOW % ('EDIT', '22'))
-    build('the same branch', crates)
-    assert low('state_loaded') == low('state_not_stored') == (1, 7), c.events
-    for p in parts:
+    c.build('the same branch', crates)
+    assert c.low('state_loaded') == c.low('state_not_stored') == (1, 7), c.events
+    for p in c.parts:
         p.write_text('')
     edited.write_text(good.replace('1', '23') + SLOW % ('EDIT', '23'))
-    build('the first branch', crates)
-    assert low('state_loaded') == low('state_not_stored') == (1, 7), c.events
+    c.build('the first branch', crates)
+    assert c.low('state_loaded') == c.low('state_not_stored') == (1, 7), c.events
     # Cargo's folder is left alone when it has state.
     edited.write_text(good.replace('1', '4'))
     before = objects(state)
     c.run({}, keep=True, args=show)
     assert not c.phase('state_loaded') and len(before & objects(state)) > 10
-    lib = libs['low']
+    lib = c.libs['low']
     text = lib.read_text()
     # The store may have lost it meanwhile.
     if shared.startswith('file:'):
@@ -1223,31 +1235,10 @@ def states(shared):
     lib.write_text(text)
     # Very different sources, and a compiler error.
     lib.write_text(text.replace('pub mod m3', 'pub mod other').replace('m3::run', 'other::run').replace('k.to_string()', 'String::new()'))
-    build('another version', crates)
+    c.build('another version', crates)
     lib.write_text(text)
     edited.write_text(good + 'pub fn broken()->i32 {"text"}\n')
-    build('compiler error', {'low'}, 101)
-    # Damaged in the store: compiled without.
-    if shared.startswith('file:'):
-        store = c.root / 'damaged'
-        store.mkdir(mode=0o700)
-        edited.write_text(good.replace('1', '5'))
-        c.run(dict(KIRI_STORE_URL=f'file://{store}'), args=show)
-        for p in (store / 'objects').iterdir():
-            p.write_bytes(p.read_bytes()[:-9] + bytes(9))
-        edited.write_text(good.replace('1', '6'))
-        want = c.run(args=show)
-        got = c.run(dict(KIRI_STORE_URL=f'file://{store}'), args=show)
-        assert re.findall('^total .*', got.stdout, re.M) == re.findall('^total .*', want.stdout, re.M)
-        assert not c.phase('state_loaded') and set(c.compiled(False)) == crates
-        # That stored it again. Without the packed pieces the list alone is of no use.
-        for p in (store / 'objects').iterdir():
-            if p.suffix != '.zst':
-                p.unlink()
-        edited.write_text(good.replace('1', '16'))
-        c.run(dict(KIRI_STORE_URL=f'file://{store}'), args=show)
-        assert not c.phase('state_loaded') and c.phase('state_stored') == crates, c.events
-        assert missing() == ['part of it is gone'] * 5, c.events
+    c.build('compiler error', {'low'}, 101)
     # rustc does not see that a file changed which only the assembler reads, and would go on
     # with the old object. The state of such a compile is not stored.
     blob = c.root / 'blob'
@@ -1256,63 +1247,97 @@ def states(shared):
     lib.write_text(above.replace('edited::VALUE +', 'edited::blob() +'))
     for content in 'ABA':
         blob.write_text(content)
-        build('assembler include', None)
+        c.build('assembler include', None, fresh=True)
         assert 'low' in c.phase('state_loaded') and 'low' not in c.phase('state_stored'), c.events
     lib.write_text(above)
-    # The compiler crashes over the state from the store, before or after it told Cargo that
-    # the metadata is ready. Without that state it works, and the store gets a new one.
+    # Without incremental compiles there is no state.
+    edited.write_text(good.replace('1', '7'))
+    c.run(dict(CARGO_INCREMENTAL='0'), args=show)
+    assert not any(e['phase'].startswith('state') for e in c.events)
+    print(f'{c.root.name}: passed; {c.count} cargo runs')
+
+
+def states_damaged(shared):
+    """State that is damaged in the store: compiled without."""
+    c = Chain('states-damaged', shared)
+    edited, good, crates, show = c.edited, c.good, c.crates, c.show
+    store = c.root / 'damaged'
+    store.mkdir(mode=0o700)
+    edited.write_text(good.replace('1', '5'))
+    c.run(dict(KIRI_STORE_URL=f'file://{store}'), args=show)
+    for p in (store / 'objects').iterdir():
+        p.write_bytes(p.read_bytes()[:-9] + bytes(9))
+    edited.write_text(good.replace('1', '6'))
+    want = c.run(args=show)
+    got = c.run(dict(KIRI_STORE_URL=f'file://{store}'), args=show)
+    assert re.findall('^total .*', got.stdout, re.M) == re.findall('^total .*', want.stdout, re.M)
+    assert not c.phase('state_loaded') and set(c.compiled(False)) == crates
+    # That stored it again. Without the packed pieces the list alone is of no use.
+    for p in (store / 'objects').iterdir():
+        if p.suffix != '.zst':
+            p.unlink()
+    edited.write_text(good.replace('1', '16'))
+    c.run(dict(KIRI_STORE_URL=f'file://{store}'), args=show)
+    assert not c.phase('state_loaded') and c.phase('state_stored') == crates, c.events
+    assert c.missing() == ['part of it is gone'] * 5, c.events
+    print(f'{c.root.name}: passed; {c.count} cargo runs')
+
+
+def states_crash(shared):
+    """The compiler crashes over the state from the store, before or after it told Cargo that
+    the metadata is ready. Without that state it works, and the store gets a new one."""
+    c = Chain('states-crash-' + shared.split(':')[0], shared)
+    edited, good, crates, show, state = c.edited, c.good, c.crates, c.show, c.state
     shim, crash = c.root / 'rustc', c.root / 'crash'
-    plain = shim.read_text()
-    shim.write_text(plain.replace('os.execv', CRASH.replace('RUSTC', repr(str(sdk / 'rustc'))) + 'os.execv'))
+    shim.write_text(shim.read_text().replace('os.execv', CRASH.replace('RUSTC', repr(str(sdk / 'rustc'))) + 'os.execv'))
     edited.write_text(good)
-    build('another compiler', set())
+    c.build('another compiler', set())
     for value, when in ('8', 'early'), ('9', 'late'):
         edited.write_text(good.replace('1', value))
         crash.write_text(when)
-        build(when, crates)
+        c.build(when, crates, fresh=True)
         assert c.phase('library_crash') == {'low'} and 'low' in c.phase('state_stored'), c.events
         crash.unlink()
         edited.write_text(good.replace('1', value + '0'))
-        build('after a crash', crates)
+        c.build('after a crash', crates)
         assert not c.phase('library_crash')
     # Of two states that are as near, the one that made it crash goes, not the other.
     edited.write_text(good.replace('1', '9'))
     # The constant is in a file that changes anyway.
-    parts[0].write_text(part[0] + SLOW % ('EDIT', '9'))
-    parts[1].write_text(part[1])
-    build('two states', crates)
-    assert low('state_stored') == (2, 7), c.events
+    c.parts[0].write_text(c.part[0] + SLOW % ('EDIT', '9'))
+    c.parts[1].write_text(c.part[1])
+    c.build('two states', crates)
+    assert c.low('state_stored') == (2, 7), c.events
     # The newest: rustc 1.94 keeps the one before it too. The names begin with the time.
     session = max(state.glob('low-*/s-*-*-*'), key=lambda p: p.name)
     crash.write_text('early ' + session.name)
-    parts[1].write_text('')
-    build('between them', crates)
-    assert c.phase('library_crash') == {'low'} and low('state_loaded') == low('state_stored') == (1, 7), c.events
-    parts[0].write_text('')
-    parts[1].write_text(part[1])
-    build('between them again', crates)
-    assert not c.phase('library_crash') and low('state_loaded') == (1, 7), c.events
-    parts[1].write_text('')
+    c.parts[1].write_text('')
+    c.build('between them', crates)
+    assert c.phase('library_crash') == {'low'} and c.low('state_loaded') == c.low('state_stored') == (1, 7), c.events
+    c.parts[0].write_text('')
+    c.parts[1].write_text(c.part[1])
+    c.build('between them again', crates)
+    assert not c.phase('library_crash') and c.low('state_loaded') == (1, 7), c.events
+    c.parts[1].write_text('')
     # Over state of its own it crashes as with plain Cargo.
     crash.write_text('early')
     edited.write_text(good.replace('1', '11'))
     c.run({}, 101, keep=True, args=show)
     assert not c.phase('library_crash')
-    crash.unlink()
-    shim.write_text(plain)
-    # Without incremental compiles there is no state.
-    edited.write_text(good.replace('1', '7'))
-    c.run(dict(CARGO_INCREMENTAL='0'), args=show)
-    assert not any(e['phase'].startswith('state') for e in c.events)
-    # Checking has state of its own. A warning in code that did not change comes from it.
+    print(f'{c.root.name}: passed; {c.count} cargo runs')
+
+
+def states_check(shared):
+    """Checking has state of its own. A warning in code that did not change comes from it."""
+    c, crates = Chain('states-check-' + shared.split(':')[0], shared), Chain.crates
     c.cmd, warnings = 'check', lambda q: sorted(re.findall('^warning.*', q.stderr, re.M))
     # Then one file of each crate changes, which is a small change only for the lowest.
     for value, loaded, stored in ('12', set(), crates), ('13', crates, crates - {'low'}):
-        slow(int(value))
+        c.slow(int(value))
         want = c.run(args=['-p', 'app'])
         got = c.run({}, args=['-p', 'app'])
         assert warnings(got) == warnings(want) and len(warnings(want)) > 4, (warnings(want), warnings(got))
-        assert loaded_for(loaded) and c.phase('state_stored') == stored, c.events
+        assert c.loaded_for(loaded) and c.phase('state_stored') == stored, c.events
     print(f'{c.root.name}: passed; {c.count} cargo runs')
 
 
@@ -1726,31 +1751,26 @@ def control(label, make, names, shared):
 
 
 ROLES = ('leaf', 'middle', 'clib', 'macros', 'expands', 'above', 'asm', 'app')
+STORES = [('file', f'file://{top}/shared')] + ([('reapi', remote)] if remote else [])
+# The longest first.
+cases = dict(state_in_the_target=state_in_the_target)
+for kind, url in STORES:
+    cases |= {f'{case.__name__}-{kind}': partial(case, url) for case in (
+        states, states_crash, shared_edits, key_controls, incremental, macro_controls, check_controls, states_check)}
+    cases |= {
+        f'first-{kind}': partial(control, f'{kind}-first', many, {r: r + '_a' for r in ROLES}, url),
+        f'renamed-{kind}': partial(control, f'{kind}-renamed', many, dict(zip(ROLES, ('oak', 'elm', 'ash', 'fir', 'yew', 'bay', 'bud', 'fig'))), url),
+        f'unrelated-{kind}': partial(control, f'{kind}-unrelated', single, dict(app='report', middle='shape', leaf='unit'), url)}
+    cases |= {f'{case.__name__}-{kind}': partial(case, url) for case in (
+        target_controls, watched, selections, killed, below_dynamic, pipeline)}
+cases |= dict(states_damaged=partial(states_damaged, STORES[0][1]), state_without_result=state_without_result, sources=sources)
 try:
-    stores = [('file', f'file://{top}/shared')] + ([('reapi', remote)] if remote else [])
     (top / 'shared').mkdir(mode=0o700)
     (top / 'sources').mkdir(mode=0o700)
-    sources()
-    state_in_the_target()
-    state_without_result()
-    for kind, url in stores:
-        pipeline(url)
-        killed(url)
-        key_controls(url)
-        macro_controls(url)
-        below_dynamic(url)
-        target_controls(url)
-        check_controls(url)
-        watched(url)
-        incremental(url)
-        selections(url)
-        states(url)
-        if url.startswith('grpc:'):
-            crowded(url)
-        shared_edits(url)
-        control(f'{kind}-first', many, {r: r + '_a' for r in ROLES}, url)
-        control(f'{kind}-renamed', many, dict(zip(ROLES, ('oak', 'elm', 'ash', 'fir', 'yew', 'bay', 'bud', 'fig'))), url)
-        control(f'{kind}-unrelated', single, dict(app='report', middle='shape', leaf='unit'), url)
+    side_by_side({case: cases[case] for case in chosen or cases})
+    if remote and remote.startswith('grpc:') and not chosen:
+        # It measures how long things take.
+        crowded(remote)
 except BaseException:
     print('kept', top, file=sys.stderr)
     raise

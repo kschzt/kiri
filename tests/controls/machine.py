@@ -1,9 +1,12 @@
-"""What the controls need to know about Linux and macOS."""
+"""What the controls share, and what they need to know about Linux and macOS."""
+import multiprocessing
+from multiprocessing.connection import wait
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 
 MAC = sys.platform == 'darwin'
 SHARED = '.dylib' if MAC else '.so'
@@ -46,3 +49,23 @@ def running(variables=(), program=None):
         except OSError:
             pass
     return pids
+
+
+def side_by_side(cases):
+    """Run each case in a process of its own, as many at once as there are processors. The longest should come first."""
+    processors = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count()
+    waiting, working, failed = list(cases), {}, []
+    while waiting or working:
+        while waiting and len(working) < processors:
+            name = waiting.pop(0)
+            process = multiprocessing.get_context('fork').Process(target=cases[name])
+            sys.stdout.flush()
+            process.start()
+            working[process.sentinel] = name, process, time.monotonic()
+        for done in wait(working):
+            name, process, began = working.pop(done)
+            process.join()
+            print(f'{name}: {"failed" if process.exitcode else "done"} after {time.monotonic() - began:.0f} s', flush=True)
+            if process.exitcode:
+                failed.append(name)
+    assert not failed, ('failed', failed)
