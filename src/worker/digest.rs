@@ -122,7 +122,11 @@ impl Digests {
             let Some(d) = &self.dir else { return Ok(()) };
             let mut t = tempfile::NamedTempFile::new_in(d)?;
             t.write_all(&serde_json::to_vec(value)?)?;
-            t.persist(d.join(Blob::of(key)?.hash))?;
+            let slot = d.join(Blob::of(key)?.hash);
+            // ext4 writes a file that replaces another one to the disk before anybody else can
+            // make a file in the folder.
+            let _ = fs::remove_file(&slot);
+            t.persist(slot)?;
             Ok(())
         })();
     }

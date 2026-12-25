@@ -97,7 +97,7 @@ In ruff's leaf edit plain Cargo varied so much that only the size of the gain ca
 | Edit, target folder kept | 24 | 3 | 7.1 s (7.0–7.1) | 7.0 s (6.6–8.1) | 7.1 s (5.5–7.1) |
 | Same source, empty target folder | 4 | 2 and 3 | | 4.6 s (4.3–4.9) | 4.1 s (4.1–4.8) |
 
-**Kiri is still slower here:** by about a second with nothing stored, and by 1.6 s after an edit with four threads, where its work and the compiles share the processors. After the edit it goes on for 2 to 3 s to compress and store, and for 6 to 25 s with nothing stored before (5 to 12 s in the version before).
+**Kiri is still slower here:** by about a second with nothing stored, and by 1.6 s after an edit with four threads, where its work and the compiles share the processors. After the edit it goes on for 0.7 to 1.4 s to compress and store, and for about 3 s with nothing stored before (5 to 12 s in the version before).
 
 ## In production
 
