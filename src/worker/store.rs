@@ -8,6 +8,7 @@ use super::{
     stage::Item,
 };
 use crate::{
+    execution::pool::{Pool, QUEUE},
     remote::{is_packed, within, Copying, Remote, Unreachable, MOST, SILENT},
     Blob,
 };
@@ -29,10 +30,7 @@ use std::{
     },
     time::{Duration, SystemTime},
 };
-use tokio::{
-    runtime::Runtime,
-    sync::{watch, OnceCell},
-};
+use tokio::{runtime::Runtime, sync::OnceCell};
 
 /// For a question. What moves contents has no limit in all, see `unless_silent`.
 pub const LOOKUP: Duration = SILENT;
@@ -56,16 +54,14 @@ pub struct Tier {
     pub name: &'static str,
     url: String,
     instance: String,
-    /// It is there to run commands.
-    runs: bool,
+    /// If it is there to run commands.
+    pub pool: Option<Arc<Pool>>,
     /// The first connection, for which everybody waits.
     first: OnceCell<()>,
     /// Or why there is none.
     store: Mutex<Result<Arc<Store>, String>>,
     /// Whether somebody asks if the store answers again.
     asking: AtomicBool,
-    /// The same as `store`, for those who wait.
-    down: watch::Sender<bool>,
     /// How long to wait before asking the next time.
     pause: Mutex<Duration>,
 }
@@ -89,10 +85,13 @@ impl Stores {
             _ => own(),
         });
         let served = shared.clone().filter(|u| !u.starts_with("file://"));
-        let workers = served.map(|url| Tier::new("workers", url, &instance, true));
+        // Only for tests, which cannot wait that long.
+        let queue = set("KIRI_REMOTE_QUEUE").and_then(|v| v.parse().ok());
+        let pool = || Pool::new(queue.map_or(QUEUE, Duration::from_secs));
+        let workers = served.map(|url| Tier::new("workers", url, &instance, Some(pool())));
         let tiers = [("local", local), ("shared", shared)];
         let tiers = tiers.into_iter().filter_map(|(n, u)| Some((n, u?)));
-        let tiers = tiers.map(|(n, url)| Tier::new(n, url, &instance, false));
+        let tiers = tiers.map(|(n, url)| Tier::new(n, url, &instance, None));
         Self::new(tiers.collect(), workers)
     }
     fn new(tiers: Vec<Arc<Tier>>, workers: Option<Arc<Tier>>) -> io::Result<Self> {
@@ -106,7 +105,7 @@ impl Stores {
     }
     #[cfg(test)]
     pub fn at(url: &str) -> Self {
-        Self::new(vec![Tier::new("local", url.into(), "", false)], None).unwrap()
+        Self::new(vec![Tier::new("local", url.into(), "", None)], None).unwrap()
     }
     pub fn block_on<T>(&self, f: impl Future<Output = Result<T>>) -> Result<T> {
         self.runtime.block_on(f)
@@ -166,8 +165,11 @@ impl Stores {
         if !e.is::<Unreachable>() {
             return;
         }
-        *tier.store.lock().unwrap() = Err(format!("{:#}", e.root_cause()));
-        tier.down.send_replace(true);
+        let why = e.root_cause().to_string();
+        *tier.store.lock().unwrap() = Err(why.clone());
+        if let Some(pool) = &tier.pool {
+            pool.lose(why);
+        }
         if !tier.asking.swap(true, Relaxed) {
             let tier = Arc::clone(tier);
             // One that fails again and again is asked less and less often: each time that it
@@ -184,7 +186,9 @@ impl Stores {
                     if store.is_ok() {
                         // First this: another failure after it needs somebody who asks.
                         tier.asking.store(false, Relaxed);
-                        tier.down.send_replace(false);
+                        if let Some(pool) = &tier.pool {
+                            pool.regain();
+                        }
                         *tier.store.lock().unwrap() = store;
                         return;
                     }
@@ -196,26 +200,21 @@ impl Stores {
     }
 }
 impl Tier {
-    fn new(name: &'static str, url: String, instance: &str, runs: bool) -> Arc<Self> {
+    fn new(name: &'static str, url: String, instance: &str, pool: Option<Pool>) -> Arc<Self> {
         Arc::new(Self {
             name,
             url,
             instance: instance.into(),
-            runs,
+            pool: pool.map(Arc::new),
             first: OnceCell::new(),
             store: Mutex::new(Err(String::new())),
             asking: AtomicBool::new(false),
-            down: watch::Sender::new(false),
             pause: Mutex::default(),
         })
     }
     /// A server that other machines use too. Kiri's own store has rules for what goes first.
     pub fn is_server(&self) -> bool {
         !self.url.starts_with("file://")
-    }
-    /// Turns true when somebody finds that it does not answer.
-    pub fn down(&self) -> watch::Receiver<bool> {
-        self.down.subscribe()
     }
     fn up(&self) -> bool {
         !self.first.initialized() || self.store.lock().unwrap().is_ok()
@@ -233,7 +232,7 @@ impl Tier {
     async fn connect(&self, ask: bool) -> Result<Arc<Store>, String> {
         let store = within(LOOKUP, async {
             let store = Store::new(&self.url, &self.instance).await?;
-            if self.runs {
+            if self.pool.is_some() {
                 ensure!(store.runs().await?, "the service has no workers");
             } else if ask {
                 store.answers().await?;
@@ -242,8 +241,8 @@ impl Tier {
         });
         let asks = async {
             let store = store.await?;
-            if let (true, true, Store::Remote(r)) = (self.runs, ask, &*store) {
-                remote::ask(r.clone()).await?;
+            if let (Some(pool), true, Store::Remote(r)) = (&self.pool, ask, &*store) {
+                remote::ask(r.clone(), pool.queue).await?;
             }
             Ok(store)
         };

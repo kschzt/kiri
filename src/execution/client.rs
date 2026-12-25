@@ -1,6 +1,7 @@
 //! Runs one shell script as a REAPI action. No retry ever starts the command on this machine.
 //! An error that is `Unreachable` says that the service has no workers for anybody now.
 use super::{
+    pool::{Pool, Running},
     tree::{insert, Inputs},
     wire as x,
 };
@@ -14,15 +15,12 @@ use prost::Message;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    future::{pending, Future},
+    future::Future,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
-use tokio::{
-    sync::watch,
-    time::{timeout_at, Instant},
-};
+use tokio::time::{timeout_at, Instant};
 use tonic::{
     client::Grpc, codec::ProstCodec, codegen::http::uri::PathAndQuery, transport::Channel, Code,
     Request, Status, Streaming,
@@ -31,8 +29,7 @@ use tonic::{
 const EXECUTE: &str = "/build.bazel.remote.execution.v2.Execution/Execute";
 const WAIT: &str = "/build.bazel.remote.execution.v2.Execution/WaitExecution";
 const ATTEMPTS: u32 = 5;
-/// How long an action may wait for a worker, and an answer may be late.
-const QUEUE: Duration = Duration::from_secs(60);
+const QUEUED: i32 = 2;
 const EXECUTING: i32 = 3;
 const SCRIPT: &str = ".kiri/run.sh";
 
@@ -42,13 +39,12 @@ pub struct Client {
     instance: String,
     /// How long a worker may take for one action.
     limit: Duration,
-    /// True while somebody else has found that there are no workers.
-    down: watch::Receiver<bool>,
+    pool: Arc<Pool>,
 }
 /// How far an action is.
-struct Course {
+struct Course<'a> {
     operation: Option<String>,
-    running: bool,
+    running: Option<Running<'a>>,
     /// It has to be further by then.
     until: Instant,
 }
@@ -101,14 +97,14 @@ async fn open<I: Message + Send + Sync + 'static>(
 
 impl Client {
     /// Execute where `cas` stores, on its connection.
-    pub fn over(cas: Arc<Remote>, limit: Duration, down: watch::Receiver<bool>) -> Self {
+    pub fn over(cas: Arc<Remote>, limit: Duration, pool: Arc<Pool>) -> Self {
         let (channel, instance) = cas.channel();
         Self {
             cas,
             channel,
             instance,
             limit,
-            down,
+            pool,
         }
     }
     /// Whether a worker takes this script now, and it ends well.
@@ -224,8 +220,8 @@ impl Client {
     async fn execute(&self, action: &Blob) -> Result<x::ExecuteResponse> {
         let mut at = Course {
             operation: None,
-            running: false,
-            until: Instant::now() + QUEUE,
+            running: None,
+            until: Instant::now() + self.pool.queue,
         };
         for attempt in 0..ATTEMPTS {
             if attempt > 0 {
@@ -268,30 +264,29 @@ impl Client {
         Err(anyhow!("lost contact after {ATTEMPTS} attempts").context(Unreachable))
     }
     /// What the service says next, unless it is silent for too long.
-    async fn in_time<T>(&self, at: &Course, next: impl Future<Output = T>) -> Result<T> {
-        let mut down = self.down.clone();
-        let others = async {
+    async fn in_time<T>(&self, at: &Course<'_>, next: impl Future<Output = T>) -> Result<T> {
+        let waits = at.running.is_none();
+        let queue = self.pool.queue;
+        let why = tokio::select! {
+            next = timeout_at(at.until, next) => match next {
+                Ok(next) => return Ok(next),
+                // The others get their turn, and only this one has waited too long.
+                Err(_) if waits && self.pool.ran_since(at.until - queue) => {
+                    bail!("every worker was busy for {} s", queue.as_secs())
+                }
+                Err(_) if waits => "the service has no workers".into(),
+                Err(_) => "the service does not say how the action ended".into(),
+            },
             // Whoever waits for a worker need not find out alone that there is none.
-            if at.running || down.wait_for(|down| *down).await.is_err() {
-                pending::<()>().await;
-            }
+            why = self.pool.lost(), if waits => why,
         };
-        let none = if at.running {
-            "the service does not say how the action ended"
-        } else {
-            "no worker took the action"
-        };
-        tokio::select! {
-            next = timeout_at(at.until, next) => next.map_err(|_| anyhow!(none)),
-            () = others => Err(anyhow!(none)),
-        }
-        .context(Unreachable)
+        Err(anyhow!(why).context(Unreachable))
     }
     /// Follow one stream. `None` means it ended or broke before the operation finished.
-    async fn follow(
-        &self,
+    async fn follow<'a>(
+        &'a self,
         stream: &mut Streaming<x::Operation>,
-        at: &mut Course,
+        at: &mut Course<'a>,
     ) -> Result<Option<x::ExecuteResponse>> {
         loop {
             let op = match self.in_time(at, stream.message()).await? {
@@ -304,15 +299,28 @@ impl Client {
             let stage = op
                 .metadata
                 .and_then(|m| x::Stage::decode(m.value.as_slice()).ok());
-            if !at.running && stage.is_some_and(|s| s.stage == EXECUTING) {
-                at.running = true;
-                // The service ends an action that takes longer, and says so.
-                at.until = Instant::now() + self.limit + QUEUE;
+            match (stage.map(|s| s.stage), &at.running) {
+                (Some(EXECUTING), None) => {
+                    at.running = Some(self.pool.start());
+                    // The service ends an action that takes longer, and says so.
+                    at.until = Instant::now() + self.limit + self.pool.queue;
+                }
+                // Its worker went away.
+                (Some(QUEUED), Some(_)) => {
+                    at.running = None;
+                    at.until = Instant::now() + self.pool.queue;
+                }
+                _ => {}
             }
             if op.done {
                 ensure!(op.error.is_none(), "remote operation failed");
                 let any = op.response.context("operation without a response")?;
-                return Ok(Some(x::ExecuteResponse::decode(any.value.as_slice())?));
+                let done = x::ExecuteResponse::decode(any.value.as_slice())?;
+                // Not every service says when an action starts.
+                if at.running.is_none() && done.result.is_some() {
+                    at.running = Some(self.pool.start());
+                }
+                return Ok(Some(done));
             }
         }
     }

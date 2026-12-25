@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Start NativeLink in DIR for remote_runs.py: on port 50051 with a worker, on 50061 without.
+# Start NativeLink in DIR for remote_runs.py: on port 50051 with a worker, on 50061 without, and
+# on 50071 with one that takes a single action at a time.
 set -euo pipefail
 mkdir -p "$1"; cd "$1"
 version=1.10.3
@@ -39,6 +40,11 @@ X
   done
   cat "$1.log"; exit 1
 }
-start with 50051 "{ local: { worker_api_endpoint: { uri: 'grpc://127.0.0.1:50052' }, cas_fast_slow_store: 'files',
-  upload_action_result: { ac_store: 'ac' }, work_directory: '$PWD/actions', platform_properties: {} } }"
+worker() { # NAME PORT MOST
+  echo "{ local: { worker_api_endpoint: { uri: 'grpc://127.0.0.1:$(($2 + 1))' }, cas_fast_slow_store: 'files',
+    upload_action_result: { ac_store: 'ac' }, work_directory: '$PWD/$1/actions', platform_properties: {},
+    max_inflight_tasks: $3 } }"
+}
+start with 50051 "$(worker with 50051 0)"
 start without 50061 ''
+start single 50071 "$(worker single 50071 1)"

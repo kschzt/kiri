@@ -23,6 +23,7 @@ use super::{
 use crate::{
     execution::{
         client::{Client, Done},
+        pool::Pool,
         tree::Inputs,
     },
     remote::{Remote, Unreachable},
@@ -93,12 +94,13 @@ pub fn run<A: Action>(
     }
     let job = action.job()?;
     let done = stores.block_on(async {
-        let Store::Remote(service) = &*workers.open().await? else {
+        let store = workers.open().await?;
+        let (Store::Remote(service), Some(pool)) = (&*store, &workers.pool) else {
             bail!("a folder has no workers");
         };
         let limit = request.var(LIMIT).and_then(|v| v.to_str()?.parse().ok());
         let limit = limit.map_or(USUAL, Duration::from_secs);
-        let client = Client::over(service.clone(), limit, workers.down());
+        let client = Client::over(service.clone(), limit, pool.clone());
         let job = job?;
         tokio::select! {
             done = job.run(&client, services) => done,
@@ -118,6 +120,11 @@ pub fn run<A: Action>(
             let away = status.is_some_and(|s| s.code() == tonic::Code::Unavailable);
             let e = if away { e.context(Unreachable) } else { e };
             stores.failed(workers, &e);
+            if e.is::<Unreachable>() {
+                let why = e.root_cause();
+                let text = format!("building here and not on remote workers: {why}");
+                services.events.say(text);
+            }
             let mut event = action.event("remote_declined");
             event["reason"] = json!(format!("{e:#}"));
             (event, None)
@@ -127,10 +134,10 @@ pub fn run<A: Action>(
     run
 }
 /// Whether a worker takes an action now and can run commands like those of this machine.
-pub async fn ask(service: Arc<Remote>) -> Result<()> {
-    let down = tokio::sync::watch::channel(false).1;
+pub async fn ask(service: Arc<Remote>, queue: Duration) -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let client = Client::over(service, USUAL, down);
+    // Its own pool: the workers count as lost until this ends well.
+    let client = Client::over(service, USUAL, Pool::new(queue).into());
     client.ask(&format!("{ENTER}exit 0\n"), tmp.path()).await
 }
 

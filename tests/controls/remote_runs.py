@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Build a small workspace on a REAPI service and compare it with plain Cargo.
 
-    remote_runs.py WORKER SDK_BIN grpc://HOST:PORT INSTANCE [URL [FOLDER]]
+    remote_runs.py WORKER SDK_BIN grpc://HOST:PORT INSTANCE [URL [FOLDER [SINGLE]]]
 
 Every compile must run remotely, make the bytes of a plain build and be restored by a local build,
 unless a worker could give another result. Build scripts run here. URL is a service without workers. FOLDER is where the service
-keeps what it receives: no value of a user's variable may be in it. SDK_BIN holds the real rustc
+keeps what it receives: no value of a user's variable may be in it. SINGLE is a service whose only
+worker takes one action at a time. SDK_BIN holds the real rustc
 and cargo of one toolchain. The service needs none, and no C toolchain either.
 """
 import hashlib
@@ -26,7 +27,7 @@ from pathlib import Path
 
 worker, sdk = (Path(p).resolve(strict=True) for p in sys.argv[1:3])
 url, instance = sys.argv[3:5]
-idle, kept_in = sys.argv[5:6], sys.argv[6:7]
+idle, kept_in, single = sys.argv[5:6], sys.argv[6:7], sys.argv[7:8]
 LIBRARIES = {'plain', 'exports', 'expands', 'generated', 'placed', 'outside', 'assembled', 'native',
              'asks', 'traces', 'away', 'relays', 'flagged'}
 TOKEN = uuid.uuid4().hex
@@ -204,6 +205,13 @@ for n in ASKS:
 FILES['declares/build.rs'] = 'fn main() {\n    println!("cargo::rerun-if-changed={}/.mytoken", std::env::var("HOME").unwrap());\n}\n'
 FILES['declares/src/lib.rs'] = 'pub const FIVE: i32 = derives::five!();\n'
 DEPENDS['declares'] = ['derives']
+# One compile keeps the only worker busy, longer than the many beside it may wait.
+MANY = [f'many{i}' for i in range(8)]
+FILES['long/src/lib.rs'] = FILES['sleeps/src/lib.rs'].replace('9_000_000', '30_000_000')
+DEPENDS['long'] = []
+for n, deps in (('before', []), *((n, ['before']) for n in MANY), ('after', ['long']), ('later', ['after'])):
+    FILES[f'{n}/src/lib.rs'] = f'pub const NAME: &str = "{n}";\n'
+    DEPENDS[n] = deps
 
 
 class Workspace:
@@ -552,16 +560,37 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
         code, messages, _, rows = ws.build(remote=True, only=('-p', 'sleeps'), url=at, **more)
         assert code == 0, messages
         said = [r for r in reasons(rows) if 'no answer' in r[1]]
+        line = told(messages)
         waits.append(f'{what} {ws.took:.0f} s')
-        return ws.took, said
+        return ws.took, said, line
+
+    def told(messages):
+        return [l for l in messages if 'not on remote workers' in l]
 
     waits = []
     for at in idle:
-        took, said = alone('no workers', at)
-        assert 60 < took < 100 and said, (took, said)
+        took, said, line = alone('no workers', at)
+        assert 60 < took < 100 and said and len(line) == 1 and 'the service has no workers' in line[0], (took, said, line)
     with Relay(url) as relay:
-        took, said = alone('silence', relay.url, KIRI_REMOTE_TIMEOUT='20')
-        assert relay.silent and took < 140 and said, (relay.silent, took, said)
+        took, said, line = alone('silence', relay.url, KIRI_REMOTE_TIMEOUT='20')
+        assert relay.silent and took < 140 and said and len(line) == 1, (relay.silent, took, said, line)
+
+    # A busy service is no dead one: who waited too long comes home alone.
+    for at in single:
+        names = ['long', 'before', *MANY, 'after', 'later']
+        for name in names:
+            ws.write(f'{name}/src/lib.rs', FILES[f'{name}/src/lib.rs'] + f'// {uuid.uuid4()}\n')
+        time.sleep(2.1)
+        only = ('-j', '12', *(w for n in names for w in ('-p', n)))
+        code, messages, plain, _ = ws.build(only=only)
+        assert code == 0, messages
+        code, remote_messages, remote, rows = ws.build(remote=True, only=only, url=at, KIRI_REMOTE_QUEUE='5')
+        assert code == 0 and remote_messages == messages and remote == plain, (remote_messages, reasons(rows))
+        home = {r['crate']: r['reason'] for r in rows if r.get('phase') == 'library_remote_declined'}
+        assert home and set(home.values()) == {'every worker was busy for 5 s'}, home
+        there = crates(rows, 'library_remote')
+        assert there | set(home) == set(names) and {'long', 'later'} <= there, reasons(rows)
+        waits.append(f'busy {ws.took:.0f} s, {len(home)} of {len(names)} came home')
 
 print(f'remote runs: {len(expected)} compiles run remotely (late at first: {sorted(late)}) and restored locally, '
       f'bytes equal plain Cargo; {len(ASKS) - len(HERE)} of {len(ASKS)} macros too; {waits}')
