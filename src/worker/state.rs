@@ -49,7 +49,7 @@ const LOAD: u64 = 300 << 20;
 const ASK: Duration = Duration::from_millis(250);
 /// How many states a store keeps for each command. More would be nearer still where many
 /// branches are built at the same time, but each takes room, and a load asks for all of them.
-const KEPT: u64 = 8;
+const KEPT: u64 = 16;
 /// How often a load looks at how fast it is.
 const LOOK: Duration = Duration::from_millis(10);
 
@@ -85,11 +85,14 @@ impl Place {
         self.pieces.iter().map(|b| b.size).sum()
     }
 }
-/// Whether state of a compile that read `all` files is worth storing if the nearest one has so
-/// many `changed`. That many are half the square root: 1 of 4, 5 of 100, 15 of 900. With a
-/// fixed part of the files, large crates would hardly ever store any.
-fn far(changed: usize, all: usize) -> bool {
-    changed > 0 && 4 * changed * changed >= all
+/// Whether state is worth storing, of a compile that read `all` files and `took` so long, if
+/// the nearest one has so many `changed`, and a compile takes so long `without`.
+/// Many are half the square root: 1 of 4, 5 of 100, 15 of 900. With a fixed part of the files,
+/// large crates would hardly ever store any. But one file that is used everywhere can cost as
+/// much, and the next compile from the old state would pay for it again. So it is also worth it
+/// if the old one left more than a quarter of the work.
+fn better(changed: usize, all: usize, took: u64, without: u64) -> bool {
+    changed > 0 && (4 * changed * changed >= all || 4 * took > without)
 }
 /// The list and `n` pieces. A store keeps files with such names as they are.
 fn names(n: usize) -> Vec<String> {
@@ -517,8 +520,9 @@ pub fn store(
         // A compile that crashed over the state ran without.
         let before = recall(services, command).filter(|_| crashed.is_none());
         let mut known = before.unwrap_or_default();
+        let took = cost.elapsed.as_millis() as u64;
         known.folder = name(folder)?;
-        known.ms = known.ms.max(cost.elapsed.as_millis() as u64);
+        known.ms = known.ms.max(took);
         // Also if nothing is stored: the next compile need not ask then.
         remember(services, command, &known);
         let session = latest(folder, lock)?;
@@ -534,9 +538,13 @@ pub fn store(
         let near = slots.filter_map(|(i, p)| Some((p.as_ref()?.changed(read), i)));
         let near = near.min();
         changed = near.map(|(n, _)| n);
+        let better = |n, i: usize| {
+            let without = there[i].as_ref().map_or(0, |p| p.ms);
+            better(n, read.len(), took, without)
+        };
         let slot = match (crashed, near) {
             (Some(slot), _) => slot,
-            (None, Some((n, i))) if !far(n, read.len()) => {
+            (None, Some((n, i))) if !better(n, i) => {
                 let used = async |db: &Store| db.used(&keys[i]);
                 let _ = services.stores.everywhere(used, |_, _| ());
                 return Ok(Err("a stored state is nearly as good"));
@@ -646,9 +654,12 @@ mod tests {
         }
     }
     #[test]
-    fn state_is_stored_when_the_nearest_is_far() {
-        let least = |all| (0..).find(|n| far(*n, all)).unwrap();
+    fn state_is_stored_when_the_nearest_is_far_or_left_much_to_do() {
+        let least = |all| (0..).find(|n| better(*n, all, 0, 9)).unwrap();
         assert_eq!([1, 4, 5, 16, 100, 900].map(least), [1, 1, 2, 2, 5, 15]);
+        assert!(better(1, 900, 26, 100) && !better(1, 900, 25, 100));
+        // The next compile would start from the same sources with either.
+        assert!(!better(0, 900, 100, 100));
     }
     #[test]
     fn the_state_with_the_fewest_changed_files_is_nearest() {
@@ -682,7 +693,7 @@ mod tests {
         let text = serde_json::to_vec(&place(Files::new(), 0)).unwrap();
         let sent = services.stores.block_on(async {
             let db = services.stores.tiers()[0].open().await?;
-            for (key, text) in [(&keys[1], &text[..]), (&keys[2], b"{")] {
+            for (key, text) in [(&keys[1], &text[..]), (&keys[2], b"{"), (&keys[15], &text)] {
                 let item = Item {
                     name: LIST.into(),
                     mode: 0o644,
@@ -700,7 +711,7 @@ mod tests {
             let there = stored(&services, &command).unwrap();
             (0..there.len()).filter(|i| there[*i].is_some()).collect()
         };
-        assert_eq!(kept(), [1]);
+        assert_eq!(kept(), [1, 15]);
         // Now the entries themselves.
         for e in fs::read_dir(dir.join("store/entries")).unwrap() {
             fs::write(e.unwrap().path(), "{").unwrap();

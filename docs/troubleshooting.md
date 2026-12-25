@@ -134,7 +134,7 @@ Crates that compile in under half a second have no such event: their state is ne
 
 | Reason | Meaning |
 |---|---|
-| `a stored state is nearly as good` | Few files changed since. The usual case after a small edit. |
+| `a stored state is nearly as good` | Few files changed since, and it saved most of the compile. The usual case after a small edit. |
 | `compiling without state is about as quick` | The crate is small. |
 | `the sources of LIBRARY are not known` | Plain Cargo or an older Kiri filled this target folder, or it was copied here from another path. Kiri can't tell how near the state would be to others, so it stores none. The crate's result is stored as usual. An empty target folder ends it. |
 | `rustc's lock was not seen` | The compile was over in a moment. |

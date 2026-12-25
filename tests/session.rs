@@ -1873,13 +1873,14 @@ fn state_goes_before_results() {
     let app = tmp.path().canonicalize().unwrap().join("app");
     package(&app, "app", "");
     let store = app.join("cache/kiri/store");
-    let build = |edit: u32| {
-        // All of it changes.
+    let build = |edit: u32, slow: u32| {
+        // All of these change.
         let functions: String = (0..3000)
             .map(|n| format!("pub fn f{n}(x: u32) -> u32 {{ x + {n} + {edit} }}\n"))
             .collect();
         // Seconds on any machine: that of a compile that is done in a moment is not stored.
-        let slow = format!("#[allow(long_running_const_eval)] pub const SLOW: u64 = {{ let (mut x, mut i) = ({edit}, 0); while i < 1_500_000 {{ x = x ^ (x << 1) ^ i; i += 1; }} x }};\n");
+        // Most of the compile, unless the state has it.
+        let slow = format!("#[allow(long_running_const_eval)] pub const SLOW: u64 = {{ let (mut x, mut i) = ({slow}, 0); while i < 9_000_000 {{ x = x ^ (x << 1) ^ i; i += 1; }} x }};\n");
         // Four more files, so that a change of this one leaves the state nearly as good.
         let others: String = (0..4).map(|n| format!("mod m{n};\n")).collect();
         for n in 0..4 {
@@ -1908,22 +1909,25 @@ fn state_goes_before_results() {
         let files = fs::read_dir(store.join("objects")).unwrap();
         files.map(|f| f.unwrap().metadata().unwrap().len()).sum()
     };
-    assert_eq!(build(1), ["state_not_loaded", "state_stored"]);
+    assert_eq!(build(1, 1), ["state_not_loaded", "state_stored"]);
     // That is near enough, so it is not stored again.
-    assert_eq!(build(2), ["state_loaded", "state_not_stored"]);
+    assert_eq!(build(2, 1), ["state_loaded", "state_not_stored"]);
+    // One file changed here too, but the state left most of the work, so the next one is spared.
+    assert_eq!(build(2, 2), ["state_loaded", "state_stored"]);
+    assert_eq!(build(3, 2), ["state_loaded", "state_not_stored"]);
     // The state of the first build leads nowhere now, so it goes before anything else.
     fs::remove_dir_all(store.join("entries")).unwrap();
     fs::create_dir(store.join("entries")).unwrap();
-    assert_eq!(build(3), ["state_not_loaded", "state_stored"]);
+    assert_eq!(build(4, 2), ["state_not_loaded", "state_stored"]);
     let both = size();
     trim(&store, 0, both).unwrap();
     assert!(size() < both);
-    assert_eq!(build(3), ["library_hit"]);
+    assert_eq!(build(4, 2), ["library_hit"]);
     // Enough for the latest result, but not for its state too.
     trim(&store, 0, size() / 2).unwrap();
-    assert_eq!(build(3), ["library_hit"]);
-    assert_eq!(build(4), ["state_not_loaded", "state_stored"]);
-    assert_eq!(build(5)[0], "state_loaded");
+    assert_eq!(build(4, 2), ["library_hit"]);
+    assert_eq!(build(5, 2), ["state_not_loaded", "state_stored"]);
+    assert_eq!(build(6, 2)[0], "state_loaded");
 }
 
 /// A changed linker can make another program, but rustc is done with its state before it links.

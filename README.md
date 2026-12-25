@@ -83,7 +83,7 @@ Linux on x86-64 and ARM64, and macOS on Apple Silicon, with Rust 1.94 or later. 
 - **Your own store** holds 10 GB. A shared one is as large as you make it.
 - **A store that hangs** costs a build 3 seconds once, or 30 while something is being sent.
 - **Each build script** takes about 12 MB more in the target folder, because a copy of Kiri starts it. On file systems that share copied blocks it takes nothing.
-- **State of eight versions** is kept for each of your crates and commands, and none for crates that compile in under half a second.
+- **State of sixteen versions** is kept for each of your crates and commands, and none for crates that compile in under half a second.
 
 When something is built again and you don't see why, look at [troubleshooting](docs/troubleshooting.md).
 

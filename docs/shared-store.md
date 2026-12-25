@@ -43,7 +43,7 @@ To see your own numbers, look at the network counters of the server before and a
 
 > room = (first build × kinds of builds) + (sent after an edit × builds in the time you want to look back)
 
-A week is a good start. Compiler state is part of it if your machines build incrementally: a server keeps up to eight states of each of your larger crates for each kind of build.
+A week is a good start. Compiler state is part of it if your machines build incrementally: a server keeps up to sixteen states of each of your larger crates for each kind of build.
 
 NativeLink keeps files as they are, also when they [travel compressed](cache.md#local-and-shared-stores). Only state is packed before it is sent.
 
@@ -87,7 +87,7 @@ With an instance name, set `KIRI_STORE_INSTANCE=main` as well.
 Let size decide, not age. Dependencies are the oldest files in a store and the most useful: every new machine reads them. A server that drops what was unused the longest keeps them by itself.
 
 - **Results** are worth keeping as long as somebody builds that source: the main branch, open branches, a release that is still maintained. Older ones go by themselves.
-- **Compiler state** is only read when a crate is compiled, so on its own it would look unused. That is why Kiri asks for the state of every crate whose result it takes from the server, which counts as a use. Of each command it keeps at most eight states and replaces the oldest.
+- **Compiler state** is only read when a crate is compiled, so on its own it would look unused. That is why Kiri asks for the state of every crate whose result it takes from the server, which counts as a use. Of each command it keeps at most sixteen states and replaces the oldest.
 - **Nothing has to be cleaned up** after a branch is deleted or a compiler is updated. Its results are no longer used and go first.
 
 You can empty the store at any time. The next builds compile and fill it again.
