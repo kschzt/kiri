@@ -295,8 +295,14 @@ pub fn candidates(dirs: &[PathBuf], linked: &BTreeSet<PathBuf>) -> BTreeSet<Path
     found
 }
 /// Library names in a search directory. A new one can take the place of the file
-/// that was linked; the contents of that file are keyed separately.
-pub fn names(dir: &Path) -> BTreeSet<OsString> {
+/// that was linked; the contents of that file are keyed separately. An object file is only
+/// looked for by its full name, so one can only take the place of another with that name.
+/// On macOS rustc leaves many beside the libraries, with new names after each compile.
+pub fn names(dir: &Path, linked: &BTreeSet<PathBuf>) -> BTreeSet<OsString> {
+    let taken = |n: &OsStr| {
+        let mut names = linked.iter().filter_map(|p| p.file_name());
+        names.any(|l| l.eq_ignore_ascii_case(n))
+    };
     fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -305,7 +311,7 @@ pub fn names(dir: &Path) -> BTreeSet<OsString> {
         .filter(|n| {
             Path::new(n)
                 .extension()
-                .is_some_and(|x| ENDINGS.iter().any(|e| x == *e))
+                .is_some_and(|x| ENDINGS.iter().any(|e| x == *e) && (x != "o" || taken(n)))
         })
         .collect()
 }
@@ -318,6 +324,19 @@ mod tests {
         let text = "-Wl,-x,\"/a b/c\" '-L/d e'\n\t@in\\ side \"it's\"\n";
         let want = ["-Wl,-x,/a b/c", "-L/d e", "@in side", "it's"];
         assert_eq!(unquoted(text), want);
+    }
+    #[test]
+    fn an_object_counts_if_one_with_its_name_was_linked() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in ["libx.a", "libx.so", "x.o", "app-1.2.rcgu.o", "x.rs"] {
+            fs::write(dir.path().join(n), "").unwrap();
+        }
+        let names = |linked: &str| {
+            let linked = [PathBuf::from(linked)].into();
+            Vec::from_iter(names(dir.path(), &linked))
+        };
+        assert_eq!(names("/a/libx.a"), ["libx.a", "libx.so"]);
+        assert_eq!(names("/a/x.o"), ["libx.a", "libx.so", "x.o"]);
     }
     #[test]
     fn only_linker_choices_select_programs() {

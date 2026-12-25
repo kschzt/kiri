@@ -194,7 +194,9 @@ impl Job<'_> {
         for (kind, dir) in &u.search {
             files.extend(library_files(kind, dir)?.into_iter().flatten());
             if u.links {
-                files.extend(linker::names(dir).iter().map(|n| dir.join(n)));
+                // The objects are among those files.
+                let names = linker::names(dir, &BTreeSet::new());
+                files.extend(names.iter().map(|n| dir.join(n)));
             }
         }
         Ok(files)
