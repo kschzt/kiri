@@ -6,6 +6,7 @@ use super::{
     toolchain::{executable, own},
 };
 use std::{
+    ffi::OsStr,
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -22,6 +23,10 @@ pub fn behind(request: &Request) -> Option<PathBuf> {
     if request.script {
         return None;
     }
+    started(request, request.tool(), "rustc")
+}
+/// The program of the toolchain that is started if `tool` is the proxy for `name`.
+pub fn started(request: &Request, tool: &OsStr, name: &str) -> Option<PathBuf> {
     let dir = Path::new(request.var("RUSTUP_HOME")?).join("toolchains");
     // A path stays what it is.
     let dir = dir.join(request.var("RUSTUP_TOOLCHAIN")?);
@@ -30,17 +35,17 @@ pub fn behind(request: &Request) -> Option<PathBuf> {
     if !request.split(LIBRARIES).contains(&dir.join("lib")) {
         return None;
     }
-    let file = executable(request, request.tool()).ok()?;
-    if !proxy(&file) && !proxy(&homebrew(&fs::read_to_string(&file).ok()?)?) {
+    let file = executable(request, tool).ok()?;
+    if !proxy(&file, name) && !proxy(&homebrew(&fs::read_to_string(&file).ok()?)?, name) {
         return None;
     }
-    let rustc = dir.join("bin/rustc");
-    (own(&rustc)? == dir.canonicalize().ok()?).then_some(rustc)
+    let program = dir.join("bin").join(name);
+    (own(&program)? == dir.canonicalize().ok()?).then_some(program)
 }
 /// rustup is one program with many names, and goes by the one it is started with.
-fn proxy(file: &Path) -> bool {
+fn proxy(file: &Path, name: &str) -> bool {
     let which = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
-    file.file_name().is_some_and(|n| n == "rustc")
+    file.file_name().is_some_and(|n| n == name)
         && own(file).is_some()
         && which(file) == which(&file.with_file_name("rustup"))
 }

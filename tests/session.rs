@@ -2897,15 +2897,16 @@ fn doctests_of_the_last_build_stay_in_a_small_store() {
     let store = app.join("cache/kiri/store");
     let doctests = "/// ```\n/// assert_eq!(1, 1);\n/// ```\npub fn a() {}\n\
                     /// ```\n/// assert_eq!(2, 2);\n/// ```\npub fn b() {}\n";
-    // How many doctests are restored, and how many are stored.
+    // How many doctests are restored, and how many are stored. Prints why they ran.
     let test = || {
         let log = app.join("events");
         let _ = fs::remove_file(&log);
         let mut test = kiri(&app);
-        test.args(["test", "--doc"]).env("CI", "true");
+        test.args(["test", "--doc", "-v"]).env("CI", "true");
         let out = test.env("KIRI_NATIVE_METRICS", &log).output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(text.contains("2 passed"), "{out:?}");
+        eprintln!("{:#?}", told(&out.stderr));
         let all = events(&log);
         ["library_hit", "library_published"].map(|phase| {
             let doctest = |e: &&serde_json::Value| e["crate"] == "rust_out" && e["phase"] == phase;
