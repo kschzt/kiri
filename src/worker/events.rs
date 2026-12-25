@@ -4,9 +4,9 @@ use crate::Blob;
 use serde_json::{json, Value};
 use std::{
     env,
-    fs::{self, File},
-    io::Write,
-    path::PathBuf,
+    fs::File,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
         Mutex,
@@ -30,10 +30,21 @@ fn later() -> Option<PathBuf> {
 }
 /// What they had left. Whoever takes it tells it.
 pub fn take_left() -> Option<String> {
-    let path = later()?;
-    let text = fs::read_to_string(&path).ok()?;
-    let _ = fs::remove_file(path);
-    Some(text)
+    take(&later()?).ok().filter(|t| !t.is_empty())
+}
+/// The file stays: a session that has it open may be about to write.
+fn take(path: &Path) -> io::Result<String> {
+    let mut f = File::options().read(true).write(true).open(path)?;
+    f.lock()?;
+    let mut text = String::new();
+    f.read_to_string(&mut text)?;
+    f.set_len(0)?;
+    Ok(text)
+}
+fn add(path: &Path, lines: &[String]) -> io::Result<()> {
+    let mut f = File::options().append(true).create(true).open(path)?;
+    f.lock()?;
+    f.write_all((lines.join("\n") + "\n").as_bytes())
 }
 impl Events {
     pub fn from_env() -> Self {
@@ -105,10 +116,7 @@ impl Events {
     /// For the end of a session: nobody was there to hear this. `all`: somebody will ask.
     pub fn leave(&self, last: &[String], all: bool) {
         if all || self.later.load(Relaxed) {
-            let file = |p| File::options().append(true).create(true).open(p).ok();
-            if let Some(mut f) = later().and_then(file) {
-                let _ = f.write((last.join("\n") + "\n").as_bytes());
-            }
+            let _ = later().map(|p| add(&p, last));
         }
     }
     /// What nobody has told the user yet.
@@ -188,4 +196,26 @@ fn describe(request: &Request) -> Value {
         "argv_cwd_digest": Blob::of(&(&request.program, args, &request.cwd)).ok(),
         "extern_count": args.iter().filter(|s| *s == "--extern").count(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sessions end while others start.
+    #[test]
+    fn what_is_left_is_told_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = &dir.path().join("to-tell");
+        let line = ["lost".to_owned()];
+        let count = || take(path).map_or(0, |t| t.lines().count());
+        let told: usize = std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| (0..500).for_each(|_| add(path, &line).unwrap()));
+            }
+            let readers = [0; 2].map(|_| s.spawn(|| (0..1000).map(|_| count()).sum::<usize>()));
+            readers.into_iter().map(|r| r.join().unwrap()).sum()
+        });
+        assert_eq!(told + count(), 2000);
+    }
 }

@@ -571,7 +571,9 @@ fn what_an_earlier_session_left_to_say_is_said_once() {
         let said = String::from_utf8(said).unwrap();
         said.matches("kiri: some results were not stored").count()
     };
-    assert_eq!((build(), left.exists(), build()), (1, false, 0));
+    assert_eq!(build(), 1);
+    assert_eq!(fs::read_to_string(&left).unwrap(), "");
+    assert_eq!(build(), 0);
 }
 /// What was compiled until then waits, and is stored.
 #[test]
