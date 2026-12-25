@@ -1,0 +1,584 @@
+//! Runs a command on a REAPI worker, at the service that is also the shared store.
+//!
+//! The worker gets the files of this machine, at the paths they have here, so the result is
+//! what this machine would make. What a command reads is known only when it has run. So
+//! `watch` runs it there and tells what it asked for. A file that is here and was not there
+//! is sent, and the command runs again. Whatever else the worker did not have, or may have
+//! had differently, means that the result does not count and the command runs here.
+mod compile;
+#[cfg(target_os = "linux")]
+pub mod watch;
+
+use super::{
+    asked,
+    digest::each,
+    executor::{Request, Run},
+    kinds::compile::{package_variable, read_by_rustc},
+    linker::VARIABLES,
+    pipeline::Action,
+    sent::{is_special, shared, Sent},
+    services::Services,
+    store::Store,
+};
+use crate::{
+    execution::{
+        client::{Client, Done},
+        tree::Inputs,
+    },
+    remote::{Remote, Unreachable},
+    Blob,
+};
+use anyhow::{bail, ensure, Context, Result};
+pub use compile::Job;
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    ffi::{OsStr, OsString},
+    fs,
+    future::Future,
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt, process::ExitStatusExt},
+    path::{Path, PathBuf},
+    process::ExitStatus,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+
+const SWITCH: &str = "KIRI_REMOTE";
+/// How many seconds one command may take on a worker.
+const LIMIT: &str = "KIRI_REMOTE_TIMEOUT";
+const USUAL: Duration = Duration::from_secs(600);
+const OUT: &str = ".kiri/out";
+const ENTER: &str = include_str!("enter.sh");
+/// The exit code of ENTER where the worker cannot offer the client's paths.
+const NO_START: i32 = 124;
+/// Kiri itself, on the worker.
+const KIRI: &str = "/.kiri/kiri";
+/// The argument that starts this program as `watch`.
+const WATCH: &str = "--watch";
+pub fn watched() -> Option<Vec<OsString>> {
+    let mut args = env::args_os().skip(1);
+    (args.next()? == WATCH).then(|| args.collect())
+}
+/// Files that `watch` writes: paths looked for; programs started, each before the one that
+/// started it; and variables asked for, unless the command could not be heard. The script
+/// adds the exit code.
+const LOOKED: &str = "looked";
+const STARTED: &str = "started";
+const ASKED: &str = "asked";
+const CODE: &str = "code";
+/// Paths about the machine that are not there; what it wrote to outside of its own memory;
+/// and what it did that `watch` cannot tell more about.
+const GONE: &str = "gone";
+const CHANGED: &str = "changed";
+const STRANGE: &str = "strange";
+
+/// None: run it here. Nothing has been installed then.
+pub fn run<A: Action>(
+    services: &Services,
+    action: &A,
+    gone: impl Future<Output = ()>,
+) -> Option<Run> {
+    let request = action.request();
+    if request.var(SWITCH)? != "on" {
+        return None;
+    }
+    let stores = &services.stores;
+    let workers = stores.workers()?;
+    if !cfg!(target_os = "linux") {
+        let why = "remote building works on Linux only for now, so this build runs here";
+        services.events.say(why.into());
+        return None;
+    }
+    let job = action.job()?;
+    let done = stores.block_on(async {
+        let Store::Remote(service) = &*workers.open().await? else {
+            bail!("a folder has no workers");
+        };
+        let limit = request.var(LIMIT).and_then(|v| v.to_str()?.parse().ok());
+        let limit = limit.map_or(USUAL, Duration::from_secs);
+        let client = Client::over(service.clone(), limit, workers.down());
+        let job = job?;
+        tokio::select! {
+            done = job.run(&client, services) => done,
+            () = gone => bail!("nobody waits for it any more"),
+        }
+    });
+    let (event, run) = match done {
+        Ok((run, facts)) => {
+            let mut event = action.event("remote");
+            for (k, v) in facts.as_object().into_iter().flatten() {
+                event[k] = v.clone();
+            }
+            (event, Some(run))
+        }
+        Err(e) => {
+            let status = e.downcast_ref::<tonic::Status>();
+            let away = status.is_some_and(|s| s.code() == tonic::Code::Unavailable);
+            let e = if away { e.context(Unreachable) } else { e };
+            stores.failed(workers, &e);
+            let mut event = action.event("remote_declined");
+            event["reason"] = json!(format!("{e:#}"));
+            (event, None)
+        }
+    };
+    services.events.note(request, event);
+    run
+}
+/// Whether a worker takes an action now and can run commands like those of this machine.
+pub async fn ask(service: Arc<Remote>) -> Result<()> {
+    let down = tokio::sync::watch::channel(false).1;
+    let tmp = tempfile::tempdir()?;
+    let client = Client::over(service, USUAL, down);
+    client.ask(&format!("{ENTER}exit 0\n"), tmp.path()).await
+}
+
+/// Each run finds what the one before could not get to, and costs a whole run. After one
+/// repeat this machine is quicker. What was found is there when the next build needs it.
+const ROUNDS: u32 = 2;
+const NEEDED: &str = "remote-needed/1";
+
+/// One command on its way to a worker.
+struct Errand<'a> {
+    client: &'a Client,
+    services: &'a Services,
+    request: &'a Request,
+    sys: &'a Path,
+    /// Commands with the same tools tell each other what those look for.
+    tools: Blob,
+    sent: Sent,
+    vars: BTreeMap<String, String>,
+    /// What only this command knows of: its package, and the like.
+    own: Vec<PathBuf>,
+    /// The beginnings of paths that it writes and that are brought here. What is there now
+    /// says nothing.
+    writes: Vec<PathBuf>,
+    /// It lists these for what it was sent. What else is there does not belong to it.
+    listed: Vec<PathBuf>,
+    began: Instant,
+    facts: Value,
+    lacked: Vec<Vec<String>>,
+    tmp: TempDir,
+}
+/// How to start the command, and shell commands after it.
+struct Order<'a> {
+    words: Vec<String>,
+    /// Where it writes.
+    out: &'a Path,
+    /// The file that rustc opens after it has run all macros.
+    expanded: &'a Path,
+    after: &'a str,
+}
+/// What a run asked for that the worker may have had otherwise.
+struct Asked {
+    /// Variables, as often as it asked for each. None: nobody could hear it.
+    names: Option<Vec<String>>,
+    /// Programs in the order of their start, with who started each.
+    started: Vec<(PathBuf, PathBuf)>,
+}
+impl<'a> Errand<'a> {
+    /// `tools` start on the worker, and `more` says what else they look for.
+    fn new(
+        client: &'a Client,
+        services: &'a Services,
+        request: &'a Request,
+        sys: &'a Path,
+        key: Blob,
+        mut tools: Vec<PathBuf>,
+        more: impl FnOnce() -> BTreeSet<OsString>,
+    ) -> Result<Self> {
+        let errand = Self {
+            client,
+            services,
+            request,
+            sys,
+            tools: key,
+            sent: Sent::default(),
+            vars: BTreeMap::new(),
+            own: vec![],
+            writes: vec![],
+            listed: vec![],
+            began: Instant::now(),
+            facts: json!({}),
+            lacked: vec![],
+            tmp: tempfile::tempdir()?,
+        };
+        let known = services.needed.lock().unwrap().contains_key(&errand.tools);
+        if !known {
+            let before = services.digests.recall(&(NEEDED, &errand.tools));
+            let all: BTreeSet<OsString> = match before {
+                Some(all) => all,
+                None => {
+                    tools.push(env::current_exe()?);
+                    let mut all = more();
+                    let libraries = shared(&services.digests, request, &tools)?;
+                    all.extend(libraries.into_iter().chain(tools).map(Into::into));
+                    // Where the loader looks for libraries first.
+                    all.insert("/etc/ld.so.cache".into());
+                    all
+                }
+            };
+            errand.learn(all);
+        }
+        Ok(errand)
+    }
+    /// The folders of this command. Before anything is sent.
+    fn belongs(&mut self, folders: Vec<PathBuf>) {
+        self.sent = Sent::new(folders.iter().cloned().chain([self.sys.to_owned()]));
+        self.own = folders;
+    }
+    /// Whether other commands may send it too, also those of other projects: a part of the
+    /// system that this user can read.
+    fn is_shared(&self, p: &Path) -> bool {
+        let system = ["/usr", "/lib", "/lib64", "/opt", "/etc"].map(Path::new);
+        let system = system.iter().chain([&self.sys]).any(|d| p.starts_with(d));
+        let own = self.own.iter().any(|d| p.starts_with(d));
+        system && !own && fs::File::open(p).is_ok()
+    }
+    /// Commands with the same tools send these too, also in later builds.
+    fn learn(&self, paths: impl IntoIterator<Item = OsString>) {
+        let mut needed = self.services.needed.lock().unwrap();
+        let known = needed.entry(self.tools.clone()).or_default();
+        let before = known.len();
+        known.extend(paths);
+        if known.len() > before {
+            let digests = &self.services.digests;
+            digests.remember(&(NEEDED, &self.tools), known);
+        }
+    }
+    /// Run it until the worker had all files that it looked for. An error if it failed.
+    async fn run(&mut self, order: &Order<'_>) -> Result<(Done, Asked)> {
+        let digests = &self.services.digests;
+        let kiri = env::current_exe()?;
+        let digest = digests.of(&kiri)?;
+        loop {
+            // Also what others have found meanwhile.
+            let needed = self
+                .services
+                .needed
+                .lock()
+                .unwrap()
+                .get(&self.tools)
+                .cloned();
+            for p in needed.into_iter().flatten() {
+                // Others needed it. What this one asks for is checked afterwards.
+                let _ = self.sent.look(&p);
+            }
+            self.sent.look(&self.request.cwd)?;
+            self.sent.look(order.out)?;
+            let mut inputs = self.inputs()?;
+            inputs.put(Path::new(KIRI), digest.clone(), true)?;
+            inputs.local.insert(digest.clone(), kiri.clone());
+            let size: u64 = inputs.local.keys().map(|b| b.size).sum();
+            self.facts = json!({"inputs":self.sent.files.len(),"input_bytes":size,
+                "prepared_ms":ms(self.began),"rounds":self.lacked.len() + 1,"lacked":self.lacked});
+            let script = self.script(order)?;
+            let done = self.client.run(&script, inputs, OUT, self.tmp.path());
+            let done = done.await?;
+            self.facts["remote_ms"] = json!(ms(self.began));
+            let error = || String::from_utf8_lossy(&done.stderr).trim().to_owned();
+            if done.exit == NO_START {
+                let e = anyhow::anyhow!("the worker has no namespaces: {}", error());
+                return Err(e.context(Unreachable));
+            }
+            ensure!(done.exit == 0, "the worker cannot run it: {}", error());
+            // All at once: each request takes a trip to the store.
+            let heard = done.names().any(|n| n == ASKED).then_some(ASKED);
+            let files = [LOOKED, GONE, CHANGED, STRANGE, CODE, STARTED];
+            let files = files.into_iter().chain(heard);
+            let files = self.read(&done, files).await?;
+            let looked = names(&files[LOOKED]);
+            if self.lacks(&looked)? {
+                let lacked = &self.lacked;
+                let rounds = lacked.len() as u32;
+                ensure!(
+                    rounds < ROUNDS,
+                    "it lacked files in {rounds} runs: {lacked:?}"
+                );
+                continue;
+            }
+            if let Some(what) = names(&files[STRANGE]).first() {
+                bail!("{}", what.display());
+            }
+            // It may be the lack of something, which a program can report in any words.
+            ensure!(files[CODE] == b"0\n", "it failed there: {}", error());
+            let gone = names(&files[GONE]);
+            for p in &looked {
+                let at = self.sent.real(Path::new(p));
+                let same = || gone.contains(p) && fs::symlink_metadata(&at).is_err();
+                let listed = p.as_bytes().ends_with(b"/");
+                let asks = is_special(&at);
+                if asks && differs(&at, listed) && !same() {
+                    bail!("it asks about the machine: {}", at.display());
+                }
+            }
+            // A linker asks whether it may write there. What it makes in it is gone again.
+            let temporary = self.request.var("TMPDIR").unwrap_or("/tmp".as_ref());
+            for p in names(&files[CHANGED])
+                .into_iter()
+                .filter(|p| p != temporary)
+            {
+                let at = self.sent.real(Path::new(&p));
+                let fine = match is_special(&at) {
+                    true => !differs(&at, false),
+                    false => self.is_written(&p) || self.is_written(at.as_os_str()),
+                };
+                ensure!(fine, "it writes to {}, which would stay there", p.display());
+            }
+            let started = names(&files[STARTED]);
+            let started = started.chunks(2).filter_map(|c| match c {
+                [program, by] => Some((program.into(), by.into())),
+                _ => None,
+            });
+            let text = |n: OsString| n.to_string_lossy().into_owned();
+            let asked = files.get(ASKED).map(|all| names(all));
+            let asked = Asked {
+                names: asked.map(|n| n.into_iter().map(text).collect()),
+                started: started.collect(),
+            };
+            return Ok((done, asked));
+        }
+    }
+    /// Whether the worker lacked something that is here. The next run has it.
+    fn lacks(&mut self, looked: &[OsString]) -> Result<bool> {
+        // The kernel names a listed directory by where it really is.
+        let own: BTreeSet<_> = self.listed.iter().map(|d| self.sent.real(d)).collect();
+        let listed = |p: &OsString| p.as_bytes().ends_with(b"/") && own.contains(Path::new(p));
+        let looked = looked.iter().filter(|p| !listed(p));
+        let looked: Vec<_> = looked.filter(|p| !self.is_written(p)).cloned().collect();
+        let mut new = vec![];
+        for p in looked {
+            let whole = self.sent.whole(Path::new(&p));
+            if self.sent.look(&p)? || !whole {
+                let at = Path::new(&p);
+                ensure!(
+                    self.sent.whole(at),
+                    "it may hold a credential: {}",
+                    at.display()
+                );
+                // Best effort, to save a run.
+                let _ = self.sent.open(at);
+                new.push(p);
+            }
+        }
+        if new.is_empty() {
+            return Ok(false);
+        }
+        let few = new.iter().take(5).map(|p| p.to_string_lossy().into_owned());
+        self.lacked.push(few.collect());
+        self.learn(new.into_iter().filter(|p| self.is_shared(Path::new(p))));
+        Ok(true)
+    }
+    /// Whether this path is one of those that it writes to, or only the worker's.
+    fn is_written(&self, p: &OsStr) -> bool {
+        let begins = |w: &PathBuf| p.as_bytes().starts_with(w.as_os_str().as_bytes());
+        is_special(Path::new(p)) || self.writes.iter().any(begins)
+    }
+    /// An error if a variable that is set here can have been read, and the worker did not get
+    /// it; or a program ran that is no part of rustc. Only names are told: the value may be a
+    /// token, and others can read the store.
+    fn heard(&self, asked: &Asked, compiler: &Path, linkers: &[PathBuf]) -> Result<()> {
+        let names = asked.names.as_ref();
+        // Without the trap nobody can tell whether it read all at once.
+        let names = names.filter(|n| n.iter().any(|n| n == asked::SET));
+        let names = names.context("nobody hears which variables it reads")?;
+        let mut once = BTreeSet::from(JOBS);
+        for k in names {
+            let stays = self.request.var(k).is_some() && !self.vars.contains_key(k);
+            // The first time it is rustc.
+            if stays && !once.remove(k.as_str()) {
+                bail!("it reads a variable that stays here: {k}");
+            }
+        }
+        // rustc starts the linker, and that starts its parts. Any other program can only come
+        // from a macro, and nobody knows what it reads.
+        let real = |p: &PathBuf| p.canonicalize().ok();
+        let linkers: BTreeSet<_> = linkers.iter().filter_map(real).collect();
+        let mut parts = BTreeSet::new();
+        for (p, by) in &asked.started {
+            let known = match p == compiler {
+                true => by == Path::new(KIRI),
+                false => parts.contains(by) || by == compiler && linkers.contains(p),
+            };
+            ensure!(known, "a macro starts {}", p.display());
+            parts.extend((p != compiler).then_some(p));
+        }
+        Ok(())
+    }
+    /// The action's input tree.
+    fn inputs(&self) -> Result<Inputs> {
+        let mut inputs = Inputs::default();
+        for dir in &self.sent.folders {
+            inputs.dir(dir)?;
+        }
+        for p in &self.sent.names {
+            inputs.empty(p)?;
+        }
+        for (p, blob) in each(&self.sent.files, |p| self.services.digests.of(p))? {
+            let mode = fs::metadata(p)?.permissions().mode();
+            inputs.put(p, blob.clone(), mode & 0o111 != 0)?;
+            inputs.local.insert(blob, p.into());
+        }
+        Ok(inputs)
+    }
+    /// Everything is in files of the output, as not every service keeps the output of a
+    /// command that fails.
+    fn script(&self, order: &Order) -> Result<String> {
+        let path = |p: &Path| p.to_str().map(quote).context("non-UTF-8 path");
+        let mut enter = ENTER.to_owned();
+        for (at, to) in &self.sent.links {
+            enter += &format!("link {} {}\n", path(to)?, path(at)?);
+        }
+        let vars = self.vars.iter().map(|(k, v)| quote(&format!("{k}={v}")));
+        let (user, group) = unsafe { (libc::geteuid(), libc::getegid()) };
+        Ok(format!(
+            "{enter}\
+             O=$K/out; made=$ROOT{out}\n\
+             env -i {trap}=1 {vars} \
+             \"$unshare\" --map-user={user} --map-group={group} --root=\"$ROOT\" --wd={cwd} \
+             {KIRI} {WATCH} /{OUT} {expanded} {words} </dev/null\n\
+             echo $? >\"$O/{CODE}\"; [ -e \"$O/{LOOKED}\" ] || exit 125\n\
+             {after}\nexit 0\n",
+            out = path(order.out)?,
+            trap = asked::WANTED,
+            expanded = path(order.expanded)?,
+            vars = vars.collect::<Vec<_>>().join(" "),
+            cwd = path(&self.request.cwd)?,
+            words = order.words.join(" "),
+            after = order.after,
+        ))
+    }
+    /// The contents of these files of the output.
+    async fn read<'n>(
+        &self,
+        done: &Done,
+        names: impl IntoIterator<Item = &'n str>,
+    ) -> Result<BTreeMap<&'n str, Vec<u8>>> {
+        let blobs = names.into_iter().map(|n| Ok((n, done.output(n)?)));
+        let blobs: BTreeMap<_, _> = blobs.collect::<Result<_>>()?;
+        let full = blobs.values().filter(|b| b.size > 0).cloned().collect();
+        let found = self.client.read(full, self.tmp.path()).await?;
+        let read = |b| found.get(&b).cloned().unwrap_or_default();
+        Ok(blobs.into_iter().map(|(n, b)| (n, read(b))).collect())
+    }
+}
+/// The names that a file of `watch` lists.
+fn names(file: &[u8]) -> Vec<OsString> {
+    let names = file.split(|b| *b == 0).filter(|n| !n.is_empty());
+    names.map(|n| OsStr::from_bytes(n).to_owned()).collect()
+}
+impl Done {
+    fn finished(self) -> Run {
+        Run {
+            status: ExitStatus::from_raw(0),
+            stdout: self.stdout,
+            stderr: self.stderr,
+            printed: false,
+            cost: None,
+        }
+    }
+}
+fn quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+/// Whether the answer here may be another one. rustc and linkers look at themselves, and at
+/// how much memory and how many processors they may use.
+fn differs(p: &Path, listed: bool) -> bool {
+    let whole = [
+        "/proc",
+        "/sys",
+        "/dev",
+        "/dev/null",
+        "/dev/random",
+        "/dev/tty",
+        "/dev/urandom",
+        "/proc/self/auxv",
+        "/proc/self/cgroup",
+        "/proc/self/exe",
+        "/proc/self/fd",
+        "/proc/self/maps",
+        "/proc/self/statm",
+    ];
+    let below = [
+        // Made for this command.
+        "/.kiri",
+        "/proc/sys/vm",
+        "/sys/devices/system/cpu",
+        "/sys/fs/cgroup",
+        "/sys/kernel/mm",
+    ];
+    // What it has open, but nothing below an open folder.
+    let number = |n: &OsStr| n.as_bytes().iter().all(u8::is_ascii_digit);
+    let open = p.parent() == Some(Path::new("/proc/self/fd")) && p.file_name().is_some_and(number);
+    let known = !listed && (open || whole.iter().any(|d| p == Path::new(d)));
+    !known && !below.iter().any(|d| p.starts_with(d))
+}
+/// What `command` looks for here, run beside a file `source` that holds `text`.
+fn tried(
+    request: &Request,
+    source: &str,
+    text: &str,
+    command: &[&OsStr],
+) -> Result<BTreeSet<OsString>> {
+    let dir = tempfile::tempdir()?;
+    let at = |name: &str| dir.path().join(name);
+    fs::write(at(source), text)?;
+    request
+        .start(env::current_exe()?)
+        .args([OsStr::new(WATCH), dir.path().as_ref()])
+        .arg("")
+        .args(command)
+        .current_dir(dir.path())
+        .output()?;
+    // Where a process may not be watched, the runs find these one by one.
+    let looked = fs::read(at(LOOKED)).unwrap_or_default();
+    let looked = looked.split(|b| *b == 0).map(OsStr::from_bytes);
+    let here = |p: &&OsStr| {
+        let p = Path::new(p);
+        p.is_absolute() && !is_special(p) && p.exists() && !p.starts_with(dir.path())
+    };
+    Ok(looked.filter(here).map(Into::into).collect())
+}
+fn ms(since: Instant) -> u64 {
+    since.elapsed().as_millis() as u64
+}
+/// rustc asks for these once, to share the processors with other jobs, and goes on without.
+/// They name what is open on this machine.
+const JOBS: [&str; 3] = ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"];
+/// The variables that a worker gets: those named below, and those that the package's build
+/// script set, `made`. The action is stored where others can read it, so all others stay
+/// here, whoever set them; see `Errand::heard`.
+fn environment(request: &Request, made: &[&str]) -> BTreeMap<String, String> {
+    let text = |s: &OsString| s.to_str().map(str::to_owned);
+    let all = request.env.iter();
+    let all = all.filter_map(|(k, v)| Some((text(k)?, text(v)?)));
+    all.filter(|(k, v)| ordinary(k) || made.contains(&&*format!("{k}={v}")))
+        .collect()
+}
+/// What Cargo sets for a compile, and what rustc and linkers read.
+fn ordinary(k: &str) -> bool {
+    let names = [
+        "CARGO",
+        "CARGO_BIN_NAME",
+        "CARGO_PRIMARY_PACKAGE",
+        "CARGO_RUSTC_CURRENT_DIR",
+        "CARGO_TARGET_TMPDIR",
+        "CI",
+        "HOME",
+        "LANG",
+        "LANGUAGE",
+        "LD_LIBRARY_PATH",
+        "PATH",
+        "RUST_BACKTRACE",
+        "RUST_MIN_STACK",
+        "SYSROOT",
+        "TMPDIR",
+    ];
+    let sets = ["CARGO_BIN_EXE_", "CLIPPY_", "LC_"];
+    names.contains(&k)
+        || sets.iter().any(|p| k.starts_with(p))
+        || VARIABLES.contains(&k)
+        || package_variable(k)
+        || read_by_rustc(OsStr::new(k))
+}

@@ -14,10 +14,10 @@ use super::{
     queue::Step,
     services::Services,
     stage::Stage,
-    store::{within, Missing, Store, Streams, Tier, LOOKUP},
+    store::{Missing, Store, Streams, Tier, LOOKUP},
 };
 use crate::{
-    remote::Unreachable,
+    remote::{within, Unreachable},
     worker::digest::{each, key},
     Blob,
 };
@@ -641,6 +641,7 @@ mod tests {
             queue: Default::default(),
             used: Default::default(),
             made: Default::default(),
+            needed: Default::default(),
             space: Space::new(dir).unwrap(),
         }
     }

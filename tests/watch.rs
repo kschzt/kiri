@@ -1,0 +1,92 @@
+//! The part of a remote run that is on the worker.
+#![cfg(target_os = "linux")]
+use std::{
+    collections::BTreeSet, ffi::OsStr, fs, os::unix::ffi::OsStrExt, path::Path, process::Command,
+};
+
+fn read(list: &Path) -> BTreeSet<Vec<u8>> {
+    let list = fs::read(list).unwrap();
+    list.split(|b| *b == 0).map(<[u8]>::to_vec).collect()
+}
+fn watch(dir: &Path, script: &str) -> (i32, BTreeSet<Vec<u8>>) {
+    let done = Command::new(env!("CARGO_BIN_EXE_kiri"))
+        .args([OsStr::new("--watch"), dir.as_ref(), "".as_ref()])
+        .args(["/bin/sh", "-c", script])
+        .current_dir(dir.join("package"))
+        .status()
+        .unwrap();
+    (done.code().unwrap(), read(&dir.join("looked")))
+}
+
+#[test]
+fn lists_what_a_program_looks_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    fs::create_dir(dir.join("out")).unwrap();
+    fs::create_dir(dir.join("package")).unwrap();
+    fs::write(dir.join("package/here"), "").unwrap();
+    let script = "cat here gone; ls .. >/dev/null; test -d ../out/; /bin/sh -c 'test -e deeper/x' & wait; exit 3";
+    let (code, looked) = watch(&dir, script);
+    assert_eq!(code, 3);
+    let has = |name: &str| looked.contains(dir.join("package").join(name).as_os_str().as_bytes());
+    for name in ["here", "gone", "deeper/x", "../out"] {
+        assert!(
+            has(name),
+            "{name} is not in {:?}",
+            looked.iter().map(|p| OsStr::from_bytes(p))
+        );
+    }
+    let (_, top) = watch(&dir, "ls / >/dev/null; test -d /");
+    assert!(top.contains(&b"/"[..]) && top.contains(&b"//"[..]));
+    // It listed the one and not the other.
+    assert!(looked.contains(dir.join("").as_os_str().as_bytes()));
+    assert!(!looked.contains(dir.join("out/").as_os_str().as_bytes()));
+    assert_eq!(watch(&dir, "kill -9 $$").0, 137);
+    // In this order; the first was started by whoever watches.
+    watch(&dir, "/bin/cat /proc/version; :");
+    let started = fs::read(dir.join("started")).unwrap();
+    let real = |p: &str| {
+        fs::canonicalize(p)
+            .unwrap()
+            .into_os_string()
+            .into_encoded_bytes()
+    };
+    let own = env!("CARGO_BIN_EXE_kiri").as_bytes().to_vec();
+    let (sh, cat) = (real("/bin/sh"), real("/bin/cat"));
+    let expected = [&sh, &own, &cat, &sh].map(|p| [p, &b"\0"[..]].concat());
+    assert_eq!(started, expected.concat());
+}
+#[test]
+fn lists_what_it_cannot_compare() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    for d in ["out", "package"] {
+        fs::create_dir(dir.join(d)).unwrap();
+    }
+    fs::write(dir.join("package/here"), "").unwrap();
+    let texts = |list: &str| {
+        let list = read(&dir.join(list)).into_iter();
+        let list = list.map(|n| String::from_utf8(n).unwrap());
+        list.filter(|n| !n.is_empty()).collect::<Vec<_>>()
+    };
+    let package = |name: &str| dir.join("package").join(name).to_str().unwrap().to_owned();
+    // What is gone again changed nothing.
+    let script = "echo x >new; echo y >>here; echo z >short; rm short; cat here >/dev/null";
+    watch(&dir, script);
+    let changed = ["/dev/null".into(), package("here"), package("new")];
+    assert_eq!(texts("changed"), changed);
+    assert!(texts("strange").is_empty(), "{:?}", texts("strange"));
+    // Which system this is, and in which groups the user is.
+    for script in ["uname", "id -G", "ln -s no link"] {
+        watch(&dir, script);
+        assert!(texts("strange")[0].contains("system call"), "{script}");
+    }
+    let (_, looked) = watch(&dir, "test -e /proc/nothing; test -e /proc/version");
+    assert!(looked.contains(&b"/proc/version"[..]));
+    assert_eq!(texts("gone"), ["/proc/nothing"]);
+    // About itself, by its number.
+    let (_, looked) = watch(&dir, "test -e /proc/$$/exe; test -e /proc/1/exe");
+    for p in ["/proc/self/exe", "/proc/1/exe"] {
+        assert!(looked.contains(p.as_bytes()), "{p}");
+    }
+}

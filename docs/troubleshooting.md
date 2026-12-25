@@ -20,6 +20,8 @@ Each line of the file is one event as JSON. New lines are added at the end, so d
 | `library_published`, `script_published` | It ran and was stored. `run_ms` is the run itself, `own_ms` what Kiri took before it, `key_ms` and `upload_ms` what it took after it, while Cargo went on. `bound` names the folders the result [depends on](cache.md#another-checkout-or-build-folder). |
 | `library_local`, `script_local` | The result was not stored, or this command never is. `reason` says why. |
 | `library_store_error` | A store failed. `reason` says how. The command ran as usual. |
+| `library_remote` | It ran on a [worker](remote-execution.md). `remote_ms` is all that took, `inputs` and `input_bytes` what it needed, `rounds` how often it ran there. |
+| `library_remote_declined` | It was meant for a worker and ran on your machine. `reason` says why. |
 | `library_crash` | The compiler crashed over a stored compiler state. It ran again without. |
 | `state_loaded`, `state_not_loaded` | A crate had to be compiled, and Kiri knew of no state for it in the target folder: whether a store had [compiler state](cache.md#incremental-builds). |
 | `state_stored`, `state_not_stored` | Whether its new state was stored. |
@@ -70,6 +72,21 @@ These come with `library_local` and `script_local`. The build is not affected; t
 | `OUT_DIR was not empty` | The script ran before in this target folder. | Nothing. |
 | `it names its own file outside OUT_DIR: FILE` | The script told Cargo about a file that Kiri wouldn't restore. | Write it to `OUT_DIR`. |
 | `written during the run: FILE`, `a file of the package went away` | The script changed its own package. | Write to `OUT_DIR`. |
+
+## Reasons why a compile stayed here
+
+With `KIRI_REMOTE=on`, `library_remote_declined` has one of these. The compile then ran on your machine, and its result is stored as usual.
+
+| Reason | Meaning |
+|---|---|
+| `rustc has state from an earlier compile here` | With that state your machine is quicker. |
+| `it lacked files in 2 runs: …` | The worker missed other files each time. Kiri remembers them, so the next build sends them at once. Usual with a new toolchain. |
+| `it reads a variable that stays here: NAME`, `a macro starts PROGRAM`, `it asks about the machine: PATH`, `it writes to PATH, which would stay there` | A macro did something for which a worker could give another result. |
+| `it may hold a credential: FILE` | A macro opened a file that only you can read. |
+| `asks for this machine's processor` | The command compiles for the `native` processor. |
+| `it failed there: …` | An error counts only when the compiler on your machine reports it too. |
+| `the worker has no namespaces: …`, `the worker cannot run it: …` | The workers lack [something they need](runner-rollout.md#remote-workers). |
+| `no answer: …` | No worker took it within a minute, or the service stopped answering. The rest of the build runs on your machine until it answers again. |
 
 ## Reasons about compiler state
 

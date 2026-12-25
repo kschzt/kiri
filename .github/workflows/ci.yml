@@ -74,6 +74,14 @@ jobs:
           rustup toolchain install 1.90.0 --profile minimal
           python3 -I tests/controls/host_links.py "$CARGO_TARGET_DIR/release/kiri-build-worker" "$(rustc +1.90.0 --print sysroot)/bin" first
           date -u +%T
+      - name: Build on remote workers
+        run: |
+          # NativeLink's own program. Ubuntu's workers may make namespaces after this.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bash tests/controls/nativelink.sh "$RUNNER_TEMP/nativelink"
+          python3 -I tests/controls/remote_runs.py "$CARGO_TARGET_DIR/release/kiri-build-worker" "$RUST_BIN" \
+            grpc://127.0.0.1:50051 main grpc://127.0.0.1:50061 "$RUNNER_TEMP/nativelink"
+          python3 -I tests/controls/two_folders.py "$CARGO_TARGET_DIR/release/kiri" "$RUST_BIN" --remote grpc://127.0.0.1:50051 main
       - name: Compare a public project with plain Cargo
         if: matrix.toolchain == 'pinned'
         run: |

@@ -137,6 +137,7 @@ async fn dispatch(
                         cache: Some(p::CacheCapabilities {
                             compressors: peer.compressors.clone(),
                         }),
+                        execution: None,
                     }),
                     req,
                 )
@@ -397,10 +398,13 @@ async fn encoded_limit_includes_protobuf_and_grpc_envelope() -> Result<()> {
 async fn independent_puts_share_a_window() -> Result<()> {
     let (remote, peer) = client(Peer::default(), true);
     let tmp = tempfile::tempdir()?;
-    let src = tmp.path().join("one");
-    fs::write(&src, [1])?;
-    let files = BTreeMap::from([(Blob::bytes(&[1]), src)]);
-    futures_util::future::try_join_all((0..32).map(|_| remote.put(&files))).await?;
+    let sets = (0..32).map(|n: u8| {
+        let src = tmp.path().join(n.to_string());
+        fs::write(&src, [n])?;
+        Ok(BTreeMap::from([(Blob::bytes(&[n]), src)]))
+    });
+    let sets = sets.collect::<Result<Vec<_>>>()?;
+    futures_util::future::try_join_all(sets.iter().map(|files| remote.put(files))).await?;
     let stats = remote.stats();
     assert_eq!(stats["rpcs"], 64);
     assert_eq!(stats["cas_upload_bytes"], 32);
