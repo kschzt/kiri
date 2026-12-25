@@ -1,6 +1,8 @@
 //! One session for each build, from start to finish, with the installed program.
 #![cfg(unix)]
+use cargo_kiri::Blob;
 use std::{
+    collections::BTreeMap,
     fs,
     io::{BufRead, BufReader, Read, Write},
     os::{
@@ -12,9 +14,16 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{Arc, Mutex},
     thread::sleep,
     time::{Duration, Instant},
 };
+use tokio::runtime::Runtime;
+use tonic::Status;
+
+#[allow(dead_code)]
+#[path = "../src/proto.rs"]
+mod proto;
 
 const KIRI: &str = env!("CARGO_BIN_EXE_kiri");
 
@@ -809,6 +818,181 @@ fn a_store_that_is_not_there_is_no_wrong_address() {
     let said = told(&c.output().unwrap().stderr);
     let start = "kiri: shared store problem, compiling instead: no answer: ";
     assert!(said.len() == 1 && said[0].starts_with(start), "{said:?}");
+}
+/// The session reads the certificates that this machine trusts, before it says a word.
+#[test]
+fn a_store_over_tls_that_hangs_up_costs_seconds() {
+    let b = Beside::new("");
+    write(&b.app.join("src/lib.rs"), "");
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("grpcs://{}", server.local_addr().unwrap());
+    std::thread::spawn(move || server.incoming().for_each(drop));
+    for hits in [0, 1] {
+        let _ = fs::remove_file(&b.log);
+        let mut c = kiri(&b.app);
+        c.env_remove("SSL_CERT_FILE").env_remove("SSL_CERT_DIR");
+        c.arg("build").env("KIRI_STORE_URL", &url);
+        let start = Instant::now();
+        let out = c.env("KIRI_NATIVE_METRICS", &b.log).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(start.elapsed() < Duration::from_secs(20), "{out:?}");
+        // The second time its own store has everything, so it asks nobody.
+        let said = told(&out.stderr);
+        let start = "kiri: shared store problem, compiling instead: no answer: ";
+        let right = |s: &String| s.starts_with(start) && !s.contains("certificates");
+        assert!(said.len() == 1 - hits && said.iter().all(right), "{said:?}");
+        b.settle(1);
+        assert_eq!(b.count("library_hit"), hits);
+    }
+}
+/// A certificate for 127.0.0.1 that only those trust who are told to, and its key.
+fn certificate(dir: &Path, name: &str) -> [PathBuf; 2] {
+    let files = ["pem", "key"].map(|e| dir.join(name).with_extension(e));
+    let config = dir.join("openssl.cnf");
+    let text = "[req]\ndistinguished_name=n\nx509_extensions=e\nprompt=no\n[n]\nCN=kiri\n\
+                [e]\nsubjectAltName=IP:127.0.0.1\n";
+    write(&config, text);
+    let mut c = Command::new("openssl");
+    c.args([
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+    ]);
+    c.arg("-config").arg(config);
+    let out = c.arg("-out").arg(&files[0]).arg("-keyout").arg(&files[1]);
+    let out = out.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    files
+}
+/// What a store has, by digest, and how often it was called.
+#[derive(Default)]
+struct Shelf {
+    results: BTreeMap<String, proto::ActionResult>,
+    objects: BTreeMap<String, Vec<u8>>,
+    calls: usize,
+}
+/// None: it is not there.
+struct Answer<F>(F);
+impl<I, O, F: FnMut(I) -> Option<O>> tonic::server::UnaryService<I> for Answer<F> {
+    type Response = O;
+    type Future = std::future::Ready<Result<tonic::Response<O>, Status>>;
+    fn call(&mut self, q: tonic::Request<I>) -> Self::Future {
+        let answer = (self.0)(q.into_inner()).ok_or(Status::not_found(""));
+        std::future::ready(answer.map(tonic::Response::new))
+    }
+}
+fn store_over_tls([certificate, key]: &[PathBuf; 2]) -> (Runtime, String, Arc<Mutex<Shelf>>) {
+    use hyper::{body::Incoming, server::conn::http2, service::service_fn, Request};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    use tokio_rustls::rustls::ServerConfig;
+    use tokio_rustls::TlsAcceptor;
+    use tonic::{codec::ProstCodec, server::Grpc};
+
+    let certificate = CertificateDer::from_pem_file(certificate).unwrap();
+    let key = PrivateKeyDer::from_pem_file(key).unwrap();
+    #[allow(deprecated)] // The newer way needs a larger library for the same.
+    let config = ServerConfig::builder();
+    let mut config = config
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key)
+        .unwrap();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let tls = TlsAcceptor::from(Arc::new(config));
+    let shelf = Arc::<Mutex<Shelf>>::default();
+
+    let answer = |q: Request<Incoming>, shelf: Arc<Mutex<Shelf>>| async move {
+        let hash = |d: Option<proto::Digest>| d.unwrap().hash;
+        let has = || shelf.lock().unwrap();
+        has().calls += 1;
+        macro_rules! reply {
+            ($f:expr) => {
+                Grpc::new(ProstCodec::default()).unary(Answer($f), q).await
+            };
+        }
+        let method = q.uri().path().rsplit('/').next().unwrap().to_owned();
+        let answer = match &*method {
+            "GetActionResult" => {
+                reply!(|q: proto::Get| { has().results.get(&hash(q.action)).cloned() })
+            }
+            "UpdateActionResult" => reply!(|q: proto::Update| {
+                let result = q.result.unwrap();
+                has().results.insert(hash(q.action), result.clone());
+                Some(result)
+            }),
+            "FindMissingBlobs" => reply!(|mut q: proto::Many| {
+                q.digests.retain(|d| !has().objects.contains_key(&d.hash));
+                Some(proto::Missing { digests: q.digests })
+            }),
+            "BatchUpdateBlobs" => reply!(|q: proto::BatchUpdate| {
+                let put = |i: proto::WriteItem| {
+                    has().objects.insert(hash(i.digest.clone()), i.data);
+                    let (digest, status) = (i.digest, None);
+                    proto::WriteStatus { digest, status }
+                };
+                let items = q.items.into_iter().map(put).collect();
+                Some(proto::BatchUpdateResponse { items })
+            }),
+            "BatchReadBlobs" => reply!(|q: proto::Many| {
+                let get = |d: proto::Digest| proto::ReadItem {
+                    data: has().objects[&d.hash].clone(),
+                    digest: Some(d),
+                    ..Default::default()
+                };
+                let items = q.digests.into_iter().map(get).collect();
+                Some(proto::BatchReadResponse { items })
+            }),
+            _ => Status::unimplemented(method).into_http(),
+        };
+        Ok::<_, std::convert::Infallible>(answer)
+    };
+    let rt = Runtime::new().unwrap();
+    let server = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"));
+    let server = server.unwrap();
+    let url = format!("grpcs://{}", server.local_addr().unwrap());
+    let given = Arc::clone(&shelf);
+    rt.spawn(async move {
+        while let Ok((line, _)) = server.accept().await {
+            let (tls, shelf) = (tls.clone(), Arc::clone(&given));
+            tokio::spawn(async move {
+                let Ok(line) = tls.accept(line).await else {
+                    return;
+                };
+                let answer = service_fn(|q| answer(q, Arc::clone(&shelf)));
+                let serve = http2::Builder::new(TokioExecutor::new());
+                let _ = serve.serve_connection(TokioIo::new(line), answer).await;
+            });
+        }
+    });
+    (rt, url, shelf)
+}
+#[test]
+fn a_store_over_tls_needs_a_certificate_that_is_trusted() {
+    let b = Beside::new("");
+    write(&b.app.join("src/lib.rs"), "");
+    let dir = b.app.parent().unwrap();
+    let good = certificate(dir, "good");
+    let other = certificate(dir, "other");
+    let (_rt, url, shelf) = store_over_tls(&good);
+    // Each build comes from a machine of its own.
+    let build = |machine: &str, trusted: &Path| {
+        let _ = fs::remove_file(&b.log);
+        let mut c = kiri(&b.app);
+        c.arg("build").env("KIRI_STORE_URL", &url);
+        c.env("SSL_CERT_FILE", trusted).env_remove("SSL_CERT_DIR");
+        c.env("XDG_CACHE_HOME", dir.join(machine));
+        let out = c.env("KIRI_NATIVE_METRICS", &b.log).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        b.settle(1);
+        (told(&out.stderr), b.count("library_hit"))
+    };
+    let (said, hits) = build("first", &other[0]);
+    assert!(
+        said.len() == 1 && said[0].contains("certificate"),
+        "{said:?}"
+    );
+    assert_eq!((hits, shelf.lock().unwrap().calls), (0, 0));
+    assert_eq!(build("second", &good[0]), (vec![], 0));
+    assert!(!shelf.lock().unwrap().results.is_empty());
+    assert_eq!(build("third", &good[0]), (vec![], 1));
 }
 /// It has compiled everything, and the test runs.
 #[test]
