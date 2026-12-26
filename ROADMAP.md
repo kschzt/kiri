@@ -14,7 +14,7 @@ The main branch has the build session, a local store that needs no configuration
 - **Correct:** the same result and test verdicts as plain Cargo, for edits that must miss as well as for hits.
 - **Never slower in daily use** than plain Cargo with a warm target directory. Not reached: an edit deep in a project [takes 3 to 6 % longer](docs/results.md#an-edit-target-folder-kept).
 - **Faster than plain Cargo** after an edit on an empty runner, on several public projects. So far in [four projects on one machine](docs/results.md#an-edit-empty-target-folder). In bevy, loading gigabytes of compiler state takes most of the gain away after a deep edit.
-- **Faster than Bazel** on the same project and hardware. The target is half of Bazel's time for a cold build, for restoring the same revision on an empty machine, and for a build after an edit, each reported separately. It is a target, not a result. The [last comparison](docs/results.md#compared-with-bazel) is from an older Kiri and has to be repeated.
+- **Faster than Bazel** on the same project and hardware. The target is half of Bazel's time for a cold build, for restoring the same revision on an empty machine, and for a build after an edit, each reported separately. Not reached: in [one project](docs/results.md#compared-with-bazel) Kiri took 66 % of the time for a cold build, 62 % for the same revision and 42 to 68 % after an edit, with all processors of the client. On one processor with remote workers it was slower after a deep edit in a kept folder.
 - **Complete:** a list of what still compiles locally on real projects, and what it costs.
 
 ## After 1.0
