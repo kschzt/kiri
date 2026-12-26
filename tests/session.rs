@@ -1888,8 +1888,10 @@ fn state_goes_before_results() {
             .map(|n| format!("pub fn f{n}(x: u32) -> u32 {{ x + {n} + {edit} }}\n"))
             .collect();
         // Seconds on any machine: that of a compile that is done in a moment is not stored.
-        // Most of the compile, unless the state has it.
-        let slow = format!("#[allow(long_running_const_eval)] pub const SLOW: u64 = {{ let (mut x, mut i) = ({slow}, 0); while i < 9_000_000 {{ x = x ^ (x << 1) ^ i; i += 1; }} x }};\n");
+        // Most of the compile, unless the state has it. The second is twice as long, so that it
+        // is clear on any machine that the state of the first left much to do.
+        let steps = 4_000_000 * slow;
+        let slow = format!("#[allow(long_running_const_eval)] pub const SLOW: u64 = {{ let (mut x, mut i) = ({slow}, 0); while i < {steps} {{ x = x ^ (x << 1) ^ i; i += 1; }} x }};\n");
         // Four more files, so that a change of this one leaves the state nearly as good.
         let others: String = (0..4).map(|n| format!("mod m{n};\n")).collect();
         for n in 0..4 {

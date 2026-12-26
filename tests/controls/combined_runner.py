@@ -1116,6 +1116,9 @@ def selections(shared):
 
 # Takes a moment to compile, but nothing with state. Many more steps, and rustc would warn.
 SLOW = '#[allow(long_running_const_eval)] pub const %s: u64 = {let (mut x, mut i) = (%s, 0u64); while i < 300_000 {x = x ^ (x << 1) ^ i; i += 1;} x};\n'
+# Kiri may not see the state of a compile without that. It is a small part of the slow work in
+# a crate of `Chain`, so on any machine the state still saves most of the compile.
+QUICK = SLOW.replace('300_000', '100_000')
 
 
 class Chain(Case):
@@ -1134,10 +1137,11 @@ class Chain(Case):
         self.source = {n: p.read_text() for n, p in self.libs.items()}
         self.slow(0)
 
-    def slow(self, start):
-        """State of a compile that is done in a moment would not be stored."""
+    def slow(self, start, many=8):
+        """State of a compile that is done in a moment would not be stored. With state, this
+        work is only done again if `start` changes."""
         for n, p in self.libs.items():
-            p.write_text(self.source[n] + ''.join(SLOW % (f'LONG{i}', start + i) for i in range(5)))
+            p.write_text(self.source[n] + ''.join(SLOW % (f'LONG{i}', start + i) for i in range(many)))
 
     def loaded_for(self, wanted):
         """On a busy machine Kiri may find that compiling a crate is as quick, but not for `low`."""
@@ -1178,8 +1182,7 @@ def states(shared):
         asked, = [(e['states_asked'], e['states_whole']) for e in c.events if e['phase'] == 'session']
         assert asked == (5, 5), c.events
     for value in '23':
-        # The constant takes `low` a moment. Kiri may not see the state of a compile without that.
-        edited.write_text(good.replace('1', value) + SLOW % ('EDIT', value))
+        edited.write_text(good.replace('1', value) + QUICK % ('EDIT', value))
         c.build('edit', crates)
         assert set(c.compiled(False)) == crates and c.harnesses() == 1
         # The library and the test of `app` each ask.
@@ -1188,22 +1191,22 @@ def states(shared):
         near = {e['crate']: (e['changed_files'], e['files']) for e in c.events if e.get('reason') == 'a stored state is nearly as good'}
         # Each crate counts the files of those below it, also if it was done before them.
         assert all(near.get(n, (1, k)) == (1, k) for n, k in (('mid', 12), ('high', 17))), near
-        assert near['low'] == (1, 7) and not c.phase('state_stored'), c.events
+        assert near.get('low') == (1, 7) and not c.phase('state_stored'), c.events
         keys = {e['crate']: e['key'] for e in stored}
         assert all(e['key'] == keys['low'] for e in c.events if e.get('crate') == 'low' and e['phase'].startswith('state')), c.events
     # Another branch has a large change, so its state is stored too. Whoever does not have that
     # change goes on from the first state, although it is older.
     for p, text in zip(c.parts, c.part):
         p.write_text(text)
-    edited.write_text(good.replace('1', '21') + SLOW % ('EDIT', '21'))
+    edited.write_text(good.replace('1', '21') + QUICK % ('EDIT', '21'))
     c.build('another branch', crates)
     assert c.low('state_loaded') == c.low('state_stored') == (5, 7), c.events
-    edited.write_text(good.replace('1', '22') + SLOW % ('EDIT', '22'))
+    edited.write_text(good.replace('1', '22') + QUICK % ('EDIT', '22'))
     c.build('the same branch', crates)
     assert c.low('state_loaded') == c.low('state_not_stored') == (1, 7), c.events
     for p in c.parts:
         p.write_text('')
-    edited.write_text(good.replace('1', '23') + SLOW % ('EDIT', '23'))
+    edited.write_text(good.replace('1', '23') + QUICK % ('EDIT', '23'))
     c.build('the first branch', crates)
     assert c.low('state_loaded') == c.low('state_not_stored') == (1, 7), c.events
     # Cargo's folder is left alone when it has state.
@@ -1331,10 +1334,10 @@ def states_check(shared):
     """Checking has state of its own. A warning in code that did not change comes from it."""
     c, crates = Chain('states-check-' + shared.split(':')[0], shared), Chain.crates
     c.cmd, warnings = 'check', lambda q: sorted(re.findall('^warning.*', q.stderr, re.M))
-    # Then one file of each crate changes. That is a small change for the lowest, but it takes as
-    # long as without state, and this machine doesn't know that the crate always does.
-    for value, loaded in ('12', set()), ('13', crates):
-        c.slow(int(value))
+    # Then one file of each crate changes. That is a small change for the lowest, but there is
+    # twice the work now, all of it new, and this machine doesn't know that it is always slow.
+    for value, many, loaded in ('12', 4, set()), ('13', 8, crates):
+        c.slow(int(value), many)
         want = c.run(args=['-p', 'app'])
         got = c.run({}, args=['-p', 'app'])
         assert warnings(got) == warnings(want) and len(warnings(want)) > 4, (warnings(want), warnings(got))
