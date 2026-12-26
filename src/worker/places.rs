@@ -8,7 +8,11 @@
 //! A search only finds what is written as text, and a program can do anything with a path.
 //! So the folders that a command was told are bound before the run, whatever the search
 //! finds: see `Action::belongs`. What only the run tells is in `Action::used`.
-use super::{digest, executor::Request, rustc::values};
+use super::{
+    digest,
+    executor::{Request, Text},
+    rustc::values,
+};
 use crate::Blob;
 use anyhow::Result;
 use memchr::memmem::{self, Finder};
@@ -125,7 +129,8 @@ impl Places {
     pub fn key(&self, parts: &impl Serialize) -> Result<Blob> {
         let mut named = self.named(parts)?;
         named.sort_all_objects();
-        digest::key(&(named, &self.fixed))
+        let fixed = self.fixed.iter().map(|(name, p)| (name, Text::from(p)));
+        digest::key(&(named, fixed.collect::<Vec<_>>()))
     }
     /// The key of a result that belongs to these bound folders.
     pub fn bind(&self, key: &Blob, bound: &Bound) -> Result<Blob> {
@@ -136,8 +141,8 @@ impl Places {
             .map(|p| {
                 (
                     p.name,
-                    OsStr::from_bytes(&p.path),
-                    OsStr::from_bytes(&p.real),
+                    Text::from(OsStr::from_bytes(&p.path)),
+                    Text::from(OsStr::from_bytes(&p.real)),
                 )
             })
             .collect();
@@ -249,7 +254,7 @@ fn each(value: Value, change: &impl Fn(&[u8]) -> Vec<u8>) -> Result<Value> {
         }
         Value::Object(all) => {
             let raw = all.get("Unix").filter(|_| all.len() == 1);
-            // Most of a command is this, one number for each byte.
+            // Only what is not UTF-8 is this, one number for each byte.
             let byte = |v: &Value| u8::try_from(v.as_u64()?).ok();
             let bytes =
                 raw.and_then(|v| v.as_array()?.iter().map(byte).collect::<Option<Vec<_>>>());
@@ -426,6 +431,17 @@ mod tests {
         assert!(!serde_json::to_string(&named)?.contains("/a/one"));
         assert!(!named[1].to_string().contains("47,97,47"));
         assert_eq!(p.located::<Value>(named)?, serde_json::to_value(parts)?);
+        Ok(())
+    }
+    #[test]
+    fn an_argument_that_is_not_text_counts_byte_for_byte() -> Result<()> {
+        let key = |b: &[u8]| places().key(&Text::from(OsStr::from_bytes(b)));
+        let plain = String::from_utf8_lossy(b"-o\xff").into_owned();
+        assert_ne!(key(b"-o\xff")?, key(b"-o\xfe")?);
+        assert_ne!(key(b"-o\xff")?, key(plain.as_bytes())?);
+        assert_ne!(key(b"-o\xff")?, key(br#"{"Unix":[45,111,255]}"#)?);
+        let in_place = |p: &[u8]| places().named(&Text::from(OsStr::from_bytes(p)));
+        assert!(!in_place(b"/a/one/x\xff")?.to_string().contains("47,97,47"));
         Ok(())
     }
     #[test]

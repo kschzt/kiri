@@ -1,7 +1,7 @@
 //! What the compiler and the C tools of this machine are, by their contents.
 use super::{
     digest::{each, key, settled, stamp, Digests, Stamp},
-    executor::Request,
+    executor::{Request, Text},
 };
 use crate::Blob;
 use anyhow::{ensure, Context, Result};
@@ -69,12 +69,15 @@ pub fn compiler(digests: &Digests, request: &Request, tool: &OsStr) -> Result<(P
         return make();
     };
     found.add(file.clone())?;
-    let vars: Vec<_> = request
-        .env
-        .iter()
-        .filter(|(k, _)| k.as_bytes().starts_with(b"RUSTC_") || *k == "SYSROOT")
-        .collect();
-    let name = ("compiler/4", tool, &sys, &found.stamps, found.sources, vars);
+    let vars = request.variables(|k| k.as_bytes().starts_with(b"RUSTC_") || k == "SYSROOT");
+    let name = (
+        "compiler/4",
+        Text::from(tool),
+        &sys,
+        &found.stamps,
+        found.sources,
+        vars,
+    );
     let known = digests.once(&name, found.settled, make)?;
     // A version proxy is a program too, and can lie next to another toolchain.
     if fs::canonicalize(&known.0)? == sys {

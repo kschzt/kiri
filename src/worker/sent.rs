@@ -1,7 +1,7 @@
 //! The files of this machine that a remote run sees, at the paths they have here.
 use super::{
     digest::{settled, stamp, Digests},
-    executor::Request,
+    executor::{Request, Text},
     files::{entries, Entry},
 };
 use crate::Blob;
@@ -211,11 +211,11 @@ pub fn shared<'a>(
     request: &Request,
     files: impl IntoIterator<Item = &'a PathBuf>,
 ) -> Result<BTreeSet<PathBuf>> {
-    let search = request.var("LD_LIBRARY_PATH");
+    let search = request.var("LD_LIBRARY_PATH").map(Text::from);
     let (mut loaded, mut new) = (BTreeSet::new(), Vec::new());
     for f in files {
         let m = fs::metadata(f)?;
-        let name = Blob::of(&("ldd/1", f, stamp(&m), search))?;
+        let name = Blob::of(&("ldd/1", f, stamp(&m), &search))?;
         let known = digests.recall::<BTreeSet<PathBuf>>(&name);
         match known.filter(|k| k.iter().all(|p| p.exists())) {
             Some(known) => loaded.extend(known),
