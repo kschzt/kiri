@@ -216,6 +216,9 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
     assert code == 0 and remote_messages == messages, (remote_messages, messages)
     checked = crates(rows, 'library_remote')
     assert checked >= {'plain', 'expands', 'app'}, reasons(rows)
+    # Clippy looks for the manifest where it runs, also in a crate without dependencies.
+    lacked = [r['lacked'] for r in rows if r.get('lacked')]
+    assert 'Cargo.toml' not in str(lacked), lacked
     code, local_messages, _, rows = ws.build(remote=False, what=('clippy',), only=lint)
     assert code == 0 and local_messages == messages, local_messages
     assert crates(rows, 'library_hit') >= checked, reasons(rows)
