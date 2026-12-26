@@ -530,6 +530,9 @@ pub fn store(
         let took = cost.elapsed.as_millis() as u64;
         known.folder = name(folder)?;
         known.ms = known.ms.max(took);
+        // On a busy machine a compile can stand still for longer than it works, and no state
+        // saves it that. With several threads it works for longer than it takes.
+        let took = took.min(cost.cpu.as_millis() as u64);
         let quickest = known.quickest;
         known.quickest = Some(quickest.map_or(took, |q| q.min(took)));
         // Also if nothing is stored: the next compile need not ask then.

@@ -1170,6 +1170,11 @@ def states(shared):
     """A machine with an empty target goes on from the state that another one stored."""
     c = Chain('states-' + shared.split(':')[0], shared)
     edited, good, crates, show, state = c.edited, c.good, c.crates, c.show, c.state
+    shim, still = c.root / 'rustc', c.root / 'still'
+    shim.write_text(shim.read_text().replace('os.execv', f"""if 'low' in a and os.path.exists({str(still)!r}):
+    import time
+    time.sleep(float(open({str(still)!r}).read()))
+os.execv"""))
     c.build('first build', set())
     assert c.phase('state_stored') == crates and c.missing() == ['no store has it'] * 5, c.events
     # The library and the test of `app` each have their own.
@@ -1194,6 +1199,12 @@ def states(shared):
         assert near.get('low') == (1, 7) and not c.phase('state_stored'), c.events
         keys = {e['crate']: e['key'] for e in stored}
         assert all(e['key'] == keys['low'] for e in c.events if e.get('crate') == 'low' and e['phase'].startswith('state')), c.events
+    # A compile that stands still for as long as one without state takes has no more work than before.
+    still.write_text(str(max(e['compile_ms'] for e in stored) / 1000))
+    edited.write_text(good.replace('1', '24') + QUICK % ('EDIT', '24'))
+    c.build('a busy machine', crates)
+    still.unlink()
+    assert c.low('state_loaded') == c.low('state_not_stored') == (1, 7), c.events
     # Another branch has a large change, so its state is stored too. Whoever does not have that
     # change goes on from the first state, although it is older.
     for p, text in zip(c.parts, c.part):
