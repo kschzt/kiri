@@ -112,6 +112,11 @@ impl Digests {
         let f = File::create(self.dir.as_ref()?.join(format!("{name}.turn"))).ok()?;
         f.lock().ok().map(|()| f)
     }
+    /// The turn to read `p`, which looks like `then`. A short file is read without one.
+    pub fn reading(&self, p: &Path, then: &Metadata) -> Option<File> {
+        let name = (then.len() >= SHORT).then(|| Blob::of(&("file/1", p, stamp(then))))?;
+        self.turn(&name.ok()?.hash)
+    }
     /// Something found out before, if `key` names all that it depends on.
     pub fn recall<T: DeserializeOwned>(&self, key: &impl Serialize) -> Option<T> {
         let slot = self.dir.as_ref()?.join(Blob::of(key).ok()?.hash);

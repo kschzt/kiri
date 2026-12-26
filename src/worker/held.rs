@@ -72,6 +72,12 @@ impl Held {
         let sure = !touched || known.is_some() || self.is_there();
         ensure!(sure, "gone before it was read: {p}");
         let settled = settled(then);
+        // Commands that start together need the same tools. One reads, and the others wait.
+        let alone = known.is_none() && settled && !touched;
+        let turn = alone.then(|| digests.reading(&self.path, then)).flatten();
+        if let (Some(_), Some(known)) = (&turn, digests.known(&self.path, then)) {
+            return Ok(known);
+        }
         let now = self.read()?;
         match known {
             Some(known) => ensure!(known == now, "written after it was finished: {p}"),
@@ -145,6 +151,27 @@ mod tests {
             assert_ne!(digests.of(&file)?, made);
         }
         Ok(())
+    }
+    #[test]
+    fn others_wait_for_the_one_that_reads() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let digests = Digests::new(Some(dir.path().into()));
+        let file = dir.path().join("file");
+        fs::write(&file, vec![1; 64 << 10])?;
+        sleep(STEP);
+        let then = fs::metadata(&file)?;
+        // Not what is in it, so it shows who has read the file.
+        let told = Blob::bytes(b"told");
+        std::thread::scope(|s| {
+            let turn = digests.reading(&file, &then);
+            assert!(turn.is_some());
+            let other = s.spawn(|| digests.of(&file));
+            sleep(10 * STEP);
+            digests.know(&file, &then, &told);
+            drop(turn);
+            assert_eq!(other.join().unwrap()?, told);
+            Ok(())
+        })
     }
     #[test]
     fn a_held_file_is_what_it_was() -> Result<()> {
