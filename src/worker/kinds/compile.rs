@@ -4,7 +4,7 @@ use crate::{
     worker::{
         depinfo::{self, exports_unreported, unreported},
         digest::{each, key, Digests},
-        executor::{Cost, Request, Run},
+        executor::{Cost, Request, Run, Text},
         files::{
             at, declared, generated, identities, library_files, listing, macro_inputs, modified,
             newest, printed, unreplaced, wait_for_writers, Around, Listing, Time,
@@ -50,7 +50,9 @@ pub struct Compile {
     unit: Unit,
     sys: PathBuf,
     places: Places,
-    /// The command and its tools, whatever the sources contain now.
+    /// What rustc is asked to do, whoever does it.
+    asked: Blob,
+    /// The same with the tools, whatever the sources contain now.
     command: Blob,
     /// The compiler, and the linker if this links.
     tools: Blob,
@@ -157,11 +159,14 @@ impl Compile {
             // Without it only state is not stored.
             let _ = Own::write(root, &unit);
         }
+        let asked = asked(given, &unit, &places)?;
+        let command = key(&(&asked, &tools))?;
         Ok(Self {
             command: match &doctest {
-                Some(d) => key(&(command(given, &unit, &places, &tools)?, &d.key))?,
-                None => command(given, &unit, &places, &tools)?,
+                Some(d) => key(&(command, &d.key))?,
+                None => command,
             },
+            asked,
             places,
             services,
             given: given.clone(),
@@ -255,8 +260,7 @@ impl Compile {
     /// What the state of this command is stored under. It belongs to its folders. rustc is done
     /// with it before it links, so what is in the linker does not count.
     fn state(&self) -> Result<Blob> {
-        let command = command(&self.given, &self.unit, &self.places, &self.compiler)?;
-        let command = key(&("kiri/state/3", command))?;
+        let command = key(&("kiri/state/4", &self.asked, &self.compiler))?;
         self.places.bind(&command, &self.places.all())
     }
 }
@@ -340,10 +344,7 @@ impl Action for Compile {
     }
     fn group(&self) -> Result<Blob> {
         match &self.doctest {
-            Some(d) => {
-                let command = command(&self.given, &self.unit, &self.places, &self.tools)?;
-                key(&(SELECTOR, command, &d.group))
-            }
+            Some(d) => key(&(SELECTOR, &self.asked, &self.tools, &d.group)),
             None => key(&(SELECTOR, &self.command)),
         }
     }
@@ -548,19 +549,18 @@ fn last_change(p: &Path) -> Result<Time> {
     Ok(last)
 }
 
-const SELECTOR: &str = "kiri/compile/selector/1";
-fn command(given: &Request, unit: &Unit, places: &Places, tools: &Blob) -> Result<Blob> {
+const SELECTOR: &str = "kiri/compile/selector/2";
+fn asked(given: &Request, unit: &Unit, places: &Places) -> Result<Blob> {
     // Source-level env!() reads are listed in the depfile and bound by value; product()
     // adds those a proc macro commonly reads.
-    let vars: Vec<_> = given.env.iter().filter(|(k, _)| read_by_rustc(k)).collect();
+    let vars = given.variables(read_by_rustc);
     // Those of a doctest name the folder that is for it alone; see doctest::Names.
     let args = if unit.alone { &[][..] } else { &given.args };
     // The width of the terminal only changes how messages are wrapped.
-    let args: Vec<_> = without_state_folder(args)
-        .into_iter()
-        .filter(|a| !a.as_bytes().starts_with(b"--diagnostic-width="))
-        .collect();
-    let key = places.key(&(tools, args, &unit.cwd, vars))?;
+    let args = without_state_folder(args);
+    let asked = |a: &&OsString| !a.as_bytes().starts_with(b"--diagnostic-width=");
+    let args: Vec<_> = args.iter().filter(asked).map(Text::from).collect();
+    let key = places.key(&(args, &unit.cwd, vars))?;
     processor::bind(key, given.args.iter().filter_map(|a| a.to_str()))
 }
 /// Variables that rustc itself reads.
@@ -578,11 +578,7 @@ fn clippy(digests: &Digests, request: &Request, places: &Places) -> Result<Blob>
     let own = |k: &str| {
         k.starts_with("CLIPPY_") || package_variable(k) || asks && k == "CARGO_PRIMARY_PACKAGE"
     };
-    let vars: Vec<_> = request
-        .env
-        .iter()
-        .filter(|(k, _)| k.to_str().is_some_and(own))
-        .collect();
+    let vars = request.variables(|k| k.to_str().is_some_and(own));
     // The first configuration file counts, so a new one matters too. A message about one
     // names it.
     let files = clippy_files(request)?
@@ -781,7 +777,8 @@ fn product(
                 .map(Into::into),
         );
     }
-    let vars: Vec<_> = names.iter().map(|k| (k, c.given.var(k))).collect();
+    let var = |k| (k, c.given.var(k).map(Text::from));
+    let vars: Vec<_> = names.iter().map(var).collect();
     // An extern's metadata carries the hashes of everything below it.
     let externs: Vec<_> = u.externs.iter().map(|(n, p)| (n, p, &known[p])).collect();
     let mut seen = Seen::default();
@@ -820,7 +817,11 @@ fn product(
     if u.links || u.bundles {
         let linked: BTreeMap<_, _> = inputs.linked.iter().map(|p| (p, &known[p])).collect();
         let names = u.search.iter().zip(&libraries.names);
-        let names: Vec<_> = names.map(|((k, d), names)| (k, d, names)).collect();
+        let names = names.map(|((k, d), names)| {
+            let names: Vec<_> = names.iter().map(Text::from).collect();
+            (k, d, names)
+        });
+        let names: Vec<_> = names.collect();
         let candidates: BTreeMap<_, _> = libraries.candidates.iter().map(|p| (p, ())).collect();
         let kind = "kiri/link/1";
         let appeared: Vec<_> = inputs.appeared().collect();

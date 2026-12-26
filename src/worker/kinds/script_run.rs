@@ -3,7 +3,7 @@ use crate::{
     worker::{
         asked::{names, Listener},
         digest::each,
-        executor::{Request, Run},
+        executor::{Request, Run, Text},
         files::{at, identities, modified, newest, Listing, Time},
         kinds::archive::{pack, unpack},
         pipeline::Action,
@@ -107,17 +107,13 @@ impl Action for Script {
         &self.places
     }
     fn selector(&self) -> Result<Blob> {
-        let vars: Vec<_> = self
-            .given
-            .env
-            .iter()
-            .filter(|(k, _)| k.to_str().is_none_or(relevant))
-            .collect();
+        let needed = |k: &OsStr| k.to_str().is_none_or(relevant);
+        let given = self.given.env.iter().filter(|(k, _)| needed(k));
         // Another script's metadata names files it made or found. Cargo runs this
         // script again whenever that one ran again, so look at those files.
         let mut upstream = Vec::new();
-        for (_, v) in vars
-            .iter()
+        for (_, v) in given
+            .clone()
             .filter(|(k, _)| k.as_bytes().starts_with(b"DEP_"))
         {
             for p in paths(v) {
@@ -126,15 +122,18 @@ impl Action for Script {
                 }
             }
         }
+        let (compiler, program, args) = &self.parts;
         let key = self.places.key(&(
-            "kiri/script-run/selector/3",
-            &self.parts,
+            "kiri/script-run/selector/4",
+            compiler,
+            program,
+            args.iter().map(Text::from).collect::<Vec<_>>(),
             &self.given.cwd,
-            &vars,
+            self.given.variables(needed),
             upstream,
             tools(&self.services.digests, &self.given)?,
         ))?;
-        processor::bind(key, vars.iter().filter_map(|(_, v)| v.to_str()))
+        processor::bind(key, given.filter_map(|(_, v)| v.to_str()))
     }
     /// What it is about: its own program can change too.
     fn command(&self) -> Result<Blob> {
@@ -160,7 +159,7 @@ impl Action for Script {
             .env
             .union(&d.asked)
             .filter(|k| !matches!(k.as_str(), "NUM_JOBS" | "CARGO_MAKEFLAGS" | "RUSTC_WRAPPER"))
-            .map(|k| (k, self.given.var(k)))
+            .map(|k| (k, self.given.var(k).map(Text::from)))
             .collect();
         let files: BTreeMap<_, _> = d.files.iter().map(|p| (p, ())).collect();
         let found: BTreeMap<_, _> = found.iter().map(|f| (&f.path, f)).collect();
@@ -169,7 +168,8 @@ impl Action for Script {
         seen.add("the compiler".into(), compiler);
         seen.add("the build script".into(), program);
         let given = self.given.env.iter();
-        let given = given.filter_map(|(k, v)| Some((k.to_str().filter(|k| relevant(k))?, v)));
+        let given =
+            given.filter_map(|(k, v)| Some((k.to_str().filter(|k| relevant(k))?, Text::from(v))));
         given.for_each(|(k, v)| seen.variable(k, &Some(v)));
         vars.iter().for_each(|(k, v)| seen.variable(k, v));
         for (p, f) in &found {
@@ -177,7 +177,8 @@ impl Action for Script {
         }
         let parts = ("kiri/script-run/3", selector, files, found, &vars);
         let key = self.places.key(&parts)?;
-        let key = processor::bind(key, vars.iter().filter_map(|(_, v)| v.as_ref()?.to_str()))?;
+        let values = vars.iter().filter_map(|(k, _)| self.given.var(k)?.to_str());
+        let key = processor::bind(key, values)?;
         Ok((key, seen))
     }
     fn before(&self) -> Result<Vec<Found>> {

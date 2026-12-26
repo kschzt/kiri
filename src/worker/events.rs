@@ -1,5 +1,10 @@
 //! What the worker tells people and tools: the metrics file, and one line per session.
-use super::{executor::Request, kinds::launcher, services::folder, why::Why};
+use super::{
+    executor::{Request, Text},
+    kinds::launcher,
+    services::folder,
+    why::Why,
+};
 use crate::Blob;
 use serde_json::{json, Value};
 use std::{
@@ -209,6 +214,11 @@ fn describe(request: &Request) -> Value {
                     .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
         })
     };
+    let argv = (
+        Text::from(&request.program),
+        args.iter().map(Text::from).collect::<Vec<_>>(),
+        &request.cwd,
+    );
     json!({
         "occurrence": {
             "run": ident("KIRI_RUN_ID"),
@@ -218,7 +228,7 @@ fn describe(request: &Request) -> Value {
         "role": role,
         "crate": name,
         "input": source,
-        "argv_cwd_digest": Blob::of(&(&request.program, args, &request.cwd)).ok(),
+        "argv_cwd_digest": Blob::of(&argv).ok(),
         "extern_count": args.iter().filter(|s| *s == "--extern").count(),
     })
 }

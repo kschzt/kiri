@@ -2,6 +2,7 @@
 //!
 //! `cc|ar TOOL -- ARG...`. The key holds the tools, arguments, environment and
 //! every file read. A command whose inputs cannot all be known runs unchanged.
+use super::executor::Text;
 use crate::Blob;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -211,12 +212,17 @@ impl Job<'_> {
             .filter(|(k, _)| k != "KIRI_NATIVE_CACHE_DIR")
             .collect();
         vars.sort();
+        let vars: Vec<_> = vars
+            .iter()
+            .map(|(k, v)| (Text::from(k), Text::from(v)))
+            .collect();
+        let args: Vec<_> = self.args.iter().map(Text::from).collect();
         let key = Blob::of(&(
-            "native-tool/3",
+            "native-tool/4",
             env::consts::ARCH,
             self.cc,
             self.tool,
-            self.args,
+            args,
             env::current_dir()?,
             mask,
             vars,

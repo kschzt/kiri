@@ -41,19 +41,20 @@ pub struct Request {
     /// Cargo already knows that the metadata is ready, and must not hear it twice.
     pub announced: bool,
 }
-/// Arguments and variables. serde writes each byte of an `OsString` as a number, and every
-/// compile sends all of them to the session and back.
+/// An argument or a variable. serde writes each byte of an `OsString` as a number, and every
+/// compile sends all of them to the session and back and makes keys from them.
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
-enum Text<'a> {
+pub enum Text<'a> {
     #[serde(borrow)]
     Plain(Cow<'a, str>),
     Odd(OsString),
 }
-impl<'a> From<&'a OsString> for Text<'a> {
-    fn from(s: &'a OsString) -> Self {
+impl<'a, S: AsRef<OsStr> + ?Sized> From<&'a S> for Text<'a> {
+    fn from(s: &'a S) -> Self {
+        let s = s.as_ref();
         let plain = s.to_str().map(|s| Self::Plain(s.into()));
-        plain.unwrap_or_else(|| Self::Odd(s.clone()))
+        plain.unwrap_or_else(|| Self::Odd(s.into()))
     }
 }
 impl From<Text<'_>> for OsString {
@@ -119,6 +120,11 @@ impl Request {
     pub fn var(&self, name: impl AsRef<OsStr>) -> Option<&OsStr> {
         self.env.get(name.as_ref()).map(OsString::as_os_str)
     }
+    /// Those that a key needs.
+    pub fn variables(&self, needed: impl Fn(&OsStr) -> bool) -> Vec<(Text<'_>, Text<'_>)> {
+        let vars = self.env.iter().filter(|(k, _)| needed(k));
+        vars.map(|(k, v)| (k.into(), v.into())).collect()
+    }
     /// The argument after `flag`.
     pub fn operand(&self, flag: &str) -> Option<&OsStr> {
         operand(&self.args, flag)
@@ -159,8 +165,7 @@ impl Request {
         let own = |k: &OsStr| {
             k.as_encoded_bytes().starts_with(b"CARGO") || k == "OUT_DIR" || k == "KIRI_SESSION"
         };
-        let env: Vec<_> = self.env.iter().filter(|(k, _)| !own(k)).collect();
-        (&self.cwd, env)
+        (&self.cwd, self.variables(|k| !own(k)))
     }
     /// Another program, started the way this command is.
     pub fn start(&self, program: impl AsRef<OsStr>) -> Command {

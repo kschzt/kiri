@@ -5,7 +5,7 @@
 //! C runtime objects, libc, native libraries, version scripts and every rlib.
 use super::{
     digest::{key, Digests},
-    executor::Request,
+    executor::{Request, Text},
     files::at,
     rustc::{codegen, Unit},
     toolchain::executable,
@@ -165,6 +165,7 @@ pub fn programs(digests: &Digests, request: &Request, sys: &Path) -> Result<Prog
     let vars: Vec<_> = system::VARIABLES
         .iter()
         .map(|k| request.var(k).filter(|_| system::seen(k, request, &driver)))
+        .map(|v| v.map(Text::from))
         .collect();
     let mut files = vec![driver];
     let (words, more) = words(request);

@@ -8,7 +8,7 @@ use crate::{
     worker::{
         depinfo::unreported,
         digest::{key, stamp, Digests},
-        executor::Request,
+        executor::{Request, Text},
         limit,
         rustc::{self, codegen, Unit},
         rustup,
@@ -369,16 +369,20 @@ pub fn parse(digests: &Digests, given: &Request) -> Result<Doctest> {
     let folder = dir.to_str().context("an output is not UTF-8")?;
     let same: Vec<_> = run.iter().map(|a| a.replace(folder, "")).collect();
     // file!() and line!() in the doctest.
-    let [file, line] = ["PATH", "LINE"].map(|k| given.var(format!("UNSTABLE_RUSTDOC_TEST_{k}")));
+    let [file, line] = ["PATH", "LINE"].map(|k| {
+        given
+            .var(format!("UNSTABLE_RUSTDOC_TEST_{k}"))
+            .map(Text::from)
+    });
     let kind = (
         only_checked,
         program.is_some(),
         args.iter().any(|a| a == "-"),
     );
-    let package = given.var("CARGO_MANIFEST_DIR");
+    let package = given.var("CARGO_MANIFEST_DIR").map(Text::from);
     let names = Names {
-        group: key(&("kiri/doctests/1", package, file, value("--edition"), kind))?,
-        key: key(&("kiri/doctest/1", same, read, text, (file, line)))?,
+        group: key(&("kiri/doctests/1", package, &file, value("--edition"), kind))?,
+        key: key(&("kiri/doctest/1", same, read, text, (&file, line)))?,
     };
     let args = run.into_iter().map(Into::into).collect();
     let request = Request {

@@ -79,7 +79,7 @@ impl Memory {
     fn place<A: Action>(action: &A) -> Option<(&'static str, Blob)> {
         let places: &Places = action.places();
         let command = action.command().ok().filter(|_| !ci())?;
-        Some(("why/1", places.bind(&command, &places.all()).ok()?))
+        Some(("why/2", places.bind(&command, &places.all()).ok()?))
     }
     /// Cargo does not wait for this.
     pub fn keep<A: Action>(&self, services: &Services, action: &A) -> Why {
