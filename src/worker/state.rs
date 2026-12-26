@@ -662,6 +662,7 @@ mod tests {
             used: Default::default(),
             made: Default::default(),
             needed: Default::default(),
+            sources: Default::default(),
             space: Space::new(dir).unwrap(),
         }
     }

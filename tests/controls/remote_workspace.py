@@ -38,7 +38,7 @@ FILES = {
     '../away/src/lib.rs': TRACES,
     'relays/src/lib.rs': 'pub fn relay() {\n' + USES + '}\n',
     'Cargo.toml': '[workspace]\nresolver = "2"\nmembers = ["*"]\nexclude = ["target", "odd"]\n',
-    'plain/src/lib.rs': 'mod part;\npub fn plain() -> i32 { part::X }\nfn unused() {}\n',
+    'plain/src/lib.rs': 'mod part;\npub fn plain() -> i32 { part::X }\nfn unused() {}\npub struct Held(pub i32);\n',
     'plain/src/part.rs': 'pub const X: i32 = 1;\n',
     # rustc opens this source again when another crate expands the macro: it looks up
     # where the parts of the format string are. Without the file the bytes differ.
@@ -91,6 +91,8 @@ FILES = {
         '    println!("cargo::rerun-if-changed=../settings.txt");\n}\n'
     ),
     'flagged/src/lib.rs': 'pub const SEEN: &str = knows::seen!();\n',
+    # The warning quotes `Held` in the other crate.
+    'quotes/src/lib.rs': 'pub fn same(x: plain::Held) { (&x).clone(); placed::place(); }\n',
     # rustc itself asks for this one too, for another reason.
     'jobs/src/lib.rs': 'pub const JOBS: Option<&str> = option_env!("MAKEFLAGS");\n',
     'sleeps/src/lib.rs': (
@@ -115,7 +117,7 @@ FILES = {
 DEPENDS = {
     'plain': [], 'exports': [], 'expands': ['exports'], 'generated': [], 'placed': [],
     'outside': [], 'derives': [], 'assembled': [], 'native': [], 'asks': [], 'knows': [],
-    'flagged': ['knows'], 'jobs': [], 'sleeps': ['relays'],
+    'flagged': ['knows'], 'quotes': ['plain', 'placed'], 'jobs': [], 'sleeps': ['relays'],
     'app': ['plain', 'expands', 'generated', 'placed', 'outside', 'derives', 'assembled',
             'native', 'asks', 'traces', '../away', 'relays', 'flagged'],
     'traces': [], '../away': [], 'relays': ['traces', '../away'],

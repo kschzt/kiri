@@ -330,6 +330,19 @@ fn script(
 /// repeat this machine is quicker. What was found is there when the next build needs it.
 const ROUNDS: u32 = 2;
 const NEEDED: &str = "remote-needed/1";
+/// In the place of the tools: sources of dependencies that a message quoted.
+fn messages() -> Result<Blob> {
+    Blob::of(&"quoted sources")
+}
+/// The paths of `Services::needed` for this key, at first those of earlier builds.
+fn needed(services: &Services, key: &Blob) -> Option<BTreeSet<OsString>> {
+    if let Some(known) = services.needed.lock().unwrap().get(key) {
+        return Some(known.clone());
+    }
+    let before = services.digests.recall(&(NEEDED, key))?;
+    let mut all = services.needed.lock().unwrap();
+    Some(all.entry(key.clone()).or_insert(before).clone())
+}
 
 /// One command on its way to a worker.
 struct Errand<'a> {
@@ -340,6 +353,8 @@ struct Errand<'a> {
     /// Commands with the same tools tell each other what those look for.
     tools: Blob,
     sent: Sent,
+    /// Sources of dependencies that were left out.
+    left: BTreeSet<PathBuf>,
     vars: BTreeMap<String, String>,
     /// What only this command knows of: its package, and the like.
     own: Vec<PathBuf>,
@@ -389,6 +404,7 @@ impl<'a> Errand<'a> {
             sys,
             tools: key,
             sent: Sent::default(),
+            left: BTreeSet::new(),
             vars: BTreeMap::new(),
             own: vec![],
             writes: vec![],
@@ -398,20 +414,12 @@ impl<'a> Errand<'a> {
             lacked: vec![],
             tmp: tempfile::tempdir()?,
         };
-        let known = services.needed.lock().unwrap().contains_key(&errand.tools);
-        if !known {
-            let before = services.digests.recall(&(NEEDED, &errand.tools));
-            let all: BTreeSet<OsString> = match before {
-                Some(all) => all,
-                None => {
-                    tools.push(env::current_exe()?);
-                    let mut all = more();
-                    let libraries = loaded(&services.digests, request, &tools)?;
-                    all.extend(libraries.into_iter().chain(tools).map(Into::into));
-                    all
-                }
-            };
-            errand.learn(all);
+        if needed(services, &errand.tools).is_none() {
+            tools.push(env::current_exe()?);
+            let mut all = more();
+            let libraries = loaded(&services.digests, request, &tools)?;
+            all.extend(libraries.into_iter().chain(tools).map(Into::into));
+            errand.learn(&errand.tools, all);
         }
         Ok(errand)
     }
@@ -428,15 +436,15 @@ impl<'a> Errand<'a> {
         let own = self.own.iter().any(|d| p.starts_with(d));
         system && !own && fs::File::open(p).is_ok()
     }
-    /// Commands with the same tools send these too, also in later builds.
-    fn learn(&self, paths: impl IntoIterator<Item = OsString>) {
+    /// Commands with the same key send these too, also in later builds.
+    fn learn(&self, key: &Blob, paths: impl IntoIterator<Item = OsString>) {
         let mut needed = self.services.needed.lock().unwrap();
-        let known = needed.entry(self.tools.clone()).or_default();
+        let known = needed.entry(key.clone()).or_default();
         let before = known.len();
         known.extend(paths);
         if known.len() > before {
             let digests = &self.services.digests;
-            digests.remember(&(NEEDED, &self.tools), known);
+            digests.remember(&(NEEDED, key), known);
         }
     }
     /// Run it until the worker had all files that it looked for. An error if it failed.
@@ -445,13 +453,7 @@ impl<'a> Errand<'a> {
         let mut since = self.began;
         loop {
             // Also what others have found meanwhile.
-            let needed = self
-                .services
-                .needed
-                .lock()
-                .unwrap()
-                .get(&self.tools)
-                .cloned();
+            let needed = needed(self.services, &self.tools);
             for p in needed.into_iter().flatten() {
                 // Others needed it. What this one asks for is checked afterwards.
                 let _ = self.sent.look(&p);
@@ -481,7 +483,11 @@ impl<'a> Errand<'a> {
             let took = number(part(TOOK))?;
             self.client.add("command", Duration::from_micros(took));
             let looked = part(LOOKED).context("the list is not whole")?;
-            if self.lacks(&looked)? {
+            let new = self.lacks(&looked)?;
+            let failed = number(part(CODE))? != 0;
+            // It fails with a source that its message quotes too.
+            let vain = failed && new.iter().all(|p| self.left.contains(Path::new(p)));
+            if !new.is_empty() && !vain {
                 let lacked = &self.lacked;
                 let rounds = lacked.len() as u32;
                 ensure!(
@@ -495,11 +501,7 @@ impl<'a> Errand<'a> {
             }
             // It may be the lack of something, which a program can report in any words.
             let error = String::from_utf8_lossy(&done.stderr);
-            ensure!(
-                number(part(CODE))? == 0,
-                "it failed there: {}",
-                error.trim()
-            );
+            ensure!(!failed, "it failed there: {}", error.trim());
             let gone = part(GONE).unwrap_or_default();
             for p in &looked {
                 let at = self.sent.real(Path::new(p));
@@ -537,8 +539,8 @@ impl<'a> Errand<'a> {
             return Ok((done, asked));
         }
     }
-    /// Whether the worker lacked something that is here. The next run has it.
-    fn lacks(&mut self, looked: &[OsString]) -> Result<bool> {
+    /// What the worker lacked and is here. The next run has it.
+    fn lacks(&mut self, looked: &[OsString]) -> Result<Vec<OsString>> {
         // The kernel names a listed directory by where it really is.
         let own: BTreeSet<_> = self.listed.iter().map(|d| self.sent.real(d)).collect();
         let listed = |p: &OsString| p.as_bytes().ends_with(b"/") && own.contains(Path::new(p));
@@ -560,12 +562,18 @@ impl<'a> Errand<'a> {
             }
         }
         if new.is_empty() {
-            return Ok(false);
+            return Ok(new);
         }
         let few = new.iter().take(5).map(|p| p.to_string_lossy().into_owned());
         self.lacked.push(few.collect());
-        self.learn(new.into_iter().filter(|p| self.is_shared(Path::new(p))));
-        Ok(true)
+        let (left, more) = new
+            .iter()
+            .cloned()
+            .partition::<Vec<_>, _>(|p| self.left.contains(Path::new(p)));
+        self.learn(&messages()?, left);
+        let shared = more.into_iter().filter(|p| self.is_shared(Path::new(p)));
+        self.learn(&self.tools, shared);
+        Ok(new)
     }
     /// Whether this path is one of those that it writes to, or only the worker's.
     fn is_written(&self, p: &OsStr) -> bool {

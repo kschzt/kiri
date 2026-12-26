@@ -1,5 +1,5 @@
 //! A compile on a worker.
-use super::{environment, quote, tried, Errand, Order};
+use super::{environment, messages, needed, quote, tried, Errand, Order};
 use crate::{
     execution::client::Client,
     worker::{
@@ -15,6 +15,7 @@ use crate::{
     Blob,
 };
 use anyhow::{ensure, Context, Result};
+use memchr::memmem;
 use serde_json::Value;
 use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
@@ -90,8 +91,20 @@ impl Job<'_> {
                 errand.sent.tree(t)?;
             }
         }
-        for p in self.files(clippy.is_some(), &errand.sent.files)? {
+        for p in self.files(clippy.is_some())? {
             errand.sent.give(&p);
+        }
+        // rustc reads a source of a dependency again to expand and to quote its macros, and
+        // seldom another one, to quote it in a message. Those would be most of what it gets.
+        let known = needed(services, &messages()?).unwrap_or_default();
+        let compiled = self.crates.iter().chain(&errand.sent.files);
+        let sources = compiled.filter_map(|p| sources(services, p, &u.cwd));
+        for (p, defines) in sources.flatten().collect::<Vec<_>>() {
+            if defines || known.contains(p.as_os_str()) {
+                errand.sent.give(&p);
+            } else {
+                errand.left.insert(p);
+            }
         }
         for p in &*self.covered {
             errand.sent.look(p)?;
@@ -177,7 +190,7 @@ impl Job<'_> {
         Ok(trees)
     }
     /// What it needs for sure.
-    fn files(&self, clippy: bool, package: &BTreeSet<PathBuf>) -> Result<BTreeSet<PathBuf>> {
+    fn files(&self, clippy: bool) -> Result<BTreeSet<PathBuf>> {
         let u = self.unit;
         let mut files: BTreeSet<_> = toolchain::files(self.sys)?.into_iter().collect();
         if clippy {
@@ -187,12 +200,6 @@ impl Job<'_> {
         }
         files.insert(u.source.clone());
         files.extend(self.crates.iter().cloned());
-        let built: Vec<_> = files
-            .iter()
-            .chain(package)
-            .filter_map(|p| sources(p, &u.cwd))
-            .collect();
-        files.extend(built.into_iter().flatten());
         for (kind, dir) in &u.search {
             files.extend(library_files(kind, dir)?.into_iter().flatten());
             if u.links {
@@ -262,15 +269,26 @@ fn linked_here(request: &Request, sys: &Path, link: &Link) -> Result<BTreeSet<Os
     looked.extend(others.into_iter().map(Into::into));
     Ok(looked)
 }
-/// The sources of a compiled crate, from the dep-info beside it. rustc reads them again
-/// to expand and to quote the macros of that crate.
-fn sources(library: &Path, cwd: &Path) -> Option<Vec<PathBuf>> {
+/// The sources of a compiled crate, from the dep-info beside it, and whether each defines a macro.
+fn sources(services: &Services, library: &Path, cwd: &Path) -> Option<Vec<(PathBuf, bool)>> {
     let compiled = ["rmeta", "rlib"].map(OsStr::new);
     library.extension().filter(|x| compiled.contains(x))?;
     let name = library.file_stem()?.to_str()?.strip_prefix("lib")?;
-    let list = fs::read(library.with_file_name(format!("{name}.d"))).ok()?;
-    let files = depinfo::parse(&list).ok()?.files.into_iter();
-    Some(files.map(|p| cwd.join(p)).filter(|p| p.is_file()).collect())
+    let list = library.with_file_name(format!("{name}.d"));
+    let asked = (list, cwd.to_owned());
+    if let Some(known) = services.sources.lock().unwrap().get(&asked) {
+        return Some(known.clone());
+    }
+    let files = depinfo::parse(&fs::read(&asked.0).ok()?).ok()?.files;
+    let files = files.into_iter().filter_map(|p| {
+        let p = cwd.join(p);
+        let text = fs::read(&p).ok()?;
+        Some((p, memmem::find(&text, b"macro_rules!").is_some()))
+    });
+    let files: Vec<_> = files.collect();
+    let mut all = services.sources.lock().unwrap();
+    all.insert(asked, files.clone());
+    Some(files)
 }
 fn quoted(p: &Path) -> Result<String> {
     p.to_str().map(quote).context("non-UTF-8 path")

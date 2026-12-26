@@ -198,6 +198,7 @@ mod tests {
             made: Default::default(),
             space: space::Space::new(dir).unwrap(),
             needed: Default::default(),
+            sources: Default::default(),
         }));
         services.queue.start();
         services.queue.pace(queue::Pace::Full);
