@@ -103,7 +103,7 @@ When something is built again and you don't see why, look at [troubleshooting](d
 
 Medians of three to nine rounds on 24 December 2026, with development versions. The last row is a single run a day later; its 24 worker slots are on another machine.
 
-The [results page](docs/results.md) has the ranges and more: remote builds, other projects, an older comparison with Bazel, and where Kiri is slower.
+The [results page](docs/results.md) has the ranges and more: remote builds, other projects, a comparison with Bazel, and where Kiri is slower.
 
 ## Getting involved
 

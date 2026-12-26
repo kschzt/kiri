@@ -4,6 +4,58 @@ Everything here can be repeated on public projects. Each table says what was com
 
 Measured in December 2026 with development builds, each section with the version of its day. The first section is the newest. A single run shows the size of an effect, not a precise speedup.
 
+## Compared with Bazel
+
+26 December 2026, development version [`1f085be1`](https://github.com/kschzt/kiri/commit/1f085be1). Both tools built the `nativelink` executable from revision [`f22e642f`](https://github.com/TraceMachina/nativelink/tree/f22e642f2a416d091888955525edbabc9e8e4513), Kiri with Cargo and Bazel 9.3.1 with the project's own rules, both with Rust 1.97.1. The client is an x86-64 machine with 24 threads (Core i7-13700T). The store and the workers, NativeLink 1.10.3, are on a second one (Ryzen 9 5900X) in the same 1 Gbit/s network, and send large files compressed to both tools.
+
+Medians of three rounds, with the fastest and the slowest. The tools took turns in a changing order, each with a store of its own. The leaf edit changes a message in `src/lib.rs`, and 2 compiles run again in both tools. The deep edit changes one in `nativelink-error`, and 10 run again. After every step the program had to pass the same check, and to show both edits.
+
+**Kiri was faster with all processors of the client, in every step. On one processor with remote workers it lost the deep edit in a kept folder,** and with Cargo's default settings the leaf edit too.
+
+### All processors of the client
+
+Kiri compiles on the client and uses only the store. Bazel ran in two ways: the same, and also with 6 worker slots, where it starts an action on both sides and takes the first result. Kiri can't use both at once, so the 6 slots stood idle for it.
+
+| Step | Bazel | Bazel and 6 slots | Kiri |
+|---|---:|---:|---:|
+| From scratch, empty store | 101.8 s (96.6–104.5) | 224.7 s (219.9–225.9) | **66.9 s** (66.4–67.7) |
+| Same source, empty folder | 8.9 s (8.8–9.0) | 60.9 s (60.3–62.7) | **5.5 s** (5.4–5.5) |
+| Leaf edit, folder kept | 7.4 s (7.4–7.5) | 4.1 s (4.0–4.1) | **2.8 s** (2.8–2.9) |
+| Deep edit, folder kept | 24.9 s (24.9–25.0) | 23.3 s (23.3–23.4) | **10.3 s** (10.3–10.8) |
+| Leaf edit, empty folder | 14.9 s (14.9–15.0) | 14.4 s (14.3–14.5) | **7.3 s** (7.2–7.3) |
+| Deep edit, empty folder | 34.7 s (34.4–34.7) | 39.2 s (39.1–39.3) | **14.7 s** (14.6–15.2) |
+
+With the slots, Bazel ran about 490 to 530 actions again for the same source. It doesn't store what the client's side wins.
+
+### One processor and 24 worker slots
+
+Every compile runs on a worker. Kiri runs build scripts on the client, Bazel sends those too.
+
+| Step | Bazel | Kiri | Kiri, `CARGO_INCREMENTAL=0` |
+|---|---:|---:|---:|
+| From scratch, empty store | 193.8 s (193.7–195.1) | 122.8 s (120.7–123.2) | **115.0 s** (112.2–127.8) |
+| Same source, empty folder | 49.8 s (48.6–49.9) | **15.6 s** (8.2–15.7) | **15.6 s** (14.4–15.7) |
+| Leaf edit, folder kept | 7.7 s (7.4–7.7) | 8.3 s (8.2–8.5) | 7.4 s (7.3–7.4) |
+| Deep edit, folder kept | **34.4 s** (34.3–34.4) | 44.9 s (44.6–45.1) | 37.8 s (37.7–37.8) |
+| Leaf edit, empty folder | 54.5 s (54.5–55.5) | 23.0 s (19.5–23.1) | **22.2 s** (22.2–22.2) |
+| Deep edit, empty folder | 82.7 s (81.4–82.8) | 59.4 s (52.0–59.7) | **52.2 s** (52.1–52.7) |
+
+- **The two columns for Kiri differ because Cargo compiles incrementally by default:** the compiler then also writes its state, which a worker can't use again. The [guide](remote-execution.md) says when to turn that off.
+- **Why Bazel wins the deep edit:** most of these crates wait for each other. The compiler itself took 31.9 s with Bazel, 40.0 s with Kiri and 32.3 s with Kiri without incremental compilation, added up over nine of the ten compiles. All else around those compiles took 5.4 s, 9.2 s and 9.0 s. So without incremental compilation the compiler is level, and what is left is Kiri's own work, the worker's and the transfer.
+- **We can't explain one round.** Kiri's 8.2 s for the same source, and its fastest times for both edits in an empty folder, are all from the first round. It restored the same results there with half the processor time.
+
+### What isn't equal
+
+- **Bazel does more from scratch:** 2,287 actions, against 496 compiles and 47 build scripts, partly because it builds its own C and C++ runtime libraries. Kiri got the same Clang, linker and libraries ready-made.
+- **We turned off the lints** that the project's Bazel setup adds to every build, as `cargo build` has none.
+- **Bazel's preparation is not in its times:** 6 to 8 s with all processors and 31 to 33 s with one, in every step with an empty folder, to set up its external repositories from a local copy. Cargo's downloaded crates were there too.
+- **Kiri's uploads after the build are not in its times:** 11 to 12 s from scratch with all processors and 7 to 8 s with one, else 0.3 to 3.2 s. Bazel had finished its own when the build ended.
+- **Bazel fetches only what it needs** for the program, and Kiri every file Cargo expects in its folder: 40 MB against about 510 MB for the same source on one processor.
+- **Programs that run during the build,** such as build scripts, are linked with the system's compiler in Kiri and with Clang in Bazel.
+- Only the finished program was checked. The project's own tests did not run.
+
+Every step began with a quiet disk. A rule written down before the first round said when to repeat one: when the disk brought a machine to a standstill for over 3 % of a step, or when other work there used more than one processor. That happened twice, both times on the client's disk in a step of Kiri, and all tools then ran the round again. Kiri writes the most to that disk in several steps, so here are the times left out: with all processors 7.0 s for the same source and 10.8 s for the deep edit in a kept folder; with one processor and `CARGO_INCREMENTAL=0` 46.0 s for the deep edit in an empty folder. In that last round it also took 126.4 s from scratch. With both rounds counted, that median would be 120.7 s and not 115.0 s, and no other would move by more than 3 %.
+
 ## Four public projects
 
 24 December 2026, development version [`6eb6585`](https://github.com/kschzt/kiri/commit/6eb6585). An x86-64 machine with 24 threads (Core i7-13700T), 62 GB of memory and one disk; Linux, Rust 1.100.1, Cargo's own settings, all processors. Plain Cargo and Kiri took turns, and each build began when the machine was idle. Medians, with the fastest and the slowest round. The store is a folder on the same disk.
@@ -263,24 +315,9 @@ A shared store can send objects over 512 KiB compressed, if the [server offers i
 
 Compression pays on slow or metered connections. On a fast one it gains nothing for an ordinary build, and a single very large file gets several times slower, because one processor core has to compress it.
 
-## Compared with Bazel
-
-**An older Kiri, 18 December.** It ran only a few of its compiles on workers and the rest on the client, and it did not store compiler state. The comparison hasn't been repeated since, so this table says nothing about Kiri as it is now. Don't compare these times with the ones above: the machines and network differ.
-
-Both tools built the same `nativelink` executable from revision [`f22e642f`](https://github.com/TraceMachina/nativelink/tree/f22e642f2a416d091888955525edbabc9e8e4513), with Bazel 9.3.1 and NativeLink workers on another machine. The clock stops when the program passes the same check. Two runs each, in both orders.
-
-| Client CPUs / worker slots | Build | Bazel | Older Kiri |
-|---|---|---:|---:|
-| 1 / 24 | From scratch | 314.7 s, 297.6 s | 302.4 s, 292.0 s |
-| 1 / 24 | One edit, empty build folder | **207.7 s, 180.5 s** | 296.9 s, 297.1 s |
-| 6 / 6 | From scratch | 369.9 s, 402.3 s | **128.6 s, 129.5 s** |
-| 6 / 6 | One edit, empty build folder | **117.7 s, 115.4 s** | 127.6 s, 128.8 s |
-
-After an edit, Bazel was faster: it reused 2,285 results, and Kiri almost none. From scratch with six slots, Kiri was faster, but Bazel does more work there. It ran 2,287 actions, against 498 compiler runs for Kiri, partly because the project's Bazel setup brings its own C and C++ toolchain. On that client, plain Cargo needed 116.4 and 117.2 s.
-
 ## The same files as plain Cargo
 
-`build` with version `87fd573` in the four projects of the first section, without incremental compilation. We built each project twice with plain Cargo and once with Kiri from a filled store, at the same path, and compared every file in the target folder. Then the same after a deep edit. One comparison each.
+`build` with version `87fd573` in the [four public projects](#four-public-projects), without incremental compilation. We built each project twice with plain Cargo and once with Kiri from a filled store, at the same path, and compared every file in the target folder. Then the same after a deep edit. One comparison each.
 
 | Project | Commands restored | Files alike | Files that differ |
 |---|---:|---:|---:|
