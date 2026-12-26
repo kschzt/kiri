@@ -42,7 +42,7 @@ Every compile runs on a worker. Kiri runs build scripts on the client, Bazel sen
 
 - **The two columns for Kiri differ because Cargo compiles incrementally by default:** the compiler then also writes its state, which a worker can't use again. The [guide](remote-execution.md) says when to turn that off.
 - **Why Bazel wins the deep edit:** most of these crates wait for each other. The compiler itself took 31.9 s with Bazel, 40.0 s with Kiri and 32.3 s with Kiri without incremental compilation, added up over nine of the ten compiles. All else around those compiles took 5.4 s, 9.2 s and 9.0 s. So without incremental compilation the compiler is level, and what is left is Kiri's own work, the worker's and the transfer.
-- **We can't explain one round.** Kiri's 8.2 s for the same source, and its fastest times for both edits in an empty folder, are all from the first round. It restored the same results there with half the processor time.
+- **Kiri takes less time for the same source now than in this table.** The project names a C compiler of its own, a program of 204 MB. Kiri reads it before a build script runs, and scripts that started together each read it again. In the first round, by chance, they hardly did, which explains the 8.2 s and the fastest times of both edits in an empty folder. Now one reads and the others wait. The same step then took 8.2 to 9.0 s in five of five runs, and before 15.4 to 16.1 s in four runs and 9.0 s in one, all with the service on the client's own machine. The times in the table are from before that change. With the usual C tools of a Linux machine it makes no difference.
 
 ### What isn't equal
 
