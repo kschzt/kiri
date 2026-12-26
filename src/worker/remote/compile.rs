@@ -182,6 +182,8 @@ impl Job<'_> {
         let mut files: BTreeSet<_> = toolchain::files(self.sys)?.into_iter().collect();
         if clippy {
             files.extend(clippy_files(self.request)?);
+            // It looks for this one to name it in the dep-info.
+            files.insert(u.cwd.join("Cargo.toml"));
         }
         files.insert(u.source.clone());
         files.extend(self.crates.iter().cloned());
