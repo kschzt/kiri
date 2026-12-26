@@ -164,6 +164,27 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
     # An error counts only when the compiler on this machine reports it too.
     assert 'expands' in crates(rows, 'library_remote_declined'), reasons(rows)
 
+    # A warning quotes a dependency that has no macro. Its source is sent once a worker looked for it.
+    source = str(ws.root / 'plain/src/lib.rs')
+    for lacked in ([[source]], []):
+        only = ws.renewed(['quotes'])
+        code, messages, _, _ = ws.build(only=only)
+        assert code == 0 and any('pub struct Held' in l for l in messages), messages
+        code, remote_messages, _, rows = ws.build(remote=True, only=only)
+        assert code == 0 and remote_messages == messages, (remote_messages, messages)
+        got = [r['lacked'] for r in rows if r['phase'] == 'library_remote' and r['crate'] == 'quotes']
+        assert got == [lacked], (got, reasons(rows))
+    # An error that quotes one comes home at once: what the worker said lacks that line.
+    ws.write('quotes/src/lib.rs', 'pub fn wrong() { placed::place(1); }\n')
+    time.sleep(2.1)
+    only = ('-p', 'quotes')
+    code, messages, _, _ = ws.build(only=only)
+    assert code != 0 and any('pub fn place()' in l for l in messages), messages
+    code, remote_messages, _, rows = ws.build(remote=True, only=only)
+    assert code != 0 and remote_messages == messages, (remote_messages, messages)
+    said = dict(reasons(rows)).get('quotes', '')
+    assert said.startswith('it failed there') and 'pub fn place()' not in said, said
+
     # A macro reads a file that nothing names.
     ws.write('expands/src/lib.rs', 'exports::make!(Made);\npub fn expanded() -> i32 { Made(4).get() }\n')
     ws.write('hidden.txt', '6')

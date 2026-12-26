@@ -18,6 +18,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+type Sources = Vec<(PathBuf, bool)>;
 pub struct Services {
     pub digests: Digests,
     pub stores: Stores,
@@ -29,6 +30,9 @@ pub struct Services {
     /// Paths that the tools of an earlier remote run looked for and that are here, by the
     /// tools. See `Sent::look`.
     pub needed: Mutex<BTreeMap<Blob, BTreeSet<OsString>>>,
+    /// The sources of the libraries that workers got, and whether each defines a macro. By the
+    /// dep-info and the folder that its paths start from.
+    pub sources: Mutex<BTreeMap<(PathBuf, PathBuf), Sources>>,
 }
 impl Services {
     /// As the environment of this process asks for them.
@@ -46,6 +50,7 @@ impl Services {
             used: Default::default(),
             made: Default::default(),
             needed: Mutex::default(),
+            sources: Mutex::default(),
         })
     }
 }
