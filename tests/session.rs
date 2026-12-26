@@ -320,14 +320,9 @@ impl Beside {
         let mut c = kiri(&self.app);
         c.arg("build").env("KIRI_NATIVE_METRICS", &self.log);
         c.env("XDG_CACHE_HOME", self.app.with_file_name("cache"));
-        let mut child = c.stderr(Stdio::null()).spawn().unwrap();
-        let mut session = None;
-        eventually("no session", || {
-            session = child_of(&child, false);
-            session.is_some()
-        });
+        let (mut child, session) = with_session(c.stderr(Stdio::null()), &self.app);
         assert!(child.wait().unwrap().success());
-        session.unwrap().parse().unwrap()
+        session
     }
     /// Until all sessions have ended, and an empty target after that.
     fn settle(&self, sessions: usize) {
@@ -1229,6 +1224,28 @@ fn a_signal_to_kiri_alone_ends_everything() {
 }
 
 /// It cannot pass that signal on.
+/// Start this `kiri` command and find its session. A build can be over before `ps` answers, so
+/// Cargo waits until then.
+fn with_session(c: &mut Command, app: &Path) -> (Child, i32) {
+    let (bin, go) = (app.with_file_name("bin"), app.with_file_name("go"));
+    let _ = fs::remove_file(&go);
+    let (wait, cargo) = (go.display(), std::env::var("CARGO").unwrap());
+    script(
+        &bin.join("cargo"),
+        &format!(
+            "#!/bin/sh\nwhile [ ! -e '{wait}' ]; do sleep 0.02; done\nexec '{cargo}' \"$@\"\n"
+        ),
+    );
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let child = c.env("PATH", path).spawn().unwrap();
+    let mut session = None;
+    eventually("no session", || {
+        session = child_of(&child, false);
+        session.is_some()
+    });
+    write(&go, "");
+    (child, session.unwrap().parse().unwrap())
+}
 /// The Cargo or the session that this `kiri` started.
 fn child_of(kiri: &Child, cargo: bool) -> Option<String> {
     let mut all = Command::new("ps");
@@ -1238,7 +1255,8 @@ fn child_of(kiri: &Child, cargo: bool) -> Option<String> {
     let mut all = all
         .lines()
         .map(|l| l.split_whitespace().collect::<Vec<_>>());
-    let found = all.find(|p| p[1] == kiri && p[2].ends_with("cargo") == cargo);
+    let name = if cargo { "cargo" } else { "kiri" };
+    let found = all.find(|p| p[1] == kiri && p[2].ends_with(name));
     Some(found?[0].to_owned())
 }
 fn kill(pids: &[i32], sig: i32) {
@@ -2146,12 +2164,7 @@ fn what_is_saved_later_is_waited_for_by_kiri_finish() {
         c.arg("build").env("CI", "true").env("KIRI_STORE_URL", url);
         c.env("KIRI_SAVE", "later")
             .env("KIRI_NATIVE_METRICS", &b.log);
-        let mut child = c.stderr(Stdio::piped()).spawn().unwrap();
-        let mut session = None;
-        eventually("no session", || {
-            session = child_of(&child, false);
-            session.is_some()
-        });
+        let (mut child, session) = with_session(c.stderr(Stdio::piped()), &b.app);
         let mut said = Vec::new();
         child.stderr.take().unwrap().read_to_end(&mut said).unwrap();
         assert!(child.wait().unwrap().success());
@@ -2160,8 +2173,8 @@ fn what_is_saved_later_is_waited_for_by_kiri_finish() {
         assert_eq!(told(&said), [line]);
         match case {
             Meanwhile::Nothing => {}
-            Meanwhile::Ended => eventually("it stays", || !alive(session.as_ref().unwrap())),
-            Meanwhile::Killed => kill(&[session.unwrap().parse().unwrap()], libc::SIGKILL),
+            Meanwhile::Ended => eventually("it stays", || !alive(&session.to_string())),
+            Meanwhile::Killed => kill(&[session], libc::SIGKILL),
         }
         let last = finish(&b);
         if case == Meanwhile::Killed {
