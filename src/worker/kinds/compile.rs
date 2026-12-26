@@ -34,7 +34,7 @@ use std::{
     env::consts::{DLL_EXTENSION, DLL_SUFFIX},
     ffi::{OsStr, OsString},
     fs,
-    io::Read,
+    io::{Read, Write},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
@@ -967,9 +967,13 @@ impl Own {
             cwd: u.cwd.clone(),
             externs: u.externs.iter().map(|(_, p)| p.clone()).collect(),
         };
+        let own = serde_json::to_vec(&own)?;
+        if fs::read(&to).is_ok_and(|old| old == own) {
+            return Ok(());
+        }
         fs::create_dir_all(root)?;
         let mut f = tempfile::NamedTempFile::new_in(root)?;
-        serde_json::to_writer(&mut f, &own)?;
+        f.write_all(&own)?;
         f.persist(to)?;
         Ok(())
     }
