@@ -59,7 +59,7 @@ Of Cargo's 9,588 commands, 8,566 ran on workers. 964 were build scripts, and 58 
 | **Programs linked for another platform** | 3 | 0.0 s | embassy |
 | **The Clippy lint from above** | 1 | 0.0 s | ruff |
 
-- **Build scripts** always run on the client in this version: 964 runs with 754 s, of which 573 s are atuin's, mostly the C code of SQLite and Lua. Some start the compiler to try it out; those 70 tiny compiles stay too and are not in the table.
+- **Build scripts** always ran on the client in this version; [now they run on workers too](#build-scripts-on-workers). It was 964 runs with 754 s, of which 573 s are atuin's, mostly the C code of SQLite and Lua. Some start the compiler to try it out; those 70 tiny compiles stay too and are not in the table.
 - **Restored results don't need a worker.** This is the cost of the first build only.
 
 ## Compared with Bazel
