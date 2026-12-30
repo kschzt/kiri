@@ -299,9 +299,11 @@ def commands():
     write(p.dir / 'app/src/part.rs', 'pub const PART: u32 = 1;\n')
     p.settle()
     for args in (('check',), ('clippy',), ('build', '-p', 'low'), ('build', '--release'), ('test', '--workspace', '--no-run'), ('check', '--all-targets')):
-        warned = lambda said: sorted(line for line in said[1].splitlines() if line.startswith('warning'))
+        # Without how many each target has: a library and its tests share them, and Cargo counts them for the first one.
+        warned = lambda said: sorted(line for line in said[1].splitlines() if line.startswith('warning') and ' generated ' not in line)
         first = warned(p.filled(*args))
-        assert warned(p.hit(*args)) == first, args
+        again = warned(p.hit(*args))
+        assert first and again == first, (args, first, again)
     assert ran() == 4
     out, _ = p.run('run')
     p.empty()
