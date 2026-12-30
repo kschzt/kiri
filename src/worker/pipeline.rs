@@ -870,17 +870,12 @@ impl<'a> Parcel<'a> {
         db.file(group, key, selector, 0)?;
         let (digests, newest) = (&services.digests, ("list/1", selector));
         let seen = digests.recall::<Time>(&newest);
-        let result = async {
-            let there = db.whole(std::slice::from_ref(key), self.dir).await;
-            if there.is_ok_and(|w| w == [true]) {
-                return Ok(());
-            }
-            let (files, streams) = (&self.files, self.streams);
-            db.publish(key, files, streams, self.dir).await
-        };
         // At the same time, so that what is stored for the first time takes no longer.
-        let (stored, more) = join(result, self.more_lists(db)).await;
-        stored?;
+        let whole = db.whole(std::slice::from_ref(key), self.dir);
+        let (there, more) = join(whole, self.more_lists(db)).await;
+        if !there.is_ok_and(|w| w == [true]) {
+            db.publish(key, &self.files, self.streams, self.dir).await?;
+        }
         let _turn = digests.turn(&format!("list-{}", &selector.hash[..2]));
         let last = digests.recall::<Time>(&newest);
         // Asked again now that no other process here changes it.
