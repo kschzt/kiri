@@ -787,8 +787,11 @@ impl<'a> Errand<'a> {
             if !new.is_empty() && !vain {
                 // The loader stops at the first library that it misses, and each would cost a run.
                 let libraries = self.loaded_by(&new);
+                // rustc quotes one source, and does not walk the workspace.
+                let walked = new.iter().filter(|p| !self.left.contains(Path::new(p)));
+                let walked: Vec<_> = walked.flat_map(|p| script::in_other_members(p)).collect();
+                let new: BTreeSet<_> = new.into_iter().chain(libraries).chain(walked).collect();
                 self.past.needs.extend(new.iter().cloned());
-                let new = new.into_iter().chain(libraries).collect();
                 let more = self.bring(&new);
                 // With all commands of a compiler the whole folder of some macro's tool would go.
                 let compile = self.only_hands_on(&self.first);
