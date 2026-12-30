@@ -32,7 +32,7 @@ rm -r target
 kiri test
 ```
 
-The second run restores what the first one compiled. Your tests run again both times: Kiri keeps programs, never verdicts. `cargo kiri test` does exactly the same.
+The second run restores what the first one compiled. Kiri stores it in the seconds after a build; if you delete the folder sooner, for example in a script, run `kiri finish` before that, which waits until all is stored. Your tests run again both times: Kiri keeps programs, never verdicts. `cargo kiri test` does exactly the same.
 
 Every Cargo command works this way: `kiri build --release`, `kiri run`, `kiri clippy`. To leave Kiri out of one build, use `cargo` as before or set `KIRI=off`.
 
@@ -84,12 +84,13 @@ Linux on x86-64 and ARM64, and macOS on Apple Silicon, with Rust 1.94 or later. 
 
 ## Limits
 
+- **What still compiles every time:** [very little](docs/results.md#what-still-compiles-locally) in the public projects that we tried.
 - **First build:** 2 to 6 % longer in the two projects where we could measure it.
 - **An edit with your target folder kept:** plain Cargo is hard to beat. Kiri took 0 to 0.13 s longer after a small edit and 3 to 6 % longer after one deep in the project.
 - **Another folder:** your own crates, build scripts, and crates that use a macro are made again there.
 - **Your own store** holds 10 GB. A shared one is as large as you make it.
 - **A store that hangs** costs a build 3 seconds once, or 30 while something is being sent.
-- **Each build script** takes about 12 MB more in the target folder, because a copy of Kiri starts it. On file systems that share copied blocks it takes nothing.
+- **Each build script** takes 10 to 14 MB more in the target folder, because a copy of Kiri starts it. On file systems that share copied blocks it takes nothing.
 - **State of sixteen versions** is kept for each of your crates and commands, and none for crates that compile in under half a second.
 
 When something is built again and you don't see why, look at [troubleshooting](docs/troubleshooting.md).
