@@ -28,6 +28,8 @@ struct Ran {
     now: usize,
     /// When the last one started or ended.
     last: Option<Instant>,
+    /// Somebody did not wait any longer. That action is still in the queue of the service.
+    left: bool,
 }
 /// An action that is on a worker, until this is dropped.
 pub struct Running<'a>(&'a Pool);
@@ -93,11 +95,15 @@ impl Pool {
         ran.now = now(ran.now);
         ran.last = Some(Instant::now());
     }
-    /// Whether a worker had an action since then. One that is busy says nothing for as long
-    /// as the action takes.
-    pub fn ran_since(&self, then: Instant) -> bool {
-        let ran = self.ran.lock().unwrap();
-        ran.now > 0 || ran.last.is_some_and(|last| last > then)
+    /// Whether every worker can be busy for somebody who has waited since then. One that is busy
+    /// says nothing for as long as the action takes. If so, that one waits no longer.
+    pub fn is_busy(&self, since: Instant) -> bool {
+        let mut ran = self.ran.lock().unwrap();
+        // A worker may be at one that was left, which nobody here sees.
+        let more = if ran.left { self.queue } else { Duration::ZERO };
+        let busy = ran.now > 0 || ran.last.is_some_and(|last| last + more > since);
+        ran.left |= busy;
+        busy
     }
 }
 fn properties(text: &str) -> Result<Option<x::Platform>, String> {

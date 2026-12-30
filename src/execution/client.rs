@@ -37,7 +37,7 @@ pub struct Client {
     channel: Channel,
     cas: Arc<Remote>,
     instance: String,
-    /// How long a worker may take for one action.
+    /// How long a worker may take for one command, all rounds together.
     limit: Duration,
     pub pool: Arc<Pool>,
     parts: Mutex<Parts>,
@@ -145,6 +145,14 @@ impl Client {
     pub fn add(&self, part: &'static str, took: Duration) {
         self.parts.lock().unwrap().add(part, took);
     }
+    /// What the rounds before have left of the limit. An action has whole seconds.
+    fn left(&self) -> Result<Duration> {
+        let parts = self.parts.lock().unwrap();
+        let ran = parts.0.get("command").copied().unwrap_or_default();
+        let left = self.limit.saturating_sub(ran).as_secs();
+        ensure!(left > 0, "it takes longer than {} s", self.limit.as_secs());
+        Ok(Duration::from_secs(left))
+    }
     /// The milliseconds of each part until now.
     pub fn took(&self) -> BTreeMap<String, u64> {
         let parts = self.parts.lock().unwrap();
@@ -172,7 +180,7 @@ impl Client {
             command_digest: Some((&command).into()),
             input_root_digest: Some((&root).into()),
             timeout: Some(x::Duration {
-                seconds: self.limit.as_secs() as i64,
+                seconds: self.left()?.as_secs() as i64,
             }),
             platform,
         };
@@ -339,7 +347,7 @@ impl Client {
             next = timeout_at(at.until, next) => match next {
                 Ok(next) => return Ok(next),
                 // The others get their turn, and only this one has waited too long.
-                Err(_) if waits && self.pool.ran_since(at.until - queue) => {
+                Err(_) if waits && self.pool.is_busy(at.until - queue) => {
                     bail!("every worker was busy for {} s", queue.as_secs())
                 }
                 Err(_) if waits => "the service has no workers".into(),
@@ -371,7 +379,7 @@ impl Client {
                 (Some(EXECUTING), None) => {
                     at.running = Some(self.pool.start());
                     // The service ends an action that takes longer, and says so.
-                    at.until = Instant::now() + self.limit + self.pool.queue;
+                    at.until = Instant::now() + self.left()? + self.pool.queue;
                 }
                 // Its worker went away.
                 (Some(QUEUED), Some(_)) => {
