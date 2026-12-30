@@ -44,6 +44,8 @@ const SMALL: u64 = 512 << 10;
 // Tonic limits the protobuf body, not the five-byte gRPC message prefix.
 const BODY_LIMIT: usize = (16 << 20) - 5;
 pub(crate) const WINDOW: usize = 8;
+/// So much is on its way when a build fetches much. Whatever is asked for then comes after it.
+const AT_ONCE: u64 = WINDOW as u64 * MAX_BATCH;
 /// How many objects one question is about.
 pub(crate) const MOST: usize = 128;
 /// A build waits for what it fetches, and nobody for what is published. So each object of a
@@ -66,7 +68,8 @@ const METHODS: [&str; 8] = [
     GET, UPDATE, FIND, BATCH_GET, BATCH_PUT, STREAM_GET, STREAM_PUT, ASK,
 ];
 
-const LOOK: Duration = Duration::from_millis(100);
+/// How often to look whether to go on.
+pub const LOOK: Duration = Duration::from_millis(100);
 /// How long a server that hangs is waited for, and a busy one that has to confirm what it
 /// received: that can take as long as its disk does.
 pub const SILENT: Duration = Duration::from_secs(3);
@@ -86,6 +89,14 @@ impl Drop for Flight<'_> {
     fn drop(&mut self) {
         self.0.in_flight.fetch_sub(1, Relaxed);
         self.0.writing.fetch_sub(self.1.into(), Relaxed);
+    }
+}
+
+/// However a fetch ends, nothing more comes.
+struct Until<'a>(&'a AtomicU64);
+impl Drop for Until<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Relaxed);
     }
 }
 
@@ -114,7 +125,9 @@ pub struct Remote {
     write_calls: AtomicU64,
     updates: AtomicU64,
     uploaded: AtomicU64,
-    downloaded: AtomicU64,
+    downloaded: Arc<AtomicU64>,
+    /// What that will be when the present fetch has ended, or 0.
+    until: AtomicU64,
     /// Bytes on the line, in both directions.
     moved: Arc<AtomicU64>,
     /// Somebody gave up waiting for it.
@@ -491,7 +504,8 @@ impl Remote {
             write_calls: 0.into(),
             updates: 0.into(),
             uploaded: 0.into(),
-            downloaded: 0.into(),
+            downloaded: Default::default(),
+            until: 0.into(),
             moved: Default::default(),
             hangs: false.into(),
         }
@@ -522,6 +536,24 @@ impl Remote {
         };
         while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    /// Wait for `f`, unless less arrives in `limit` than is fetched at once, and than is left.
+    pub async fn unless_slow<T>(
+        &self,
+        limit: Duration,
+        f: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let mut f = pin!(f);
+        let mut last = self.downloaded.load(Relaxed);
+        loop {
+            if let Ok(done) = tokio::time::timeout(limit, &mut f).await {
+                return done;
+            }
+            let there = self.downloaded.load(Relaxed);
+            let left = self.until.load(Relaxed).saturating_sub(there);
+            ensure!(there - last >= left.min(AT_ONCE), Unreachable);
+            last = there;
         }
     }
     /// Wait for `f`, unless the server hangs: a call is open and nothing is on the line. It
@@ -884,6 +916,10 @@ impl Remote {
         for key in files.keys() {
             key.validate()?;
         }
+        let size: u64 = files.keys().map(|b| b.size).sum();
+        self.until
+            .store(self.downloaded.load(Relaxed) + size, Relaxed);
+        let _end = Until(&self.until);
         stream::iter(batches(files.keys().cloned()))
             .map(|chunk| async move {
                 let _slot = self.fetches.acquire().await?;
@@ -936,12 +972,14 @@ impl Remote {
         let mut file = file.into_std().await;
         let (tx, rx) = mpsc::channel(4);
         let limit = b.size + 1;
+        let count = Arc::clone(&self.downloaded);
         let made = tokio::task::spawn_blocking(move || {
             let from = Receiving(rx, io::Cursor::default());
+            let mut to = Counted(&mut file, &count);
             if zstd {
-                Blob::read(Copying(zstd::Decoder::new(from)?.take(limit), &mut file))
+                Blob::read(Copying(zstd::Decoder::new(from)?.take(limit), &mut to))
             } else {
-                Blob::read(Copying(from.take(limit), &mut file))
+                Blob::read(Copying(from.take(limit), &mut to))
             }
         });
         while let Some(chunk) = chunks.message().await? {
@@ -953,7 +991,6 @@ impl Remote {
         drop(tx);
         ensure!(made.await?? == *b, "corrupt stream");
         path.persist_noclobber(dest)?;
-        self.downloaded.fetch_add(b.size, Relaxed);
         Ok(())
     }
 }
@@ -970,6 +1007,18 @@ impl<R: Read, W: Write> Read for Copying<R, W> {
         let n = self.0.read(buf)?;
         self.1.write_all(&buf[..n])?;
         Ok(n)
+    }
+}
+/// Counts what is written.
+struct Counted<'a, W>(W, &'a AtomicU64);
+impl<W: Write> Write for Counted<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.0.write(buf)?;
+        self.1.fetch_add(n as u64, Relaxed);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
     }
 }
 /// The messages of one upload.

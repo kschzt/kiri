@@ -362,6 +362,14 @@ impl Store {
             Self::Remote(r) => r.unless_silent(f).await,
         }
     }
+    /// Wait for `f`, a long fetch, unless the line is so slow that no command would find its own
+    /// result either: a question that waits behind what is fetched at once would miss its limit.
+    pub async fn unless_slow<T>(&self, f: impl Future<Output = Result<T>>) -> Result<T> {
+        match self {
+            Self::Directory(_) => f.await,
+            Self::Remote(r) => r.unless_slow(LOOKUP, f).await,
+        }
+    }
     async fn lookup(&self, entry: &Blob) -> Result<Option<Blob>> {
         match self {
             Self::Directory(d) => match fs::read(d.join("entries").join(name(entry))) {

@@ -288,6 +288,41 @@ async fn a_server_that_hangs_is_given_up_and_a_busy_one_is_not() -> Result<()> {
     Ok(())
 }
 
+/// Whether a question behind what is fetched at once would have its answer in time.
+#[tokio::test(start_paused = true)]
+async fn a_long_fetch_ends_if_the_line_is_too_slow() -> Result<()> {
+    let limit = SILENT;
+    for (size, at_once, fast) in [
+        (AT_ONCE * 20, 2, true),
+        (AT_ONCE * 20, 0, false),
+        // What is left arrives in time.
+        (AT_ONCE / 2, 0, true),
+    ] {
+        let (remote, _) = client(Peer::default(), false);
+        // Half of the least that must arrive, or more.
+        let part = (AT_ONCE * at_once + AT_ONCE / 2) / 10;
+        let fetch = async {
+            remote.until.store(size, Relaxed);
+            for _ in 0..size / part {
+                tokio::time::sleep(limit / 10).await;
+                remote.downloaded.fetch_add(part, Relaxed);
+            }
+            // The programs of this machine are still being read. An object can have been gone.
+            remote.until.fetch_add(1, Relaxed);
+            drop(Until(&remote.until));
+            tokio::time::sleep(limit * 5).await;
+            Ok(())
+        };
+        let began = tokio::time::Instant::now();
+        let done = remote.unless_slow(limit, fetch).await;
+        assert_eq!(done.is_ok(), fast, "{size} {at_once}");
+        if let Err(e) = done {
+            assert!(e.is::<Unreachable>() && began.elapsed() <= limit * 2);
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn only_ac_not_found_is_a_miss() -> Result<()> {
     for code in [Code::NotFound, Code::PermissionDenied, Code::Unavailable] {
