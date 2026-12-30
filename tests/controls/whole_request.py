@@ -358,7 +358,8 @@ def losses():
         p.run('finish')
         left = [f.name for f in p.target.iterdir() if f.name.startswith('.kiri')]
         assert not left, left
-    p.build()
+    # Each build finds one that is damaged, deletes it and stores it again.
+    assert any(p.build()[0] == ['whole_hit'] for _ in range(9)), p.events()
     p.hit()
     for delay in range(0, 60, 3):
         p.empty()

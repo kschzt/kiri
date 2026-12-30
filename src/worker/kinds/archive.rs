@@ -179,6 +179,23 @@ fn read_at(mut r: impl BufRead, dir: &Path, time: Option<SystemTime>) -> Result<
 mod tests {
     use super::*;
     #[test]
+    fn some_files_are_packed_alone_and_get_one_time() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let (a, b, file) = (t.path().join("a"), t.path().join("b"), t.path().join("f"));
+        fs::create_dir_all(a.join("d/e"))?;
+        for n in ["d/e/x", "d/y", "other"] {
+            fs::write(a.join(n), n)?;
+        }
+        pack_these(&a, &[a.join("d/e/x")].into(), &file, |_| Ok(()))?;
+        fs::create_dir(&b)?;
+        let time = UNIX_EPOCH + Duration::new(1_000_000, 5);
+        unpack_at(&file, &b, time)?;
+        assert_eq!(fs::read(b.join("d/e/x"))?, b"d/e/x");
+        assert_eq!(fs::metadata(b.join("d/e/x"))?.modified()?, time);
+        assert!(!b.join("d/y").exists() && !b.join("other").exists());
+        Ok(())
+    }
+    #[test]
     fn archive_keeps_modes_links_and_times() -> Result<()> {
         let t = tempfile::tempdir()?;
         let (a, b, file) = (t.path().join("a"), t.path().join("b"), t.path().join("f"));

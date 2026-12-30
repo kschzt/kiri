@@ -881,6 +881,7 @@ fn a_store_over_tls_that_hangs_up_costs_seconds() {
     std::thread::spawn(move || server.incoming().for_each(drop));
     for hits in [0, 1] {
         let _ = fs::remove_file(&b.log);
+        no_results(&b.app);
         let mut c = kiri(&b.app);
         c.env_remove("SSL_CERT_FILE").env_remove("SSL_CERT_DIR");
         c.arg("build").env("KIRI_STORE_URL", &url);
@@ -1027,6 +1028,7 @@ fn a_store_over_tls_needs_a_certificate_that_is_trusted() {
     // Each build comes from a machine of its own.
     let build = |machine: &str, trusted: &Path| {
         let _ = fs::remove_file(&b.log);
+        no_results(&b.app);
         let mut c = kiri(&b.app);
         c.arg("build").env("KIRI_STORE_URL", &url);
         c.env("SSL_CERT_FILE", trusted).env_remove("SSL_CERT_DIR");
@@ -1129,7 +1131,7 @@ fn one_session_serves_the_whole_build_and_then_ends() {
     // build may have to compile it again. The third finds everything.
     for (run, ci, compiles) in [(1, Some("true"), 2..=2), (2, None, 0..=1), (3, None, 0..=0)] {
         let log = dir.join(format!("events{run}"));
-        let _ = fs::remove_dir_all(app.join("target"));
+        no_results(&app);
         let _ = fs::remove_file(dir.join("compiles"));
         let temporary = dir.join("tmp");
         let _ = fs::create_dir(&temporary);
@@ -1735,7 +1737,7 @@ fn copies_of_two_branches_stay_together() {
     let b = Beside::new("");
     write(&b.app.join("src/lib.rs"), "mod outer;");
     let build = |branch: &str, local: &str| {
-        let _ = fs::remove_dir_all(b.app.join("target"));
+        no_results(&b.app);
         let _ = fs::remove_dir_all(b.app.join("src/outer"));
         let _ = fs::remove_file(&b.log);
         write(&b.app.join("src/outer.rs"), &format!("mod {branch};"));
@@ -1790,7 +1792,7 @@ fn edits_do_not_push_out_the_dependencies() {
         // The root file changes, so every edit also has its own input list.
         write(&app.join("src/lib.rs"), &source(n));
         if empty {
-            let _ = fs::remove_dir_all(app.join("target"));
+            no_results(&app);
         }
         let log = app.join("events");
         let _ = fs::remove_file(&log);
@@ -1916,7 +1918,7 @@ fn state_goes_before_results() {
             write(&app.join(format!("src/m{n}.rs")), "");
         }
         write(&app.join("src/lib.rs"), &(others + &functions + &slow));
-        let _ = fs::remove_dir_all(app.join("target"));
+        no_results(&app);
         let log = app.join("events");
         let _ = fs::remove_file(&log);
         let out = kiri(&app)
@@ -2406,9 +2408,14 @@ fn nothing_stays_if_cargo_does_not_start() {
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(said.contains("could not start Cargo"), "{said}");
     let folder = format!("kiri-runner-{}", unsafe { libc::geteuid() });
-    let left = fs::read_dir(tmp.path().join(folder)).unwrap();
-    let left: Vec<_> = left.map(|e| e.unwrap().file_name()).collect();
-    assert_eq!(left, ["starting"]);
+    // The session had asked for the whole request already, and sees that `kiri` is gone.
+    let session = |n: &std::ffi::OsString| n.to_string_lossy().contains('-');
+    let folder = tmp.path().join(folder);
+    eventually("the session stays", || !names(&folder).iter().any(session));
+}
+fn names(dir: &Path) -> Vec<std::ffi::OsString> {
+    let all = fs::read_dir(dir).unwrap();
+    all.map(|e| e.unwrap().file_name()).collect()
 }
 fn looks_at_the_compiler(dir: &Path, temporary: &Path) {
     let digests = dir.join("cache/kiri/digests");
@@ -2458,6 +2465,12 @@ fn whys(log: &Path) -> Whys {
     });
     why.collect()
 }
+/// A target folder where every command is asked for by itself: it has something of another build.
+fn no_results(app: &Path) {
+    let _ = fs::remove_dir_all(app.join("target"));
+    fs::create_dir_all(app.join("target/other")).unwrap();
+    fs::write(app.join("target/CACHEDIR.TAG"), "").unwrap();
+}
 /// Builds the same project again and again.
 struct Again {
     b: Beside,
@@ -2481,6 +2494,7 @@ impl Again {
                 .count(),
         );
         let _ = fs::remove_file(&self.b.log);
+        no_results(&self.b.app);
         let mut c = kiri(&self.b.app);
         c.args(args).envs(self.env.iter().map(|(k, v)| (k, v)));
         c.env("KIRI_NATIVE_METRICS", &self.b.log);

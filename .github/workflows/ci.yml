@@ -81,7 +81,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends strace
           cargo build --locked --offline --release --features runner-worker --bin kiri-build-worker --bin kiri
           python3 -I tests/controls/native_cc_ar.py "$CARGO_TARGET_DIR/release/kiri-build-worker"
-          for control in host_links script_runs two_folders doctests; do
+          for control in host_links script_runs two_folders doctests whole_request; do
             echo "$control started at $(date -u +%T)"
             python3 -I "tests/controls/$control.py" "$CARGO_TARGET_DIR/release/kiri" "$RUST_BIN"
           done
@@ -150,7 +150,7 @@ jobs:
       matrix:
         toolchain: [1.100.1, 1.94.0]
         # Few of these machines work at once, so the longest first and few jobs.
-        control: [combined_runner, host_links two_folders, script_runs doctests]
+        control: [combined_runner, host_links two_folders, script_runs doctests whole_request]
     runs-on: macos-15
     timeout-minutes: 30
     env:

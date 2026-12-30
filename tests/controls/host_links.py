@@ -121,7 +121,7 @@ class Case:
         A build script's launcher counts as the program it starts.
         """
         if not keep:
-            shutil.rmtree(self.target, ignore_errors=True)
+            no_results(self.target)
         self.count += 1
         # The store that `kiri` keeps by itself starts empty each time.
         empty_own_store(self.root)
@@ -757,7 +757,7 @@ def started():
 
     def run(command, cargo, on=True, rc=0, args=(), **extra):
         """From an empty target: the crates that were compiled."""
-        shutil.rmtree(c.target, ignore_errors=True)
+        no_results(c.target)
         empty_own_store(c.root)
         c.count += 1
         events = c.root / f'{c.count}.events'

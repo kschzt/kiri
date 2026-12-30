@@ -73,3 +73,34 @@ fn workspace(start: &Path) -> Option<PathBuf> {
     let root = found.find(|(_, m)| m.contains_key("workspace"));
     Some(root.map_or(package, |(d, _)| d).into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_folder_belongs_to_the_workspace() {
+        let t = tempfile::tempdir().unwrap();
+        let top = t.path().canonicalize().unwrap();
+        let write = |p: &str, text: &str| {
+            fs::create_dir_all(top.join(p)).unwrap();
+            fs::write(top.join(p).join("Cargo.toml"), text).unwrap();
+        };
+        let package = "[package]\nname='a'\n";
+        write("alone", package);
+        write("many", "[workspace]\nmembers=['a']\n");
+        write("many/a", package);
+        write("many/own", &format!("{package}[workspace]\n"));
+        write("aside", &format!("{package}workspace='../many'\n"));
+        fs::create_dir_all(top.join("many/a/src")).unwrap();
+        for (start, root) in [
+            ("alone", "alone"),
+            ("many", "many"),
+            ("many/a/src", "many"),
+            ("many/own", "many/own"),
+            ("aside", "many"),
+        ] {
+            assert_eq!(workspace(&top.join(start)), Some(top.join(root)), "{start}");
+        }
+        assert_eq!(workspace(&top), None);
+    }
+}

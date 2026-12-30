@@ -168,8 +168,8 @@ class Case:
 
     def run(self, extra=None, rc=0, keep=False, args=None, again=False):
         """Run one cargo test. Return its output, compiles by crate, and worker events."""
-        if not keep and self.target.exists():
-            shutil.rmtree(self.target)
+        if not keep:
+            no_results(self.target)
         self.count += 1
         self.turn = self.turn if again else 0 if self.steady else self.count
         # The store that `kiri` keeps by itself starts empty each time. A machine that keeps its
@@ -190,12 +190,14 @@ class Case:
         return q
 
     def use(self, machine):
-        """Put the target directory that this machine kept in place, or none."""
+        """Put the target directory that this machine kept in place, or one without results."""
         if self.target.exists():
             self.target.rename(self.root / f'target-{self.machine}')
         self.machine = machine
         if (self.root / f'target-{machine}').exists():
             (self.root / f'target-{machine}').rename(self.target)
+        else:
+            no_results(self.target)
 
     def settle(self):
         """Wait for uploads that go on after Cargo has ended."""

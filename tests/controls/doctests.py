@@ -16,7 +16,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from machine import MAC, TEMPORARY
+from machine import MAC, TEMPORARY, no_results
 
 worker, sdk = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
 top = Path(tempfile.mkdtemp(prefix='doctests-', dir=TEMPORARY)).resolve()
@@ -130,7 +130,7 @@ def run(on, *args, raw=False, **extra):
     """Cargo's outcome: exit code, what it printed, and Kiri's events."""
     global count
     count += 1
-    shutil.rmtree(target, ignore_errors=True)
+    no_results(target)
     events = top / f'{count}.events'
     env = {k: v for k, v in os.environ.items() if not k.startswith(('CARGO', 'RUST', 'KIRI', 'CI'))}
     # As rustup sets it.

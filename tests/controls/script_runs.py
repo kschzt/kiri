@@ -159,8 +159,8 @@ class Job:
         (top / 'tmp').mkdir(exist_ok=True)
 
     def run(self, extra=None, rc=0, keep=False, command=('test', '--workspace'), under=()):
-        if not keep and self.target.exists():
-            shutil.rmtree(self.target)
+        if not keep:
+            no_results(self.target)
         self.count += 1
         # The store that `kiri` keeps by itself starts empty each time.
         empty_own_store(top)

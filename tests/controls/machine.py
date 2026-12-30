@@ -23,6 +23,14 @@ def empty_own_store(home, only=''):
     shutil.rmtree(home / ('Library/Caches' if MAC else '.cache') / 'kiri' / only, ignore_errors=True)
 
 
+def no_results(target):
+    """Make `target` a folder where Kiri asks for each command by itself: it has something of another build."""
+    shutil.rmtree(target, ignore_errors=True)
+    (target / 'other').mkdir(parents=True)
+    # Cargo writes this only into one that it makes itself, and the files here are not part of a package.
+    (target / 'CACHEDIR.TAG').write_text('Signature: 8a477f597d28d172789f06886806bc55\n')
+
+
 def static_library(name, *objects, cwd):
     subprocess.run(['ar', CRS, name, *objects], cwd=cwd, check=True, env=dict(os.environ, ZERO_AR_DATE='1'))
 

@@ -25,7 +25,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from machine import CRS, MAC, TEMPORARY, running
+from machine import CRS, MAC, TEMPORARY, no_results, running
 
 args = sys.argv[1:]
 worker, sdk = (Path(a).resolve(strict=True) for a in args[:2])
@@ -209,7 +209,7 @@ def build(ws, home, extra, flags, store=None):
         # Not what the runs before this one built.
         flags += f' --cfg run{turn}'
     target = ws / 'target'
-    shutil.rmtree(target, ignore_errors=True)
+    no_results(target)
     events = top / 'events'
     events.unlink(missing_ok=True)
     env = dict(PATH=f'{sdk}:/usr/bin:/bin', HOME=str(top), CARGO_HOME=str(home), RUSTC=str(sdk / 'rustc'), CARGO_INCREMENTAL='0', CARGO_BUILD_JOBS=jobs, TMPDIR=str(top), RUSTFLAGS=flags, ZERO_AR_DATE='1')
