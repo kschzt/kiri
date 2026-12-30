@@ -13,7 +13,8 @@ readme = "README.md"
 keywords = ["cargo", "cache", "build", "remote-execution", "ci"]
 categories = ["development-tools::cargo-plugins", "development-tools::build-utils", "caching"]
 include = ["/src", "/build.rs", "/README.md", "/CHANGELOG.md", "/LICENSE"]
-publish = ["crates-io"]
+# Until the release is approved.
+publish = false
 default-run = "cargo-kiri"
 
 [features]
