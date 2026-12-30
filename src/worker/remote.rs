@@ -729,7 +729,7 @@ impl<'a> Errand<'a> {
                 let same = || told.gone.contains(p) && fs::symlink_metadata(&at).is_err();
                 let listed = p.as_bytes().ends_with(b"/");
                 let asks = is_special(&at);
-                let given = order.own.is_some() && at == Path::new(script::FILESYSTEMS);
+                let given = order.own.is_some() && script::SHOWN.iter().any(|p| at == Path::new(p));
                 if asks && differs(&at, listed) && !given && !same() {
                     bail!("it asks about the machine: {}", at.display());
                 }
