@@ -224,13 +224,16 @@ fn mentions(b: &[u8], field: impl Fn(&[u8]) -> bool) -> Result<Vec<usize>> {
     Ok(found)
 }
 /// The same for a finished library, which can export a macro. In its metadata the byte
-/// before a string is the string's length, which can look like a letter.
+/// before a string is the string's length, which can look like a letter. So can the length of
+/// "Include" and 39 more bytes look like a dot. What is before a length is a zero; text has none,
+/// as the metadata keeps what a macro says the way its source spells it.
 pub fn exports_unreported(digests: &Digests, library: &Held) -> Result<bool> {
     // Change the name together with the rule.
-    let name = ("unreported/4", library.digest(digests)?);
+    let name = ("unreported/5", library.digest(digests)?);
     let answer = |found: bool| Blob::bytes(&[found as u8]);
     let found = digests.remembered(&name, || {
-        let none = mentions(&library.bytes()?, |_| false)?.is_empty();
+        let is_length = |before: &[u8]| before.ends_with(&[0]);
+        let none = mentions(&library.bytes()?, is_length)?.is_empty();
         Ok(answer(!none))
     })?;
     Ok(found == answer(true))
