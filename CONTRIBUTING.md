@@ -33,7 +33,7 @@ python3 -I tests/controls/combined_runner.py target/release/kiri-build-worker "$
 
 ## Report a problem
 
-In a [public issue](https://github.com/kschzt/kiri/issues), give the Kiri revision, operating system and architecture, `rustc -vV`, the command, the input you changed, and what was kept between the two builds. For something slow, give the times with plain Cargo too, once with an empty target and once with a warm one.
+In a [public issue](https://github.com/kschzt/kiri/issues), give the version (`kiri --version`) or the revision that you built, operating system and architecture, `rustc -vV`, the command, the input you changed, and what was kept between the two builds. For something slow, give the times with plain Cargo too, once with an empty target and once with a warm one.
 
 Leave out private source, paths, credentials and full environment dumps. Please don't put details of an exploitable vulnerability in a public issue.
 
