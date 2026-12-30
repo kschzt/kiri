@@ -213,6 +213,8 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
     for name, text in MORE.items():
         ws.write(name, text)
     (ws.root / 'odd/to_linked').symlink_to('../linked/data.txt')
+    # Nobody may write to this one.
+    (ws.root / 'linked/src').chmod(0o555)
     for n, (path, mode) in enumerate((('odd/kept/sub/y', 0o664), ('odd/kept/sub', 0o2750), ('odd/kept', 0o750),
                                       ('archives/own/sub/x', 0o755), ('archives/own/sub', 0o775), ('archives/own', 0o750))):
         (ws.root / path).chmod(mode)
