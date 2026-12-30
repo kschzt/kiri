@@ -7,6 +7,7 @@ changed must come back at once, and Cargo must find all of it fresh. After each 
 must say what plain Cargo's says, whatever is stored.
 """
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 
@@ -389,27 +391,30 @@ def folders():
         assert p.program() == want
 
 
+def compare(p, change, *args, target=lambda n: None, stored=True, cargo=sdk / 'cargo', **env):
+    """Each build says the same as Cargo's own, also when it fails."""
+    wholes = []
+    for n in (1, 1, 2, 1):
+        change(n)
+        p.settle()
+        shown = {}
+        for program in (kiri, cargo):
+            p.empty()
+            target(n)
+            p.log.unlink(missing_ok=True)
+            child = p.start(*args, program=program, **env)
+            _, err = child.communicate()
+            built = (p.target / 'debug/app').exists()
+            shown[program] = (child.returncode, p.program() if built else [line for line in err.splitlines() if line.startswith('error')])
+            if program == kiri:
+                p.run('finish')
+                wholes.append([e['phase'] for e in p.events() if e['phase'].startswith('whole_')])
+        assert shown[kiri] == shown[cargo], (args, n, shown, wholes)
+    assert (['whole_hit'] in wholes) == stored, wholes
+
+
 def values():
     """What a command reads decides with the values that this command had, not with the user's."""
-    package = '[package]\nname="{}"\nversion="1.0.0"\nedition="2021"\n'
-
-    def compare(p, change, *args, target=lambda n: None, stored=True):
-        wholes = []
-        for n in (1, 1, 2, 1):
-            change(n)
-            p.settle()
-            shown = {}
-            for program in (kiri, sdk / 'cargo'):
-                p.empty()
-                target(n)
-                p.log.unlink(missing_ok=True)
-                p.run(*args, program=program)
-                shown[program] = p.program()
-                if program == kiri:
-                    p.run('finish')
-                    wholes.append([e['phase'] for e in p.events() if e['phase'].startswith('whole_')])
-            assert len(set(shown.values())) == 1, (args, n, shown, wholes)
-        assert (['whole_hit'] in wholes) == stored, wholes
     # `cargo run` becomes the program that it runs. The Cargo that this starts, or becomes, is not the user's.
     # On macOS Kiri does not see what a script asks for and does not declare, with one command either.
     said = 'rerun-if-changed=build.rs' if sys.platform == 'linux' else 'rerun-if-env-changed=GIVEN'
@@ -425,6 +430,17 @@ def values():
         }''')
         # Only a part of the folder is known: that of the program itself.
         compare(p, lambda n: write(p.dir / 'given', f'given {n}'), 'run', '-p', 'other', '--', how, stored=False)
+    # A script that becomes the Cargo of this request, as another subcommand or in its place, and tells it something else.
+    for name, line, args in (('cargo-ship', 'export GIVEN=$(cat given); exec cargo build', ['ship']),
+                             ('cargo', f'export GIVEN=$(cat given); exec {sdk}/cargo "$@"', ['build']),
+                             ('cargo-ship', 'exec cargo build --config "env.GIVEN=\'$(cat given)\'"', ['ship'])):
+        p = Project(f'values-{name}-{len(line)}')
+        write(p.dir / 'silent/build.rs', 'fn main() { println!("cargo:SAID"); println!("cargo:rustc-env=DATA={}", std::env::var("GIVEN").unwrap_or_default()); }'.replace('SAID', said))
+        tool = p.dir.parent / 'tools' / name
+        write(tool, f'#!/bin/sh\n{line}\n')
+        tool.chmod(0o755)
+        p.env['PATH'] = f'{tool.parent}:{p.env["PATH"]}'
+        compare(p, lambda n: write(p.dir / 'given', f'given-{n}'), *args, stored=False, cargo=tool if name == 'cargo' else sdk / 'cargo')
     # In another folder it has nothing to do with this request.
     p = Project('values-elsewhere')
     write(p.dir / 'other/src/main.rs', 'fn main() { assert!(std::process::Command::new(std::env::var("CARGO").unwrap()).args(["build", "-p", "app", "--target-dir", "../elsewhere"]).status().unwrap().success()); }')
@@ -473,6 +489,84 @@ def values():
     p.settle()
     p.filled()
     p.hit()
+
+
+def surroundings():
+    """What is outside of the project and nobody declares: libraries that Cargo doesn't know, and the sources of packages that it fetched."""
+    # A library that only the compiler's options name.
+    for how in ('extern', 'search'):
+        for command in ('check', 'build'):
+            p = Project(f'library-{how}-{command}')
+            ext = p.dir.parent / 'ext'
+            use = 'extern crate foo;\n' if how == 'search' else ''
+            write(p.dir / 'other/src/lib.rs', use + '#[cfg(checked)] const _: () = assert!(foo::N == 1);\n')
+            flags = f'--extern=foo={ext}/libfoo.rlib' if how == 'extern' else f'-L{ext}'
+
+            def library(n):
+                write(ext / 'foo.rs', f'pub const N: u32 = {n};\n')
+                subprocess.run([sdk / 'rustc', '--crate-type=rlib', '--crate-name=foo', '-o', ext / 'libfoo.rlib', ext / 'foo.rs'], env=p.env, check=True)
+            compare(p, library, command, '-p', 'other', RUSTFLAGS=f'{flags} --cfg=checked')
+    # A package from a registry, and one from a repository.
+    source = lambda n: f'pub const FETCHED: u32 = {n};\n'
+    manifest = '[package]\nname="fetched"\nversion="1.0.0"\nedition="2021"\n'
+    for kind in ('registry', 'git'):
+        p = Project(f'fetched-{kind}')
+        made = p.dir.parent / 'made/fetched-1.0.0'
+        write(made / 'Cargo.toml', manifest)
+        write(made / 'src/lib.rs', source(1))
+        if kind == 'registry':
+            registry = p.dir.parent / 'registry'
+            package = registry / 'fetched-1.0.0.crate'
+            registry.mkdir()
+            with tarfile.open(package, 'w:gz') as archive:
+                archive.add(made, made.name)
+            digest = hashlib.sha256(package.read_bytes()).hexdigest()
+            write(registry / 'index/fe/tc/fetched', json.dumps(dict(name='fetched', vers='1.0.0', deps=[], cksum=digest, features={}, yanked=False)) + '\n')
+            write(p.dir / '.cargo/config.toml', f'[source.crates-io]\nreplace-with="here"\n[source.here]\nlocal-registry="{registry}"\n')
+            named = '"1"'
+        else:
+            for args in (['init', '-q'], ['add', '.'], ['-c', 'user.name=a', '-c', 'user.email=a@a', 'commit', '-qm', 'a']):
+                subprocess.run(['git', *args], cwd=made, env=p.env, check=True)
+            named = '{git="file://' + str(made) + '"}'
+        app = p.dir / 'app/Cargo.toml'
+        write(app, app.read_text().replace('[dependencies]\n', f'[dependencies]\nfetched={named}\n'))
+        write(p.dir / 'app/src/part.rs', 'pub const PART: u32 = fetched::FETCHED;\n')
+        subprocess.run([sdk / 'cargo', 'fetch'], cwd=p.dir, env=p.env | dict(CARGO_NET_OFFLINE='false'), check=True, capture_output=True)
+        found, = [f for f in (p.dir.parent / 'home/cargo' / kind).rglob('lib.rs')]
+        compare(p, lambda n: write(found, source(n)), 'build')
+
+
+def cancelled():
+    """After Ctrl-C, or when `kiri` is killed, nothing more comes into the target folder."""
+    p = Project('cancelled')
+    # To fetch this takes a while.
+    write(p.dir / 'low/build.rs', DECLARES.replace('fn main() {', """fn main() {
+        let (mut n, mut all) = (1u64, Vec::new());
+        while all.len() < 100_000_000 { n ^= n << 13; n ^= n >> 7; n ^= n << 17; all.extend(n.to_le_bytes()); }
+        std::fs::write(std::env::var("OUT_DIR").unwrap() + "/large", all).unwrap();"""))
+    p.settle()
+    p.filled()
+    want = p.program()
+    names = lambda: sorted(f.name for f in p.target.iterdir()) if p.target.exists() else []
+    late = 0
+    for n, delay in enumerate(range(20, 400, 20)):
+        p.empty()
+        child = subprocess.Popen([kiri, 'build'], cwd=p.dir, env=p.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        time.sleep(delay / 1000)
+        if n % 2:
+            child.send_signal(signal.SIGKILL)
+        else:
+            os.killpg(child.pid, signal.SIGINT)
+        child.wait()
+        first = names()
+        p.run('finish')
+        time.sleep(.3)
+        assert names() == [n for n in first if not n.startswith('.kiri')], (delay, first, names())
+        late += not first or first[0].startswith('.kiri')
+    # Some of them came while it was being fetched.
+    assert late, late
+    p.run('build')
+    assert p.program() == want
 
 
 def kills():
@@ -553,6 +647,8 @@ def losses():
     p.hit()
 
 
-side_by_side({f.__name__: f for f in (edits, commands, values, kills, losses, folders, beside, hits)})
+side_by_side({f.__name__: f for f in (edits, commands, values, surroundings, kills, losses, folders, beside, hits)})
+# Alone: nothing else takes the time that this one counts on.
+cancelled()
 shutil.rmtree(top)
 print('a whole request comes back at once, and nothing else does')
