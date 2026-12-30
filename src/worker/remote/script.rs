@@ -27,6 +27,7 @@ use std::{
     env,
     ffi::{CString, OsStr, OsString},
     fs,
+    io::Read,
     os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -34,8 +35,9 @@ use std::{
 /// A run that lacks something mostly ends early, and a script can start tools one after the
 /// other of which none is known.
 const ROUNDS: u32 = 10;
-/// The worker shows the one of this machine.
-pub const FILESYSTEMS: &str = "/proc/filesystems";
+/// The worker shows those of this machine. Every `ls` looks for SELinux in the first, and `sort`
+/// takes a part of the memory.
+pub const SHOWN: [&str; 3] = ["/proc/filesystems", "/proc/meminfo", "/proc/version"];
 /// The list for `super::own`, on the worker.
 const FILES: &str = "/.kiri/files";
 type Install<'a> = Box<dyn Fn(&Path) -> Result<()> + Send + Sync + 'a>;
@@ -105,7 +107,6 @@ impl Script<'_> {
 
         let given = [
             (FILES, modes(&errand.sent, &self.trees)?),
-            ("/.kiri/filesystems", fs::read(FILESYSTEMS)?),
             (MACHINE, machine()?),
             (GROUPS, groups()?),
             (DISK, disk(self.out)?),
@@ -114,6 +115,11 @@ impl Script<'_> {
             let from = errand.tmp.path().join(at.rsplit('/').next().unwrap_or(at));
             fs::write(&from, text)?;
             errand.extra.insert(at.into(), from);
+        }
+        for p in SHOWN {
+            let from = errand.tmp.path().join(p.replace('/', "."));
+            fs::write(&from, fs::read(p)?)?;
+            errand.extra.insert(format!("/.kiri{p}").into(), from);
         }
         let text = |p: &OsString| p.to_str().map(quote).context("non-UTF-8 argument");
         let words = [&request.program].into_iter().chain(&request.args);
@@ -127,7 +133,8 @@ impl Script<'_> {
             hears: true,
             own: Some(FILES.into()),
         };
-        let with = |missing: &[OsString]| around(services, request, sys, &tools, missing);
+        let with =
+            |missing: &[OsString]| around(services, request, sys, &tools, &self.trees, missing);
         let (done, told) = errand.run(&mut order, with).await?;
         if let (Some(list), Some(names)) = (&self.asked, &told.asked) {
             let names = names.iter().filter(|n| *n != asked::SET);
@@ -213,6 +220,7 @@ fn around(
     request: &Request,
     sys: &Path,
     key: &Blob,
+    trees: &[PathBuf],
     missing: &[OsString],
 ) -> BTreeSet<OsString> {
     let mut more: BTreeSet<_> = missing.iter().cloned().collect();
@@ -232,6 +240,18 @@ fn around(
             }
             all
         }));
+    }
+    let path = request.var("PATH").unwrap_or_default();
+    let programs: Vec<_> = env::split_paths(path).collect();
+    let started = |p: &OsString| {
+        Path::new(p)
+            .parent()
+            .is_some_and(|d| programs.iter().any(|b| b == d))
+    };
+    if missing.iter().any(started) {
+        let named = named(&programs, trees);
+        let loaded = shared(&services.digests, request, &named).unwrap_or_default();
+        more.extend(named.into_iter().chain(loaded).map(Into::into));
     }
     // Each alone, as `ldd` fails for what is no program.
     for p in missing.iter().map(PathBuf::from).filter(|p| p.is_file()) {
@@ -254,6 +274,40 @@ fn around(
         }
     }
     more
+}
+/// The programs in these folders that a script in the package names, such as `configure`. It
+/// starts one after the other.
+fn named(programs: &[PathBuf], trees: &[PathBuf]) -> BTreeSet<PathBuf> {
+    let mut all = BTreeMap::new();
+    for e in programs
+        .iter()
+        .filter_map(|d| fs::read_dir(d).ok())
+        .flatten()
+        .flatten()
+    {
+        all.entry(e.file_name()).or_insert(e.path());
+    }
+    let mut found = BTreeSet::new();
+    let mut todo = trees.to_vec();
+    while let Some(dir) = todo.pop() {
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                todo.push(p);
+                continue;
+            }
+            let mut start = [0; 2];
+            let script = fs::File::open(&p).and_then(|mut f| f.read_exact(&mut start));
+            if script.is_err() || start != *b"#!" {
+                continue;
+            }
+            let text = fs::read(&p).unwrap_or_default();
+            let part = |b: &u8| b.is_ascii_alphanumeric() || b"_-+.".contains(b);
+            let words = text.split(|b| !part(b)).filter(|w| !w.is_empty());
+            found.extend(words.filter_map(|w| all.get(OsStr::from_bytes(w)).cloned()));
+        }
+    }
+    found
 }
 /// These tools with all that they load, and what is in the folders where a compiler looks for
 /// headers without being told to.

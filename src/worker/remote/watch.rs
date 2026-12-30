@@ -25,7 +25,7 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
             ffi::{OsStrExt, OsStringExt},
-            fs::FileExt,
+            fs::{FileExt, MetadataExt},
         },
     },
     path::{Path, PathBuf},
@@ -68,6 +68,12 @@ pub fn run(args: &[OsString]) -> io::Result<i32> {
     let began = Instant::now();
     let code = watch(command, expanded, &mut seen)?;
     let took = began.elapsed().as_micros();
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap_or_default());
+    let packs = code == 0 && !archive.is_empty();
+    if let Some(p) = packs.then(|| read_only(&out)).flatten() {
+        let what = format!("it leaves a file that nobody may write to: {}", p.display());
+        seen.strange.insert(what.into());
+    }
     drop(jobs);
     // What was made and is gone again changed nothing.
     let changed = seen.changed.iter();
@@ -131,15 +137,25 @@ pub fn run(args: &[OsString]) -> io::Result<i32> {
         part(ALL, &mut [OsString::from("1")].iter())?;
     }
     file.flush()?;
-    if code == 0 && !archive.is_empty() {
-        let out = env::var_os("OUT_DIR").unwrap_or_default();
-        pack(Path::new(&out), &to.join(archive), |_| Ok(())).map_err(Error::other)?;
+    if packs {
+        pack(&out, &to.join(archive), |_| Ok(())).map_err(Error::other)?;
     }
     // Whoever finds it has all of it.
     fs::rename(to.join(PART), to.join(SEEN))?;
     Ok(code)
 }
 const PART: &str = "part";
+/// A file below `dir` that its owner may not write to. All files of the system are so on a worker,
+/// and a copy of one gets its mode.
+fn read_only(dir: &Path) -> Option<PathBuf> {
+    fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+        let m = e.metadata().ok()?;
+        match m.is_dir() {
+            true => read_only(&e.path()),
+            false => (m.is_file() && m.mode() & 0o200 == 0).then(|| e.path()),
+        }
+    })
+}
 /// Cargo shares the user's processors through a pipe that is open in all its commands, under the
 /// numbers that this variable names. Here there is another one for this command.
 fn jobserver() -> io::Result<Option<[OwnedFd; 2]>> {

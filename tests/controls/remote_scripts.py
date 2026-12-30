@@ -62,6 +62,8 @@ SCRIPTS = {
         fs::copy("data.txt", out("sc_copy")).unwrap();
         let m = fs::metadata("data.txt").unwrap();
         println!("cargo::warning={:o} {:?}", m.permissions().mode(), m.modified().unwrap());''',
+    # The system's files have another mode there.
+    'copies_system': 'fs::copy("/etc/os-release", out("sc_system")).unwrap();',
     'probes': '''
         let rustc = env::var("RUSTC").unwrap();
         fs::write(out("probe.rs"), "pub const V: Option<&str> = option_env!(\\"SC_FLAG\\");").unwrap();
@@ -111,11 +113,11 @@ SCRIPTS = {
     'closed': 'println!("cargo::warning={}", fs::read_dir("../../closed_to_all").is_ok());',
     'tuned': 'cc("n.c", "sc_n.o", &["-c", NATIVE]);',
     'tuned_by_file': 'fs::write(out("options"), NATIVE).unwrap();\ncc("n.c", "sc_n.o", &["-c", &format!("@{}", out("options").display())]);',
-    'host': 'println!("cargo::warning={}", fs::read_to_string("/proc/version").is_ok());',
+    'host': 'println!("cargo::warning={}", fs::read_to_string("/proc/cpuinfo").is_ok());',
     'first': '''
         println!("cargo::warning={}", fs::read_to_string("/proc/1/comm").unwrap().trim());''',
     'group': 'println!("cargo::warning={}", fs::read_to_string("/proc/self/cgroup").unwrap().trim().replace("\\n", "|"));',
-    'names_it': 'println!("cargo::warning={}", said(Command::new("sh").args(["-c", "uname -a; id"])));',
+    'names_it': 'println!("cargo::warning={}", said(Command::new("sh").args(["-c", "uname -a; id; cat /proc/version; grep MemTotal /proc/meminfo"])));',
     'lists': 'println!("cargo::warning={:?}", names("many"));\nprintln!("cargo::warning={}", said(Command::new("ls").args(["-U", "many"])));',
     'lists_more': 'fs::write(out("sc_names"), names("many").join(" ")).unwrap();',
 }
@@ -131,7 +133,7 @@ MORE = {
     **{f'lists_more/many/a_long_name_of_a_file_{n}': '' for n in range(3000)},
 }
 # These ask what a worker cannot answer, or do there what it cannot bring here.
-HERE = {'leaves', 'writes', 'closed', 'tuned', 'tuned_by_file', 'host', 'first', 'group', 'lists_more'}
+HERE = {'copies_system', 'leaves', 'writes', 'closed', 'tuned', 'tuned_by_file', 'host', 'first', 'group', 'lists_more'}
 # With variables of the user that stay here.
 UNHEARD = {'installs', 'names_it', 'declares_it', 'asks_it', 'takes_all', 'shells', 'becomes', 'hears_tool', 'silent', 'probes', 'waits', 'finds'}
 FILES.clear()
@@ -224,8 +226,8 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
     if (top / 'closed_to_all').stat().st_uid == 0:
         HERE.discard('closed')
     messages, told, rounds = same(SCRIPTS, HERE)
-    words = {'leaves': 'goes on', 'writes': 'writes to', 'closed': 'may not look', 'tuned': 'processor', 'tuned_by_file': 'processor',
-             'host': '/proc/version', 'first': '/comm', 'group': 'how much of the machine', 'lists_more': 'lists'}
+    words = {'copies_system': 'nobody may write', 'leaves': 'goes on', 'writes': 'writes to', 'closed': 'may not look', 'tuned': 'processor', 'tuned_by_file': 'processor',
+             'host': '/proc/cpuinfo', 'first': '/comm', 'group': 'how much of the machine', 'lists_more': 'lists'}
     for name in HERE:
         assert words[name] in told[name], (name, told[name])
 
@@ -290,6 +292,14 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
     time.sleep(2.1)
     again, old_messages, there, hits = built()
     assert (again, old_messages) == (before, messages) and not there and hits == {'native', 'finds', 'lists'}, (there, hits)
+
+    # What a script asked for on the worker is in its key, although it did not tell Cargo.
+    only = packages(['asks_it'])
+    renew(['asks_it'])
+    for more, want in (({}, 'script_remote'), ({'SC_TOKEN': 'x'}, 'script_remote_declined'), ({}, 'script_hit')):
+        code, messages, _, rows = ws.build(remote=True, only=only, **more)
+        assert code == 0 and any(str(bool(more)).lower() in m for m in messages), messages
+        assert scripts(rows, want) == {'asks_it'}, (want, reasons(rows))
 
     # What an earlier run left is in OUT_DIR here, and not there. And what came from a worker can
     # be written over.
