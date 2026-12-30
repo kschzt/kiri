@@ -14,7 +14,7 @@ It works the same for any Rust project, on a laptop or with remote workers.
 You
  └─ kiri test …                      owns the request until the verdict
       │
-      ├─ Is the final result stored?  yes → restore the target folder first
+      ├─ Target folder empty, and the final result stored?  → restore it first
       │
       └─ either way, your project's own Cargo, started once
                │
@@ -30,13 +30,15 @@ You
                └─ Cargo runs the tests, and you get its verdict
 ```
 
-1. **Ask for the final result first.** One lookup covers the whole request. A hit restores the target folder: programs, libraries and Cargo's own records.
+1. **Ask for the final result first.** If nothing was built in the target folder yet, one lookup covers the whole request. A hit restores the folder: programs, libraries and Cargo's own records. In a folder that is kept, Cargo starts at once.
 2. **Start Cargo once, always.** It is the project's own, unmodified Cargo with your command. After a hit it finds everything fresh, compiles nothing and starts the tests itself, with its own environment, order and output, so Kiri imitates nothing. After a miss this is the real build, not a planning run.
 3. **What Cargo finds fresh costs nothing.** Only commands that Cargo wants to run become requests.
 4. **Every request reaches the same session.** A command that uses a library need not look for that library's output again in a target folder that keeps changing. The session also holds what is slow to set up: store connections, digests already made, the identity of the compiler.
 5. **Bytes move only where they are needed.** A local command gets a stable file. A remote one gets a digest, so nothing is sent that the service has. What a worker made is downloaded, because the key needs it and Cargo looks for it.
 
-A hit on the whole request has a price and a condition. The price: Cargo calls a unit fresh only if its output files exist, so the libraries are transferred too, although nobody compiles with them. That will be measured against restoring command by command. The condition: Cargo judges by file times. The key must cover everything Cargo would check, and restored files carry the time from before the key was made, so that an edit made since then is newer and is compiled.
+A hit on the whole request has a price and a condition. The price: Cargo calls a unit fresh only if its output files exist, so the libraries are transferred too, although nobody compiles with them. [It is still faster](results.md#the-whole-request-at-once) than restoring command by command. The condition: Cargo judges by file times. The key must cover everything Cargo would check, and restored files carry the time from before the key was made, so that an edit made since then is newer and is compiled.
+
+[The whole request](#the-whole-request) shows how that is done.
 
 Cargo owns resolution, features, profiles and scheduling. Kiri has no scheduler of its own and does not guess what Cargo would do.
 
@@ -53,6 +55,22 @@ Where the session listens is named after its owner, in a folder of the user's in
 A wrapper sees a command only after the build system has decided to run it. By then every library before it has been restored, whether or not anyone needs it. Sending a whole build to a remote worker as one action asks early, but then one changed file repeats everything. Kiri asks early for the whole result, and after a miss asks again for each command.
 
 The idea of avoiding work through knowledge of the build comes from [Siso](https://chromium.googlesource.com/build/+/refs/heads/main/siso/). Kiri needs no Ninja files, Bazel rules or extra daemon: Cargo remains the source of the commands.
+
+## The whole request
+
+The whole request is one more kind of result in the sequence [below](#a-single-command), `src/worker/kinds/whole.rs`. No command makes it: the session puts it together from the results of the commands, which are stored already. New in the store are only Cargo's records and a list that says which file goes where.
+
+- **Selector:** the arguments, the target folder, Cargo's configuration files, and the variables that choose what is built. **What the build read** (`outside.rs`) is everything outside the target folder that is in the key of any of its commands: sources, manifests and `Cargo.lock`, what build scripts declare, variables, compiler, linker. Packages that Cargo downloaded don't count, as Cargo doesn't look for changes there either.
+- **When it is asked for:** only if the target folder has no results. The `kiri` process sees that by listing one folder.
+- **When it is stored:** only after a build that began that way. While its commands run, the session notes what each one made and read. When Cargo ends, it takes Cargo's records, before a later build can change them. The rest happens in the background.
+- **When it is not stored:** if one command has no stored result, if an input changed since before Cargo started, or if another build used the folder meanwhile. What the build began with and what it ended with must be the same, because one key stands for both.
+- **How it is restored:** first into a folder beside, and from there each part gets its name at once. A restore that is interrupted leaves something that Cargo finds unfinished, and builds.
+
+Only commands that this Cargo itself started belong to the request. What a build script or a test builds with another Cargo does not. Doctests are looked up one by one after a hit too, because rustdoc compiles them while the tests run.
+
+The result belongs to its folders, because Cargo's records contain their paths. Another checkout or target folder is a miss, and there the commands are looked up one by one.
+
+After a hit Cargo has the last word. A build script that declares nothing is an example: Cargo records the time of the newest file in the package, so in a new checkout with other file times it wants the script again. Then that one command, and what uses it, comes from the store by itself.
 
 ## A single command
 

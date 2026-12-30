@@ -11,7 +11,7 @@ rm -r target
 KIRI_NATIVE_METRICS=/tmp/kiri.jsonl kiri build
 ```
 
-Each line of the file is one event as JSON. New lines are added at the end, so delete the file before the next try. `phase` says what happened. Events about a compile begin with `library_`, for programs and tests too, and have `crate`, `input` (the main source file) and `role`. Those about a build script run begin with `script_` and have `package`.
+Each line of the file is one event as JSON. New lines are added at the end, so delete the file before the next try. `phase` says what happened. Events about a compile begin with `library_`, for programs and tests too, and have `crate`, `input` (the main source file) and `role`. Those about a build script run begin with `script_` and have `package`. Those about [the whole request](architecture.md#the-whole-request) begin with `whole_`, and only a build in an empty target folder has them.
 
 | Event | Meaning |
 |---|---|
@@ -25,6 +25,8 @@ Each line of the file is one event as JSON. New lines are added at the end, so d
 | `library_crash` | The compiler crashed over a stored compiler state. It ran again without. |
 | `state_loaded`, `state_not_loaded` | A crate had to be compiled, and Kiri knew of no state for it in the target folder: whether a store had [compiler state](cache.md#incremental-builds). |
 | `state_stored`, `state_not_stored` | Whether its new state was stored. |
+| `whole_hit`, `whole_miss` | Everything was restored before Cargo started, or it was not there and each command was looked up. |
+| `whole_published`, `whole_local` | What this build made can be restored at once next time, or not, with a `reason`. |
 | `session` | One line at the end: `served` commands, of which `restored`. |
 
 To list the reasons, the most frequent first:
