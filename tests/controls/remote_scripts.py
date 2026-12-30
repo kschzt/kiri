@@ -69,11 +69,25 @@ SCRIPTS = {
         println!("cargo::warning={:o} {:?}", m.permissions().mode(), m.modified().unwrap());''',
     # The system's files have another mode there.
     'copies_system': 'fs::copy("/etc/os-release", out("sc_system")).unwrap();',
+    # Through what Cargo starts around rustc, if there is something.
     'probes': '''
         let rustc = env::var("RUSTC").unwrap();
+        let probe = || match env::var("RUSTC_WRAPPER") {
+            Ok(w) => { let mut c = Command::new(w); c.arg(&rustc); c }
+            Err(_) => Command::new(&rustc),
+        };
         fs::write(out("probe.rs"), "pub const V: Option<&str> = option_env!(\\"SC_FLAG\\");").unwrap();
-        run(Command::new(&rustc).args(["--crate-type=lib", "--emit=metadata", "-o"]).arg(out("sc_probe")).arg(out("probe.rs")));
-        println!("cargo::warning={}", said(Command::new(&rustc).arg("-vV")));''',
+        run(probe().args(["--crate-type=lib", "--emit=metadata", "-o"]).arg(out("sc_probe")).arg(out("probe.rs")));
+        println!("cargo::warning={}", said(probe().arg("-vV")));''',
+    # Files of another package, of which each names the next.
+    'fetched': '''
+        let (mut at, mut n) = ("0".to_owned(), 0);
+        while at != "end" {
+            let far = Path::new(&env::var("CARGO_HOME").unwrap()).join("registry/src/index/far-1.0.0/src");
+            at = fs::read_to_string(far.join(at)).unwrap();
+            n += 1;
+        }
+        println!("cargo::warning={n}");''',
     # A name that Cargo is told, and one that it is not.
     'declares_it': '''
         println!("cargo::rerun-if-env-changed=SC_TOKEN");
@@ -231,6 +245,9 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
     ws.write('../out/private/key', TOKEN)
     (top / 'out/private/key').chmod(0o600)
     (top / 'closed_to_all').mkdir(mode=0)
+    ws.write('../cargo/registry/src/index/far-1.0.0/Cargo.toml', '')
+    for n in range(12):
+        ws.write(f'../cargo/registry/src/index/far-1.0.0/src/{n}', str(n + 1) if n < 11 else 'end')
     (top / 'bin').mkdir()
 
     def tool(says):
