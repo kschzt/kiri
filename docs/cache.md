@@ -13,7 +13,7 @@ Change one of those files and the key changes, so the command runs again. An edi
 
 Branches of one project often share a selector and still read different files: one of them has a module more, for example. So a store keeps the lists of earlier runs as well, up to 32 for each selector. If the newest list leads to no result, Kiri makes a key from each of the others and asks for all of them at once. It doesn't matter which list leads to a result, because every key covers the present contents of everything on its own list. A lookup that succeeds with the newest list never asks for the others.
 
-Before all that, a build in an empty target folder asks once for the result of the whole request. It has a selector and a key too: the selector covers your command and Cargo's configuration, and the key everything that any command of the build read. [How Kiri builds a result](architecture.md#the-whole-request) tells when it is stored and restored. If it isn't there, each command is looked up as above.
+Before all that, a build in an empty target folder asks once for the result of the whole request. It has a selector and a key too: the selector covers your command and Cargo's configuration, and the key everything that any command of the build read. [How Kiri builds a result](architecture.md#the-whole-request) tells when it is stored and restored. A server is asked for the newest list and those of earlier runs at the same time, because Cargo waits. If the result isn't there, each command is looked up as above.
 
 ## Using a result
 
