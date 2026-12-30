@@ -23,6 +23,7 @@ use super::{
     pipeline::Action,
     sent::{is_special, shared, Sent},
     services::Services,
+    state,
     store::Store,
 };
 use crate::{
@@ -76,8 +77,12 @@ const SPLIT: &str = "--split";
 const OWN: &str = "--own";
 /// The argument that starts it to let nobody change the others.
 const HOLD: &str = "--hold";
+/// Those that start it to put rustc's state into its folder before a compile, and to put new state
+/// into the output after one.
+const FILL: &str = "--fill";
+const PACK: &str = "--pack";
 pub fn is_on_worker() -> bool {
-    let mine = [WATCH, SPLIT, OWN, HOLD];
+    let mine = [WATCH, SPLIT, OWN, HOLD, FILL, PACK];
     env::args_os()
         .nth(1)
         .is_some_and(|a| mine.iter().any(|m| a == *m))
@@ -96,12 +101,40 @@ pub fn on_worker() -> io::Result<i32> {
     if args[0] == OWN {
         return own(&fs::read(&args[1])?).map(|()| 0);
     }
-    let split = |f| pieces::split(Path::new(f), &Path::new("/").join(OUT));
-    args[1..]
-        .iter()
-        .try_for_each(split)
-        .map_err(io::Error::other)?;
+    let to = Path::new("/").join(OUT);
+    let done = match args[0].to_str() {
+        Some(FILL) => fill(&args[1..]),
+        Some(PACK) => pack(&args[1..], &to),
+        _ => args[1..]
+            .iter()
+            .try_for_each(|f| pieces::split(Path::new(f), &to)),
+    };
+    done.map_err(io::Error::other)?;
     Ok(0)
+}
+/// `args` are rustc's folder, those of the state in it, and how many pieces there are.
+fn fill(args: &[OsString]) -> Result<()> {
+    let [root, names @ ..] = args else {
+        bail!("no folder")
+    };
+    let names: Vec<_> = names.iter().filter_map(|a| a.to_str()).collect();
+    let [folder, session, n] = names[..] else {
+        bail!("no state")
+    };
+    let pieces = (0..n.parse()?).map(|n| Path::new(STATE).join(state::piece(n)));
+    state::fill(Path::new(root), folder, session, pieces.collect())
+}
+/// `args` are rustc's folder and `Plan::limits`.
+fn pack(args: &[OsString], to: &Path) -> Result<()> {
+    let [root, limits @ ..] = args else {
+        bail!("no folder")
+    };
+    let limits = limits.iter().filter_map(|a| a.to_str()?.parse().ok());
+    let limits: Vec<u64> = limits.collect();
+    let limits = limits.try_into().ok().context("no limits")?;
+    let told = Told::new(&fs::read(to.join(SEEN))?)?;
+    ensure!(!told.failed, "it failed");
+    state::pack(Path::new(root), to, told.took.as_millis() as u64, limits)
 }
 /// `list` has a mode, a time and a path for each, folders after what is in them. A service gives
 /// all files the same mode, and may share them with other actions. So each of these becomes one
@@ -222,6 +255,8 @@ const FILES: &str = "/.kiri/files";
 const HELD: &str = "/.kiri/held";
 /// The names in folders in their order here, for `watch`.
 const ORDER: &str = "/.kiri/order";
+/// The pieces of the state for `fill`.
+const STATE: &str = "/.kiri/state";
 /// What `uname` says here, for `watch`.
 const MACHINE: &str = "/.kiri/machine";
 /// The numbers of the user's groups, for `watch`.
@@ -373,6 +408,7 @@ pub async fn ask(service: Arc<Remote>, pool: &Pool) -> Result<()> {
         hears: true,
         any: false,
         foreign: false,
+        state: None,
     };
     let (inputs, folders) = inputs(&sent, &digests)?;
     let vars = request.env.iter();
@@ -502,6 +538,19 @@ fn script(
         &format!("{trap} {vars}"),
         &format!("{WATCH} /{OUT} {archive} {expanded} {words}"),
     );
+    let mut around = [String::new(), String::new()];
+    if let Some((root, plan)) = order.state {
+        let root = path(root)?;
+        if let Some(names) = plan.place() {
+            let names = names.map(quote).join(" ");
+            let fill = format!("{FILL} {root} {names} {}", plan.pieces().len());
+            around[0] = inside("", &fill) + " 2>/dev/null\n";
+        }
+        if let Some([least, ms]) = plan.limits() {
+            around[1] = inside("", &format!("{PACK} {root} {least} {ms}")) + " 2>/dev/null\n";
+        }
+    }
+    let [fill, pack] = around;
     // What it cannot split is moved whole.
     let split = match order.split.is_empty() {
         true => String::new(),
@@ -510,9 +559,9 @@ fn script(
     Ok(format!(
         "{enter}\
          O=$K/out; made=$ROOT{out}\n\
-         {run}\n\
+         {fill}{run}\n\
          [ -e \"$O/{SEEN}\" ] || exit {NO_LIST}\n\
-         {split}{after}\nexit 0\n",
+         {pack}{split}{after}\nexit 0\n",
         out = path(order.out)?,
         after = order.after,
     ))
@@ -640,6 +689,8 @@ struct Order<'a> {
     /// Whether it starts a program that is no part of the system or the toolchain, as it does if it
     /// can start anything. That may write to what it was only meant to read.
     foreign: bool,
+    /// The folder for rustc's state, and what to do with it.
+    state: Option<(&'a Path, &'a state::Plan)>,
 }
 /// What `watch` told about a run.
 #[derive(Default)]
@@ -827,6 +878,10 @@ impl<'a> Errand<'a> {
                 let digest = digests.of(from)?;
                 inputs.put(at, digest.clone(), false)?;
                 inputs.local.insert(digest, from.clone());
+            }
+            for (n, piece) in order.state.iter().flat_map(|(_, p)| p.pieces()).enumerate() {
+                let at = Path::new(STATE).join(state::piece(n));
+                inputs.put(&at, piece.clone(), false)?;
             }
             let size: u64 = inputs.local.keys().map(|b| b.size).sum();
             self.facts = json!({"inputs":self.sent.files.len(),"input_bytes":size,
@@ -1075,6 +1130,7 @@ impl Done {
             stderr: self.stderr,
             printed: false,
             cost: None,
+            left: None,
         }
     }
 }

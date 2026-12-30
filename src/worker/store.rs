@@ -290,6 +290,14 @@ pub struct Member {
     pub contents: Blob,
 }
 impl Member {
+    /// A file that is in the store, though under no key yet.
+    pub fn stored(name: String, contents: &Blob) -> Self {
+        Self {
+            name,
+            mode: 0o600,
+            contents: contents.clone(),
+        }
+    }
     pub fn of(i: &Item) -> Self {
         Self {
             name: i.name.clone(),

@@ -239,6 +239,10 @@ impl Compile {
             crates,
             covered,
             made: declared(self.printed(), "rustc-env").collect(),
+            state: self.request.watch.as_ref().and_then(|_| {
+                let command = self.state().ok()?;
+                state::Plan::new(self.services, &command)
+            }),
             link: self.link.as_ref(),
             split: !self.read_by_compiles(),
         })
@@ -572,6 +576,11 @@ impl Action for Compile {
         if let (Some(_), Ok(command), Some(read)) = state {
             let crashed = self.loaded.get().filter(|_| replace);
             state::store(self.services, &self.given, &command, read, cost, crashed);
+        }
+    }
+    fn keep_there(&self, left: &state::Left) {
+        if let (Ok(command), Some(read)) = (self.state(), self.read.get()) {
+            state::store_there(self.services, &self.given, &command, read, left);
         }
     }
     fn renew(&self) {
@@ -1111,7 +1120,7 @@ fn comes_with(c: &Compile, p: &Path, libraries: &Libraries) -> Result<BTreeSet<P
 /// Every crate that the finished library `p` loads, except those of the toolchain. A proc
 /// macro loads only itself: what it was made from does not reach the crates that use it.
 fn loaded(c: &Compile, p: &Path, libraries: &Libraries) -> Result<Vec<PathBuf>> {
-    let found = below(c, p, &crate_listing(c, p)?)?;
+    let found = below(&Shelves::new(c)?, p, &crate_listing(c, p)?)?;
     unreplaced(&libraries.dirs)?;
     Ok(found)
 }
@@ -1127,8 +1136,22 @@ fn crate_listing(c: &Compile, p: &Path) -> Result<String> {
     ensure!(o.status.success(), "cannot list loaded crates");
     Ok(String::from_utf8(o.stdout)?)
 }
+/// The libraries that one compile can load, by name: the toolchain's, and those it is given.
+struct Shelves {
+    sdk: BTreeMap<OsString, PathBuf>,
+    dependency: BTreeMap<OsString, PathBuf>,
+}
+impl Shelves {
+    fn new(c: &Compile) -> Result<Self> {
+        // Newer Cargo has a directory for each crate, so look into each of them only once.
+        Ok(Self {
+            sdk: names(library_dirs(&c.sys)?.iter().map(PathBuf::as_path)),
+            dependency: names(c.unit.library_dirs()),
+        })
+    }
+}
 /// The crates that `p` loads by this listing.
-fn below(c: &Compile, p: &Path, text: &str) -> Result<Vec<PathBuf>> {
+fn below(shelves: &Shelves, p: &Path, text: &str) -> Result<Vec<PathBuf>> {
     let (about, list) = text
         .split_once("=External Dependencies=\n")
         .context("unknown crate listing")?;
@@ -1136,9 +1159,6 @@ fn below(c: &Compile, p: &Path, text: &str) -> Result<Vec<PathBuf>> {
         return Ok(vec![p.to_owned()]);
     }
     ensure!(!list.trim().is_empty(), "unknown crate listing");
-    // Newer Cargo has a directory for each crate, so look into each of them only once.
-    let sdk = names(library_dirs(&c.sys)?.iter().map(PathBuf::as_path));
-    let dependency = names(c.unit.library_dirs());
     let mut found = vec![];
     for line in list.lines().filter(|l| !l.trim().is_empty()) {
         let w: Vec<_> = line.split_whitespace().collect();
@@ -1158,9 +1178,13 @@ fn below(c: &Compile, p: &Path, text: &str) -> Result<Vec<PathBuf>> {
             let file = |x| all.get(OsStr::new(&format!("lib{}.{x}", w[1])));
             types.iter().find_map(file).cloned()
         };
-        match find(&dependency) {
+        match find(&shelves.dependency) {
             Some(p) => found.push(p),
-            None => ensure!(find(&sdk).is_some(), "loaded crate not found: {}", w[1]),
+            None => ensure!(
+                find(&shelves.sdk).is_some(),
+                "loaded crate not found: {}",
+                w[1]
+            ),
         }
     }
     Ok(found)
@@ -1168,7 +1192,7 @@ fn below(c: &Compile, p: &Path, text: &str) -> Result<Vec<PathBuf>> {
 /// The compiled crates that rustc needs for this unit. Others in the same directories do
 /// not belong to it, and can be half written.
 fn crates(c: &Compile) -> Result<BTreeSet<PathBuf>> {
-    let (u, digests) = (&c.unit, &c.services.digests);
+    let (u, digests, shelves) = (&c.unit, &c.services.digests, Shelves::new(c)?);
     // Many units use the same library, so its listing is kept.
     let loaded = |p: &Path| {
         let library = Held::new(p)?;
@@ -1177,7 +1201,7 @@ fn crates(c: &Compile) -> Result<BTreeSet<PathBuf>> {
             ensure!(library.is_there(), "replaced meanwhile: {}", p.display());
             Ok(listing)
         })?;
-        below(c, p, &listing)
+        below(&shelves, p, &listing)
     };
     let mut found = BTreeSet::new();
     for (_, p) in &u.externs {

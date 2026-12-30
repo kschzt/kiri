@@ -10,13 +10,14 @@ use crate::{
         linker, pieces,
         rustc::{codegen, Unit},
         services::Services,
+        state::{Left, Plan, LIST},
         toolchain::{self, executable},
     },
     Blob,
 };
 use anyhow::{ensure, Context, Result};
 use memchr::memmem;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
     env::consts::DLL_EXTENSION,
@@ -48,6 +49,8 @@ pub struct Compile<'a> {
     /// Whether large outputs may come in pieces. Not what other workers read: they need it whole,
     /// and the service has it then.
     pub split: bool,
+    /// If rustc keeps state.
+    pub state: Option<Plan>,
 }
 impl Compile<'_> {
     pub async fn run(
@@ -117,7 +120,6 @@ impl Compile<'_> {
             errand.sent.look(p)?;
         }
         let made = u.slots.iter().map(|n| u.out.join(n).with_extension(""));
-        // Kiri keeps no state of a compile that ran elsewhere.
         for p in made.chain(u.incremental.clone()) {
             let at = errand.sent.real(&p);
             errand.writes.push(at);
@@ -160,8 +162,9 @@ impl Compile<'_> {
             hears: true,
             any,
             foreign,
+            state: u.incremental.as_deref().zip(self.state.as_ref()),
         };
-        let (done, _) = errand.run(&mut order).await?;
+        let (done, told) = errand.run(&mut order).await?;
         let began = Instant::now();
         let made = tempfile::tempdir_in(&u.out)?;
         let debug = done.names().filter(|n| u.debug_file(n));
@@ -171,7 +174,9 @@ impl Compile<'_> {
         let split: BTreeMap<_, _> = split.filter(|(_, p)| !p.is_empty()).collect();
         let whole = outputs.iter().filter(|n| !split.contains_key(**n));
         let names = split.values().flatten().map(String::as_str);
+        let state = there.get(LIST).copied();
         let names = names.chain(whole.copied()).chain(u.links.then_some(LINKED));
+        let names = names.chain(state);
         let (mut fetch, mut copies) = (BTreeMap::new(), vec![]);
         for n in names {
             let to = made.path().join(n);
@@ -204,8 +209,17 @@ impl Compile<'_> {
             wait_for_writers(&p);
             fs::rename(p, u.out.join(n))?;
         }
+        let left = u.incremental.is_some().then(|| {
+            let list = state.and_then(|n| fs::read(made.path().join(n)).ok());
+            Left::new(told.took, list, |n| done.output(n).ok())
+        });
         client.add("fetch", began.elapsed());
-        Ok((done.finished(), errand.facts))
+        errand.facts["state"] = json!(self.state.as_ref().map(Plan::event));
+        let run = Run {
+            left,
+            ..done.finished()
+        };
+        Ok((run, errand.facts))
     }
     /// The package, and what its build script made.
     fn trees(&self) -> Result<Vec<PathBuf>> {
