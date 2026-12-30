@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
 # Package Kiri, install the package as a user would, and use it on a new project.
+# With a folder that has `kiri` and `cargo-kiri`, such as an unpacked release, use those instead.
 set -euo pipefail
+ready=${1:+$(cd "$1" && pwd)}
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 # A clean machine: nothing of this repository's settings, and an empty Cargo home.
 toolchain=$(rustc --print sysroot)
 unset CARGO_TARGET_DIR CARGO_INCREMENTAL RUSTC_WRAPPER CI
-cargo package --locked --no-verify --target-dir "$work/package"
-tar -xzf "$work"/package/package/cargo-kiri-*.crate -C "$work"
-cargo install --locked --path "$work"/cargo-kiri-*/ --root "$work/install"
-export CARGO_HOME="$work/home" RUSTUP_TOOLCHAIN="$toolchain" PATH="$work/install/bin:$PATH"
+if [ -z "$ready" ]; then
+    cargo package --locked --no-verify --target-dir "$work/package"
+    tar -xzf "$work"/package/package/cargo-kiri-*.crate -C "$work"
+    cargo install --locked --path "$work"/cargo-kiri-*/ --root "$work/install"
+    ready=$work/install/bin
+fi
+export CARGO_HOME="$work/home" RUSTUP_TOOLCHAIN="$toolchain" PATH="$ready:$PATH"
 
 mkdir -p "$work/probe/src"
 cd "$work/probe"
