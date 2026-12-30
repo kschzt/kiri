@@ -330,7 +330,7 @@ async fn publication_has_one_missing_query_and_no_ac_after_partial_cas() -> Resu
         let files = BTreeMap::from([(record.clone(), src), (Blob::bytes(b""), empty)]);
         let recipe = Blob::bytes(b"recipe");
         let ok = remote
-            .publish_files(&recipe, &record, files, tmp.path())
+            .publish_files(&recipe, &record, files, tmp.path(), None)
             .await
             .is_ok();
         assert_eq!(ok, writer && !partial);
@@ -527,7 +527,7 @@ async fn a_publication_gives_way_to_a_fetch_but_not_for_ever() -> Result<()> {
         until(&from, STREAM_GET).await;
         let recipe = Blob::bytes(b"r");
         let files = [(record.clone(), source)].into();
-        let sent = remote.publish_files(&recipe, &record, files, tmp.path());
+        let sent = remote.publish_files(&recipe, &record, files, tmp.path(), None);
         let look = async {
             until(&peer, FIND).await;
             for _ in 0..1000 {

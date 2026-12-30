@@ -15,9 +15,12 @@ use super::{
     store::{Member, Restored, Store, Streams, Tier, LOOKUP},
     why::{Memory, Seen},
 };
-use crate::{remote::within, Blob};
-use anyhow::{bail, ensure, Result};
-use futures_util::future::{join, join_all, select, Either};
+use crate::{
+    remote::{within, Beside},
+    Blob,
+};
+use anyhow::{ensure, Result};
+use futures_util::future::{join, select, Either};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -31,6 +34,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
     time::Instant,
 };
+use tokio::{sync::oneshot::Receiver, task::spawn_blocking};
 
 /// A command whose result can be stored, and what is particular to its kind.
 pub trait Action: Send + Sync + 'static {
@@ -56,12 +60,14 @@ pub trait Action: Send + Sync + 'static {
     /// Whether compiles read the outputs.
     fn read_by_compiles(&self) -> bool;
     fn event(&self, what: &str) -> Value;
-    /// With `SOON`: a stored file of every result with these inputs, known before the key is.
-    fn needs(&self, _: &Self::Reads) -> Result<Blob> {
-        bail!("nothing")
-    }
-    /// Whether a miss must be known soon, even if a hit then takes one more question.
+    /// Whether to ask for the lists of earlier runs together with the newest one: a hit does not
+    /// need them, and a miss is known sooner.
     const SOON: bool = false;
+    /// Whether what the key takes from the list is so here. This runs while the result is
+    /// fetched, and nothing is installed before.
+    fn fits(&self, _: &Self::Reads) -> Result<bool> {
+        Ok(true)
+    }
 
     /// If its result is a part of what the user's command builds: where its files are.
     fn part(&self) -> Description {
@@ -477,6 +483,9 @@ impl<A: Action> Ran<A> {
                     return;
                 }
             };
+            // Before it is sent, so that the whole can be put together meanwhile.
+            let made = part.and_then(|_| described(&*action, &ready.stage).ok());
+            let whole = made.map(|files| services.whole.made(services, part, files));
             times["key"] = json!(ready.key.hash);
             times["bound"] = json!(ready.bound);
             let stage = ready.stage.clone();
@@ -494,10 +503,8 @@ impl<A: Action> Ran<A> {
                     }
                     return not_stored(services, &*action, times, &e);
                 }
-                if part.is_some() {
-                    if let Ok(files) = described(&*action, &ready.stage) {
-                        services.whole.stored(part, files);
-                    }
+                if let Some(whole) = whole {
+                    let _ = whole.send(());
                 }
                 tell(services, &*action, "published", times);
                 keep();
@@ -684,11 +691,7 @@ pub fn lookup<A: Action>(
                 within(LOOKUP, others).await
             };
             // Most of them name a file that is not in this branch.
-            let ways_of = async |all: Vec<Vec<u8>>| -> Result<Vec<_>> {
-                let all = match A::SOON {
-                    true => possible(&db, action, all).await?,
-                    false => all,
-                };
+            let ways_of = |all: Vec<Vec<u8>>| -> Result<Vec<_>> {
                 let way = |l: &Vec<u8>| Way::new(action, selector, l.clone()).ok();
                 let made = each(0..all.len(), |n| Ok(way(&all[n])))?;
                 Ok(made.into_values().flatten().collect())
@@ -712,12 +715,12 @@ pub fn lookup<A: Action>(
             let first = fs::read(dir.join(A::LIST))?;
             let latest = Blob::bytes(&first);
             early.retain(|l| *l != first);
-            let mut ways = ways_of([vec![first], early].concat()).await?;
-            let mut hit = restore(&db, action, &ways, dir).await?;
+            let mut ways = ways_of([vec![first], early].concat())?;
+            let mut hit = restore(&db, owned, &ways, dir).await?;
             if hit.is_none() && !at_once {
                 // Asked only now, so that what is found at once costs nothing more.
-                ways = ways_of(others(Some(&latest)).await?).await?;
-                hit = restore(&db, action, &ways, dir).await?;
+                ways = ways_of(others(Some(&latest)).await?)?;
+                hit = restore(&db, owned, &ways, dir).await?;
                 if hit.is_some() {
                     let _ = db.used(&lists);
                 }
@@ -786,8 +789,9 @@ pub fn lookup<A: Action>(
                 let part = services.whole.add(action, &names, there, &streams.0);
                 let mode = |m: &fs::Metadata| m.permissions().mode() & 0o7777;
                 let stored = all.into_iter().map(|(n, (m, b))| (n, (mode(m), b.clone())));
-                services.whole.stored(part, stored.collect());
                 services.whole.depends(action, &reads);
+                let whole = services.whole.made(services, part, stored.collect());
+                let _ = whole.send(());
             }
             Ok(Some((key, streams, copy, other, memory)))
         });
@@ -814,29 +818,21 @@ pub fn lookup<A: Action>(
     }
     None
 }
-/// Those of `lists` for which `db` can have a result of `action`.
-async fn possible<A: Action>(db: &Store, action: &A, lists: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>> {
-    let needs = |l: &Vec<u8>| action.needs(&listed_in(action, l)?.0);
-    let needs = each(0..lists.len(), |n| Ok(needs(&lists[n]).ok()))?;
-    let there = needs.into_values().map(async |b| match b {
-        Some(b) => db.has(&[b].into()).await,
-        None => Ok(false),
-    });
-    let there = within(LOOKUP, async { Ok(join_all(there).await) }).await?;
-    let there = there.into_iter().collect::<Result<Vec<_>>>()?;
-    let all = lists.into_iter().zip(there);
-    Ok(all.filter(|(_, there)| *there).map(|(l, _)| l).collect())
-}
 /// Put the first result there is into `dir`, and tell which of `ways` led to it.
 async fn restore<A: Action>(
     db: &Store,
-    action: &A,
+    action: &Arc<A>,
     ways: &[Way<A>],
     dir: &Path,
 ) -> Result<Option<(usize, Restored)>> {
     let keys: Vec<_> = ways.iter().map(|w| w.key.clone()).collect();
     let also = |n: &str| action.may_add(n);
-    db.unless_silent(db.restore_first(&keys, action.names(), also, dir))
+    let fits = async |n: usize| {
+        let (action, list) = (Arc::clone(action), ways[n].list.clone());
+        let fits = move || action.fits(&listed_in(&*action, &list)?.0);
+        spawn_blocking(fits).await?
+    };
+    db.unless_silent(db.restore_first(&keys, action.names(), also, fits, dir))
         .await
 }
 /// What is stored for one run: its files, and the list that leads to them.
@@ -847,6 +843,7 @@ struct Parcel<'a> {
     list: Vec<Item>,
     streams: &'a Streams,
     dir: &'a Path,
+    beside: Option<Beside>,
 }
 impl<'a> Parcel<'a> {
     /// An error if a file has changed.
@@ -864,30 +861,50 @@ impl<'a> Parcel<'a> {
             list: stage.items(&[A::LIST.into()])?,
             streams,
             dir: stage.dir(),
+            beside: None,
         })
     }
-    /// The result first, then the list. Incremental compiles of the same source can differ in
+    /// The result and the list. Incremental compiles of the same source can differ in
     /// some bytes: a result that is there and whole stays, so that what was built on it keeps
     /// its keys.
     async fn publish(&self, services: &Services, db: &Store) -> Result<()> {
         let (selector, key, group) = self.keys;
         db.file(group, key, selector, 0)?;
-        let (digests, newest) = (&services.digests, ("list/1", selector));
+        let (digests, newest) = (&services.digests, ("list/2", db.is_server(), selector));
         let seen = digests.recall::<Time>(&newest);
         // At the same time, so that what is stored for the first time takes no longer.
         let whole = db.whole(std::slice::from_ref(key), self.dir);
         let (there, more) = join(whole, self.more_lists(db)).await;
-        if !there.is_ok_and(|w| w == [true]) {
-            db.publish(key, &self.files, self.streams, self.dir).await?;
-        }
-        let _turn = digests.turn(&format!("list-{}", &selector.hash[..2]));
+        let result = async {
+            if there.is_ok_and(|w| w == [true]) {
+                return Ok(());
+            }
+            let (files, beside) = (&self.files, self.beside.as_ref());
+            db.publish_with(key, files, vec![], self.streams, self.dir, beside)
+                .await
+        };
+        // A list that leads to nothing yet is a miss, as an old one is.
+        let (stored, listed) = join(result, self.list(services, db, seen, more)).await;
+        stored.and(listed)
+    }
+    /// Let the selector lead to this result.
+    async fn list(
+        &self,
+        services: &Services,
+        db: &Store,
+        seen: Option<Time>,
+        more: Result<Option<Vec<Member>>>,
+    ) -> Result<()> {
+        let (selector, _, group) = self.keys;
+        let (digests, newest) = (&services.digests, ("list/2", db.is_server(), selector));
+        let _turn = digests.turn(&format!("list-{}-{}", db.is_server(), &selector.hash[..2]));
         let last = digests.recall::<Time>(&newest);
         // Asked again now that no other process here changes it.
         if last != seen || more?.is_some() {
             if let Some(more) = self.more_lists(db).await? {
                 let (lists, none) = (lists(selector)?, Streams::default());
                 db.file(&self::lists(group)?, &lists, selector, 0)?;
-                db.publish_with(&lists, &self.list, more, &none, self.dir)
+                db.publish_with(&lists, &self.list, more, &none, self.dir, None)
                     .await?;
             }
         }
@@ -932,14 +949,14 @@ impl<'a> Parcel<'a> {
         Ok(Some(others.into_iter().take(LISTS - 1).collect()))
     }
 }
-/// Store the result of `action` that is made of `parts`, whose contents are stored already, and
-/// of the files of `action` in `stage`.
+/// Store the result of `action` that is made of `parts`, which are being stored, and of the files
+/// of `action` in `stage`.
 pub fn publish<A: Action>(
     services: &Services,
     action: &A,
     (selector, key): (&Blob, &Blob),
     reads: &A::Reads,
-    parts: Vec<Item>,
+    (parts, stored): (Vec<Item>, Vec<Receiver<()>>),
     stage: &Stage,
 ) -> Result<()> {
     let places = action.places();
@@ -959,6 +976,7 @@ pub fn publish<A: Action>(
         list: stage.items(&[A::LIST.into()])?,
         streams: &Streams::default(),
         dir: stage.dir(),
+        beside: Some(Beside::new(stage.dir(), stored)),
     };
     let send = async |db: &Store| parcel.publish(services, db).await;
     services.stores.everywhere(send, |_, _| ())

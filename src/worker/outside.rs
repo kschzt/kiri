@@ -1,12 +1,12 @@
 //! What a build depends on outside of its target folder: the names, which are stored, and what
 //! they stand for now, which is only in the key.
 use super::{
-    digest::{each, key, Digests},
+    digest::{each, key, stamp, Digests},
     executor::{Request, Text},
     files::{self, newest, Time},
     kinds::script_run::{found, Found, Walk},
     linker, processor,
-    toolchain::{compiler, described, tools},
+    toolchain::{compiler, described, executable, tools},
 };
 use crate::Blob;
 use anyhow::{ensure, Result};
@@ -43,6 +43,8 @@ pub struct Outside {
     pub scripts: bool,
     /// Something was compiled for this machine's processor.
     pub native: bool,
+    /// What `programs` was. Machines with other ones have their own lists.
+    pub made_with: Option<Blob>,
 }
 /// Where nothing counts: `target` follows from the rest, and Cargo never looks for changes in the
 /// packages that it downloaded.
@@ -88,25 +90,54 @@ impl Outside {
         self.linked.retain(|p| counts(p));
         self.searched.retain(|p| counts(p));
     }
-    /// What the files of the project are now, which is where most edits are. With `since`: an
-    /// error if any of them may have changed after that.
-    pub fn sources(&self, digests: &Digests, within: &Within, since: Option<Time>) -> Result<Blob> {
-        // Cargo waits for this.
-        let (files, trees) = thread::scope(|s| {
-            let trees = s.spawn(|| self.trees(digests, within, since));
-            let files = self.files(digests, within, since);
-            (files, trees.join().expect("no panics"))
-        });
-        key(&("kiri/sources/1", files?, trees?))
-    }
-    /// What all this is now, for `request`, the command that the user gave, if its files are
-    /// `sources`.
-    pub fn now(&self, digests: &Digests, request: &Request, sources: &Blob) -> Result<Blob> {
+    /// What all this is now, for `request`, the command that the user gave, if its programs are
+    /// those that it was made with. With `since`: an error if a file may have changed after that.
+    pub fn now(
+        &self,
+        digests: &Digests,
+        request: &Request,
+        within: &Within,
+        since: Option<Time>,
+    ) -> Result<Blob> {
         let vars = self.vars.iter();
         let vars: Vec<_> = vars.map(|k| (k, request.var(k).map(Text::from))).collect();
-        let programs = self.programs(digests, request)?;
-        let now = key(&("kiri/outside/1", sources, vars, programs))?;
+        // Cargo waits for this.
+        let (files, trees, versions) = thread::scope(|s| {
+            let trees = s.spawn(|| self.trees(digests, within, since));
+            let versions = s.spawn(|| self.versions(digests, request));
+            let files = self.files(digests, within, since);
+            let done = "no panics";
+            (
+                files,
+                trees.join().expect(done),
+                versions.join().expect(done),
+            )
+        });
+        let now = key(&(
+            "kiri/outside/2",
+            files?,
+            trees?,
+            vars,
+            versions?,
+            &self.made_with,
+        ))?;
         processor::bind(now, self.native.then_some("-Ctarget-cpu=native"))
+    }
+    /// What each compiler says that it is. So nothing is fetched after a change of toolchain.
+    fn versions(&self, digests: &Digests, request: &Request) -> Result<Vec<String>> {
+        let version = |tool: &OsString| {
+            let file = executable(request, tool)?;
+            let stamp = stamp(&fs::metadata(&file)?);
+            digests.once(&("version/1", Text::from(tool), &file, stamp), true, || {
+                let request = Request {
+                    program: tool.clone(),
+                    args: vec!["-vV".into()],
+                    ..request.clone()
+                };
+                Ok(String::from_utf8(request.command().output()?.stdout)?)
+            })
+        };
+        self.compilers.iter().map(version).collect()
     }
     /// The contents of each file, where a folder of that name leads, and whether a module has two.
     fn files(
@@ -166,8 +197,8 @@ impl Outside {
         }
         Ok(trees)
     }
-    /// Those of the toolchain and the system.
-    fn programs(&self, digests: &Digests, request: &Request) -> Result<Blob> {
+    /// The contents of those of the toolchain and the system. A new machine has to read them all.
+    pub fn programs(&self, digests: &Digests, request: &Request) -> Result<Blob> {
         let compilers = self.compilers.iter();
         let compilers = compilers.map(|c| Ok((Text::from(c), compiler(digests, request, c)?)));
         let compilers = compilers.collect::<Result<Vec<_>>>()?;

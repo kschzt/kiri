@@ -390,7 +390,10 @@ fn listen(
             cargo.signal(libc::SIGKILL);
         }
         if command.is_some() {
+            // The last commands get their keys meanwhile.
+            drop(s);
             services.whole.ended();
+            s = state.lock().unwrap();
         } else {
             // Nobody knows whether it had built everything.
             services.whole.give_up(&anyhow::anyhow!("Cargo was ended"));
@@ -421,8 +424,8 @@ fn listen(
             }
             drop(s);
             ask_for_states(services);
-            services.whole.look();
-            let done = queue.wait(LOOK) && !services.whole.store(services);
+            services.whole.look(services);
+            let done = queue.wait(LOOK);
             s = state.lock().unwrap();
             if done && s.active == 0 {
                 break;

@@ -1,7 +1,10 @@
 //! Storage-only REAPI. One persistent authenticated channel; no execution client.
 use crate::{proto as p, Blob};
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
-use futures_util::{stream, StreamExt, TryStreamExt};
+use futures_util::{
+    future::{join_all, BoxFuture, FutureExt, Shared},
+    stream, StreamExt, TryStreamExt,
+};
 use hyper_util::{client::legacy::connect::HttpConnector, rt::TokioIo};
 use prost::Message;
 use std::{
@@ -23,7 +26,7 @@ use tokio::{
     fs::File,
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpStream, UnixStream},
-    sync::{mpsc, watch, OnceCell, Semaphore},
+    sync::{mpsc, oneshot::Receiver, watch, OnceCell, Semaphore},
     time::Instant,
 };
 use tokio_stream::wrappers::ReceiverStream;
@@ -338,6 +341,26 @@ fn prompt(_s: &TcpStream) {
 }
 /// A connection, the count of its bytes, and what to do after a read.
 struct Line<S>(S, Arc<AtomicU64>, fn(&S));
+/// Files of a result that others are sending meanwhile: all that are not in `dir`.
+pub struct Beside {
+    dir: PathBuf,
+    /// Every store asks.
+    stored: Shared<BoxFuture<'static, bool>>,
+}
+impl Beside {
+    /// Each of `others` hears when it is stored.
+    pub fn new(dir: &Path, others: Vec<Receiver<()>>) -> Self {
+        let stored = async { join_all(others).await.iter().all(|r| r.is_ok()) };
+        Self {
+            dir: dir.into(),
+            stored: stored.boxed().shared(),
+        }
+    }
+    pub async fn stored(&self) -> Result<()> {
+        ensure!(self.stored.clone().await, "a part is not stored");
+        Ok(())
+    }
+}
 impl<S: AsyncRead + Unpin> AsyncRead for Line<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -498,7 +521,7 @@ impl Remote {
             return;
         };
         while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
     /// Wait for `f`, unless the server hangs: a call is open and nothing is on the line. It
@@ -597,6 +620,7 @@ impl Remote {
         manifest: &Blob,
         mut files: BTreeMap<Blob, PathBuf>,
         tmp: &Path,
+        beside: Option<&Beside>,
     ) -> Result<()> {
         ensure!(self.writer, "reader cannot publish");
         recipe.validate()?;
@@ -615,7 +639,17 @@ impl Remote {
                 entry.insert(path);
             }
         }
-        let absent = self.missing(&files.keys().cloned().collect()).await?;
+        let mut absent = self.missing(&files.keys().cloned().collect()).await?;
+        if let Some(b) = beside {
+            let theirs = |k: &Blob| !files[k].starts_with(&b.dir);
+            let (theirs, own) = absent.into_iter().partition(theirs);
+            self.send(&files, own, true).await?;
+            b.stored().await?;
+            absent = theirs;
+            if !absent.is_empty() {
+                absent = self.missing(&absent).await?;
+            }
+        }
         self.send(&files, absent, true).await?;
         let result = p::ActionResult {
             files: vec![p::OutputFile {

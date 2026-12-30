@@ -41,12 +41,11 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::oneshot::{channel, Receiver, Sender};
 
 /// What is in the folder, and Cargo's records. The other files have their digests as names.
 const TREE: &str = "tree";
 const RECORDS: &str = "records";
-/// Says what the project's files were. Without it a store has no result for them.
-const SOURCES: &str = "sources";
 
 pub struct Whole {
     services: &'static Services,
@@ -57,9 +56,7 @@ pub struct Whole {
     out: PathBuf,
     within: Within,
     places: Places,
-    names: [String; 3],
-    /// What the files of each list are, which is asked twice.
-    sources: Mutex<BTreeMap<Blob, Blob>>,
+    names: [String; 2],
     /// Before anything was read for the key.
     began: Time,
     /// What was put there, for `learn`.
@@ -130,13 +127,17 @@ impl Action for Whole {
             .key(&("kiri/whole/selector/1", args, target, vars, configured))
     }
     fn key(&self, selector: &Blob, reads: &Outside, _: Option<&()>) -> Result<(Blob, Seen)> {
-        let sources = self.sources(reads)?;
-        let now = reads.now(&self.services.digests, &self.request, &sources)?;
+        // An edit after this has a later time than what is restored.
+        while files::now()? <= self.began {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let now = reads.now(&self.services.digests, &self.request, &self.within, None)?;
         Ok((made(selector, &now)?, Seen::default()))
     }
-    /// After an edit nobody waits until all programs of the system are looked at.
-    fn needs(&self, reads: &Outside) -> Result<Blob> {
-        Ok(Blob::bytes(self.sources(reads)?.hash.as_bytes()))
+    /// To read all programs takes longer than to find the result, and as long as to fetch it.
+    fn fits(&self, reads: &Outside) -> Result<bool> {
+        let now = reads.programs(&self.services.digests, &self.request)?;
+        Ok(reads.made_with == Some(now))
     }
     fn before(&self) -> Result<()> {
         Ok(())
@@ -250,23 +251,9 @@ impl Whole {
             request,
             target,
             out,
-            names: [TREE, RECORDS, SOURCES].map(Into::into),
-            sources: Mutex::default(),
+            names: [TREE, RECORDS].map(Into::into),
             put: Mutex::default(),
         })
-    }
-    fn sources(&self, reads: &Outside) -> Result<Blob> {
-        let list = digest::key(reads)?;
-        if let Some(known) = self.sources.lock().unwrap().get(&list) {
-            return Ok(known.clone());
-        }
-        // An edit after this has a later time than what is restored.
-        while files::now()? <= self.began {
-            thread::sleep(Duration::from_millis(1));
-        }
-        let now = reads.sources(&self.services.digests, &self.within, None)?;
-        self.sources.lock().unwrap().insert(list, now.clone());
-        Ok(now)
     }
     fn put(
         &self,
@@ -333,8 +320,10 @@ struct Part {
     text: Vec<PathBuf>,
     /// What a build script printed, and where Cargo keeps that.
     printed: Option<(PathBuf, Vec<u8>)>,
-    /// Once it is stored: the mode and the contents of each file.
-    stored: Option<BTreeMap<String, (u32, Blob)>>,
+    /// Once they were read: the mode and the contents of each file.
+    made: Option<BTreeMap<String, (u32, Blob)>>,
+    /// Hears when they are stored, or that they never will be.
+    stored: Option<Receiver<()>>,
 }
 /// How a kind describes one of its results. See `Action::part`.
 #[derive(Default)]
@@ -360,7 +349,7 @@ struct State {
     /// Cargo's records, once it has ended.
     records: Option<Stage>,
     /// Then what the inputs were.
-    now: Option<(Blob, Blob)>,
+    now: Option<Blob>,
 }
 impl State {
     /// Everything that Cargo itself has written about this build. An error if another build has
@@ -476,25 +465,28 @@ impl State {
     fn look(&mut self) -> Result<()> {
         let whole = &self.whole;
         self.outside.without(&whole.within);
-        let (digests, since) = (&whole.services.digests, Some(whole.began));
-        let sources = self.outside.sources(digests, &whole.within, since)?;
-        let now = self.outside.now(digests, &whole.request, &sources)?;
+        let (digests, request) = (&whole.services.digests, &whole.request);
+        self.outside.made_with = Some(self.outside.programs(digests, request)?);
+        let since = Some(whole.began);
+        let now = self.outside.now(digests, request, &whole.within, since)?;
         let same = pipeline::selector(&**whole)? == self.selector;
         ensure!(same, "the configuration changed");
-        self.now = Some((sources, now));
+        self.now = Some(now);
         Ok(())
     }
     /// The answer is of how many results it is made.
     fn publish(self) -> Result<usize> {
         let (whole, digests) = (&*self.whole, &self.whole.services.digests);
         let stage = self.records.context("Cargo did not end")?;
-        let (sources, now) = self.now.context("the inputs are not known")?;
+        let now = self.now.context("the inputs are not known")?;
         let (mut tree, mut items) = (Tree::new(), BTreeMap::new());
         let count = self.parts.len();
+        let mut waits = vec![];
         for part in self.parts {
-            let stored = part.stored.context("a result is not stored")?;
+            let made = part.made.context("a result is not known")?;
+            waits.extend(part.stored);
             for (name, (path, _, form)) in part.files {
-                let (mode, contents) = stored.get(&name).context("a file is not stored")?.clone();
+                let (mode, contents) = made.get(&name).context("a file is not known")?.clone();
                 let form = match form {
                     Form::Script(p) => Form::Script(p.strip_prefix(&whole.target)?.to_owned()),
                     form => form,
@@ -515,11 +507,17 @@ impl State {
             }
         }
         fs::write(stage.join(TREE), serde_json::to_vec(&tree)?)?;
-        fs::write(stage.join(SOURCES), &sources.hash)?;
         let key = made(&self.selector, &now)?;
         let items = items.into_values().collect();
         let keys = (&self.selector, &key);
-        pipeline::publish(whole.services, whole, keys, &self.outside, items, &stage)?;
+        pipeline::publish(
+            whole.services,
+            whole,
+            keys,
+            &self.outside,
+            (items, waits),
+            &stage,
+        )?;
         Ok(count)
     }
 }
@@ -573,6 +571,7 @@ impl Collected {
             files: BTreeMap::new(),
             text: vec![],
             printed: about.printed.map(|p| (p, printed.to_vec())),
+            made: None,
             stored: None,
         };
         for n in names {
@@ -608,11 +607,20 @@ impl Collected {
             s.outside.add(outside);
         }
     }
-    /// It is stored: the mode and the contents of each file.
-    pub fn stored(&self, part: Option<usize>, files: BTreeMap<String, (u32, Blob)>) {
+    /// The mode and the contents of each file. Tell the answer when they are stored; without
+    /// that the whole is not.
+    pub fn made(
+        &self,
+        services: &'static Services,
+        part: Option<usize>,
+        files: BTreeMap<String, (u32, Blob)>,
+    ) -> Sender<()> {
+        let (tell, stored) = channel();
         if let (Some(n), Some(s)) = (part, &mut *self.state.lock().unwrap()) {
-            s.parts[n].stored = Some(files);
+            (s.parts[n].made, s.parts[n].stored) = (Some(files), Some(stored));
         }
+        self.store(services);
+        tell
     }
     /// Cargo has ended. Take its records before a later build changes them: the user waits for
     /// this.
@@ -628,22 +636,28 @@ impl Collected {
         }
     }
     /// Every command has told what it depends on. Look at that before the next edit.
-    pub fn look(&self) {
+    pub fn look(&self, services: &'static Services) {
         let mut state = self.state.lock().unwrap();
         let Some(s) = state.as_mut().filter(|s| s.now.is_none()) else {
             return;
         };
-        if let Err(e) = s.look() {
-            drop(state);
-            self.give_up(&e);
+        let looked = s.look();
+        drop(state);
+        match looked {
+            Ok(()) => self.store(services),
+            Err(e) => self.give_up(&e),
         }
     }
-    /// Nothing is left of the single commands. Whether there is more to do now.
-    pub fn store(&self, services: &'static Services) -> bool {
-        self.wanted.store(false, Relaxed);
-        let Some(s) = self.state.lock().unwrap().take() else {
-            return false;
+    /// Once all is known. In CI the user waits for this, so it does not wait for its parts until
+    /// it needs them.
+    fn store(&self, services: &'static Services) {
+        let mut state = self.state.lock().unwrap();
+        let whole = |s: &mut State| s.now.is_some() && s.parts.iter().all(|p| p.made.is_some());
+        let Some(s) = state.take_if(whole) else {
+            return;
         };
+        drop(state);
+        self.wanted.store(false, Relaxed);
         services.queue.add(Step::Store, None, move |_| {
             let (whole, began) = (s.whole.clone(), Instant::now());
             let mut event = match s.publish() {
@@ -653,7 +667,6 @@ impl Collected {
             event["upload_ms"] = json!(began.elapsed().as_millis() as u64);
             services.events.note(&whole.request, event);
         });
-        true
     }
 }
 

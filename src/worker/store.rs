@@ -10,11 +10,14 @@ use super::{
 };
 use crate::{
     execution::pool::{Pool, QUEUE},
-    remote::{check, is_packed, within, Copying, Remote, Unreachable, MOST, SILENT},
+    remote::{check, is_packed, within, Beside, Copying, Remote, Unreachable, MOST, SILENT},
     Blob,
 };
-use anyhow::{anyhow, ensure, Result};
-use futures_util::{future::join_all, stream, StreamExt, TryStreamExt};
+use anyhow::{anyhow, bail, ensure, Result};
+use futures_util::{
+    future::{join_all, try_join},
+    stream, StreamExt, TryStreamExt,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -29,6 +32,7 @@ use std::{
         atomic::{AtomicBool, Ordering::Relaxed},
         Arc, LazyLock, Mutex,
     },
+    thread,
     time::{Duration, SystemTime},
 };
 use tokio::{runtime::Runtime, sync::OnceCell};
@@ -145,15 +149,14 @@ impl Stores {
     pub fn down(&self) -> bool {
         self.tiers().len() < self.tiers.len()
     }
-    /// Store something in every store that answers. One that has it is enough, and one
-    /// that fails does not stop the others.
+    /// Store something in every store that answers, at the same time. One that has it is
+    /// enough, and one that fails does not stop the others.
     pub fn everywhere(
         &self,
-        send: impl AsyncFn(&Store) -> Result<()>,
-        failed: impl Fn(&Arc<Tier>, &anyhow::Error),
+        send: impl AsyncFn(&Store) -> Result<()> + Sync,
+        failed: impl Fn(&Arc<Tier>, &anyhow::Error) + Sync,
     ) -> Result<()> {
-        let mut stored = Err(anyhow!("no store answers"));
-        for tier in self.tiers() {
+        let store = |tier: &Arc<Tier>| {
             let sent = self.block_on(async {
                 let db = tier.open().await?;
                 db.unless_silent(send(&db)).await
@@ -162,11 +165,18 @@ impl Stores {
                 self.failed(tier, e);
                 failed(tier, e);
             }
-            if stored.is_err() {
-                stored = sent;
-            }
-        }
-        stored
+            sent
+        };
+        let tiers = self.tiers();
+        let Some((first, others)) = tiers.split_first() else {
+            bail!("no store answers");
+        };
+        thread::scope(|s| {
+            let others: Vec<_> = others.iter().map(|t| s.spawn(|| store(t))).collect();
+            let first = store(first);
+            let others = others.into_iter().map(|t| t.join().expect("no panics"));
+            others.fold(first, Result::or)
+        })
     }
     /// Of the nearest store that is one.
     pub fn folder(&self) -> Option<PathBuf> {
@@ -288,6 +298,15 @@ pub struct Member {
     mode: u32,
     pub contents: Blob,
 }
+/// A result that was found is not for what is here now.
+#[derive(Debug)]
+struct Unfit;
+impl std::fmt::Display for Unfit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("made from something else")
+    }
+}
+impl std::error::Error for Unfit {}
 impl Member {
     pub fn of(i: &Item) -> Self {
         Self {
@@ -316,6 +335,9 @@ pub enum Store {
     Remote(Arc<Remote>),
 }
 impl Store {
+    pub fn is_server(&self) -> bool {
+        matches!(self, Self::Remote(_))
+    }
     async fn new(url: &str, instance: &str) -> Result<Self> {
         let Some(dir) = url.strip_prefix("file://").map(PathBuf::from) else {
             let mut r = Remote::connect(url, instance, true).await?;
@@ -499,13 +521,14 @@ impl Store {
         let files = files.iter();
         files.filter_map(|f| read.remove(&f.contents)).collect()
     }
-    /// Like `restore`, for the first of `keys` under which something whole is stored. Tells which
-    /// one that is.
+    /// Like `restore`, for the first of `keys` under which something whole is stored that `fits`.
+    /// Tells which one that is.
     pub async fn restore_first(
         &self,
         keys: &[Blob],
         names: &[String],
         also: impl Fn(&str) -> bool,
+        fits: impl AsyncFn(usize) -> Result<bool>,
         dir: &Path,
     ) -> Result<Option<(usize, Restored)>> {
         let asked = keys.iter().map(std::slice::from_ref);
@@ -514,7 +537,24 @@ impl Store {
         for (i, found) in found.into_iter().enumerate() {
             let put = async {
                 match found?.pop() {
-                    Some(Ok(r)) => self.put(r, names, &also, dir).await,
+                    Some(Ok(r)) => {
+                        let files: Vec<_> = r.files.iter().map(|f| dir.join(&f.name)).collect();
+                        let fits = async {
+                            let fits = fits(i).await.unwrap_or(false);
+                            fits.then_some(()).ok_or(Unfit.into())
+                        };
+                        // If it does not fit, nobody needs the rest.
+                        let put = try_join(fits, self.place(r, names, &also, dir)).await;
+                        if put.is_err() {
+                            for f in &files {
+                                let _ = fs::remove_file(f);
+                            }
+                        }
+                        match put {
+                            Err(e) if e.is::<Unfit>() => Ok(None),
+                            put => Ok(put?.1),
+                        }
+                    }
                     _ => Ok(None),
                 }
             };
@@ -541,11 +581,11 @@ impl Store {
             Ok(r) => r,
             Err(missing) => return Ok(Err(missing)),
         };
-        let put = self.put(r, names, also, dir).await?;
+        let put = self.place(r, names, also, dir).await?;
         Ok(put.ok_or(Missing::Part))
     }
     /// None if some of it is gone.
-    async fn put(
+    async fn place(
         &self,
         r: Record,
         names: &[String],
@@ -598,9 +638,10 @@ impl Store {
         streams: &Streams,
         dir: &Path,
     ) -> Result<()> {
-        self.publish_with(key, items, vec![], streams, dir).await
+        self.publish_with(key, items, vec![], streams, dir, None)
+            .await
     }
-    /// The same with `more` files, which were stored before.
+    /// The same with `more` files, which were stored before, and others that are being stored.
     pub async fn publish_with(
         &self,
         key: &Blob,
@@ -608,6 +649,7 @@ impl Store {
         more: Vec<Member>,
         streams: &Streams,
         dir: &Path,
+        beside: Option<&Beside>,
     ) -> Result<()> {
         let entry = entry(key)?;
         let copies = tempfile::tempdir_in(dir)?;
@@ -631,9 +673,15 @@ impl Store {
         };
         let manifest = add(&sorted(&record)?)?;
         match self {
-            Self::Directory(d) => when_idle(|| keep(d, &entry, &manifest, &objects)),
+            Self::Directory(d) => {
+                // Nothing is packed twice.
+                if let Some(b) = beside {
+                    b.stored().await?;
+                }
+                when_idle(|| keep(d, &entry, &manifest, &objects))
+            }
             Self::Remote(r) => {
-                r.publish_files(&entry, &manifest, objects, copies.path())
+                r.publish_files(&entry, &manifest, objects, copies.path(), beside)
                     .await
             }
         }

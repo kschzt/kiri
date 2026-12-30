@@ -370,6 +370,22 @@ def folders():
     p.hit()
     assert p.program() == want
     p.dir = first
+    # Machines with different C tools share a store. Each gets its own results back.
+    tool = p.dir.parent / 'tools/cc'
+    p.env['PATH'] = f'{tool.parent}:{p.env["PATH"]}'
+
+    def machine(n):
+        write(tool, f'#!/bin/sh\n# {n}\nexec /usr/bin/cc "$@"\n')
+        tool.chmod(0o755)
+        p.settle()
+    for n in (1, 2):
+        machine(n)
+        p.filled()
+        assert p.program() == want
+    for n in (1, 2, 1):
+        machine(n)
+        p.hit()
+        assert p.program() == want
 
 
 def losses():
