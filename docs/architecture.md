@@ -135,7 +135,7 @@ Cargo starts rustdoc itself too, and rustdoc starts the compiler of its own tool
 | `toolchain.rs`, `linker.rs` | the identity of compilers, C tools and linkers; what a link read |
 | `rustc.rs`, `depinfo.rs` | reading rustc's arguments and its dep-info |
 | `processor.rs` | this machine's processor, for commands that ask for "native" code |
-| `remote.rs` | one command on a worker: what it is given, and whether its result counts. `remote/compile.rs` has what a compile needs, `remote/watch.rs` runs on the worker and lists what the command asks |
+| `remote.rs` | one command on a worker: what it is given, and whether its result counts. `remote/compile.rs` has what a compile needs and `remote/script.rs` what a build script needs, `remote/watch.rs` runs on the worker and lists what the command asks |
 | `sent.rs` | which files of this machine a worker gets |
 | `asked.rs` | which variables a program asks for |
 

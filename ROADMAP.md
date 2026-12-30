@@ -19,7 +19,6 @@ The main branch has the build session, a local store that needs no configuration
 
 ## After 1.0
 
-- **Build scripts on workers.** Until then they run on your machine.
 - **Signing in to a remote service.**
 - **Programs linked for another platform.**
 - **The cache on Windows.** Until then `kiri` runs plain Cargo there.
