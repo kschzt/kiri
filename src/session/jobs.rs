@@ -1,10 +1,10 @@
 //! How many commands Cargo starts at once. One that waits for a worker counts as one that runs, so
 //! with Cargo's own number the workers would have as little to do at once as this machine.
 use super::{
-    attach::{own_wrapper, setting},
+    attach::own_wrapper,
     turns::{processors, TURN},
 };
-use crate::worker::remote;
+use crate::{cargo_config::Config, worker::remote};
 use std::{env, ffi::OsString};
 
 /// No service tells how many workers it has. Those too many only wait.
@@ -21,8 +21,15 @@ pub(super) fn more(args: &[OsString]) -> (Option<Vec<OsString>>, bool) {
     if !remote::wanted() || env::var_os(TURN).is_some() || own_wrapper(args).is_some() {
         return (None, false);
     }
-    let setting = || setting("jobs", args, &env::current_dir().ok()?);
-    let setting = || Some(setting()?.0.to_string_lossy().into_owned());
+    let setting = || {
+        Some(
+            Config::of(args)?
+                .build("jobs")?
+                .0
+                .to_string_lossy()
+                .into_owned(),
+        )
+    };
     if let Some(jobs) = named(args).or_else(setting) {
         return (None, jobs.parse().is_ok_and(|n: usize| n > processors()));
     }

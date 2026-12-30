@@ -27,16 +27,11 @@ impl Space {
     pub fn new(parent: &Path) -> io::Result<Arc<Self>> {
         let all = parent.join(FOLDER);
         fs::create_dir_all(&all).map_err(|e| at(&all, e))?;
-        // Nobody deletes a folder that is there but not locked yet.
-        let turn = fs::File::open(&all)?;
-        turn.lock()?;
-        clean(&all)?;
-        let dir = tempfile::tempdir_in(&all)?;
-        let lock = fs::File::open(dir.path())?;
-        lock.lock()?;
+        clean(&all, "")?;
+        let (dir, _lock) = folder(&all, "")?;
         Ok(Arc::new(Self {
             dir,
-            _lock: lock,
+            _lock,
             taken: AtomicU64::new(0),
         }))
     }
@@ -48,8 +43,7 @@ impl Space {
         let _ = fs::remove_dir_all(self.dir());
         // A process that was killed just before this one started may still have had its lock.
         if let Some(all) = self.dir().parent() {
-            let turn = fs::File::open(all).and_then(|t| t.lock().map(|()| t));
-            let _ = turn.map(|_turn| clean(all));
+            let _ = clean(all, "");
         }
     }
     /// Room for a copy of so many bytes until `Taken` is dropped.
@@ -60,10 +54,28 @@ impl Space {
         Ok(taken)
     }
 }
-/// Delete the folders of processes that are gone.
-fn clean(all: &Path) -> io::Result<()> {
+/// A new folder in `all` that `clean` leaves alone while the file is open.
+pub fn folder(all: &Path, prefix: &str) -> io::Result<(TempDir, fs::File)> {
+    let _turn = turn(all)?;
+    let dir = tempfile::Builder::new().prefix(prefix).tempdir_in(all)?;
+    let lock = fs::File::open(dir.path())?;
+    lock.lock()?;
+    Ok((dir, lock))
+}
+/// Nobody deletes a folder that is there but not locked yet.
+fn turn(all: &Path) -> io::Result<fs::File> {
+    let turn = fs::File::open(all)?;
+    turn.lock().map(|()| turn)
+}
+/// Delete the folders of processes that are gone, whose names begin with `prefix`.
+pub fn clean(all: &Path, prefix: &str) -> io::Result<()> {
+    let _turn = turn(all)?;
     for e in fs::read_dir(all)?.flatten() {
-        if fs::File::open(e.path()).is_ok_and(|f| f.try_lock().is_ok()) {
+        let named = e
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(prefix.as_bytes());
+        if named && fs::File::open(e.path()).is_ok_and(|f| f.try_lock().is_ok()) {
             let _ = fs::remove_dir_all(e.path());
         }
     }

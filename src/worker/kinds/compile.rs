@@ -17,7 +17,7 @@ use crate::{
             whole::Description,
         },
         linker,
-        outside::Outside,
+        outside::{self, manifests, Outside},
         pipeline::Action,
         places::{Bound, Places},
         processor::{self, native},
@@ -324,7 +324,7 @@ impl Action for Compile {
                 .collect(),
             linked: reads.linked.clone(),
             vars: reads.env.clone(),
-            compilers: [self.given.program.clone()].into(),
+            compilers: [(self.given.program.clone(), outside::vars(&self.given))].into(),
             ..Outside::default()
         };
         if !reads.macros.is_empty() {
@@ -334,20 +334,16 @@ impl Action for Compile {
             all.vars.extend(vars);
         }
         if let Some(d) = self.given.var("CARGO_MANIFEST_DIR") {
-            // Cargo has the manifests in its hashes. This keeps what does not fit apart.
-            let names = ["Cargo.toml", "Cargo.lock"];
-            let above = Path::new(d).ancestors();
-            all.files
-                .extend(above.flat_map(|d| names.map(|n| d.join(n))));
+            all.files.extend(manifests(Path::new(d)));
         }
         if self.given.wrapped() {
             all.files
                 .extend(clippy_files(&self.given).unwrap_or_default());
         }
-        let cwd = &self.given.cwd;
+        let (cwd, vars) = (&self.given.cwd, outside::vars(&self.given));
         if let Some(t) = &self.unit.target {
             all.targets
-                .insert((t.clone(), self.sys.clone(), cwd.clone()));
+                .insert((t.clone(), self.sys.clone(), cwd.clone(), vars.clone()));
         }
         if self.link.is_some() {
             let options = linker::options(&self.given.args);
@@ -358,7 +354,7 @@ impl Action for Compile {
                 cwd
             };
             all.linkers
-                .insert((options, self.sys.clone(), cwd.to_owned()));
+                .insert((options, self.sys.clone(), cwd.to_owned(), vars));
         }
         all.searched
             .extend(self.unit.search.iter().map(|(_, d)| d.clone()));

@@ -6,19 +6,22 @@ use super::{
     files::{self, newest, Time},
     kinds::script_run::{found, Found, Walk},
     linker, processor,
-    toolchain::{compiler, described, executable, tools},
+    toolchain::{compiler, described, executable, finds_tools, tools},
 };
 use crate::Blob;
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
     thread,
 };
 
+/// The variables with which a command finds its tools, if they are not the user's. They follow from the user's own variables,
+/// Cargo's configuration and the target.
+type Vars = BTreeMap<String, OsString>;
 /// Each names what a command of the build has in its own key.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Outside {
@@ -29,24 +32,24 @@ pub struct Outside {
     /// The same as a build script declares it, or as Cargo does if that declares nothing.
     pub trees: BTreeSet<(PathBuf, bool)>,
     pub vars: BTreeSet<String>,
-    /// By the program that Cargo started and the folder it ran in.
-    pub compilers: BTreeSet<OsString>,
+    /// By the program that Cargo started.
+    pub compilers: BTreeSet<(OsString, Vars)>,
     /// A target, the toolchain and the folder.
-    pub targets: BTreeSet<(String, PathBuf, PathBuf)>,
+    pub targets: BTreeSet<(String, PathBuf, PathBuf, Vars)>,
     /// The options that choose a linker, the toolchain and the folder.
-    pub linkers: BTreeSet<(Vec<OsString>, PathBuf, PathBuf)>,
+    pub linkers: BTreeSet<(Vec<OsString>, PathBuf, PathBuf, Vars)>,
     /// What linkers read.
     pub linked: BTreeSet<PathBuf>,
     /// Where they looked by name.
     pub searched: BTreeSet<PathBuf>,
-    /// A build script ran, and could start any C tool.
-    pub scripts: bool,
+    /// A build script ran with these, and could start any C tool.
+    pub scripts: BTreeSet<Vars>,
     /// Something was compiled for this machine's processor.
     pub native: bool,
     /// What `programs` was. Machines with other ones have their own lists.
     pub made_with: Option<Blob>,
 }
-/// Where nothing counts: `target` follows from the rest, and Cargo never looks for changes in the
+/// Where nothing counts: `target` was empty, so it follows from the rest, and Cargo never looks for changes in the
 /// packages that it downloaded.
 pub struct Within {
     target: PathBuf,
@@ -68,6 +71,29 @@ impl Within {
         self.immutable.iter().any(|d| p.starts_with(d))
     }
 }
+/// Of one command.
+pub fn vars(request: &Request) -> Vars {
+    let all = request.env.iter();
+    let all = all.filter_map(|(k, v)| Some((k.to_str().filter(|k| finds_tools(k))?, v)));
+    all.map(|(k, v)| (k.into(), v.clone())).collect()
+}
+/// The manifests that Cargo reads for a package in `dir`. It has them in its hashes, and this keeps
+/// apart what does not fit together.
+pub fn manifests(dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    let all = dir.ancestors();
+    all.flat_map(|d| ["Cargo.toml", "Cargo.lock"].map(|n| d.join(n)))
+}
+/// `request` as a command had it that ran in `cwd` with these arguments and variables.
+fn like(request: &Request, args: &[OsString], cwd: &Path, vars: &Vars) -> Request {
+    let mut new = Request {
+        args: args.to_vec(),
+        cwd: cwd.into(),
+        ..request.clone()
+    };
+    let vars = vars.iter().map(|(k, v)| (k.into(), v.clone()));
+    new.env.extend(vars);
+    new
+}
 impl Outside {
     pub fn add(&mut self, other: Self) {
         self.files.extend(other.files);
@@ -79,10 +105,23 @@ impl Outside {
         self.linkers.extend(other.linkers);
         self.linked.extend(other.linked);
         self.searched.extend(other.searched);
-        self.scripts |= other.scripts;
+        self.scripts.extend(other.scripts);
         self.native |= other.native;
     }
-    pub fn without(&mut self, within: &Within) {
+    /// What is `within`, and the variables that the user's own command has as well.
+    pub fn leave_out(&mut self, within: &Within, request: &Request) {
+        let other = |mut vars: Vars| {
+            vars.retain(|k, v| request.var(k) != Some(v));
+            vars
+        };
+        let all = std::mem::take(&mut self.compilers).into_iter();
+        self.compilers = all.map(|(c, vars)| (c, other(vars))).collect();
+        let all = std::mem::take(&mut self.targets).into_iter();
+        self.targets = all.map(|(t, s, d, vars)| (t, s, d, other(vars))).collect();
+        let all = std::mem::take(&mut self.linkers).into_iter();
+        self.linkers = all.map(|(o, s, d, vars)| (o, s, d, other(vars))).collect();
+        let all = std::mem::take(&mut self.scripts).into_iter();
+        self.scripts = all.map(other).collect();
         let counts = |p: &Path| !within.covers(p);
         self.files.retain(|p| counts(p));
         self.packages.retain(|(p, _)| counts(p));
@@ -114,7 +153,7 @@ impl Outside {
             )
         });
         let now = key(&(
-            "kiri/outside/2",
+            "kiri/outside/3",
             files?,
             trees?,
             vars,
@@ -125,16 +164,15 @@ impl Outside {
     }
     /// What each compiler says that it is. So nothing is fetched after a change of toolchain.
     fn versions(&self, digests: &Digests, request: &Request) -> Result<Vec<String>> {
-        let version = |tool: &OsString| {
-            let file = executable(request, tool)?;
+        let version = |(tool, vars): &(OsString, Vars)| {
+            let request = like(request, &["-vV".into()], &request.cwd, vars);
+            let file = executable(&request, tool)?;
             let stamp = stamp(&fs::metadata(&file)?);
             digests.once(&("version/1", Text::from(tool), &file, stamp), true, || {
-                let request = Request {
-                    program: tool.clone(),
-                    args: vec!["-vV".into()],
-                    ..request.clone()
-                };
-                Ok(String::from_utf8(request.command().output()?.stdout)?)
+                let mut question = request.start(tool);
+                Ok(String::from_utf8(
+                    question.args(&request.args).output()?.stdout,
+                )?)
             })
         };
         self.compilers.iter().map(version).collect()
@@ -200,23 +238,21 @@ impl Outside {
     /// The contents of those of the toolchain and the system. A new machine has to read them all.
     pub fn programs(&self, digests: &Digests, request: &Request) -> Result<Blob> {
         let compilers = self.compilers.iter();
-        let compilers = compilers.map(|c| Ok((Text::from(c), compiler(digests, request, c)?)));
+        let compilers = compilers.map(|(c, vars)| {
+            let request = like(request, &[], &request.cwd, vars);
+            Ok((Text::from(c), compiler(digests, &request, c)?))
+        });
         let compilers = compilers.collect::<Result<Vec<_>>>()?;
-        let elsewhere = |args: &[OsString], cwd: &PathBuf| Request {
-            args: args.to_vec(),
-            cwd: cwd.clone(),
-            ..request.clone()
-        };
         let mut targets = vec![];
-        for (name, sys, cwd) in &self.targets {
-            let request = elsewhere(&[], cwd);
+        for (name, sys, cwd, vars) in &self.targets {
+            let request = like(request, &[], cwd, vars);
             targets.push((name, described(digests, &request, sys, name)?));
         }
         let (mut linkers, mut dirs) = (vec![], BTreeSet::new());
-        let programs = |(args, sys, cwd): &(Vec<OsString>, PathBuf, PathBuf)| {
-            linker::programs(digests, &elsewhere(args, cwd), sys)
+        let programs = |(args, sys, cwd, vars): &(Vec<OsString>, PathBuf, PathBuf, Vars)| {
+            linker::programs(digests, &like(request, args, cwd, vars), sys)
         };
-        for ((_, _, cwd), found) in each(&self.linkers, programs)? {
+        for ((_, _, cwd, _), found) in each(&self.linkers, programs)? {
             linkers.push(found.key);
             dirs.extend(found.libraries.iter().map(|d| cwd.join(d)));
         }
@@ -225,7 +261,8 @@ impl Outside {
         let searched: Vec<_> = searched
             .map(|d| (d, linker::names(d, &self.linked)))
             .collect();
-        let tools = self.scripts.then(|| tools(digests, request)).transpose()?;
+        let tools = |vars| tools(digests, &like(request, &[], &request.cwd, vars));
+        let tools: Vec<_> = self.scripts.iter().map(tools).collect::<Result<_>>()?;
         key(&(compilers, targets, linkers, first, searched, tools))
     }
 }

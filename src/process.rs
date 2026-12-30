@@ -35,6 +35,11 @@ impl Process {
     pub fn program(&self) -> Option<PathBuf> {
         system::program(self.pid)
     }
+    /// The arguments and variables it was started with. Another program that takes its place
+    /// keeps the number and the start.
+    pub fn given(&self) -> Option<Vec<u8>> {
+        system::given(self.pid)
+    }
     /// The files it has open. One that has ended has none.
     pub fn files(&self) -> Vec<PathBuf> {
         system::files(self.pid)
@@ -92,6 +97,10 @@ mod proc {
     }
     pub fn program(pid: u32) -> Option<PathBuf> {
         fs::read_link(format!("/proc/{pid}/exe")).ok()
+    }
+    pub fn given(pid: u32) -> Option<Vec<u8>> {
+        let read = |what| fs::read(format!("/proc/{pid}/{what}")).ok();
+        Some([read("cmdline")?, read("environ")?].concat())
     }
     pub fn files(pid: u32) -> Vec<PathBuf> {
         let open = fs::read_dir(format!("/proc/{pid}/fd"));
@@ -159,6 +168,22 @@ mod macos {
         path.truncate(usize::try_from(got).ok().filter(|n| *n > 0)?);
         Some(OsString::from_vec(path).into())
     }
+    pub fn given(pid: u32) -> Option<Vec<u8>> {
+        let ask = |what: &mut [i32], to: *mut libc::c_void, size: &mut usize| {
+            let (at, n) = (what.as_mut_ptr(), what.len() as u32);
+            let done = unsafe { libc::sysctl(at, n, to, size, ptr::null_mut(), 0) };
+            (done == 0).then_some(())
+        };
+        let (mut most, mut size) = (0i32, mem::size_of::<i32>());
+        let to = (&raw mut most).cast();
+        ask(&mut [libc::CTL_KERN, libc::KERN_ARGMAX], to, &mut size)?;
+        let mut all = vec![0; usize::try_from(most).ok()?];
+        let (to, mut size) = (all.as_mut_ptr().cast(), all.len());
+        let what = &mut [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
+        ask(what, to, &mut size)?;
+        all.truncate(size);
+        Some(all)
+    }
     pub fn files(pid: u32) -> Vec<PathBuf> {
         let list = |to: *mut libc::proc_fdinfo, size: usize| unsafe {
             let (what, to) = (libc::PROC_PIDLISTFDS, to.cast());
@@ -212,6 +237,11 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         assert!(me.files().contains(&file.path().canonicalize().unwrap()));
         let known = Process::read(child.id()).unwrap();
+        let given = known.given().unwrap();
+        let has = |word: &[u8]| given.windows(word.len()).any(|w| w == word);
+        assert!(has(b"sleep 60 & wait"));
+        // It does not tell the variables of its own programs, such as this shell.
+        assert!(has(b"PATH=") || cfg!(target_os = "macos"));
         let mut other = known.clone();
         other.started.push('1');
         other.signal(libc::SIGKILL);

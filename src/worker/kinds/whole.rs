@@ -12,6 +12,7 @@ use super::{
     script_run::relevant,
 };
 use crate::{
+    cargo_config::Config,
     worker::{
         digest::{self, each},
         executor::{Request, Run, Text},
@@ -22,6 +23,7 @@ use crate::{
         queue::Step,
         services::Services,
         stage::{Item, Stage, TEMPORARY},
+        toolchain::finds_tools,
         why::Seen,
     },
     Blob,
@@ -118,7 +120,7 @@ impl Action for Whole {
     fn selector(&self) -> Result<Blob> {
         let vars = self.request.variables(|k| k.to_str().is_none_or(chooses));
         let args: Vec<_> = self.request.args.iter().map(Text::from).collect();
-        let configured = configuration(&self.request)?;
+        let configured = configuration(&self.request);
         let digests = &self.services.digests;
         let read = |p: &PathBuf| p.is_file().then(|| digests.of(p)).transpose();
         let configured = each(&configured, read)?.into_iter().collect::<Vec<_>>();
@@ -195,50 +197,19 @@ fn chooses(k: &str) -> bool {
         !other.iter().any(|p| c.starts_with(p))
     });
     let rust = k.starts_with("RUSTC") || k.starts_with("RUSTUP_") || k.ends_with("FLAGS");
-    cargo || rust || k == "CI" || relevant(k)
+    cargo || rust || k == "CI" || relevant(k) || finds_tools(k)
 }
 /// The files that choose the toolchain and configure Cargo, whether they are there or not.
-fn configuration(request: &Request) -> Result<BTreeSet<PathBuf>> {
-    let mut all = BTreeSet::new();
+fn configuration(request: &Request) -> BTreeSet<PathBuf> {
+    let home = request.cargo_home();
+    let mut all = Config::read(&request.args, &request.cwd, home.as_deref()).files;
     for d in request.cwd.ancestors() {
         all.extend(["rust-toolchain", "rust-toolchain.toml"].map(|n| d.join(n)));
-        all.extend(["config", "config.toml"].map(|n| d.join(".cargo").join(n)));
     }
-    let home = request.cargo_home();
-    all.extend(
-        ["config", "config.toml"]
-            .iter()
-            .flat_map(|n| Some(home.as_ref()?.join(n))),
-    );
     let rustup = request.var("RUSTUP_HOME").map(PathBuf::from);
     let rustup = rustup.or_else(|| Some(Path::new(request.var("HOME")?).join(".rustup")));
     all.extend(rustup.map(|d| d.join("settings.toml")));
-    let mut todo: Vec<_> = all.iter().filter(|p| p.is_file()).cloned().collect();
-    // `--config` takes a setting or a file.
-    let given = request.args.iter().filter_map(|a| a.to_str());
-    let given = given.map(|a| request.cwd.join(a.strip_prefix("--config=").unwrap_or(a)));
-    todo.extend(given.filter(|p| p.is_file()));
-    // One file can include others.
-    while let Some(p) = todo.pop() {
-        let text = fs::read_to_string(&p).unwrap_or_default();
-        let dir = p.parent().unwrap_or(&p).to_owned();
-        all.insert(p);
-        let table = text.parse::<toml::Table>().unwrap_or_default();
-        let named = match table.get("include") {
-            Some(toml::Value::Array(all)) => all.clone(),
-            Some(one) => vec![one.clone()],
-            None => continue,
-        };
-        for one in named {
-            let path = one
-                .get("path")
-                .unwrap_or(&one)
-                .as_str()
-                .map(|p| dir.join(p));
-            todo.extend(path.filter(|p| all.insert(p.clone())));
-        }
-    }
-    Ok(all)
+    all
 }
 impl Whole {
     fn new(services: &'static Services, request: Request, target: PathBuf) -> Result<Self> {
@@ -379,8 +350,11 @@ impl State {
                     continue;
                 }
                 let all = inside(&dir)?;
-                // Cargo makes an empty one for documentation tests.
-                let foreign = dir.ends_with("out") && !all.is_empty();
+                // Where a script writes, `PACKAGE-HASH/out` or `PACKAGE/HASH/out`. Cargo makes an
+                // empty one for documentation tests.
+                let below = dir.strip_prefix(profile.join("build"));
+                let written = below.is_ok_and(|p| p.components().count() > 1 && p.ends_with("out"));
+                let foreign = written && !all.is_empty();
                 ensure!(!foreign, "another build: {}", dir.display());
                 for (p, m) in all {
                     // Results are still being stored.
@@ -464,8 +438,8 @@ impl State {
     /// What the inputs are, which must be what they were before Cargo began.
     fn look(&mut self) -> Result<()> {
         let whole = &self.whole;
-        self.outside.without(&whole.within);
         let (digests, request) = (&whole.services.digests, &whole.request);
+        self.outside.leave_out(&whole.within, request);
         self.outside.made_with = Some(self.outside.programs(digests, request)?);
         let since = Some(whole.began);
         let now = self.outside.now(digests, request, &whole.within, since)?;

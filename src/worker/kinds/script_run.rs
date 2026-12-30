@@ -9,7 +9,7 @@ use crate::{
             archive::{pack, unpack},
             whole::Description,
         },
-        outside::Outside,
+        outside::{manifests, vars, Outside},
         pipeline::Action,
         places::Places,
         processor,
@@ -136,25 +136,18 @@ impl Action for Script {
                 trees.extend(found.map(|p| (p, false)));
             }
         }
-        let vars = self.given.env.keys().filter_map(|k| k.to_str());
-        let vars = vars.filter(|k| relevant(k)).map(Into::into);
         let read = d.env.union(&d.asked).filter(|k| !unrelated(k)).cloned();
-        let names = ["Cargo.toml", "Cargo.lock"];
+        let rustc = self.given.var("RUSTC");
         let values = self.given.env.values().filter_map(|v| v.to_str());
         Outside {
-            files: cwd
-                .ancestors()
-                .flat_map(|d| names.map(|n| d.join(n)))
-                .collect(),
+            files: manifests(cwd).collect(),
             trees,
-            vars: vars.chain(read).collect(),
-            compilers: self
-                .given
-                .var("RUSTC")
-                .map(Into::into)
+            vars: read.collect(),
+            compilers: rustc
+                .map(|c| (c.into(), vars(&self.given)))
                 .into_iter()
                 .collect(),
-            scripts: true,
+            scripts: [vars(&self.given)].into(),
             native: processor::native(values),
             ..Outside::default()
         }

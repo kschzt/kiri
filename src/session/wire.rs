@@ -65,14 +65,27 @@ pub fn recv<T: DeserializeOwned>(from: &mut UnixStream) -> io::Result<T> {
     Ok(serde_json::from_slice(&body)?)
 }
 
-/// If this `kiri` command has a session, let it look at the compiler while Cargo gets ready. The
-/// answer waits for the target folder.
-pub fn announce(request: &Request) -> Option<impl FnOnce()> {
-    let mut session = named()?;
-    send(&mut session, &Ask::Compiler(request.clone())).ok()?;
-    Some(move || {
-        let _ = recv::<()>(&mut session);
-    })
+/// If this `kiri` command has a session, let it look at the compiler while Cargo gets ready. If
+/// Cargo has to wait for the target folder, a child of this process keeps the output open until
+/// then: Cargo reads it to the end. It stores this answer, and a child that is killed does not
+/// spoil it.
+pub fn announce(request: &Request) {
+    let ask = || {
+        let mut session = named()?;
+        send(&mut session, &Ask::Compiler(request.clone())).ok()?;
+        recv(&mut session)
+            .ok()
+            .filter(|wait| *wait)
+            .map(|_: bool| session)
+    };
+    // This process has one thread.
+    if let Some(mut session) = ask() {
+        if unsafe { libc::fork() } == 0 {
+            // It ends when the session closes it, or is gone.
+            let _ = session.read(&mut [0]);
+            unsafe { libc::_exit(0) }
+        }
+    }
 }
 /// What to start in place of this rustdoc, so that the session sees what it compiles.
 pub fn rustdoc(request: &Request) -> Option<Request> {

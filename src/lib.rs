@@ -2,6 +2,8 @@
 pub mod session;
 
 #[cfg(unix)]
+mod cargo_config;
+#[cfg(unix)]
 mod execution;
 #[cfg(unix)]
 mod process;

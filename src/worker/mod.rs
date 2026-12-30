@@ -32,6 +32,8 @@ pub use kinds::{doctest, whole};
 use kinds::{launcher, recognise, Kind};
 use pipeline::Action;
 use services::Services;
+pub use space::clean;
+pub use stage::TEMPORARY;
 use std::{
     cell::RefCell,
     env,
@@ -104,11 +106,7 @@ pub fn entry() -> io::Result<i32> {
     let compiles =
         request.script || request.doctest.is_some() || request.operand("--out-dir").is_some();
     if request.args.last().is_some_and(|a| a == "-vV") {
-        if let Some(ready) = crate::session::announce(&request) {
-            let status = request.command().status()?;
-            ready();
-            return propagate(status);
-        }
+        crate::session::announce(&request);
     }
     match compiles.then(|| crate::session::ask(&request)).flatten() {
         Some(status) => propagate(status),

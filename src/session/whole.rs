@@ -1,5 +1,8 @@
 //! Whether to ask for the result of the whole request before Cargo looks into its target folder.
-use super::attach::setting;
+use crate::{
+    cargo_config::Config,
+    worker::{clean, TEMPORARY},
+};
 use std::{
     env,
     ffi::OsString,
@@ -7,8 +10,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Cargo's target folder for this command, if nothing was built in it yet. In a folder that is
-/// kept Cargo finds things fresh, and a finished one would not fit into it.
+/// Cargo's target folder for this command, if nothing is in it. In one that is kept Cargo finds
+/// things fresh, and a finished one would not fit into it. Also a file of the user's could be what
+/// a command reads. And where Cargo has noted the version of the compiler, it does not ask for it,
+/// so it would not wait.
 ///
 /// If this is not where Cargo builds after all, nothing is ever stored for it.
 pub(super) fn empty_target(args: &[OsString]) -> Option<PathBuf> {
@@ -17,13 +22,14 @@ pub(super) fn empty_target(args: &[OsString]) -> Option<PathBuf> {
     let Ok(inside) = fs::read_dir(&target) else {
         return (!target.exists()).then_some(target);
     };
-    // Cargo's own marks, and what a restore that was killed has left, are no results.
-    let mut inside = inside.flatten();
-    let built = inside.any(|e| {
-        let hidden = e.file_name().as_encoded_bytes().starts_with(b".");
-        !hidden && e.file_type().map_or(true, |t| !t.is_file())
-    });
-    (!built).then_some(target)
+    let names: Vec<_> = inside.flatten().map(|e| e.file_name()).collect();
+    // What a restore works in. One that was killed leaves it.
+    let ours = |n: &OsString| n.as_encoded_bytes().starts_with(TEMPORARY.as_bytes());
+    if names.iter().any(ours) {
+        let _ = clean(&target, TEMPORARY);
+    }
+    let empty = names.iter().all(|n| n == "CACHEDIR.TAG" || ours(n));
+    empty.then_some(target)
 }
 fn target(args: &[OsString], cwd: &Path) -> Option<PathBuf> {
     let own: Vec<_> = args.iter().take_while(|a| *a != "--").collect();
@@ -37,15 +43,14 @@ fn target(args: &[OsString], cwd: &Path) -> Option<PathBuf> {
         })
     };
     let var = |name| env::var_os(name).filter(|v| !v.is_empty());
+    let config = Config::of(args)?;
     // It runs in another folder, or has its intermediate files in one.
-    let elsewhere = own.iter().any(|a| *a == "-C")
-        || var("CARGO_BUILD_BUILD_DIR").is_some()
-        || setting("build-dir", args, cwd).is_some();
+    let elsewhere = own.iter().any(|a| *a == "-C") || config.build("build-dir").is_some();
     if elsewhere {
         return None;
     }
     let named = value("--target-dir").or_else(|| var("CARGO_TARGET_DIR").map(Into::into));
-    let set = || setting("target-dir", args, cwd).map(|(v, dir)| dir.join(v));
+    let set = || config.build("target-dir").map(|(v, dir)| dir.join(v));
     if let Some(target) = named.map(|t| cwd.join(t)).or_else(set) {
         return Some(target);
     }

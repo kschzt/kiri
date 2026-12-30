@@ -304,6 +304,8 @@ struct State {
     restoring: bool,
     /// Cargo has asked for the version of the compiler.
     asked: bool,
+    /// The Cargo that asked for the first command, if that is the user's.
+    cargo: Option<Option<Asks>>,
     /// The `kiri` command, once its Cargo has ended.
     command: Option<UnixStream>,
     /// Somebody waits until everything is stored.
@@ -478,11 +480,15 @@ fn answer(
                 if !services.stores.none() {
                     s.spawn(|| compiler(&services.digests, &request, &request.program));
                 }
-                // Meanwhile Cargo asks for more and reads the manifests.
-                if std::mem::replace(&mut state.lock().unwrap().asked, true) {
+                // After the first time Cargo reads the manifests, and after the second it looks
+                // into the target folder.
+                let mut s = state.lock().unwrap();
+                let wait = std::mem::replace(&mut s.asked, true) && s.restoring;
+                drop(s);
+                let _ = send(&mut conn, &wait);
+                if wait {
                     restored(state, changed);
                 }
-                let _ = send(&mut conn, &());
                 drop(conn);
             });
             return;
@@ -518,7 +524,12 @@ fn answer(
         Err(_) => return,
     };
     restored(state, changed);
-    request.part = services.whole.wanted() && started_by(&request, owner);
+    if services.whole.wanted() {
+        let cargo = cargo_of(&request, owner);
+        let mut s = state.lock().unwrap();
+        // The first one is the user's: nothing is there yet that it could run.
+        request.part = cargo.is_some() && *s.cargo.get_or_insert_with(|| cargo.clone()) == cargo;
+    }
     let _compiling = queue::compiling();
     if !state.lock().unwrap().hurry {
         services.queue.pace(Pace::Wait);
@@ -584,18 +595,24 @@ fn restored(state: &Mutex<State>, changed: &Condvar) {
     let s = state.lock().unwrap();
     drop(changed.wait_while(s, |s| s.restoring).unwrap());
 }
-/// Whether the Cargo of the `kiri` command `owner` itself wants this, and not one that a script or
-/// a test runs. That is its child, or that of a subcommand such as Clippy, which Cargo becomes.
-fn started_by(request: &Request, owner: &Process) -> bool {
-    let asks = request.id.split_once('-').and_then(|(p, _)| p.parse().ok());
+/// A Cargo, and what it was started with.
+type Asks = (Process, Vec<u8>);
+/// The Cargo that wants this, if it can be that of the `kiri` command `owner`: its child, or that of
+/// Clippy, which Cargo becomes. With `cargo run` it becomes the user's program too, and what that
+/// starts has other variables than the user gave.
+fn cargo_of(request: &Request, owner: &Process) -> Option<Asks> {
     let above = |p: &Process| Process::read(p.parent);
-    let Some(cargo) = asks.and_then(Process::read).as_ref().and_then(above) else {
-        return false;
+    let asks = request.id.split_once('-')?.0.parse().ok();
+    let cargo = above(&asks.and_then(Process::read)?)?;
+    let program = cargo.program()?;
+    let clippy = || {
+        let p = above(&cargo).filter(|p| p.parent == owner.pid)?;
+        Some(p.program()? == program.with_file_name("cargo-clippy"))
     };
     let named = request.var("CARGO").and_then(|p| fs::canonicalize(p).ok());
-    named.is_some()
-        && cargo.program() == named
-        && (cargo.parent == owner.pid || above(&cargo).is_some_and(|p| p.parent == owner.pid))
+    let its = named? == program && (cargo.parent == owner.pid || clippy() == Some(true));
+    let given = cargo.given()?;
+    its.then_some((cargo, given))
 }
 /// The process that Cargo started for one command.
 struct Asker<'a> {

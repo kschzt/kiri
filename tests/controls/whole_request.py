@@ -6,6 +6,7 @@ Builds a small project with `kiri` in an empty target folder, again and again. W
 changed must come back at once, and Cargo must find all of it fresh. After each edit the program
 must say what plain Cargo's says, whatever is stored.
 """
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -388,6 +389,130 @@ def folders():
         assert p.program() == want
 
 
+def values():
+    """What a command reads decides with the values that this command had, not with the user's."""
+    package = '[package]\nname="{}"\nversion="1.0.0"\nedition="2021"\n'
+
+    def compare(p, change, *args, target=lambda n: None, stored=True):
+        wholes = []
+        for n in (1, 1, 2, 1):
+            change(n)
+            p.settle()
+            shown = {}
+            for program in (kiri, sdk / 'cargo'):
+                p.empty()
+                target(n)
+                p.log.unlink(missing_ok=True)
+                p.run(*args, program=program)
+                shown[program] = p.program()
+                if program == kiri:
+                    p.run('finish')
+                    wholes.append([e['phase'] for e in p.events() if e['phase'].startswith('whole_')])
+            assert len(set(shown.values())) == 1, (args, n, shown, wholes)
+        assert (['whole_hit'] in wholes) == stored, wholes
+    # `cargo run` becomes the program that it runs. The Cargo that this starts, or becomes, is not the user's.
+    # On macOS Kiri does not see what a script asks for and does not declare, with one command either.
+    said = 'rerun-if-changed=build.rs' if sys.platform == 'linux' else 'rerun-if-env-changed=GIVEN'
+    for how in ('spawn', 'exec'):
+        p = Project(f'values-{how}')
+        write(p.dir / 'silent/build.rs', 'fn main() { println!("cargo:SAID"); println!("cargo:rustc-env=DATA={}", std::env::var("GIVEN").unwrap_or_default()); }'.replace('SAID', said))
+        write(p.dir / 'other/src/main.rs', '''fn main() {
+            use std::os::unix::process::CommandExt;
+            let mut cargo = std::process::Command::new(std::env::var("CARGO").unwrap());
+            cargo.args(["build", "-p", "app"]).env("GIVEN", std::fs::read_to_string("given").unwrap());
+            if std::env::args().nth(1).unwrap() == "exec" { panic!("{}", cargo.exec()); }
+            assert!(cargo.status().unwrap().success());
+        }''')
+        # Only a part of the folder is known: that of the program itself.
+        compare(p, lambda n: write(p.dir / 'given', f'given {n}'), 'run', '-p', 'other', '--', how, stored=False)
+    # In another folder it has nothing to do with this request.
+    p = Project('values-elsewhere')
+    write(p.dir / 'other/src/main.rs', 'fn main() { assert!(std::process::Command::new(std::env::var("CARGO").unwrap()).args(["build", "-p", "app", "--target-dir", "../elsewhere"]).status().unwrap().success()); }')
+    p.filled('run', '-p', 'other')
+    # A tool that only Cargo's settings name.
+    p = Project('values-tool')
+    tool = p.dir.parent / 'tools/mine'
+    write(p.dir / '.cargo/config.toml', f'[env]\nCC="{tool}"\n')
+    write(p.dir / 'silent/build.rs', 'fn main() { println!("cargo:rerun-if-env-changed=CC"); let o = std::process::Command::new(std::env::var("CC").unwrap()).output().unwrap(); println!("cargo:rustc-env=DATA={}", String::from_utf8(o.stdout).unwrap().trim()); }')
+
+    def tool_says(n):
+        write(tool, f'#!/bin/sh\necho {n}\n')
+        tool.chmod(0o755)
+    compare(p, tool_says, 'build')
+    # Another folder with settings for Clippy.
+    p = Project('values-clippy')
+    write(p.dir / 'app/src/main.rs', 'fn many(_: u8, _: u8, _: u8) {}\nfn main() { many(1, 2, 3) }\n')
+    said = []
+    for n in (9, 9, 1):
+        write(p.dir.parent / f'most-{n}/clippy.toml', f'too-many-arguments-threshold={n}\n')
+        p.settle()
+        p.empty()
+        said.append('too many arguments' in p.run('clippy', CLIPPY_CONF_DIR=str(p.dir.parent / f'most-{n}'))[1])
+        p.run('finish')
+    assert said == [False, False, True], said
+    # The user's own files in the target folder.
+    p = Project('values-target')
+    write(p.dir / 'silent/build.rs', 'fn main() { println!("cargo:rerun-if-changed=TARGET/declared"); println!("cargo:rustc-env=DATA={}", std::fs::read_to_string("TARGET/declared").unwrap()); }'.replace('TARGET', str(p.target)))
+
+    def own(n):
+        write(p.target / 'declared', str(n))
+        write(p.target / 'included', str(n))
+    compare(p, lambda n: None, 'build', target=own, stored=False)
+    write(p.dir / 'silent/build.rs', SILENT)
+    write(p.dir / 'silent/src/lib.rs', 'pub const DATA: &str = include_str!("TARGET/included");\n'.replace('TARGET', str(p.target)))
+    compare(p, lambda n: None, 'build', target=own, stored=False)
+    # Settings that another file includes, and a package with the name of a folder of Cargo's.
+    p = Project('values-names')
+    write(p.dir / '.cargo/config.toml', 'include=[{path="more.toml"}]\n')
+    write(p.dir / '.cargo/more.toml', f'[build]\ntarget-dir="{p.dir.parent}/chosen"\n')
+    for f in ('other/Cargo.toml', 'app/Cargo.toml'):
+        write(p.dir / f, (p.dir / f).read_text().replace('name="other"', 'name="out"') + ('[dependencies.out]\npath="../other"\n' if f.startswith('app') else ''))
+    write(p.dir / 'other/build.rs', 'fn main() { println!("cargo:rerun-if-changed=build.rs"); }')
+    subprocess.run([sdk / 'cargo', 'generate-lockfile'], cwd=p.dir, env=p.env, check=True, capture_output=True)
+    p.target = p.dir.parent / 'chosen'
+    p.settle()
+    p.filled()
+    p.hit()
+
+
+def kills():
+    """Every `kiri` of a build is killed at some moment, and its Cargo a little later. The next build is right, and nothing stays."""
+    p = Project('kills')
+    # Other parts of this control run the same program.
+    own = p.dir.parent / 'own/kiri'
+    own.parent.mkdir()
+    shutil.copy2(kiri, own)
+    p.filled(program=own)
+    want = p.program()
+    # Cargo has used this folder, so it does not ask for the compiler's version again.
+    shutil.rmtree(p.target / 'debug')
+    p.log.unlink()
+    p.run('build', program=own)
+    p.run('finish')
+    assert p.program() == want and not [e for e in p.events() if e['phase'].startswith('whole_')], p.events()
+    listed = lambda: subprocess.run(['ps', '-axo', 'pid=,command='], capture_output=True, text=True).stdout.splitlines()
+    for delay in range(0, 90, 3):
+        p.empty()
+        p.settle()
+        child = subprocess.Popen([own, 'build'], cwd=p.dir, env=p.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        time.sleep(delay / 1000)
+        for line in listed():
+            pid, _, command = line.strip().partition(' ')
+            if command.split(' ')[0] == str(own):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(int(pid), signal.SIGKILL)
+        child.wait()
+        time.sleep(.05)
+        p.run('build', program=own)
+        assert p.program() == want, delay
+        p.run('finish')
+        left = lambda: [f.name for f in p.target.iterdir() if f.name.startswith('.kiri')]
+        if left():
+            # One that started while the others were killed was still at work.
+            p.run('build', program=own)
+        assert not left(), (delay, left())
+
+
 def losses():
     """A store that has lost something, a restore that is killed, and several builds at once."""
     p = Project('losses')
@@ -428,6 +553,6 @@ def losses():
     p.hit()
 
 
-side_by_side({f.__name__: f for f in (edits, commands, losses, folders, beside, hits)})
+side_by_side({f.__name__: f for f in (edits, commands, values, kills, losses, folders, beside, hits)})
 shutil.rmtree(top)
 print('a whole request comes back at once, and nothing else does')

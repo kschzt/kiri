@@ -174,8 +174,7 @@ impl Request {
         env::split_paths(self.var(name).unwrap_or_default()).collect()
     }
     pub fn cargo_home(&self) -> Option<PathBuf> {
-        let named = self.var("CARGO_HOME").map(PathBuf::from);
-        named.or_else(|| Some(PathBuf::from(self.var("HOME")?).join(".cargo")))
+        crate::cargo_config::home(|k| self.var(k))
     }
     /// What a program that is not the unit's own can go by. Cargo's variables for the unit are
     /// left out, and the name of this session.

@@ -283,6 +283,23 @@ pub fn c_tool(k: &str) -> bool {
             .is_some_and(|r| r.is_empty() || r.starts_with('_'))
     })
 }
+/// Variables by which `compiler`, `described`, `tools` and `linker::programs` find what they read.
+pub fn finds_tools(k: &str) -> bool {
+    let named = [
+        "PATH",
+        "SYSROOT",
+        "RUST_TARGET_PATH",
+        "COMPILER_PATH",
+        "GCC_EXEC_PREFIX",
+        "LIBRARY_PATH",
+        "DEVELOPER_DIR",
+        "SDKROOT",
+        "TOOLCHAINS",
+    ];
+    // Cargo gives this one to programs of its own, and rustc finds its libraries without.
+    let rustc = k.starts_with("RUSTC_") && !k.ends_with("_WRAPPER");
+    named.contains(&k) || rustc || k.starts_with("RUSTUP_") || c_tool(k)
+}
 /// The tools a script is likely to start, as this machine provides them: the usual
 /// names on PATH, those named by variables, and the list of installed packages,
 /// which stands for headers, libraries and the parts behind a compiler driver.

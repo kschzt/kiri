@@ -3,7 +3,7 @@ use super::{
     digest::{settled, stamp, Digests, Stamp, STEP},
     files::{identity, same},
     held::Held,
-    space::{free, Space, Taken},
+    space::{folder, free, Space, Taken},
 };
 use crate::Blob;
 use anyhow::{ensure, Context, Result};
@@ -33,6 +33,8 @@ pub struct Stage {
     /// Digests that were already made, and of held files what the file looked like then.
     known: Mutex<BTreeMap<String, (Blob, Option<Stamp>)>>,
     space: Option<Arc<Space>>,
+    /// Open while someone works in a folder of the build.
+    _lock: Option<File>,
     /// For what is a copy here.
     copies: Mutex<Vec<Taken>>,
 }
@@ -52,10 +54,10 @@ impl Stage {
     }
     /// For restoring to `out`: on the same file system, so that files can be moved there.
     pub fn beside(out: &Path) -> io::Result<Self> {
-        let dir = tempfile::Builder::new()
-            .prefix(TEMPORARY)
-            .tempdir_in(out.parent().unwrap_or(out))?;
-        Ok(Self::in_dir(dir))
+        let (dir, lock) = folder(out.parent().unwrap_or(out), TEMPORARY)?;
+        let mut new = Self::in_dir(dir);
+        new._lock = Some(lock);
+        Ok(new)
     }
     fn in_dir(dir: TempDir) -> Self {
         let held = BTreeMap::new();
@@ -64,6 +66,7 @@ impl Stage {
             held,
             known: Mutex::default(),
             space: None,
+            _lock: None,
             copies: Mutex::default(),
         }
     }
