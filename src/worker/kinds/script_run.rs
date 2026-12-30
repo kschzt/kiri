@@ -192,7 +192,13 @@ impl Action for Script {
         // What other scripts made for this one.
         let upstream = self.given.env.iter();
         let upstream = upstream.filter(|(k, _)| k.as_bytes().starts_with(b"DEP_"));
-        let made = |p: PathBuf| Some(p.ancestors().find(|d| d.ends_with("out"))?.to_owned());
+        let target = self.target();
+        let made = |p: PathBuf| {
+            let out = p.ancestors().find(|d| d.ends_with("out"))?.to_owned();
+            // Any other one is a folder of the user.
+            let below = out.canonicalize().ok()?.starts_with(target.as_ref()?);
+            below.then_some(out)
+        };
         let upstream = upstream.flat_map(|(_, v)| paths(v)).filter_map(made);
         let trees: BTreeSet<_> = upstream.chain([self.given.cwd.clone()]).collect();
         Some(Ok(Job::Script(remote::Script {
@@ -414,16 +420,21 @@ impl Script {
             .find(|p| p.ends_with("build"))?
             .parent()
     }
+    /// The target directory.
+    fn target(&self) -> Option<PathBuf> {
+        let mut above = self.out.ancestors();
+        let marked = above.find(|d| d.join("CACHEDIR.TAG").exists());
+        marked
+            .or_else(|| self.profile()?.parent())?
+            .canonicalize()
+            .ok()
+    }
     /// A path the script told Cargo about that a replay would not bring back: inside
     /// the target directory, but neither in OUT_DIR nor where another script told
     /// this one to look.
     fn elsewhere(&self, stdout: &[u8]) -> Option<PathBuf> {
         let real = |p: &Path| p.canonicalize().ok();
-        let marked = self
-            .out
-            .ancestors()
-            .find(|d| d.join("CACHEDIR.TAG").exists());
-        let target = real(marked.or_else(|| self.profile()?.parent())?)?;
+        let target = self.target()?;
         let mut fine = vec![real(&self.out)?];
         for (_, v) in self
             .given
