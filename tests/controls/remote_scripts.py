@@ -110,7 +110,7 @@ SCRIPTS = {
     'first': '''
         println!("cargo::warning={}", fs::read_to_string("/proc/1/comm").unwrap().trim());''',
     'group': 'println!("cargo::warning={}", fs::read_to_string("/proc/self/cgroup").unwrap().trim().replace("\\n", "|"));',
-    'names_it': 'println!("cargo::warning={}", said(Command::new("uname").arg("-a")));',
+    'names_it': 'println!("cargo::warning={}", said(Command::new("sh").args(["-c", "uname -a; id"])));',
     'lists': 'println!("cargo::warning={:?}", names("many"));\nprintln!("cargo::warning={}", said(Command::new("ls").args(["-U", "many"])));',
     'lists_more': 'fs::write(out("sc_names"), names("many").join(" ")).unwrap();',
 }
@@ -128,7 +128,7 @@ MORE = {
 # These ask what a worker cannot answer, or do there what it cannot bring here.
 HERE = {'leaves', 'writes', 'closed', 'tuned', 'tuned_by_file', 'host', 'first', 'group', 'lists_more'}
 # With variables of the user that stay here.
-UNHEARD = {'declares_it', 'asks_it', 'takes_all', 'shells', 'becomes', 'hears_tool', 'silent', 'probes', 'waits', 'finds'}
+UNHEARD = {'names_it', 'declares_it', 'asks_it', 'takes_all', 'shells', 'becomes', 'hears_tool', 'silent', 'probes', 'waits', 'finds'}
 FILES.clear()
 DEPENDS.clear()
 FILES['Cargo.toml'] = '[workspace]\nresolver = "2"\nmembers = ["*"]\nexclude = ["target", "odd", "m_broken"]\n'

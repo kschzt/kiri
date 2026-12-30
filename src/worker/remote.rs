@@ -150,6 +150,8 @@ const ALL: &str = "all";
 const ORDER: &str = "/.kiri/order";
 /// What `uname` says here, for `watch`.
 const MACHINE: &str = "/.kiri/machine";
+/// The numbers of the user's groups, for `watch`.
+const GROUPS: &str = "/.kiri/groups";
 const PRELOAD: &str = "/.kiri/preload";
 /// The option in CARGO_MAKEFLAGS with the numbers of the open pipe.
 const JOBSERVER: &str = "--jobserver-auth=";
@@ -495,6 +497,8 @@ struct Errand<'a> {
     writes: Vec<PathBuf>,
     /// It lists these for what it was sent. What else is there does not belong to it.
     listed: Vec<PathBuf>,
+    /// The worker lists these in the order that they have here.
+    ordered: BTreeSet<PathBuf>,
     /// Files of this machine that the worker has at another path.
     extra: BTreeMap<PathBuf, PathBuf>,
     began: Instant,
@@ -602,6 +606,7 @@ impl<'a> Errand<'a> {
             own: vec![],
             writes: vec![],
             listed: vec![],
+            ordered: BTreeSet::new(),
             extra: BTreeMap::new(),
             began: Instant::now(),
             facts: json!({}),
@@ -662,7 +667,8 @@ impl<'a> Errand<'a> {
             let (mut inputs, folders) = inputs(&self.sent, digests)?;
             if order.own.is_some() {
                 let list = self.tmp.path().join("order");
-                fs::write(&list, script::order(&self.sent.listed))?;
+                self.ordered = self.sent.listed.clone();
+                fs::write(&list, script::order(&self.ordered))?;
                 self.extra.insert(ORDER.into(), list);
             }
             for (at, from) in &self.extra {
@@ -687,6 +693,7 @@ impl<'a> Errand<'a> {
             self.client.add("command", told.took);
             let mut new = self.lacks(&told.looked)?;
             if self.compilers.is_some() {
+                new.extend(self.lists_alike(&told, new.is_empty())?);
                 new.extend(self.wants(&told, new.is_empty())?);
             }
             // It fails with a source that its message quotes too. Any other file of a dependency
@@ -912,6 +919,8 @@ fn differs(p: &Path, listed: bool) -> bool {
         "/proc/self/fd",
         "/proc/self/maps",
         "/proc/self/statm",
+        // The same for every Linux.
+        "/proc/sys/kernel/ngroups_max",
     ];
     let below = [
         // Made for this command.

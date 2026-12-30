@@ -158,7 +158,7 @@ impl Sent {
         // The worker has some of its own there.
         ensure!(at != Path::new("/"), "it lists /");
         self.folder(at.into());
-        self.count += usize::from(self.listed.insert(at.into()));
+        self.listed.insert(at.into());
         for (p, entry) in entries(at)? {
             match entry {
                 Entry::Folder => self.folder(p),
