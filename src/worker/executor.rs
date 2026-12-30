@@ -1,6 +1,7 @@
 //! Running a command and handing its outcome to Cargo.
 use super::{
     kinds::{doctest, launcher},
+    remote,
     rustc::operand,
 };
 use crate::process::Process;
@@ -118,8 +119,10 @@ impl Request {
             id: format!("{}-{}", process::id(), now.as_nanos()),
             watch: None,
             announced: false,
-            cargo: fs::read_link(format!("/proc/{}/cwd", parent_id()))
-                .ok()
+            // Only `remote` needs it. On a worker the question itself would be another one than here.
+            cargo: remote::wanted()
+                .then(|| fs::read_link(format!("/proc/{}/cwd", parent_id())).ok())
+                .flatten()
                 .filter(|p| p.to_str().is_some()),
         })
     }

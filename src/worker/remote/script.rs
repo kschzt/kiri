@@ -193,7 +193,8 @@ pub fn order(folders: &BTreeSet<PathBuf>) -> Vec<u8> {
 }
 
 /// What goes with files that were missing, as a tool stops at the first that it cannot go on
-/// without: all of the C toolchain with one of its programs, and else the rest of the folder.
+/// without: all of the C toolchain with one of its programs, all of a package that Cargo has
+/// fetched, and else the rest of the folder.
 fn around(
     services: &Services,
     request: &Request,
@@ -240,12 +241,17 @@ fn around(
         more.extend(loaded.into_iter().map(Into::into));
     }
     let installed = ["/usr", "/lib", "/opt"].map(Path::new);
+    let home = request.cargo_home();
+    let fetched = |p: &&Path| home.as_ref().is_some_and(|h| p.starts_with(h));
+    let packages = missing.iter().map(Path::new).filter(fetched);
+    let packages = packages.filter_map(|p| p.ancestors().find(|d| d.join("Cargo.toml").is_file()));
     let folders: BTreeSet<PathBuf> = missing
         .iter()
         .map(Path::new)
         // What packages install. Settings and the user's own files go one by one.
         .filter(|p| [sys].iter().chain(&installed).any(|d| p.starts_with(d)))
         .filter_map(|p| if p.is_dir() { Some(p) } else { p.parent() })
+        .chain(packages)
         .filter_map(|p| p.canonicalize().ok())
         .collect();
     for f in folders {
