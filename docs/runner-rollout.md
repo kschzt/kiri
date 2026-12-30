@@ -6,7 +6,15 @@ This page is also the reference for what is restored, what the keys cover and wh
 
 ## Set it up
 
-Build `kiri-build-worker` with `--features runner-worker` and give it to Cargo as `RUSTC_WRAPPER`. It is one file with no helper programs. The same environment works for every Rust project; the worker never looks at a crate, package or path name to decide what to do. Run Cargo as usual.
+The worker is the `kiri` program itself. Give its full path to Cargo as `RUSTC_WRAPPER`:
+
+```sh
+cargo install --locked cargo-kiri
+export RUSTC_WRAPPER="$(command -v kiri)"
+cargo build
+```
+
+It is one file with no helper programs. The same environment works for every Rust project; the worker never looks at a crate, package or path name to decide what to do. Run Cargo as usual.
 
 Like `kiri build`, it keeps a [local store](cache.md#local-and-shared-stores) in your cache folder unless you name one. In CI with a shared store it keeps none.
 
