@@ -113,14 +113,6 @@ impl Stage {
         let now = self.held.get(name).and_then(|h| h.file.metadata().ok());
         self.note(name, contents, now.as_ref());
     }
-    /// Until now nobody has written to the held files.
-    pub fn known_as_they_are(&self) {
-        let names: Vec<_> = self.known.lock().unwrap().keys().cloned().collect();
-        for name in names {
-            let contents = self.known.lock().unwrap()[&name].0.clone();
-            self.know(&name, &contents);
-        }
-    }
     fn note(&self, name: &str, contents: &Blob, seen: Option<&fs::Metadata>) {
         let known = (contents.clone(), seen.map(stamp));
         self.known.lock().unwrap().insert(name.into(), known);

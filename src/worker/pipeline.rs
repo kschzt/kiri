@@ -274,7 +274,7 @@ pub fn run<A: Action>(
         let names = stored(&*action, &stage)?;
         let finished = |n: &str| stage.finished(n).map(identity);
         let part = services.whole.add(&*action, &names, finished, &run.stdout);
-        anyhow::Ok(Upload::Ran(Ran {
+        anyhow::Ok(Upload::Ran(Box::new(Ran {
             services,
             action: Arc::clone(&action),
             selector,
@@ -288,7 +288,7 @@ pub fn run<A: Action>(
             stage,
             part,
             times: times.clone(),
-        }))
+        })))
     });
     let upload = upload.and_then(|u| {
         let failed = |e| {
@@ -332,7 +332,7 @@ fn here<A: Action>(
 /// A result that is not stored yet, or was found in a store. Its files are out of the build's
 /// way.
 pub enum Upload<A: Action> {
-    Ran(Ran<A>),
+    Ran(Box<Ran<A>>),
     Found(Found<A>),
 }
 pub struct Found<A: Action> {
@@ -341,8 +341,6 @@ pub struct Found<A: Action> {
     /// Whether a server had it.
     far: bool,
     memory: Memory,
-    /// If the nearest store does not have it.
-    copy: Option<Copied<A>>,
 }
 impl<A: Action> Upload<A> {
     /// All that takes time after a command. If this never happens, the next job misses.
@@ -354,41 +352,51 @@ impl<A: Action> Upload<A> {
                 if f.far {
                     f.action.renew();
                 }
-                let Some(u) = f.copy else { return };
-                let (queue, stage) = (&u.services.queue, u.stage.clone());
-                queue.add(Step::Store, Some(stage), |room| {
-                    if room {
-                        u.publish()
-                    }
-                });
             }
         }
     }
 }
-pub struct Copied<A: Action> {
+/// A result that the nearest store does not have. What is held of it stays as it was fetched,
+/// whatever happens to the build's files.
+struct Copied {
     services: &'static Services,
-    action: Arc<A>,
     selector: Blob,
     key: Blob,
     group: Blob,
     since: Time,
+    files: Vec<Item>,
+    list: Vec<Item>,
     streams: Streams,
     stage: Arc<Stage>,
 }
-impl<A: Action> Copied<A> {
+impl Copied {
+    fn wait(self) {
+        let (queue, stage) = (&self.services.queue, self.stage.clone());
+        queue.add(Step::Store, Some(stage), |room| {
+            if room {
+                self.publish()
+            }
+        });
+    }
     /// Best effort: the next job here need not ask the shared store.
     fn publish(self) {
         let (services, stores) = (self.services, &self.services.stores);
-        if let (Some(tier), Ok(parcel)) = (stores.tiers().first(), self.parcel()) {
-            let _ = stores.block_on(async {
-                let near = tier.open().await?;
-                parcel.publish(services, &near).await
-            });
-        }
-    }
-    fn parcel(&self) -> Result<Parcel<'_>> {
-        let keys = (&self.selector, &self.key, &self.group);
-        Parcel::new(&*self.action, keys, self.since, &self.stage, &self.streams)
+        let Some(tier) = stores.tiers().into_iter().next() else {
+            return;
+        };
+        let parcel = Parcel {
+            keys: (&self.selector, &self.key, &self.group),
+            since: self.since,
+            files: self.files,
+            list: self.list,
+            streams: &self.streams,
+            dir: self.stage.dir(),
+            beside: None,
+        };
+        let _ = stores.block_on(async {
+            let near = tier.open().await?;
+            parcel.publish(services, &near).await
+        });
     }
 }
 pub struct Ran<A: Action> {
@@ -745,7 +753,8 @@ pub fn lookup<A: Action>(
                 }
                 Ok(Copied {
                     services,
-                    action: Arc::clone(owned),
+                    files: held.items(&stored(action, &held)?)?,
+                    list: held.items(&[A::LIST.into()])?,
                     selector: selector.clone(),
                     key: key.clone(),
                     group: places.bind(&action.group()?, &bound)?,
@@ -754,7 +763,9 @@ pub fn lookup<A: Action>(
                     stage: Arc::new(held),
                 })
             });
-            let copy = copy.and_then(Result::ok);
+            if let Some(Ok(copy)) = copy {
+                copy.wait();
+            }
             let _ = db.used(&key);
             for n in action.text() {
                 // A new file: the one that was fetched may be held for another store.
@@ -770,10 +781,6 @@ pub fn lookup<A: Action>(
             let put = |(n, _): &(String, _)| fs::metadata(dir.join(n));
             let put = files.iter().map(put).collect::<io::Result<Vec<_>>>()?;
             action.install(dir, &reads, &files)?;
-            if let Some(copy) = &copy {
-                // The new names and times are ours. Otherwise all would be read again.
-                copy.stage.known_as_they_are();
-            }
             if action.read_by_compiles() {
                 // Nobody else writes to these files while Cargo waits for them.
                 for ((n, b), m) in files.iter().zip(&put) {
@@ -793,10 +800,10 @@ pub fn lookup<A: Action>(
                 let whole = services.whole.made(services, part, stored.collect());
                 let _ = whole.send(());
             }
-            Ok(Some((key, streams, copy, other, memory)))
+            Ok(Some((key, streams, other, memory)))
         });
         match found {
-            Ok(Some((key, streams, copy, other, memory))) => {
+            Ok(Some((key, streams, other, memory))) => {
                 let mut more = json!({"tier":tier.name,"key":key.hash,"ms":ms(began)});
                 if other {
                     more["other_list"] = json!(true);
@@ -808,7 +815,6 @@ pub fn lookup<A: Action>(
                     action,
                     far,
                     memory,
-                    copy,
                 };
                 return Some((streams, Upload::Found(found)));
             }
