@@ -284,6 +284,19 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
     code, _, local, rows = ws.build(remote=False, **flags)
     assert code == 0 and local == plain and crates(rows, 'library_hit') == expected, reasons(rows)
 
+    # One that is a static program, which nobody hears, and that uses the system's folder for what
+    # is gone again. `app` also uses a macro, which could start anything.
+    (ws.top / 'static').mkdir()
+    (ws.top / 'static/cc.c').write_text('#include <sys/wait.h>\n#include <unistd.h>\nint main(int n, char **v) {\n    int s = 1, p = fork();\n'
+                                        '    v[0] = "/usr/bin/cc";\n    if (!p) return execv(v[0], v);\n    waitpid(p, &s, 0);\n    return s != 0;\n}\n')
+    subprocess.run(['cc', '-static', '-o', ws.top / 'static/cc', ws.top / 'static/cc.c'], check=True)
+    flags = {'RUSTFLAGS': f'-Clinker={ws.top}/static/cc', 'TMPDIR': None, 'SC_UNREAD': 'x'}
+    code, messages, plain, _ = ws.build(**flags)
+    assert code == 0, messages
+    code, remote_messages, remote, rows = ws.build(remote=True, **flags)
+    assert code == 0 and remote_messages == messages and remote == plain, (remote_messages, reasons(rows))
+    assert crates(rows, 'library_remote') >= {'derives', 'app'}, reasons(rows)
+
     # Clippy, with a setting that decides what it reports.
     ws.write('derives/src/lib.rs', FILES['derives/src/lib.rs'])
     ws.write('clippy.toml', 'too-many-arguments-threshold = 2\n')
