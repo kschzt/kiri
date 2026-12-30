@@ -54,18 +54,20 @@ impl Space {
         Ok(taken)
     }
 }
-/// A new folder in `all` that `clean` leaves alone while the file is open.
+/// A new folder in `all` that `clean` leaves alone while the file is open. Some file systems have no
+/// locks. There nothing is ever deleted.
 pub fn folder(all: &Path, prefix: &str) -> io::Result<(TempDir, fs::File)> {
     let _turn = turn(all)?;
     let dir = tempfile::Builder::new().prefix(prefix).tempdir_in(all)?;
     let lock = fs::File::open(dir.path())?;
-    lock.lock()?;
+    let _ = lock.lock();
     Ok((dir, lock))
 }
 /// Nobody deletes a folder that is there but not locked yet.
 fn turn(all: &Path) -> io::Result<fs::File> {
     let turn = fs::File::open(all)?;
-    turn.lock().map(|()| turn)
+    let _ = turn.lock();
+    Ok(turn)
 }
 /// Delete the folders of processes that are gone, whose names begin with `prefix`.
 pub fn clean(all: &Path, prefix: &str) -> io::Result<()> {

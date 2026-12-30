@@ -15,12 +15,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
+    mem::take,
     path::{Path, PathBuf},
     thread,
 };
 
-/// The variables with which a command finds its tools, if they are not the user's. They follow from the user's own variables,
-/// Cargo's configuration and the target.
+/// The variables with which a command finds its tools, if they are not the user's. They follow from
+/// the user's own variables and Cargo's configuration.
 type Vars = BTreeMap<String, OsString>;
 /// Each names what a command of the build has in its own key.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -49,8 +50,8 @@ pub struct Outside {
     /// What `programs` was. Machines with other ones have their own lists.
     pub made_with: Option<Blob>,
 }
-/// Where nothing counts: `target` was empty, so it follows from the rest, and Cargo never looks for changes in the
-/// packages that it downloaded.
+/// Where nothing counts: `target` was empty, so what is there follows from the rest. And Cargo never
+/// looks for changes in the packages that it downloaded.
 pub struct Within {
     target: PathBuf,
     immutable: Vec<PathBuf>,
@@ -114,13 +115,13 @@ impl Outside {
             vars.retain(|k, v| request.var(k) != Some(v));
             vars
         };
-        let all = std::mem::take(&mut self.compilers).into_iter();
+        let all = take(&mut self.compilers).into_iter();
         self.compilers = all.map(|(c, vars)| (c, other(vars))).collect();
-        let all = std::mem::take(&mut self.targets).into_iter();
+        let all = take(&mut self.targets).into_iter();
         self.targets = all.map(|(t, s, d, vars)| (t, s, d, other(vars))).collect();
-        let all = std::mem::take(&mut self.linkers).into_iter();
+        let all = take(&mut self.linkers).into_iter();
         self.linkers = all.map(|(o, s, d, vars)| (o, s, d, other(vars))).collect();
-        let all = std::mem::take(&mut self.scripts).into_iter();
+        let all = take(&mut self.scripts).into_iter();
         self.scripts = all.map(other).collect();
         let counts = |p: &Path| !within.covers(p);
         self.files.retain(|p| counts(p));

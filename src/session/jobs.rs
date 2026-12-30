@@ -21,15 +21,8 @@ pub(super) fn more(args: &[OsString]) -> (Option<Vec<OsString>>, bool) {
     if !remote::wanted() || env::var_os(TURN).is_some() || own_wrapper(args).is_some() {
         return (None, false);
     }
-    let setting = || {
-        Some(
-            Config::of(args)?
-                .build("jobs")?
-                .0
-                .to_string_lossy()
-                .into_owned(),
-        )
-    };
+    let setting = || Config::of(args)?.build("jobs");
+    let setting = || Some(setting()?.0.to_string_lossy().into_owned());
     if let Some(jobs) = named(args).or_else(setting) {
         return (None, jobs.parse().is_ok_and(|n: usize| n > processors()));
     }

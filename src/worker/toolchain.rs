@@ -296,7 +296,7 @@ pub fn finds_tools(k: &str) -> bool {
         "SDKROOT",
         "TOOLCHAINS",
     ];
-    // Cargo gives this one to programs of its own, and rustc finds its libraries without.
+    // The wrappers are Kiri, and what the user put around it.
     let rustc = k.starts_with("RUSTC_") && !k.ends_with("_WRAPPER");
     named.contains(&k) || rustc || k.starts_with("RUSTUP_") || c_tool(k)
 }
