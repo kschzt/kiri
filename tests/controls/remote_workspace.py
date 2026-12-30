@@ -162,6 +162,8 @@ ASKS = {
     'whole': 'std::fs::read("/proc/self/environ").unwrap().windows(4).any(|w| w == b"APP_")',
     'below': 'go_below()',
     'through': 'std::fs::read_to_string("odd/empty/../file").ok()',
+    # What it leads to is there from the start.
+    'linked': 'std::path::Path::new("odd/linked").exists()',
     'temporary': '(std::env::temp_dir(), std::env::temp_dir().join("cached.bin").exists())',
     'leaves': 'std::fs::write(std::env::temp_dir().join("left"), "x").is_ok()',
     'jobserver': 'std::env::var("MAKEFLAGS").ok()',
@@ -243,6 +245,7 @@ class Workspace:
         (odd / '1').write_text('')
         (odd / 'link').symlink_to('file')
         (odd / 'gone').symlink_to('nowhere')
+        (odd / 'linked').symlink_to('../m_linked/src/lib.rs')
         (self.root / 'm_broken/gone').symlink_to('nowhere')
         # For a processor with 32 bits: exit(42).
         code = bytes.fromhex('b801000000bb2a000000cd80')
