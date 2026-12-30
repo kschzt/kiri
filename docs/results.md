@@ -238,44 +238,52 @@ Of all compiles, 96 % were restored in developers' test and check runs (1,019 ru
 
 ## The whole request at once
 
-30 December 2026, commit [`65f364c1`](https://github.com/kschzt/kiri/commit/65f364c1), which [restores a known build before Cargo looks into its target folder](architecture.md#the-whole-request), against [`6154fd3e`](https://github.com/kschzt/kiri/commit/6154fd3e) without that. `kiri build` of ripgrep and NativeLink on the x86-64 machine with 24 threads. Both versions took turns. Medians, with the fastest and the slowest of three to eleven rounds.
+30 December 2026, commit [`61f2538c`](https://github.com/kschzt/kiri/commit/61f2538c), which [restores a known build before Cargo looks into its target folder](architecture.md#the-whole-request), against [`e813b142`](https://github.com/kschzt/kiri/commit/e813b142) without that. `kiri build` of ripgrep, ruff and NativeLink on the x86-64 machine with 24 threads. Both versions took turns. Medians, with the fastest and the slowest round. Bold: every round was faster than every one before.
 
-With a local store, a folder on the same disk:
+With a local store, a folder on the same disk, three to eleven rounds:
 
 | | ripgrep, before | now | NativeLink, before | now |
 |---|---:|---:|---:|---:|
-| Same source, empty target folder | 0.302 s (0.295–0.316) | **0.166 s** (0.164–0.174) | 2.00 s (1.98–2.00) | **0.86 s** (0.85–0.87) |
-| The same on one processor | 0.663 s (0.655–0.678) | **0.457 s** (0.457–0.461) | 5.23 s (5.22–5.23) | **2.90 s** (2.89–2.90) |
-| Target folder kept, nothing changed | 0.026 s (0.025–0.031) | 0.028 s (0.025–0.034) | 0.198 s (0.194–0.200) | 0.192 s (0.188–0.195) |
-| An edit, empty target folder | 0.631 s (0.612–0.675) | 0.634 s (0.620–0.660) | 7.51 s (7.47–7.53) | 7.57 s (7.51–7.58) |
-| First build, nothing stored | 4.34 s (4.30–4.40) | 4.31 s (4.29–4.43) | | |
+| Same source, empty target folder | 0.301 s (0.284–0.324) | **0.139 s** (0.136–0.147) | 1.99 s (1.96–2.05) | **0.56 s** (0.54–0.57) |
+| The same on one processor | 0.669 s (0.660–0.682) | **0.461 s** (0.461–0.475) | 5.15 s (5.15–5.18) | **2.88 s** (2.87–2.89) |
+| Target folder kept, nothing changed | 0.026 s (0.025–0.029) | 0.026 s (0.026–0.027) | 0.192 s (0.187–0.196) | 0.189 s (0.188–0.196) |
+| An edit, empty target folder | 0.627 s (0.601–0.642) | 0.628 s (0.615–0.812) | 7.47 s (7.42–7.53) | 7.49 s (7.40–7.57) |
+| First build, nothing stored | 4.36 s (4.29–4.43) | 4.39 s (4.36–4.44) | | |
 
 - **What is left is mostly bytes.** In NativeLink that is 2.5 GB in 4,300 files. One processor needs most of its 2.9 s to unpack and check them.
-- **NativeLink's restore varies from store to store.** Within a series the rounds are close together, but with stores that were filled anew the same version took between 0.67 and 0.82 s. We don't know why.
-- **An edit in an empty target folder** takes 3 ms longer in ripgrep and 55 ms in NativeLink, 0.7 %. Kiri asks for the whole request first and doesn't find it, and stores the new one at the end.
 - **NativeLink's first build** was only made to fill the store, so there is no comparison.
 
-With a shared store, ripgrep on a machine that has nothing yet. The store is a NativeLink server on the same machine, once directly and once with 20 ms added to each round trip. Five rounds, in milliseconds:
+With a shared store, on a machine that has nothing yet. The store is a NativeLink server on the same machine, once directly ("near") and once with 20 ms added to each round trip.
 
-| | direct, before | now | 20 ms away, before | now |
+ripgrep, seven rounds, in milliseconds:
+
+| | near, before | now | 20 ms away, before | now |
 |---|---:|---:|---:|---:|
-| Same source | 456 (449–460) | 449 (440–461) | 2,127 (2,117–2,162) | **1,079** (1,072–1,087) |
-| Same source, in CI | 420 (418–424) | 452 (343–466) | 2,216 (2,194–2,240) | **1,145** (1,128–1,159) |
-| Same source, in CI, with a local store too | 551 (542–581) | 645 (626–655) | 2,237 (2,225–2,308) | **1,124** (1,117–1,175) |
-| An edit, in CI | 818 (777–847) | 805 (803–840) | 2,701 (2,671–2,755) | 2,892 (2,843–2,915) |
+| Same source | 459 (444–483) | **331** (230–339) | 2,097 (2,064–2,179) | **964** (935–985) |
+| Same source, in CI | 419 (417–460) | **310** (214–313) | 2,221 (2,187–2,237) | **1,014** (1,001–1,051) |
+| Same source, in CI, with a local store too | 566 (544–840) | **435** (342–443) | 2,242 (2,218–2,276) | **1,030** (987–1,047) |
+| An edit, in CI | 813 (786–1,015) | 806 (787–1,134) | 2,713 (2,672–2,739) | 2,668 (2,627–2,702) |
 
-The same with NativeLink, two rounds, in seconds:
+ruff, four rounds, in seconds:
 
-| | direct, before | now | 20 ms away, before | now |
+| | near, before | now | 20 ms away, before | now |
 |---|---:|---:|---:|---:|
-| Same source | 2.52 (2.50–2.53) | 2.28 (1.98–2.58) | 10.14 (10.08–10.20) | **3.21** (3.17–3.26) |
-| Same source, in CI | 2.37 (2.37–2.38) | **1.90** (1.86–1.93) | 10.17 (10.16–10.18) | **3.22** (3.19–3.25) |
-| Same source, in CI, with a local store too | 2.85 (2.83–2.86) | 3.42 (3.40–3.43) | 10.45 (10.41–10.49) | **4.59** (4.55–4.64) |
-| An edit, in CI | 8.33 (8.33–8.34) | 8.43 (8.36–8.50) | 18.31 (18.24–18.37) | 18.60 (18.56–18.64) |
+| Same source | 1.88 (1.79–1.91) | **1.32** (1.30–1.49) | 8.07 (8.01–8.10) | **2.25** (2.21–2.30) |
+| Same source, in CI | 1.72 (1.67–1.74) | **1.28** (1.25–1.31) | 8.04 (7.96–8.10) | **2.22** (2.19–2.29) |
+| Same source, in CI, with a local store too | 2.34 (2.32–2.37) | **2.02** (1.98–2.09) | 8.29 (8.26–8.33) | **2.89** (2.84–3.01) |
+| An edit, in CI | 4.51 (4.46–4.63) | 4.54 (4.52–4.55) | 10.25 (10.20–10.29) | 10.24 (10.22–10.33) |
 
-- **It pays where the store is far away.** One lookup replaces many that wait for each other.
-- **After an edit Kiri loses in CI** if the store is 20 ms away: 0.19 s in ripgrep, 7 %, and 0.29 s in NativeLink, 1.6 %. In CI `kiri` waits until everything is stored, and the whole request is stored last, after a few more round trips.
-- **With a store next door it also loses** if CI has a local store as well, 0.09 s and 0.57 s for the same source, and in ripgrep 0.03 s without one.
+NativeLink, three rounds, in seconds:
+
+| | near, before | now | 20 ms away, before | now |
+|---|---:|---:|---:|---:|
+| Same source | 2.54 (2.53–2.59) | **1.34** (1.33–1.36) | 10.13 (10.06–10.17) | **2.55** (2.55–2.63) |
+| Same source, in CI | 2.38 (2.35–2.42) | **1.29** (1.25–1.36) | 10.14 (10.06–10.15) | **2.53** (2.52–2.63) |
+| Same source, in CI, with a local store too | 2.76 (2.74–2.78) | **1.79** (1.75–1.85) | 10.38 (10.34–10.39) | **3.09** (3.08–3.13) |
+| An edit, in CI | 8.34 (8.29–8.35) | 8.34 (8.33–8.49) | 18.34 (18.33–18.42) | 18.45 (18.44–18.53) |
+
+- **It pays most where the store is far away.** One lookup replaces many that wait for each other.
+- **An edit gains nothing.** Kiri asks for the whole request first and doesn't find it, and stores the new one at the end. The differences are within the spread, apart from NativeLink with a store 20 ms away: there Kiri loses 0.11 s, 0.6 %. In CI `kiri` waits until everything is stored, and the entry for the whole request goes last. In ruff with a store next door the median is 0.04 s higher, 0.8 %.
 
 ## New build folder, filled cache
 
