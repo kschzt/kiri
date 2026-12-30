@@ -20,7 +20,7 @@ use crate::{
         services::Services,
         stage::Stage,
         state,
-        toolchain::{compiler, described, host, library_dirs, part_of},
+        toolchain::{described, host, is_same_compiler, known_compiler, library_dirs, part_of},
         why::Seen,
     },
     Blob,
@@ -58,6 +58,8 @@ pub struct Compile {
     tools: Blob,
     /// The compiler alone.
     compiler: Blob,
+    /// That of the build's earlier compiles, if nobody has looked at its files again.
+    remembered: Option<Blob>,
     link: Option<Link>,
     doctest: Option<doctest::Names>,
     /// How long it took to identify the tools, in milliseconds.
@@ -120,7 +122,8 @@ impl Compile {
         doctest: Option<doctest::Names>,
     ) -> Result<Self> {
         let (began, digests) = (Instant::now(), &services.digests);
-        let (sys, mut tools) = compiler(digests, given, &given.program)?;
+        let ((sys, mut tools), remembered) = known_compiler(digests, given, &given.program)?;
+        let remembered = remembered.then(|| tools.clone());
         let places = Places::new(given, &unit.out, &sys);
         if given.wrapped() {
             ensure!(part_of(&sys, given)?, "a workspace wrapper");
@@ -175,6 +178,7 @@ impl Compile {
             sys,
             tools,
             compiler,
+            remembered,
             link,
             doctest,
             identified: began.elapsed().as_millis() as u64,
@@ -357,6 +361,11 @@ impl Action for Compile {
         reads: &Inputs,
         after: Option<&Libraries>,
     ) -> Result<(Blob, Seen)> {
+        if let Some(id) = &self.remembered {
+            let (given, digests) = (&self.given, &self.services.digests);
+            let same = is_same_compiler(digests, given, &given.program, id)?;
+            ensure!(same, "the compiler changed");
+        }
         match after {
             Some(after) => {
                 if self.request.watch.is_some() {
