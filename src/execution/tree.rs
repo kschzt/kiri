@@ -17,6 +17,7 @@ pub fn insert(blobs: &mut BTreeMap<Blob, Vec<u8>>, bytes: Vec<u8>) -> Blob {
 #[derive(Default)]
 struct Dir {
     files: BTreeMap<String, (Blob, bool)>,
+    links: BTreeMap<String, String>,
     dirs: BTreeMap<String, Dir>,
 }
 
@@ -25,14 +26,27 @@ const FEW: usize = 8;
 impl Dir {
     /// Take out the topmost folders that hold something of their own, with their paths. A service
     /// stores each folder for itself, and those above them would be others for every action.
-    fn gather(self, path: String, found: &mut Vec<(String, Dir)>) {
+    fn gather(self, path: String, found: &mut Vec<(String, Dir)>, links: &mut Vec<[String; 2]>) {
         if !self.files.is_empty() || self.dirs.is_empty() || self.dirs.len() > FEW {
             return found.push((path, self));
         }
+        links.extend(
+            self.links
+                .into_iter()
+                .map(|(n, to)| [format!("{path}/{n}"), to]),
+        );
         for (name, dir) in self.dirs {
-            dir.gather(format!("{path}/{name}"), found);
+            dir.gather(format!("{path}/{name}"), found, links);
         }
     }
+}
+/// What is still to be done on the worker.
+#[derive(Default)]
+pub struct Moves {
+    /// The paths of the folders, in the order of their numbers.
+    pub folders: Vec<String>,
+    /// Links that are in none of them, each with where it leads.
+    pub links: Vec<[String; 2]>,
 }
 
 /// Every absolute client path `/a/b` appears as `a/b` below the action root.
@@ -69,24 +83,31 @@ impl Inputs {
         self.at(parent)?.files.insert(name, (blob, executable));
         Ok(())
     }
+    /// A symbolic link. Not every service takes one that leads to an absolute path.
+    pub fn link(&mut self, path: &Path, to: &Path) -> Result<()> {
+        let name = path.file_name().and_then(|n| n.to_str());
+        let name = name.context("bad input name")?.to_owned();
+        let to = to.to_str().context("non-UTF-8 input path")?.to_owned();
+        let parent = path.parent().context("input without parent")?;
+        self.at(parent)?.links.insert(name, to);
+        Ok(())
+    }
     /// A file without contents.
     pub fn empty(&mut self, path: &Path) -> Result<()> {
         self.put(path, Blob::bytes(b""), false)
     }
-    /// The same with its folders in `to`, each under a number. Returns the paths that belong to the
-    /// numbers, from 0 on.
-    pub fn gathered(mut self, to: &str) -> (Self, Vec<String>) {
-        let mut found = vec![];
+    /// The same with its folders in `to`, each under a number from 0 on.
+    pub fn gathered(mut self, to: &str) -> (Self, Moves) {
+        let (mut found, mut moves) = (vec![], Moves::default());
         for (name, dir) in std::mem::take(&mut self.root.dirs) {
-            dir.gather(format!("/{name}"), &mut found);
+            dir.gather(format!("/{name}"), &mut found, &mut moves.links);
         }
-        let mut paths = vec![];
         let all = self.root.dirs.entry(to.into()).or_default();
         for (n, (path, dir)) in found.into_iter().enumerate() {
             all.dirs.insert(n.to_string(), dir);
-            paths.push(path);
+            moves.folders.push(path);
         }
-        (self, paths)
+        (self, moves)
     }
     pub fn encode(&self, blobs: &mut BTreeMap<Blob, Vec<u8>>) -> Blob {
         encode(&self.root, blobs)
@@ -109,10 +130,14 @@ fn encode(dir: &Dir, blobs: &mut BTreeMap<Blob, Vec<u8>>) -> Blob {
         digest: Some(blob.into()),
     });
     let directories = directories.collect();
+    let links = dir.links.iter().map(|(name, to)| x::SymlinkNode {
+        name: name.clone(),
+        target: to.clone(),
+    });
     let node = x::Directory {
         files,
         directories,
-        symlinks: vec![],
+        symlinks: links.collect(),
     };
     insert(blobs, node.encode_to_vec())
 }
@@ -132,15 +157,24 @@ mod tests {
             let new = Blob::bytes(package.as_bytes());
             i.put(Path::new(&own), new, false).unwrap();
             i.dir(Path::new("/h/u/ws/target/deps")).unwrap();
+            for (at, to) in [
+                ("/lib", "usr/lib"),
+                ("/h/v", "u"),
+                ("/usr/lib/d.so", "c.so"),
+            ] {
+                i.link(Path::new(at), Path::new(to)).unwrap();
+            }
             let mut blobs = BTreeMap::new();
-            let (i, paths) = i.gathered("k");
+            let (i, moves) = i.gathered("k");
             i.encode(&mut blobs);
-            (blobs, paths)
+            (blobs, moves)
         };
-        let ((one, paths), (two, _)) = (sent("one"), sent("two"));
+        let ((one, moves), (two, _)) = (sent("one"), sent("two"));
         let own = "/h/u/ws/one/src";
         let expected = ["/h/u/reg/a", own, "/h/u/ws/target/deps", "/usr/lib"];
-        assert_eq!(paths, expected);
+        assert_eq!(moves.folders, expected);
+        // The one at the top and the one beside a file are in the tree.
+        assert_eq!(moves.links, [["/h/v", "u"]]);
         // The root, the folder with the numbers and the sources of the package itself.
         let new = two.keys().filter(|b| !one.contains_key(b));
         assert_eq!(new.count(), 3);
