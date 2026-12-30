@@ -11,7 +11,7 @@ The first release. Type `kiri` where you would type `cargo`, and what was compil
 - **After an edit** in an empty target folder, rustc goes on from the [incremental state](docs/cache.md#incremental-builds) of the most similar sources that a store has.
 - **A local store without any setting,** at most 10 GB, in your cache folder.
 - **A shared store** with `KIRI_STORE_URL`: any service with the Remote Execution API, or a folder.
-- **Remote workers** with `KIRI_REMOTE=on`, on Linux. Results have the same keys as local ones, so everyone shares them.
+- **Remote workers** with `KIRI_REMOTE=on`, on Linux, for compiles, links, Clippy and build scripts. Results have the same keys as local ones, so everyone shares them.
 - **For CI:** with `CI` set, `kiri` ends when everything is stored. With `KIRI_SAVE=later`, `kiri finish` waits instead, once for the whole job.
 - **Why something was compiled:** `kiri build -v` names the input that changed.
 
