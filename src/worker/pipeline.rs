@@ -870,12 +870,17 @@ impl<'a> Parcel<'a> {
         db.file(group, key, selector, 0)?;
         let (digests, newest) = (&services.digests, ("list/1", selector));
         let seen = digests.recall::<Time>(&newest);
+        let result = async {
+            let there = db.whole(std::slice::from_ref(key), self.dir).await;
+            if there.is_ok_and(|w| w == [true]) {
+                return Ok(());
+            }
+            let (files, streams) = (&self.files, self.streams);
+            db.publish(key, files, streams, self.dir).await
+        };
         // At the same time, so that what is stored for the first time takes no longer.
-        let whole = db.whole(std::slice::from_ref(key), self.dir);
-        let (there, more) = join(whole, self.more_lists(db)).await;
-        if !there.is_ok_and(|w| w == [true]) {
-            db.publish(key, &self.files, self.streams, self.dir).await?;
-        }
+        let (stored, more) = join(result, self.more_lists(db)).await;
+        stored?;
         let _turn = digests.turn(&format!("list-{}", &selector.hash[..2]));
         let last = digests.recall::<Time>(&newest);
         // Asked again now that no other process here changes it.
@@ -928,8 +933,8 @@ impl<'a> Parcel<'a> {
         Ok(Some(others.into_iter().take(LISTS - 1).collect()))
     }
 }
-/// Store the result of `action` that is made of `parts`, whose contents every store must have
-/// already, and of the files of `action` in `stage`.
+/// Store the result of `action` that is made of `parts`, whose contents are stored already, and
+/// of the files of `action` in `stage`.
 pub fn publish<A: Action>(
     services: &Services,
     action: &A,
@@ -945,7 +950,6 @@ pub fn publish<A: Action>(
         bound: bound.clone(),
     };
     fs::write(stage.join(A::LIST), serde_json::to_vec(&list)?)?;
-    let there: BTreeSet<_> = parts.iter().map(|i| i.contents.clone()).collect();
     let mut files = stage.items(action.names())?;
     files.extend(parts);
     let key = places.bind(key, &bound)?;
@@ -957,13 +961,8 @@ pub fn publish<A: Action>(
         streams: &Streams::default(),
         dir: stage.dir(),
     };
-    services.stores.everywhere(
-        async |db| {
-            ensure!(db.has(&there).await?, "a part of it is gone");
-            parcel.publish(services, db).await
-        },
-        |_, _| (),
-    )
+    let send = async |db: &Store| parcel.publish(services, db).await;
+    services.stores.everywhere(send, |_, _| ())
 }
 /// The mode and the contents of each file of a result.
 fn described<A: Action>(action: &A, stage: &Stage) -> Result<BTreeMap<String, (u32, Blob)>> {
