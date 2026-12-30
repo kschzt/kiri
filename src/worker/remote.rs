@@ -14,7 +14,7 @@ use super::{
     asked,
     digest::{each, Digests},
     executor::{Request, Run},
-    files::writable,
+    files::{modified, writable},
     kinds::compile::{package_variable, read_by_rustc},
     linker::VARIABLES,
     pieces,
@@ -39,7 +39,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
-    ffi::{OsStr, OsString},
+    ffi::{CString, OsStr, OsString},
     fs,
     future::Future,
     io::{self, Read},
@@ -47,7 +47,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitStatus,
     sync::Arc,
-    time::{Duration, Instant, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use tempfile::TempDir;
 
@@ -92,8 +92,9 @@ pub fn on_worker() -> io::Result<i32> {
         .map_err(io::Error::other)?;
     Ok(0)
 }
-/// `list` has a mode, a time and a path for each file. A service gives all files the same mode,
-/// and may share them with other actions. So each of these becomes one of its own.
+/// `list` has a mode, a time and a path for each, folders after what is in them. A service gives
+/// all files the same mode, and may share them with other actions. So each of these becomes one
+/// of its own.
 fn own(list: &[u8]) -> io::Result<()> {
     let bad = || io::Error::other("the list of files is not whole");
     for line in list.split(|b| *b == 0).filter(|l| !l.is_empty()) {
@@ -107,13 +108,26 @@ fn own(list: &[u8]) -> io::Result<()> {
             return Err(bad());
         };
         let path = Path::new(OsStr::from_bytes(parts.next().ok_or_else(bad)?));
-        let new = path.with_file_name(".kiri-own");
-        // Not `fs::copy`, which takes the mode along.
-        io::copy(&mut fs::File::open(path)?, &mut fs::File::create(&new)?)?;
-        let file = fs::File::open(&new)?;
-        file.set_modified(UNIX_EPOCH + Duration::new(s, ns as u32))?;
-        file.set_permissions(fs::Permissions::from_mode(mode as u32))?;
-        fs::rename(&new, path)?;
+        let kind = fs::symlink_metadata(path)?.file_type();
+        if kind.is_file() {
+            let new = path.with_file_name(".kiri-own");
+            // Not `fs::copy`, which takes the mode along.
+            io::copy(&mut fs::File::open(path)?, &mut fs::File::create(&new)?)?;
+            fs::rename(&new, path)?;
+        }
+        if !kind.is_symlink() {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode as u32))?;
+        }
+        let name = CString::new(path.as_os_str().as_bytes())?;
+        let time = libc::timespec {
+            tv_sec: s as _,
+            tv_nsec: ns as _,
+        };
+        let (at, link) = (libc::AT_FDCWD, libc::AT_SYMLINK_NOFOLLOW);
+        // Safety: the name ends with a zero, and there are two times.
+        if unsafe { libc::utimensat(at, name.as_ptr(), [time; 2].as_ptr(), link) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
     Ok(())
 }
@@ -138,12 +152,12 @@ const STRANGE: &str = "strange";
 const TRIED: &str = "tried";
 const ASKS: &str = "asks";
 const LISTED: &str = "listed";
-/// what the programs asked for that it started, and those of them that nobody hears; and whether
-/// it read all variables at once.
+/// what the programs asked for that it started, and those of them that nobody hears.
 const HEARD: &str = "heard";
 const MADE: &str = "made";
 const UNHEARD: &str = "unheard";
-const ALL: &str = "all";
+/// The list for `own`.
+const FILES: &str = "/.kiri/files";
 /// The names in folders in their order here, for `watch`.
 const ORDER: &str = "/.kiri/order";
 /// What `uname` says here, for `watch`.
@@ -294,7 +308,7 @@ pub async fn ask(service: Arc<Remote>, pool: &Pool) -> Result<()> {
         split: vec![],
         after: "",
         hears: true,
-        own: None,
+        own: false,
     };
     let (inputs, folders) = inputs(&sent, &digests)?;
     let vars = environment(&request, &[]);
@@ -385,8 +399,8 @@ fn script(
              --wd={cwd} {KIRI} {args} </dev/null"
         )
     };
-    if let Some(own) = &order.own {
-        let own = inside("", &format!("{OWN} {}", quote(own)));
+    if order.own {
+        let own = inside("", &format!("{OWN} {FILES}"));
         enter += &format!("{own} || exit 1\n");
         let tops = tops(sent, order.out).into_iter();
         let tops = tops.map(|p| path(&p)).collect::<Result<Vec<_>>>()?;
@@ -486,15 +500,11 @@ struct Errand<'a> {
     /// Sources of dependencies that were left out.
     left: BTreeSet<PathBuf>,
     vars: BTreeMap<String, String>,
-    /// Those that it gets once it asks for them.
-    later: BTreeMap<String, String>,
-    /// Where it is known which of those others asked for.
-    names: Option<Blob>,
     /// If it may start programs: those that only hand on the variables which they do not ask for.
     compilers: Option<BTreeSet<PathBuf>>,
     /// What only this command knows of: its package, and the like.
     own: Vec<PathBuf>,
-    /// The beginnings of paths that it writes and that are brought here. What is there now
+    /// The beginnings of real paths that it writes and that are brought here. What is there now
     /// says nothing.
     writes: Vec<PathBuf>,
     /// It lists these for what it was sent. What else is there does not belong to it.
@@ -522,9 +532,9 @@ struct Order<'a> {
     after: &'a str,
     /// Whether a variable stays here, so that somebody has to hear what it asks for.
     hears: bool,
-    /// If it can start anything: the list for `own`. Then it also finds the system closed, as
-    /// far as this user may not write to it here.
-    own: Option<String>,
+    /// Whether it can start anything. Then files have their own modes and times, and it finds the
+    /// system closed, as far as this user may not write to it here.
+    own: bool,
 }
 /// What `watch` told about a run.
 #[derive(Default)]
@@ -545,7 +555,6 @@ struct Told {
     asked: Option<Vec<String>>,
     heard: Vec<String>,
     unheard: Vec<OsString>,
-    all: bool,
 }
 impl Told {
     fn new(seen: &[u8]) -> Result<Self> {
@@ -577,7 +586,6 @@ impl Told {
             asked: part(ASKED).ok().map(texts),
             heard: part(HEARD).map(texts).unwrap_or_default(),
             unheard: part(UNHEARD).unwrap_or_default(),
-            all: part(ALL).is_ok(),
         })
     }
 }
@@ -602,8 +610,6 @@ impl<'a> Errand<'a> {
             sent: Sent::default(),
             left: BTreeSet::new(),
             vars: BTreeMap::new(),
-            later: BTreeMap::new(),
-            names: None,
             compilers: None,
             own: vec![],
             writes: vec![],
@@ -632,10 +638,7 @@ impl<'a> Errand<'a> {
     /// Whether other commands may send it too, also those of other projects: a part of the
     /// system that this user can read.
     fn is_shared(&self, p: &Path) -> bool {
-        let system = ["/usr", "/lib", "/lib64", "/opt", "/etc"].map(Path::new);
-        let system = system.iter().chain([&self.sys]).any(|d| p.starts_with(d));
-        let own = self.own.iter().any(|d| p.starts_with(d));
-        system && !own && fs::File::open(p).is_ok()
+        self.is_system(p) && fs::File::open(p).is_ok()
     }
     /// Commands with the same key send these too, also in later builds.
     fn learn(&self, key: &Blob, paths: impl IntoIterator<Item = OsString>) {
@@ -653,7 +656,7 @@ impl<'a> Errand<'a> {
     async fn run(
         &mut self,
         order: &mut Order<'_>,
-        around: impl Fn(&[OsString]) -> BTreeSet<OsString>,
+        around: impl Fn(&Sent, &[OsString]) -> BTreeSet<OsString>,
     ) -> Result<(Done, Told)> {
         let digests = &self.services.digests;
         let (mut since, mut rounds) = (self.began, 0);
@@ -667,11 +670,10 @@ impl<'a> Errand<'a> {
             self.sent.look(&self.request.cwd)?;
             self.sent.look(order.out)?;
             let (mut inputs, folders) = inputs(&self.sent, digests)?;
-            if order.own.is_some() {
-                let list = self.tmp.path().join("order");
+            if order.own {
                 self.ordered = self.sent.listed.clone();
-                fs::write(&list, script::order(&self.ordered))?;
-                self.extra.insert(ORDER.into(), list);
+                self.tell(ORDER, script::order(&self.ordered))?;
+                self.tell(FILES, self.modes()?)?;
             }
             for (at, from) in &self.extra {
                 let digest = digests.of(from)?;
@@ -696,7 +698,6 @@ impl<'a> Errand<'a> {
             let mut new = self.lacks(&told.looked)?;
             if self.compilers.is_some() {
                 new.extend(self.lists_alike(&told, new.is_empty())?);
-                new.extend(self.wants(&told, new.is_empty())?);
             }
             // It fails with a source that its message quotes too. Any other file of a dependency
             // it can only include itself.
@@ -709,7 +710,7 @@ impl<'a> Errand<'a> {
                     rounds < self.rounds,
                     "it lacked files in {rounds} runs: {lacked:?}"
                 );
-                let more = around(&new);
+                let more = around(&self.sent, &new);
                 for p in &more {
                     let _ = self.sent.look(p);
                 }
@@ -718,8 +719,12 @@ impl<'a> Errand<'a> {
                 self.learn(&self.tools, more);
                 continue;
             }
+            // Then it was ended there, and may not have come to the rest.
             if let Some(what) = told.strange.first() {
                 bail!("{}", what.display());
+            }
+            if self.compilers.is_some() {
+                self.wants(&told)?;
             }
             // It may be the lack of something, which a program can report in any words.
             let error = String::from_utf8_lossy(&done.stderr);
@@ -728,39 +733,38 @@ impl<'a> Errand<'a> {
                 let at = self.sent.real(Path::new(p));
                 let same = || told.gone.contains(p) && fs::symlink_metadata(&at).is_err();
                 let listed = p.as_bytes().ends_with(b"/");
-                let asks = is_special(&at);
-                let given = order.own.is_some() && script::SHOWN.iter().any(|p| at == Path::new(p));
-                if asks && differs(&at, listed) && !given && !same() {
+                let given = script::SHOWN.iter().any(|p| at == Path::new(p));
+                let given = given && self.extra.contains_key(&shown(&at));
+                if is_special(&at) && differs(&at, listed) && !given && !same() {
                     bail!("it asks about the machine: {}", at.display());
                 }
             }
             if self.compilers.is_some() {
                 self.asks_alike(&told)?;
             }
-            let scripts = order.own.is_some();
+            let scripts = order.own;
             // It found the system closed only if it can start anything.
             for [p, may] in told.tried.iter().filter(|_| scripts) {
-                let at = self.sent.real(Path::new(p));
-                let own = is_special(&at) || self.is_written(p) || self.is_written(at.as_os_str());
                 ensure!(
-                    own || *may == *format!("{:?}", writable(Path::new(p))),
+                    self.is_written(p) || *may == *format!("{:?}", writable(Path::new(p))),
                     "it tries to change {}, and not the same users may do that there",
                     p.display()
                 );
             }
             // A linker asks whether it may write there. What it makes in it is gone again.
             let temporary = self.request.var("TMPDIR").unwrap_or("/tmp".as_ref());
+            let temporary = self.sent.real(Path::new(temporary));
             // Then it was refused there too.
             let refused = |p: &OsString| scripts && writable(Path::new(p)) == (false, false);
             let changed = told
                 .changed
                 .iter()
-                .filter(|p| *p != temporary && !refused(p));
+                .filter(|p| **p != *temporary && !refused(p));
             for p in changed {
                 let at = self.sent.real(Path::new(p));
                 let fine = match is_special(&at) {
                     true => !differs(&at, false),
-                    false => self.is_written(p) || self.is_written(at.as_os_str()),
+                    false => self.is_written(p),
                 };
                 ensure!(fine, "it writes to {}, which would stay there", p.display());
             }
@@ -773,16 +777,25 @@ impl<'a> Errand<'a> {
         let own: BTreeSet<_> = self.listed.iter().map(|d| self.sent.real(d)).collect();
         let listed = |p: &OsString| p.as_bytes().ends_with(b"/") && own.contains(Path::new(p));
         let looked = looked.iter().filter(|p| !listed(p));
-        let looked: Vec<_> = looked.filter(|p| !self.is_written(p)).cloned().collect();
+        let looked: Vec<_> = looked.cloned().collect();
         let mut new = vec![];
         for p in looked {
+            // Each of these adds the links on the way.
+            let before = self.sent.count;
+            let written = self.is_written(&p);
+            if written && self.sent.count == before {
+                continue;
+            }
             ensure!(
                 !is_closed(Path::new(&p)),
                 "this user may not look there: {}",
                 Path::new(&p).display()
             );
-            // First, as the other one adds the links on the way too.
-            if self.sent.look(&p)? || !self.sent.whole(Path::new(&p)) {
+            if !written {
+                self.sent.look(&p)?;
+            }
+            let whole = written || self.sent.whole(Path::new(&p));
+            if self.sent.count > before || !whole {
                 let at = Path::new(&p);
                 ensure!(
                     self.sent.whole(at),
@@ -822,10 +835,42 @@ impl<'a> Errand<'a> {
         self.learn(&self.tools, shared);
         Ok(new)
     }
-    /// Whether this path is one of those that it writes to, or only the worker's.
-    fn is_written(&self, p: &OsStr) -> bool {
-        let begins = |w: &PathBuf| p.as_bytes().starts_with(w.as_os_str().as_bytes());
-        is_special(Path::new(p)) || self.writes.iter().any(begins)
+    /// Whether this path leads to one that it writes to, or that is only the worker's.
+    fn is_written(&mut self, p: &OsStr) -> bool {
+        let mut at = self.sent.real(Path::new(p));
+        if p.as_bytes().ends_with(b"/") {
+            at.push("");
+        }
+        let at = at.as_os_str().as_bytes();
+        let begins = |w: &PathBuf| at.starts_with(w.as_os_str().as_bytes());
+        is_special(Path::new(OsStr::from_bytes(at))) || self.writes.iter().any(begins)
+    }
+    /// The worker has this file with this text.
+    fn tell(&mut self, at: &str, text: Vec<u8>) -> Result<()> {
+        let from = self.tmp.path().join(at.replace('/', "."));
+        fs::write(&from, text)?;
+        self.extra.insert(at.into(), from);
+        Ok(())
+    }
+    /// For `own`: how all is here that was sent and is no part of the system.
+    fn modes(&self) -> Result<Vec<u8>> {
+        let mut list = vec![];
+        let all = self.sent.all().into_iter().filter(|p| !self.is_system(p));
+        // Each before the folder that it is in.
+        for p in all.rev().filter(|p| !self.sent.names.contains(*p)) {
+            let m = fs::symlink_metadata(p)?;
+            let (mode, (s, ns)) = (m.permissions().mode() & 0o7777, modified(&m));
+            list.extend(format!("{mode:o} {s} {ns} ").bytes());
+            list.extend(p.as_os_str().as_bytes());
+            list.push(0);
+        }
+        Ok(list)
+    }
+    /// Whether it belongs to what is installed here for all.
+    fn is_system(&self, p: &Path) -> bool {
+        let system = ["/usr", "/lib", "/lib64", "/opt", "/etc"].map(Path::new);
+        let system = system.iter().chain([&self.sys]).any(|d| p.starts_with(d));
+        system && !self.own.iter().any(|d| p.starts_with(d))
     }
     /// An error if a variable that is set here can have been read, and the worker did not get
     /// it; or a program ran that is no part of rustc. Only names are told: the value may be a
@@ -903,6 +948,10 @@ fn is_closed(p: &Path) -> bool {
         Ok(_) => false,
         Err(e) => denied(e),
     }
+}
+/// Where the worker has the file at this path as it is here.
+fn shown(p: &Path) -> PathBuf {
+    PathBuf::from(format!("/.kiri{}", p.display()))
 }
 /// Whether the answer here may be another one. rustc and linkers look at themselves, and at
 /// how much memory and how many processors they may use.

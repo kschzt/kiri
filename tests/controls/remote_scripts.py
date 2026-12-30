@@ -33,6 +33,8 @@ fn out(name: &str) -> PathBuf { Path::new(&env::var("OUT_DIR").unwrap()).join(na
 fn run(c: &mut Command) { assert!(c.status().unwrap().success()); }
 fn said(c: &mut Command) -> String { String::from_utf8(c.output().unwrap().stdout).unwrap().trim().replace('\\n', "|") }
 fn cc(from: &str, to: &str, more: &[&str]) { run(Command::new("cc").arg(from).arg("-o").arg(out(to)).args(more)) }
+/// The way from OUT_DIR to the folder above the target directory, whose layout is Cargo's.
+fn up() -> String { "../".repeat(out("").ancestors().take_while(|d| !d.ends_with("target")).count()) + "../" }
 fn names(d: &str) -> Vec<String> {
     fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
 }
@@ -57,6 +59,9 @@ SCRIPTS = {
         run(&mut Command::new(Path::new(&made).join("sc_link")));
         fs::copy(Path::new(&made).join("sc_n.o"), out("sc_again")).unwrap();
         println!("cargo::warning={}", Path::new(&made).join("sc_dir").is_dir());''',
+    # A folder of the user that is called like the one of a build script, with a private file beside it.
+    'vendors': 'println!("cargo::metadata=include={}/out/vendor", env::var("HOME").unwrap());',
+    'uses_vendor': 'println!("cargo::warning={}", Path::new(&env::var("DEP_SC_V_INCLUDE").unwrap()).join("v.h").exists());',
     # A copy has the mode of the original, and the next run writes over it.
     'copies': '''
         fs::copy("data.txt", out("sc_copy")).unwrap();
@@ -77,6 +82,7 @@ SCRIPTS = {
     'takes_all': 'println!("cargo::warning={}", env::vars().filter(|v| v.0.starts_with("SC_")).count());',
     # A tool that only this machine has under this name.
     'finds': 'println!("cargo::warning={}", said(&mut Command::new("make")));',
+    'pipes': 'println!("cargo::warning={}", said(Command::new("tac").arg("Cargo.toml")));',
     'shells': 'println!("cargo::warning={}", said(Command::new("sh").args(["-c", "echo $(id -u) $(id -g) $SC_FLAG"])));',
     # What `make install` does, and what asks about disks and attributes on the way.
     'installs': '''
@@ -109,6 +115,27 @@ SCRIPTS = {
     'tries': '''
         println!("cargo::warning={:?}", (fs::write("/usr/sc_file", "x").is_ok(), fs::write("/etc/hostname", "x").is_ok(),
             fs::create_dir("/usr/lib/sc_dir").is_ok(), fs::write("/sc_file", "x").is_ok()));''',
+    # It has what a link leads to, and asks for the link.
+    'linked': 'println!("cargo::warning={}", Path::new("../odd/to_linked").exists());',
+    # Paths that begin with OUT_DIR and lead elsewhere, to a file of this machine.
+    'reads_above': '''
+        let up = up() + "note.txt";
+        let cat = said(Command::new("cat").arg(&up).current_dir(out("")));
+        println!("cargo::warning={:?} {cat}", fs::read_to_string(out(&up)).unwrap());''',
+    'writes_above': 'fs::write(out(&(up() + "target/debug/sc_above")), "x").unwrap();',
+    'writes_by_link': '''
+        let debug = out("").ancestors().find(|d| d.ends_with("debug")).unwrap().to_owned();
+        std::os::unix::fs::symlink(debug, out("sc_up")).unwrap();
+        fs::write(out("sc_up/sc_by_link"), "x").unwrap();''',
+    # The modes and times of files, links and folders, of the package and beside it.
+    'archives': '''
+        let say = "cp -rP ../odd/kept own $OUT_DIR && tar -C .. -cf $OUT_DIR/sc_tar odd/kept archives/own && cd $OUT_DIR && stat -c '%n %a' kept kept/sub kept/sub/y own own/sub own/sub/x > sc_copy && cd - > /dev/null && stat -c '%n %a %y' ../odd/kept ../odd/kept/* ../odd/kept/sub/y own own/* own/sub/x > $OUT_DIR/sc_list";
+        run(Command::new("sh").args(["-c", say]));''',
+    # What it reads first says that it runs here. It must not work there until its end.
+    'works': '''
+        let any = fs::read_to_string("/proc/cpuinfo").is_ok();
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        println!("cargo::warning={any}");''',
     'writes': 'fs::write("made.txt", "made").unwrap();',
     'closed': 'println!("cargo::warning={}", fs::read_dir("../../closed_to_all").is_ok());',
     'tuned': 'cc("n.c", "sc_n.o", &["-c", NATIVE]);',
@@ -126,16 +153,17 @@ MORE = {
     'native/n.h': '#define N 40\n',
     'native/main.c': '#include <stdlib.h>\nint main(void) { return EXIT_SUCCESS; }\n',
     'native/empty/x/y': '',
-    'copies/data.txt': 'data',
+    'copies/data.txt': 'data', 'note.txt': 'a note', 'archives/own/sub/x': 'x', 'odd/kept/sub/y': 'y', 'linked/data.txt': 'x',
     'hears_tool/gets.c': GETS, 'silent/gets.c': GETS,
     'tuned/n.c': 'int n(void) { return 1; }\n', 'tuned_by_file/n.c': 'int n(void) { return 1; }\n',
     **{f'lists/many/{uuid.uuid4().hex[:n % 9 + 3]}{n}': '' for n in range(60)},
     **{f'lists_more/many/a_long_name_of_a_file_{n}': '' for n in range(3000)},
 }
 # These ask what a worker cannot answer, or do there what it cannot bring here.
-HERE = {'copies_system', 'leaves', 'writes', 'closed', 'tuned', 'tuned_by_file', 'host', 'first', 'group', 'lists_more'}
+HERE = {'writes_above', 'writes_by_link', 'works', 'copies_system', 'leaves', 'writes', 'closed', 'tuned', 'tuned_by_file', 'host', 'first', 'group', 'lists_more'}
+WRITTEN = {'writes_above': 'sc_above', 'writes_by_link': 'sc_by_link'}
 # With variables of the user that stay here.
-UNHEARD = {'installs', 'names_it', 'declares_it', 'asks_it', 'takes_all', 'shells', 'becomes', 'hears_tool', 'silent', 'probes', 'waits', 'finds'}
+UNHEARD = {'archives', 'installs', 'names_it', 'declares_it', 'asks_it', 'takes_all', 'shells', 'becomes', 'hears_tool', 'silent', 'probes', 'waits', 'finds'}
 FILES.clear()
 DEPENDS.clear()
 FILES['Cargo.toml'] = '[workspace]\nresolver = "2"\nmembers = ["*"]\nexclude = ["target", "odd", "m_broken"]\n'
@@ -145,7 +173,7 @@ for name, text in SCRIPTS.items():
     end = '' if name in ('declares_it', 'becomes') else '\n    println!("cargo::rerun-if-changed=.");'
     FILES[f'{name}/build.rs'] = START + f'const NATIVE: &str = "{NATIVE}";\nfn main() {{\n{text}{end}\n}}\n'
     FILES[f'{name}/src/lib.rs'] = f'pub fn {name}() {{}}\n'
-    DEPENDS[name] = ['native'] if name == 'after' else []
+    DEPENDS[name] = {'after': ['native'], 'uses_vendor': ['vendors']}.get(name, [])
 
 
 def outs(ws):
@@ -184,8 +212,22 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
     ws = Workspace(top, worker, sdk, url, instance)
     for name, text in MORE.items():
         ws.write(name, text)
-    manifest = ws.root / 'native/Cargo.toml'
-    manifest.write_text(manifest.read_text().replace('[dependencies]', 'links = "sc_n"\n[dependencies]'))
+    (ws.root / 'odd/to_linked').symlink_to('../linked/data.txt')
+    for n, (path, mode) in enumerate((('odd/kept/sub/y', 0o664), ('odd/kept/sub', 0o2750), ('odd/kept', 0o750),
+                                      ('archives/own/sub/x', 0o755), ('archives/own/sub', 0o775), ('archives/own', 0o750))):
+        (ws.root / path).chmod(mode)
+        if path.endswith('sub'):
+            (ws.root / path).with_name('link').symlink_to('sub')
+            os.utime((ws.root / path).with_name('link'), (1e9, 1e9), follow_symlinks=False)
+        os.utime(ws.root / path, (1.1e9 + n, 1.1e9 + n))
+    # Whoever opens it waits for somebody to write.
+    os.mkfifo(ws.root / 'pipes/pipe')
+    for name, links in (('native', 'sc_n'), ('vendors', 'sc_v')):
+        manifest = ws.root / name / 'Cargo.toml'
+        manifest.write_text(manifest.read_text().replace('[dependencies]', f'links = "{links}"\n[dependencies]'))
+    ws.write('../out/vendor/v.h', '')
+    ws.write('../out/private/key', TOKEN)
+    (top / 'out/private/key').chmod(0o600)
     (top / 'closed_to_all').mkdir(mode=0)
     (top / 'bin').mkdir()
 
@@ -206,12 +248,13 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
         other = set(messages) ^ set(remote_messages)
         assert code == 0 and not other, (other, reasons(rows))
         got = outs(ws)
+        assert all((ws.root / 'target/debug' / f).exists() for n, f in WRITTEN.items() if n in names), reasons(rows)
         assert got == left, ({k: (left.get(k), got.get(k)) for k in left | got if left.get(k) != got.get(k)}, reasons(rows))
         declined, there = scripts(rows, 'script_remote_declined'), scripts(rows, 'script_remote')
         assert there | declined == set(names) and not there & declined, reasons(rows)
         assert declined == here, (declined ^ here, reasons(rows))
         told = {r['package']: r['reason'] for r in rows if r['phase'] == 'script_remote_declined'}
-        rounds = {r['package']: r['rounds'] for r in rows if r['phase'] == 'script_remote'}
+        rounds = {r['package']: r.get('rounds', r['remote_ms']) for r in rows if r['phase'] in ('script_remote', 'script_remote_declined')}
         code, local_messages, _, rows = ws.build(remote=False, only=only, **more)
         assert code == 0 and set(local_messages) == set(messages) and outs(ws) == left, local_messages
         assert scripts(rows, 'script_hit') >= there, (there - scripts(rows, 'script_hit'), reasons(rows))
@@ -226,7 +269,10 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
     if (top / 'closed_to_all').stat().st_uid == 0:
         HERE.discard('closed')
     messages, told, rounds = same(SCRIPTS, HERE)
-    words = {'copies_system': 'nobody may write', 'leaves': 'goes on', 'writes': 'writes to', 'closed': 'may not look', 'tuned': 'processor', 'tuned_by_file': 'processor',
+    for folder in kept_in:
+        assert not received(folder, {TOKEN}), 'the service has the private file'
+    assert rounds['works'] < 8000, rounds
+    words = {'writes_above': 'writes to', 'writes_by_link': 'writes to', 'works': '/proc/cpuinfo', 'copies_system': 'nobody may write', 'leaves': 'goes on', 'writes': 'writes to', 'closed': 'may not look', 'tuned': 'processor', 'tuned_by_file': 'processor',
              'host': '/proc/cpuinfo', 'first': '/comm', 'group': 'how much of the machine', 'lists_more': 'lists'}
     for name in HERE:
         assert words[name] in told[name], (name, told[name])
