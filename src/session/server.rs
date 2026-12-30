@@ -69,11 +69,14 @@ fn place() -> Option<(Process, PathBuf)> {
     })
 }
 /// The Cargo process that started this one. Another wrapper, or a build script, may stand
-/// between them.
+/// between them. None if it was killed: then the system has given this process to another
+/// parent, which can run for as long as the machine.
 fn cargo() -> Option<Process> {
     let cargo = env::var_os("CARGO").and_then(|p| fs::canonicalize(p).ok());
     let found = above().find(|p| cargo.is_some() && p.program() == cargo);
-    found.or_else(|| above().next())
+    let group = |pid| unsafe { libc::getpgid(pid) };
+    let parent = above().next();
+    found.or_else(|| parent.filter(|p| group(p.pid as i32) == group(0)))
 }
 /// The processes that this one runs below, the nearest first.
 fn above() -> impl Iterator<Item = Process> {
