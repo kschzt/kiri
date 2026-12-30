@@ -291,7 +291,9 @@ impl Whole {
         let mut there = vec![to];
         if let Form::Script(program) = &f.form {
             let to = new.join(program);
-            launcher::copy(self.services, &self.target.join(program), &to)?;
+            // Another build may start the shared one just now, and macOS kills a program whose
+            // file changes then. Here most scripts do not run.
+            launcher::another(&to)?;
             fs::set_permissions(&to, mode)?;
             there.push(to);
         }
@@ -374,7 +376,14 @@ impl State {
                 _ => path.parent(),
             });
         }
+        let mut records = BTreeSet::new();
         for profile in self.profiles()? {
+            // One for each command, in an older layout. The newer one has the outputs beside.
+            let all = inside(&profile.join(".fingerprint")).unwrap_or_default();
+            records.extend(all.iter().filter_map(|(p, _)| {
+                let (_, id) = p.file_name()?.to_str()?.rsplit_once('-')?;
+                Some(format!("-{id}"))
+            }));
             let mut todo = vec![profile.join(".fingerprint"), profile.join("build")];
             while let Some(dir) = todo.pop() {
                 if outputs.contains(&Some(&*dir)) || !dir.exists() {
@@ -407,6 +416,21 @@ impl State {
                     .map(|(p, _)| p),
             );
         }
+        // Some libraries have no such number in their names, so only count.
+        let paths = |p: &Part| {
+            let all = p.files.values().map(|(path, ..)| path).chain(&p.text);
+            all.map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let paths: Vec<_> = self.parts.iter().map(paths).collect();
+        let of = |id: &String, all: &Vec<String>| all.iter().any(|p| p.contains(id));
+        let foreign = |id: &&String| !paths.iter().any(|all| of(id, all));
+        let without = |all: &&Vec<String>| !records.iter().any(|id| of(id, all));
+        let (foreign, without) = (
+            records.iter().filter(foreign).count(),
+            paths.iter().filter(without).count(),
+        );
+        ensure!(foreign <= without, "another build has records here");
         // Cargo writes this only into a folder that it makes itself.
         found.extend(Some(target.join("CACHEDIR.TAG")).filter(|p| p.is_file()));
         let stage = Stage::new(&self.whole.services.space)?;

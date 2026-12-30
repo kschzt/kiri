@@ -78,6 +78,10 @@ pub fn copy(services: &Services, program: &Path, to: &Path) -> Result<()> {
     if cfg!(target_os = "macos") {
         return checked(services, program, to);
     }
+    another(to)
+}
+/// The same, with a file that no other folder shares.
+pub fn another(to: &Path) -> Result<()> {
     // Its own file may be gone: a session can start from a launcher that is compiled anew.
     fs::copy(own_program()?, to)?;
     Ok(())
