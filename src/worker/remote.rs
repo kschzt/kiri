@@ -550,8 +550,8 @@ impl<'a> Errand<'a> {
         let looked: Vec<_> = looked.filter(|p| !self.is_written(p)).cloned().collect();
         let mut new = vec![];
         for p in looked {
-            let whole = self.sent.whole(Path::new(&p));
-            if self.sent.look(&p)? || !whole {
+            // First, as the other one adds the links on the way too.
+            if self.sent.look(&p)? || !self.sent.whole(Path::new(&p)) {
                 let at = Path::new(&p);
                 ensure!(
                     self.sent.whole(at),
