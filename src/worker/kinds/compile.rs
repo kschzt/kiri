@@ -21,7 +21,7 @@ use crate::{
         pipeline::Action,
         places::{Bound, Places},
         processor::{self, native},
-        remote::Job,
+        remote::{Compile as There, Job},
         rustc::{parse, state_root, values, without_state_folder, Unit},
         services::Services,
         stage::Stage,
@@ -207,7 +207,7 @@ impl Compile {
         listing(&self.given, &self.unit, self.printed())
     }
     /// What a worker needs for it.
-    fn elsewhere(&self) -> Result<Job<'_>> {
+    fn elsewhere(&self) -> Result<There<'_>> {
         // It makes this compile quicker, and a worker would start from nothing. This comes
         // first: the rest takes time that is lost if the compile runs here.
         ensure!(
@@ -228,7 +228,7 @@ impl Compile {
             true => macro_inputs(&self.given, &self.unit, self.printed())?.0,
             false => Default::default(),
         };
-        Ok(Job {
+        Ok(There {
             request: &self.request,
             unit: &self.unit,
             sys: &self.sys,
@@ -451,7 +451,9 @@ impl Action for Compile {
         self.metadata().for_each(|p| self.services.made.remove(&p));
     }
     fn job(&self) -> Option<Result<Job<'_>>> {
-        self.doctest.is_none().then(|| self.elsewhere())
+        self.doctest
+            .is_none()
+            .then(|| self.elsewhere().map(Job::Compile))
     }
     fn before(&self) -> Result<Listing> {
         self.metadata().for_each(|p| self.services.made.add(p));

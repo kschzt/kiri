@@ -59,7 +59,7 @@ Of Cargo's 9,588 commands, 8,566 ran on workers. 964 were build scripts, and 58 
 | **Programs linked for another platform** | 3 | 0.0 s | embassy |
 | **The Clippy lint from above** | 1 | 0.0 s | ruff |
 
-- **Build scripts** always run on the client in this version: 964 runs with 754 s, of which 573 s are atuin's, mostly the C code of SQLite and Lua. Some start the compiler to try it out; those 70 tiny compiles stay too and are not in the table.
+- **Build scripts** always ran on the client in this version; [now they run on workers too](#build-scripts-on-workers). It was 964 runs with 754 s, of which 573 s are atuin's, mostly the C code of SQLite and Lua. Some start the compiler to try it out; those 70 tiny compiles stay too and are not in the table.
 - **Restored results don't need a worker.** This is the cost of the first build only.
 
 ## Compared with Bazel
@@ -87,7 +87,7 @@ With the slots, Bazel ran about 490 to 530 actions again for the same source. It
 
 ### One processor and 24 worker slots
 
-Every compile runs on a worker. Kiri runs build scripts on the client, Bazel sends those too.
+Every compile runs on a worker. The version of Kiri measured here ran build scripts on the client, Bazel sent those too. [Now Kiri sends them as well](#build-scripts-on-workers).
 
 | Step | Bazel | Kiri | Kiri, `CARGO_INCREMENTAL=0` |
 |---|---:|---:|---:|
@@ -387,7 +387,7 @@ The table is from before Kiri sent workers fewer files. A small part of the proj
 
 ### A small client with workers on another machine
 
-The same project from empty, NativeLink 1.10.3, now with two workers of 12 slots each. They and the service are on a second x86-64 machine in the same local network, and compile everything but the build scripts. Kiri got no `-j`, so Cargo started 48 commands at once. 25 December 2026, single runs.
+The same project from empty, NativeLink 1.10.3, now with two workers of 12 slots each. They and the service are on a second x86-64 machine in the same local network, and compile everything but the build scripts, which this version ran on the client ([now they run on workers too](#build-scripts-on-workers)). Kiri got no `-j`, so Cargo started 48 commands at once. 25 December 2026, single runs.
 
 | Client | Plain Cargo | With workers | The same, transfer not compressed |
 |---|---:|---:|---:|
@@ -399,6 +399,21 @@ The same project from empty, NativeLink 1.10.3, now with two workers of 12 slots
 - The 95 s are from a version of a few hours earlier, with `-j 24`.
 - **On one processor the build scripts wait for each other.** The one of `aws-lc-sys` compiles C for 35 s, and the one of `ring` waited 44 s for its [turn](remote-execution.md#how-many-at-once). An earlier version without turns took 108 s with `-j 48`, and 427 s with `-j 1`. Without turns, all of them would compile there at once when the service fails.
 - The client itself used 44 s of processor time, against 219 s with plain Cargo.
+
+### Build scripts on workers
+
+Build scripts run on workers too since then. The same project from empty, with a client of one processor and a new store with 24 worker slots on another machine. 30 December 2026, three runs each, medians and ranges.
+
+| | Scripts on the client | Scripts on workers |
+|---|---:|---:|
+| Time | 163.8 s (134.1–197.7) | 139.3 s (126.7–245.7) |
+| Processor time of the client | 18.3 s | **2.3 s** |
+| Compiles on workers | 496 of 496 | 496 of 496 |
+| Build scripts on workers | 0 of 47 | **47 of 47** |
+
+- **The times don't show which is faster.** The machine with the workers had other work to do, and more in some runs than in others, and the ranges overlap.
+- **The client has almost nothing left to do.** That is what this is for.
+- **A script that needs a C compiler is started more than once the first time,** until Kiri knows which files it needs: `aws-lc-sys` four times, most others once.
 
 ## Compressed transfer
 

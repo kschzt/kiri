@@ -492,6 +492,31 @@ async fn one_that_waits_too_long_comes_home_alone() {
     assert_eq!(s.run(0).await.unwrap().exit, 1);
 }
 #[tokio::test(start_paused = true)]
+async fn what_was_left_in_the_queue_can_keep_a_worker_busy() {
+    let long = at(EXECUTING).into_iter().chain(finished(None)).collect();
+    let s = Session::new(vec![
+        (long, 65),
+        (started(), 0),
+        (started(), 0),
+        (started(), 0),
+    ]);
+    let (_, left, after, later) = tokio::join!(s.run(0), s.run(1), s.run(66), s.run(130));
+    // The worker is free after 65 seconds, and may take the one that was left after 61.
+    assert_eq!(
+        [why(left), why(after)],
+        ["every worker was busy for 60 s"; 2]
+    );
+    assert_eq!(why(later), "no answer: the service has no workers");
+}
+#[tokio::test]
+async fn all_rounds_have_one_limit() {
+    let s = Session::new(vec![(finished(None), 0)]);
+    s.client.add("command", Duration::from_secs(599));
+    s.run(0).await.unwrap();
+    s.client.add("command", Duration::from_millis(1));
+    assert_eq!(why(s.run(0).await), "it takes longer than 600 s");
+}
+#[tokio::test(start_paused = true)]
 async fn without_workers_all_come_home_together() {
     let s = Session::new(vec![(started(), 0), (started(), 0)]);
     let start = Instant::now();

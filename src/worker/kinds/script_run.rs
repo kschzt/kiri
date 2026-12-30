@@ -13,6 +13,7 @@ use crate::{
         pipeline::Action,
         places::Places,
         processor,
+        remote::{self, Job},
         services::Services,
         stage::Stage,
         toolchain::{c_tool, compiler, tools},
@@ -20,7 +21,7 @@ use crate::{
     },
     Blob,
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -65,6 +66,7 @@ pub struct Script {
     out: PathBuf,
     places: Places,
     immutable: Vec<PathBuf>,
+    sys: PathBuf,
     /// The compiler's identity, the program and its arguments.
     parts: (String, Blob, Vec<OsString>),
     names: [String; 1],
@@ -232,6 +234,35 @@ impl Action for Script {
         let key = processor::bind(key, values)?;
         Ok((key, seen))
     }
+    fn job(&self) -> Option<Result<Job<'_>>> {
+        let vars = self.given.env.iter();
+        let mut vars = vars.filter(|(k, _)| k.to_str().is_some_and(relevant));
+        if vars.any(|(_, v)| v.to_str().is_some_and(|v| processor::native([v]))) {
+            return Some(Err(anyhow!("it asks for this machine's processor")));
+        }
+        // What other scripts made for this one.
+        let upstream = self.given.env.iter();
+        let upstream = upstream.filter(|(k, _)| k.as_bytes().starts_with(b"DEP_"));
+        let target = self.target();
+        let made = |p: PathBuf| {
+            let out = p.ancestors().find(|d| d.ends_with("out"))?.to_owned();
+            // Any other one is a folder of the user.
+            let below = out.canonicalize().ok()?.starts_with(target.as_ref()?);
+            below.then_some(out)
+        };
+        let upstream = upstream.flat_map(|(_, v)| paths(v)).filter_map(made);
+        let trees: BTreeSet<_> = upstream.chain([self.given.cwd.clone()]).collect();
+        Some(Ok(Job::Script(remote::Script {
+            request: &self.given,
+            sys: &self.sys,
+            tools: &self.parts.0,
+            out: &self.out,
+            trees: trees.into_iter().collect(),
+            archive: ARCHIVE,
+            asked: self.listener.as_ref().map(Listener::list),
+            install: Box::new(|stage| self.replace(stage)),
+        })))
+    }
     fn before(&self) -> Result<Vec<Found>> {
         // Files of an earlier run would be stored under the present inputs.
         let empty = at(&self.out, fs::read_dir(&self.out))?.next().is_none();
@@ -295,8 +326,13 @@ impl Action for Script {
         }
         Ok(())
     }
-    /// Replace OUT_DIR as a whole, so that a failure leaves the old one.
     fn install(&self, stage: &Path, _: &Self::Reads, _: &[(String, Blob)]) -> Result<()> {
+        self.replace(stage)
+    }
+}
+impl Script {
+    /// Replace OUT_DIR as a whole, so that a failure leaves the old one.
+    fn replace(&self, stage: &Path) -> Result<()> {
         let (new, old) = (stage.join("new"), stage.join("old"));
         fs::create_dir(&new)?;
         unpack(&stage.join(ARCHIVE), &new)?;
@@ -307,8 +343,6 @@ impl Action for Script {
         }
         Ok(())
     }
-}
-impl Script {
     fn new(services: &'static Services, request: &Arc<Request>) -> Result<Self> {
         let digests = &services.digests;
         let rustc = request.var("RUSTC").context("no RUSTC")?;
@@ -329,6 +363,7 @@ impl Script {
             given: request.clone(),
             request: started,
             listener,
+            sys,
             label: request
                 .var("CARGO_PKG_NAME")
                 .unwrap_or_default()
@@ -373,16 +408,21 @@ impl Script {
             .find(|p| p.ends_with("build"))?
             .parent()
     }
+    /// The target directory.
+    fn target(&self) -> Option<PathBuf> {
+        let mut above = self.out.ancestors();
+        let marked = above.find(|d| d.join("CACHEDIR.TAG").exists());
+        marked
+            .or_else(|| self.profile()?.parent())?
+            .canonicalize()
+            .ok()
+    }
     /// A path the script told Cargo about that a replay would not bring back: inside
     /// the target directory, but neither in OUT_DIR nor where another script told
     /// this one to look.
     fn elsewhere(&self, stdout: &[u8]) -> Option<PathBuf> {
         let real = |p: &Path| p.canonicalize().ok();
-        let marked = self
-            .out
-            .ancestors()
-            .find(|d| d.join("CACHEDIR.TAG").exists());
-        let target = real(marked.or_else(|| self.profile()?.parent())?)?;
+        let target = self.target()?;
         let mut fine = vec![real(&self.out)?];
         for (_, v) in self
             .given

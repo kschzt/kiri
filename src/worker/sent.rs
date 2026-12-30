@@ -24,11 +24,13 @@ pub struct Sent {
     pub folders: BTreeSet<PathBuf>,
     /// Files of which the worker has only the names, and nothing in them.
     pub names: BTreeSet<PathBuf>,
+    /// Directories of which the worker has all the names.
+    pub listed: BTreeSet<PathBuf>,
     /// Files below these belong to the build, also those that only the user can read.
     own: Vec<PathBuf>,
     real: BTreeMap<PathBuf, PathBuf>,
     /// How many of all these were added.
-    count: usize,
+    pub count: usize,
 }
 /// Not files of this machine that a worker could be given: it has its own.
 pub fn is_special(p: &Path) -> bool {
@@ -48,6 +50,12 @@ impl Sent {
             own,
             ..Self::default()
         }
+    }
+    /// These and all folders on the way to them.
+    pub fn all(&self) -> BTreeSet<&Path> {
+        let all = self.files.iter().chain(self.links.keys());
+        let all = all.chain(&self.names).chain(&self.folders);
+        all.flat_map(|p| p.ancestors()).collect()
     }
     /// Have there what is here at a path that a tool looked for; a slash at the end means
     /// that it listed the directory. False if nothing is new. An error if a worker cannot
@@ -106,6 +114,7 @@ impl Sent {
             if other || !seen.insert(at.clone()) {
                 continue;
             }
+            self.listed.insert(at.clone());
             for (p, entry) in entries(&at)? {
                 match entry {
                     Entry::Special => {}
@@ -155,6 +164,7 @@ impl Sent {
         // The worker has some of its own there.
         ensure!(at != Path::new("/"), "it lists /");
         self.folder(at.into());
+        self.listed.insert(at.into());
         for (p, entry) in entries(at)? {
             match entry {
                 Entry::Folder => self.folder(p),
@@ -213,6 +223,8 @@ pub fn shared<'a>(
 ) -> Result<BTreeSet<PathBuf>> {
     let search = request.var("LD_LIBRARY_PATH").map(Text::from);
     let (mut loaded, mut new) = (BTreeSet::new(), Vec::new());
+    // What `ldd` says about a file that it gets twice would count for one of them only.
+    let files: BTreeSet<_> = files.into_iter().collect();
     for f in files {
         let m = fs::metadata(f)?;
         let name = Blob::of(&("ldd/1", f, stamp(&m), &search))?;

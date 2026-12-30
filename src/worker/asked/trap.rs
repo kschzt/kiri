@@ -1,12 +1,13 @@
 //! Memory that nobody may read stands in for the environment. Reading one variable goes
 //! through `getenv`, which knows where they really are. Whoever goes through all of them
-//! reads that memory, and `watch` sees it; also when all are handed to a new program. This is
-//! only for a program that `watch` runs.
+//! reads that memory, and `watch` sees it. Handing them to a new program is not reading them.
+//! This is only for a program that `watch` runs.
 use super::{c_char, environ, note, value, TO};
 use core::{
     ffi::{c_int, c_void},
     mem::transmute,
     ptr,
+    sync::atomic::{AtomicU32, Ordering::SeqCst},
 };
 
 extern "C" {
@@ -25,6 +26,8 @@ const MANY: usize = 0x2_0000;
 const WANTED: &[u8] = b"KIRI_TRAP";
 /// Stands for no name: the trap is set.
 const SET: &[u8] = b"=\0";
+/// How many calls use the environment now.
+static USERS: AtomicU32 = AtomicU32::new(0);
 
 pub unsafe fn set() {
     let mut from = environ;
@@ -75,18 +78,90 @@ pub unsafe fn real(environment: Environment) -> Environment {
 unsafe fn next(name: &[u8]) -> *mut c_void {
     dlsym(-1isize as _, name.as_ptr().cast()) // RTLD_NEXT
 }
+/// These read the environment by themselves, for PATH and for what they start.
+unsafe fn during<T>(call: impl FnOnce() -> T) -> T {
+    if environ as usize == TRAP {
+        environ = REAL as _;
+    }
+    USERS.fetch_add(1, SeqCst);
+    let done = call();
+    if USERS.fetch_sub(1, SeqCst) == 1 && environ as usize == REAL {
+        environ = TRAP as _;
+    }
+    done
+}
 type Text = *const c_char;
-/// rustc sets one for itself. The C library may put the environment in another place then.
-#[no_mangle]
-unsafe extern "C" fn setenv(name: Text, value: Text, over: c_int) -> c_int {
-    let f: unsafe extern "C" fn(Text, Text, c_int) -> c_int = transmute(next(b"setenv\0"));
+type Words = *const *mut c_char;
+type Spawn = unsafe extern "C" fn(
+    *mut c_int,
+    Text,
+    *const c_void,
+    *const c_void,
+    Words,
+    Environment,
+) -> c_int;
+macro_rules! spawn {
+    ($($name:ident $text:literal)*) => {$(
+        #[no_mangle]
+        unsafe extern "C" fn $name(
+            pid: *mut c_int,
+            program: Text,
+            files: *const c_void,
+            how: *const c_void,
+            args: Words,
+            all: Environment,
+        ) -> c_int {
+            let f: Spawn = transmute(next($text));
+            during(|| f(pid, program, files, how, args, real(all)))
+        }
+    )*};
+}
+spawn!(posix_spawn b"posix_spawn\0" posix_spawnp b"posix_spawnp\0");
+macro_rules! exec {
+    ($($name:ident $text:literal)*) => {$(
+        #[no_mangle]
+        unsafe extern "C" fn $name(program: Text, args: Words) -> c_int {
+            let f: unsafe extern "C" fn(Text, Words) -> c_int = transmute(next($text));
+            during(|| f(program, args))
+        }
+    )*};
+}
+exec!(execv b"execv\0" execvp b"execvp\0");
+macro_rules! execve {
+    ($($name:ident $text:literal)*) => {$(
+        #[no_mangle]
+        unsafe extern "C" fn $name(program: Text, args: Words, all: Environment) -> c_int {
+            let f: unsafe extern "C" fn(Text, Words, Environment) -> c_int =
+                transmute(next($text));
+            during(|| f(program, args, real(all)))
+        }
+    )*};
+}
+execve!(execve b"execve\0" execvpe b"execvpe\0");
+/// The C library may put the changed environment in another place. rustc sets one for itself.
+unsafe fn change(call: impl FnOnce() -> c_int) -> c_int {
     let trapped = environ as usize == TRAP;
     if trapped {
         environ = REAL as _;
     }
-    let done = f(name, value, over);
+    let done = call();
     if trapped && (environ as usize == REAL || keep(environ)) {
         environ = TRAP as _;
     }
     done
+}
+#[no_mangle]
+unsafe extern "C" fn setenv(name: Text, value: Text, over: c_int) -> c_int {
+    let f: unsafe extern "C" fn(Text, Text, c_int) -> c_int = transmute(next(b"setenv\0"));
+    change(|| f(name, value, over))
+}
+#[no_mangle]
+unsafe extern "C" fn unsetenv(name: Text) -> c_int {
+    let f: unsafe extern "C" fn(Text) -> c_int = transmute(next(b"unsetenv\0"));
+    change(|| f(name))
+}
+#[no_mangle]
+unsafe extern "C" fn putenv(entry: *mut c_char) -> c_int {
+    let f: unsafe extern "C" fn(*mut c_char) -> c_int = transmute(next(b"putenv\0"));
+    change(|| f(entry))
 }
