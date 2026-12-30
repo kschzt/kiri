@@ -178,6 +178,22 @@ Not all of this is Kiri. In the same days came a quicker linker, no link-time op
 
 Of all compiles, 96 % were restored in developers' test and check runs (1,019 runs) and 88 % in full checks (55 runs). When a crate had to be compiled and asked for compiler state, a store had it in 91 % and 78 %.
 
+## The whole request at once
+
+30 December 2026, commit [`98b346c1`](https://github.com/kschzt/kiri/commit/98b346c1), which [restores a known build before Cargo starts](architecture.md#the-whole-request), against [`6154fd3e`](https://github.com/kschzt/kiri/commit/6154fd3e) without that. `kiri build` of ripgrep and NativeLink on the x86-64 machine with 24 threads, whose local store is a folder on the same disk. Both versions took turns. Medians of three to seven rounds, with the fastest and the slowest.
+
+| | ripgrep, before | now | NativeLink, before | now |
+|---|---:|---:|---:|---:|
+| Same source, empty target folder | 0.309 s (0.290–0.314) | **0.152 s** (0.150–0.153) | 1.99 s (1.97–2.02) | **0.67 s** (0.66–0.68) |
+| The same on one processor | 0.666 s (0.662–0.667) | **0.440 s** (0.437–0.450) | 5.28 s (5.28–5.29) | **2.89 s** (2.88–2.89) |
+| Target folder kept, nothing changed | 0.026 s (0.024–0.031) | 0.027 s (0.026–0.032) | 0.195 s (0.188–0.200) | 0.194 s (0.188–0.200) |
+| An edit, empty target folder | 0.622 s (0.604–0.641) | 0.634 s (0.622–0.639) | 7.57 s (7.49–7.61) | 7.61 s (7.58–7.89) |
+| First build, nothing stored | 4.35 s (4.32–4.44) | 4.39 s (4.32–4.47) | | |
+
+- **What is left is mostly bytes.** In NativeLink that is 2.5 GB in 4,300 files. One processor needs most of its 2.9 s to unpack and check them.
+- **An edit in an empty target folder takes slightly longer,** 0.01 s and 0.04 s in the median. Kiri asks for the whole request first and doesn't find it. Until Cargo starts that takes 5 ms more in ripgrep and 17 ms more in NativeLink, or 1 to 2 ms if the store knows nothing of the project. The rest is about as large as the differences between rounds.
+- **NativeLink's first build** was only made to fill the store, so there is no comparison.
+
 ## New build folder, filled cache
 
 `cargo test` on a small app with eight crates.io dependencies, among them SQLite, zstd and ring. The build folder is empty; the cache is a directory on the same machine. Rust 1.94.0, one run each, on shared machines.

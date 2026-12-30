@@ -163,6 +163,8 @@ def hits():
     second = p.hit()
     assert p.program() == want
     after = {n: (f.read_bytes(), f.stat().st_mode) for n, f in files(p.target).items()}
+    # What Cargo asked the compiler. It writes that anew, in some order.
+    assert before.pop('.rustc_info.json') and after.pop('.rustc_info.json')
     assert before == after, sorted(n for n in before.keys() | after.keys() if before.get(n) != after.get(n))
     # Cargo shows the warnings again, as in a folder that it finds fresh.
     warned = lambda said: [line for line in said[1].splitlines() if 'unused' in line]
@@ -172,7 +174,7 @@ def hits():
     assert 'Running' not in err and 'Fresh app' in err, err
     p.empty()
     p.run('build', program=sdk / 'cargo')
-    names = {n for n in files(p.target)}
+    names = files(p.target).keys() - {'.rustc_info.json'}
     assert names == {n for n in after if not n.endswith('.program')}, names ^ after.keys()
 
 
@@ -242,31 +244,31 @@ def edits():
 def beside():
     """An edit between the restore and Cargo's first look, and one during a build."""
     p = Project('beside')
-    source = p.dir / 'app/src/part.rs'
-    bin = p.dir.parent / 'bin'
-    # It is in PATH from the start, as that counts.
-    p.env['PATH'] = f'{bin}:{p.env["PATH"]}'
-    write(bin / 'cargo', f'#!/bin/sh\nexec {sdk}/cargo "$@"\n')
-    (bin / 'cargo').chmod(0o755)
+    source, edit, rustc = p.dir / 'app/src/part.rs', p.dir.parent / 'edit', p.dir.parent / 'rustc'
+    part = lambda n: f'pub const PART: u32 = {n};\n'
+    # A compiler that edits. Cargo asks it for its version just before it looks into the target folder.
+    write(rustc, f'#!/bin/sh\n[ -e {edit} ] && . {edit}\nexec {sdk}/rustc "$@"\n')
+    rustc.chmod(0o755)
+    p.env['RUSTC'] = str(rustc)
     p.filled()
-    write(bin / 'cargo', f'#!/bin/sh\necho "pub const PART: u32 = 7;" > {source}\nexec {sdk}/cargo "$@"\n')
+    write(edit, f'[ -d {p.target}/debug ] && [ "$1" = -vV ] && echo "{part(7).strip()}" > {source}\n')
     whole, single, _ = p.build()
     assert whole == ['whole_hit'] and single == 1, (whole, single)
     assert ' 7\n' in p.program(), p.program()
-    write(bin / 'cargo', f'#!/bin/sh\nexec {sdk}/cargo "$@"\n')
-    write(source, 'pub const PART: u32 = 1;\n')
+    edit.unlink()
+    write(source, part(1))
     p.settle()
     p.hit()
     assert ' 1\n' in p.program()
     # The same for a build that is to be stored: it fits neither the old sources nor the new ones.
-    write(bin / 'cargo', f'#!/bin/sh\necho "pub const PART: u32 = 8;" > {source}\nexec {sdk}/cargo "$@"\n')
-    write(source, 'pub const PART: u32 = 3;\n')
+    write(edit, f'case "$*" in *"--crate-name app "*) echo "{part(8).strip()}" > {source};; esac\n')
+    write(source, part(3))
     p.settle()
     whole, _, _ = p.build()
     assert whole == ['whole_miss', 'whole_local'], whole
-    write(bin / 'cargo', f'#!/bin/sh\nexec {sdk}/cargo "$@"\n')
     assert ' 8\n' in p.program()
-    write(source, 'pub const PART: u32 = 3;\n')
+    edit.unlink()
+    write(source, part(3))
     p.settle()
     p.miss()
     assert ' 3\n' in p.program()

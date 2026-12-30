@@ -56,6 +56,9 @@ pub trait Action: Send + Sync + 'static {
     /// Whether compiles read the outputs.
     fn read_by_compiles(&self) -> bool;
     fn event(&self, what: &str) -> Value;
+    /// Whether to ask for the lists of earlier runs together with the newest one: a hit does not
+    /// need them, and a miss is known sooner.
+    const AT_ONCE: bool = false;
 
     /// If its result is a part of what the user's command builds: where its files are.
     fn part(&self) -> Description {
@@ -651,16 +654,43 @@ pub fn lookup<A: Action>(
             let listed = within(LOOKUP, db.restore(selector, &list, |_| false, dir));
             // After the first question is on its way. A store that has them all costs no more.
             let known = within(LOOKUP, async { Ok(new.is_empty() || db.has(&new).await?) });
-            let (listed, known) = match select(pin!(listed), pin!(known)).await {
-                Either::Left((listed, known)) => match listed? {
-                    Ok(_) => (true, known.await?),
-                    Err(_) => (false, true),
-                },
-                Either::Right((known, listed)) => match known? {
-                    true => (listed.await?.is_ok(), true),
-                    false => (true, false),
-                },
+            let first = async {
+                anyhow::Ok(match select(pin!(listed), pin!(known)).await {
+                    Either::Left((listed, known)) => match listed? {
+                        Ok(_) => (true, known.await?),
+                        Err(_) => (false, true),
+                    },
+                    Either::Right((known, listed)) => match known? {
+                        true => (listed.await?.is_ok(), true),
+                        false => (true, false),
+                    },
+                })
             };
+            let lists = lists(selector)?;
+            // Without the list `latest`, if that is here already.
+            let others = async |latest: Option<&Blob>| {
+                let others = async {
+                    let mut others = db.members(&lists, dir).await?;
+                    others.retain(|l| Some(&l.contents) != latest);
+                    Ok(db.contents(&others, dir).await)
+                };
+                within(LOOKUP, others).await
+            };
+            // Most of them name a file that is not in this branch.
+            let ways_of = |others: Vec<Vec<u8>>| -> Result<Vec<_>> {
+                let way = |l: &Vec<u8>| Way::new(action, selector, l.clone()).ok();
+                let made = each(0..others.len(), |n| Ok(way(&others[n])))?;
+                Ok(made.into_values().flatten().collect())
+            };
+            let at_once = A::AT_ONCE && tier.is_server();
+            let early = async {
+                match at_once {
+                    true => others(None).await.unwrap_or_default(),
+                    false => vec![],
+                }
+            };
+            let (first, mut early) = join(first, early).await;
+            let (listed, known) = first?;
             if !known {
                 why["new_input"] = json!(true);
             }
@@ -670,22 +700,12 @@ pub fn lookup<A: Action>(
             let places = action.places();
             let first = fs::read(dir.join(A::LIST))?;
             let latest = Blob::bytes(&first);
-            let mut ways = Vec::from_iter(Way::new(action, selector, first).ok());
+            early.retain(|l| *l != first);
+            let mut ways = ways_of([vec![first], early].concat())?;
             let mut hit = restore(&db, action, &ways, dir).await?;
-            let other = hit.is_none();
-            if other {
+            if hit.is_none() && !at_once {
                 // Asked only now, so that what is found at once costs nothing more.
-                let lists = lists(selector)?;
-                let others = within(LOOKUP, async {
-                    let mut others = db.members(&lists, dir).await?;
-                    others.retain(|l| l.contents != latest);
-                    Ok(db.contents(&others, dir).await)
-                });
-                let others = others.await?;
-                // Most of them name a file that is not in this branch.
-                let way = |l: &Vec<u8>| Way::new(action, selector, l.clone()).ok();
-                let made = each(0..others.len(), |n| Ok(way(&others[n])))?;
-                ways = made.into_values().flatten().collect();
+                ways = ways_of(others(Some(&latest)).await?)?;
                 hit = restore(&db, action, &ways, dir).await?;
                 if hit.is_some() {
                     let _ = db.used(&lists);
@@ -701,6 +721,7 @@ pub fn lookup<A: Action>(
                 key,
                 memory,
             } = ways.swap_remove(n);
+            let other = Blob::bytes(&list) != latest;
             let copy = (i > 0).then(|| -> Result<_> {
                 let mut held = Stage::new(&services.space)?;
                 fs::write(held.join(A::LIST), &list)?;

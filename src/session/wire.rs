@@ -3,7 +3,6 @@ use super::{
     server::{named, reach, tell},
     turns::Shared,
 };
-use crate::process::Process;
 use crate::worker::{
     executor::{local, Cost, Request},
     print, Streams,
@@ -22,13 +21,8 @@ pub const ENDPOINT: &str = "KIRI_SESSION";
 #[derive(Serialize, Deserialize)]
 pub enum Ask {
     Do(Request),
-    /// Before Cargo starts with this command: is everything stored that it builds in this target
-    /// folder, which has nothing yet? The answer is whether it is there now.
-    Whole(Request, PathBuf),
-    /// Cargo runs. Nobody waits for an answer.
-    Started(Process),
-    /// Cargo has just started and asks this compiler for its version. Nobody waits for an
-    /// answer.
+    /// Cargo has just started and asks this compiler for its version. After that it looks into the
+    /// target folder, so the answer comes when what is stored is there.
     Compiler(Request),
     /// Cargo starts rustdoc for doctests. The answer is what to start so that Kiri sees their
     /// compiles, or None.
@@ -71,10 +65,12 @@ pub fn recv<T: DeserializeOwned>(from: &mut UnixStream) -> io::Result<T> {
     Ok(serde_json::from_slice(&body)?)
 }
 
-/// If this `kiri` command has a session, let it look at the compiler while Cargo gets ready.
+/// If this `kiri` command has a session, let it look at the compiler while Cargo gets ready, and
+/// wait for the target folder.
 pub fn announce(request: &Request) {
     if let Some(mut session) = named() {
         let _ = send(&mut session, &Ask::Compiler(request.clone()));
+        let _ = recv::<()>(&mut session);
     }
 }
 /// What to start in place of this rustdoc, so that the session sees what it compiles.

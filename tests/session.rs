@@ -2408,14 +2408,9 @@ fn nothing_stays_if_cargo_does_not_start() {
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(said.contains("could not start Cargo"), "{said}");
     let folder = format!("kiri-runner-{}", unsafe { libc::geteuid() });
-    // The session had asked for the whole request already, and sees that `kiri` is gone.
-    let session = |n: &std::ffi::OsString| n.to_string_lossy().contains('-');
-    let folder = tmp.path().join(folder);
-    eventually("the session stays", || !names(&folder).iter().any(session));
-}
-fn names(dir: &Path) -> Vec<std::ffi::OsString> {
-    let all = fs::read_dir(dir).unwrap();
-    all.map(|e| e.unwrap().file_name()).collect()
+    let left = fs::read_dir(tmp.path().join(folder)).unwrap();
+    let left: Vec<_> = left.map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(left, ["starting"]);
 }
 fn looks_at_the_compiler(dir: &Path, temporary: &Path) {
     let digests = dir.join("cache/kiri/digests");

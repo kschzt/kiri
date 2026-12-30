@@ -20,6 +20,8 @@ pub(super) struct Attached {
     /// The one that this command started, also when its name is gone, or why there is none.
     /// None: nobody wanted one.
     started: Option<Result<UnixStream, String>>,
+    /// If nothing was built yet, what the session looks for while Cargo starts.
+    whole: Option<server::Whole>,
     how: How,
 }
 /// What the session has to know of its command.
@@ -38,6 +40,7 @@ impl Attached {
             path: None,
             socket: None,
             started: None,
+            whole: None,
             how: How {
                 explain: verbose(args),
                 more_jobs: false,
@@ -60,30 +63,20 @@ impl Attached {
         let (more, more_jobs) = more.unwrap_or_default();
         new.how.more_jobs = more_jobs;
         cargo.args(more.as_deref().unwrap_or(args));
-        // In a kept folder Cargo starts at once, and the session beside it.
-        if let Some(target) = new.socket.as_ref().and_then(|_| whole::empty_target(args)) {
-            new.begin();
-            let request = Request::of_cargo(args);
-            if let (Some(path), Ok(request)) = (&new.path, request) {
-                let _ = server::restore(path, request, target);
-            }
+        // Cargo waits for the target folder only through this program.
+        if new.socket.is_some() && own_wrapper(args).is_none() {
+            let target = whole::empty_target(args);
+            new.whole = target.and_then(|t| Some((Request::of_cargo(args).ok()?, t)));
         }
         new
     }
-    /// While this command has one thread, as it forks.
-    fn begin(&mut self) {
+    /// Cargo runs. While this command has one thread, as it forks.
+    pub(super) fn start(&mut self, cargo: u32) {
         // Closed here in any case: nobody may wait for a session that does not come.
         if let (Some(path), Some(socket)) = (&self.path, self.socket.take()) {
-            if let Err(e) = server::start_for(path, &socket, self.how) {
+            if let Err(e) = server::start_for(cargo, path, &socket, self.how, self.whole.take()) {
                 self.started = Some(Err(e.to_string()));
             }
-        }
-    }
-    /// Cargo runs.
-    pub(super) fn start(&mut self, cargo: u32) {
-        self.begin();
-        if let (Some(path), Some(Ok(_))) = (&self.path, &self.started) {
-            server::started(path, cargo);
         }
     }
     pub(super) fn finish(mut self) {

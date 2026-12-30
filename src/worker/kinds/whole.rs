@@ -84,6 +84,7 @@ type Tree = BTreeMap<PathBuf, Placed>;
 impl Action for Whole {
     type Reads = Outside;
     const LIST: &'static str = "outside.json";
+    const AT_ONCE: bool = true;
     type Before = ();
     type After = ();
 
@@ -386,9 +387,8 @@ impl State {
                     .map(|(p, _)| p),
             );
         }
-        // What the compiler is, and that this is a cache.
-        let marks = [".rustc_info.json", "CACHEDIR.TAG"].map(|n| target.join(n));
-        found.extend(marks.into_iter().filter(|p| p.is_file()));
+        // Cargo writes this only into a folder that it makes itself.
+        found.extend(Some(target.join("CACHEDIR.TAG")).filter(|p| p.is_file()));
         let stage = Stage::new(&self.whole.services.space)?;
         pack_these(target, &found, &stage.join(RECORDS), |size| {
             stage.take(size)

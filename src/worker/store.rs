@@ -681,16 +681,16 @@ pub fn needs(d: &Path, name: &OsStr) -> Result<Vec<PathBuf>> {
 /// a crash is made again, and so is an object that something wrote into while it was packed.
 /// Making its digest here too would take a quarter more time.
 fn keep(d: &Path, entry: &Blob, manifest: &Blob, objects: &BTreeMap<Blob, PathBuf>) -> Result<()> {
-    for (b, f) in objects {
+    all(objects, |b, f| {
         if holds(d, b) {
-            continue;
+            return Ok(());
         }
         let packed = is_packed(f)?;
         let to = place(d, b, packed);
         // One that Kiri packed only needs its name. Nobody will write to it.
         let own = f.canonicalize().ok().filter(|p| packed && made(d, p));
         if own.is_some_and(|p| fs::hard_link(p, &to).is_ok()) {
-            continue;
+            return Ok(());
         }
         fits(d, b.size, 0)?;
         let mut made = tempfile::NamedTempFile::new_in(d.join("objects"))?;
@@ -700,7 +700,8 @@ fn keep(d: &Path, entry: &Blob, manifest: &Blob, objects: &BTreeMap<Blob, PathBu
             zstd::stream::copy_encode(File::open(f)?, &mut made, 1)?;
         }
         made.persist(to)?;
-    }
+        Ok(())
+    })?;
     let mut made = tempfile::NamedTempFile::new_in(d.join("entries"))?;
     made.write_all(&sorted(manifest)?)?;
     made.persist(d.join("entries").join(name(entry)))?;
@@ -753,12 +754,12 @@ fn is(f: impl io::Read, b: &Blob) -> bool {
 /// Several at a time if there are many. A command has few, and others run beside it.
 fn all(
     objects: &BTreeMap<Blob, PathBuf>,
-    fetch: impl Fn(&Blob, &Path) -> Result<()> + Sync,
+    one: impl Fn(&Blob, &Path) -> Result<()> + Sync,
 ) -> Result<()> {
     if objects.len() <= MANY {
-        return objects.iter().try_for_each(|(b, to)| fetch(b, to));
+        return objects.iter().try_for_each(|(b, p)| one(b, p));
     }
-    each(objects.keys(), |b| fetch(b, &objects[b])).map(|_| ())
+    each(objects.keys(), |b| one(b, &objects[b])).map(|_| ())
 }
 const MANY: usize = 16;
 /// JSON with sorted object keys, which every version writes alike.
