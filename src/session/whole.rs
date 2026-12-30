@@ -1,4 +1,4 @@
-//! Whether to ask for the result of the whole request before Cargo starts.
+//! Whether to ask for the result of the whole request before Cargo looks into its target folder.
 use super::attach::setting;
 use std::{
     env,

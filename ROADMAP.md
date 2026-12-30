@@ -4,7 +4,7 @@ Kiri should make any Rust project build faster, with no setup: on one laptop, wi
 
 ## Before 1.0
 
-The main branch has the build session, the lookup for the whole request before Cargo starts, a local store that needs no configuration, a shared store, compiler state from the most similar sources, and reuse of checks, Clippy runs, libraries, macros, programs, tests, doctests and build-script runs, on Linux and macOS. [Remote building](docs/remote-execution.md) is there too, on Linux and off by default: `KIRI_REMOTE=on` runs compiles, links and Clippy on a REAPI service, under the same keys as local runs. The other pages already describe the following as well, but it is still to come:
+The main branch has the build session, the lookup for the whole request, a local store that needs no configuration, a shared store, compiler state from the most similar sources, and reuse of checks, Clippy runs, libraries, macros, programs, tests, doctests and build-script runs, on Linux and macOS. [Remote building](docs/remote-execution.md) is there too, on Linux and off by default: `KIRI_REMOTE=on` runs compiles, links and Clippy on a REAPI service, under the same keys as local runs. The other pages already describe the following as well, but it is still to come:
 
 - **A release.** There is no version number, package or ready-made program yet; you install from source.
 

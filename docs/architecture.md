@@ -14,9 +14,10 @@ It works the same for any Rust project, on a laptop or with remote workers.
 You
  └─ kiri test …                      owns the request until the verdict
       │
-      ├─ Target folder empty, and the final result stored?  → restore it first
-      │
-      └─ either way, your project's own Cargo, started once
+      └─ your project's own Cargo, started once
+               │
+               ├─ Target folder empty? Before Cargo looks into it, the session
+               │  asks for the final result → stored: restore the folder
                │
                ├─ Cargo finds A fresh → no request at all
                │
@@ -30,7 +31,7 @@ You
                └─ Cargo runs the tests, and you get its verdict
 ```
 
-1. **Ask for the final result first.** If nothing was built in the target folder yet, one lookup covers the whole request. A hit restores the folder: programs, libraries and Cargo's own records. In a folder that is kept, Cargo starts at once.
+1. **Ask for the final result first.** If nothing was built in the target folder yet, one lookup covers the whole request. A hit restores the folder: programs, libraries and Cargo's own records. In a folder that is kept, nobody asks.
 2. **Start Cargo once, always.** It is the project's own, unmodified Cargo with your command. After a hit it finds everything fresh, compiles nothing and starts the tests itself, with its own environment, order and output, so Kiri imitates nothing. After a miss this is the real build, not a planning run.
 3. **What Cargo finds fresh costs nothing.** Only commands that Cargo wants to run become requests.
 4. **Every request reaches the same session.** A command that uses a library need not look for that library's output again in a target folder that keeps changing. The session also holds what is slow to set up: store connections, digests already made, the identity of the compiler.
@@ -42,7 +43,7 @@ A hit on the whole request has a price and a condition. The price: Cargo calls a
 
 Cargo owns resolution, features, profiles and scheduling. Kiri has no scheduler of its own and does not guess what Cargo would do.
 
-Kiri can also be used as `RUSTC_WRAPPER` alone, when something else starts Cargo. The compiles then have the same session. What is missing is what only a parent of Cargo can do: look up the whole request before Cargo starts, and wait at the end.
+Kiri can also be used as `RUSTC_WRAPPER` alone, when something else starts Cargo. The compiles then have the same session. What is missing is what only a parent of Cargo can do: look up the whole request, and wait at the end.
 
 ### The session
 
@@ -61,7 +62,7 @@ The idea of avoiding work through knowledge of the build comes from [Siso](https
 The whole request is one more kind of result in the sequence [below](#a-single-command), `src/worker/kinds/whole.rs`. No command makes it: the session puts it together from the results of the commands, which are stored already. New in the store are only Cargo's records and a list that says which file goes where.
 
 - **Selector:** the arguments, the target folder, Cargo's configuration files, and the variables that choose what is built. **What the build read** (`outside.rs`) is everything outside the target folder that is in the key of any of its commands: sources, manifests and `Cargo.lock`, what build scripts declare, variables, compiler, linker. Packages that Cargo downloaded don't count, as Cargo doesn't look for changes there either.
-- **When it is asked for:** only if the target folder has no results. The `kiri` process sees that by listing one folder.
+- **When it is asked for:** only if the target folder has no results. The `kiri` process sees that by listing one folder. Then it starts Cargo, and the session begins to look at the same moment. Cargo first reads the manifests and asks the compiler for its version, through Kiri's wrapper, and only after that looks into the target folder. So that one question is answered when the folder is ready, and a lookup that finds nothing costs little.
 - **When it is stored:** only after a build that began that way. While its commands run, the session notes what each one made and read. When Cargo ends, it takes Cargo's records, before a later build can change them. The rest happens in the background.
 - **When it is not stored:** if one command has no stored result, if an input changed since before Cargo started, or if another build used the folder meanwhile. What the build began with and what it ended with must be the same, because one key stands for both.
 - **How it is restored:** first into a folder beside, and from there each part gets its name at once. A restore that is interrupted leaves something that Cargo finds unfinished, and builds.

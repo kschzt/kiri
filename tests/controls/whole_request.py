@@ -1,4 +1,4 @@
-"""A whole request that is restored before Cargo starts, on Linux or macOS with a C compiler:
+"""A whole request that is restored before Cargo looks into its target folder, on Linux or macOS with a C compiler:
 
     python3 -I whole_request.py KIRI SDK_BIN
 
