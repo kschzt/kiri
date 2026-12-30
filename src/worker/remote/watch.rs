@@ -62,6 +62,7 @@ pub fn run(args: &[OsString]) -> io::Result<i32> {
         orders: orders(super::ORDER.as_ref()),
         machine: fs::read(super::MACHINE).ok(),
         groups: fs::read(super::GROUPS).ok(),
+        disk: fs::read(super::DISK).ok(),
         ..Seen::default()
     };
     let began = Instant::now();
@@ -193,6 +194,8 @@ struct Seen {
     orders: HashMap<OsString, HashMap<OsString, usize>>,
     /// What `uname` says on the user's machine, if that was sent.
     machine: Option<Vec<u8>>,
+    /// What `statfs` says of OUT_DIR there, likewise.
+    disk: Option<Vec<u8>>,
     /// The numbers of the user's groups there, if they were sent.
     groups: Option<Vec<u8>>,
     /// Processes in a call after which the answer is changed.
@@ -491,6 +494,7 @@ enum Answer {
     /// Of which folder, and how many names there are.
     List(OsString, usize, u64),
     Machine(u64),
+    Disk(u64),
     /// For how many there is room.
     Groups(u64, u64),
 }
@@ -593,6 +597,13 @@ impl Seen {
                 self.waits.insert(pid, Answer::Groups(args[0], args[1]));
                 true
             }
+            // `make` gives up the rights of another user, which it does not have.
+            libc::SYS_setuid | libc::SYS_setreuid | libc::SYS_setresuid => {
+                stays(call, args, unsafe { libc::geteuid() })
+            }
+            libc::SYS_setgid | libc::SYS_setregid | libc::SYS_setresgid => {
+                stays(call, args, unsafe { libc::getegid() })
+            }
             libc::SYS_socket => args[0] as i32 == libc::AF_UNIX,
             // To the other end, not to an address.
             libc::SYS_sendto => args[4] == 0,
@@ -612,7 +623,33 @@ impl Seen {
             // What kind of disk there is, and how full.
             libc::SYS_statfs => {
                 let path = text(pid, args[0])?;
-                !path.is_empty() && !self.found(pid, path)?
+                let at = whole(pid, None, path.clone())?;
+                let found = !path.is_empty() && self.found(pid, path.clone())?;
+                !path.is_empty() && (!found || self.is_on_disk(pid, at.as_ref(), args[1]))
+            }
+            libc::SYS_fstatfs => {
+                let file = fs::read_link(format!("/proc/{pid}/fd/{}", args[0] as i32)).ok()?;
+                self.is_on_disk(pid, &file, args[1])
+            }
+            // `install` sets the mode of a file so. More than the 28 bytes for the three parts of a
+            // mode would be lost on the way to the user.
+            libc::SYS_setxattr | libc::SYS_fsetxattr => {
+                let file = self.opened(pid, call == libc::SYS_fsetxattr, args[0])?;
+                let name = text(pid, args[1])?;
+                let there = exists(&file);
+                self.changed.entry(file.into()).or_insert(there);
+                name == b"system.posix_acl_access" && args[3] == 28
+            }
+            // What was sent has none, and here a file may have some.
+            libc::SYS_getxattr
+            | libc::SYS_lgetxattr
+            | libc::SYS_fgetxattr
+            | libc::SYS_listxattr
+            | libc::SYS_llistxattr
+            | libc::SYS_flistxattr => {
+                let open = [libc::SYS_fgetxattr, libc::SYS_flistxattr].contains(&call);
+                let file = self.opened(pid, open, args[0])?;
+                is_in_out(&file)
             }
             libc::SYS_fchmod => {
                 let file = fs::read_link(format!("/proc/{pid}/fd/{}", args[0] as i32)).ok()?;
@@ -633,11 +670,18 @@ impl Seen {
                     self.strange(pid, format_args!("it lists {dir} in parts"));
                 }
             }
-            Some(Answer::Machine(at)) => {
-                let machine = self.machine.as_deref().unwrap_or_default();
+            Some(what @ (Answer::Machine(at) | Answer::Disk(at))) => {
+                let answer = match what {
+                    Answer::Machine(_) => &self.machine,
+                    _ => &self.disk,
+                };
+                let answer = answer.as_deref().unwrap_or_default();
                 let memory = writable_memory(pid);
-                if !memory.is_some_and(|m| m.write_all_at(machine, at).is_ok()) {
-                    self.strange(pid, "it asks for the name of the machine");
+                if !memory.is_some_and(|m| m.write_all_at(answer, at).is_ok()) {
+                    self.strange(
+                        pid,
+                        "it asks for the name of the machine or the kind of disk",
+                    );
                 }
             }
             Some(Answer::Groups(room, at)) => {
@@ -671,6 +715,23 @@ impl Seen {
             self.looked.extend(to.into_iter().map(Into::into));
         }
         self.looked.insert(path);
+    }
+    /// Whether it is in OUT_DIR, whose disk the user's machine told. Then that is the answer.
+    fn is_on_disk(&mut self, pid: i32, path: &Path, at: u64) -> bool {
+        let known = self.disk.is_some() && is_in_out(path);
+        if known {
+            self.waits.insert(pid, Answer::Disk(at));
+        }
+        known
+    }
+    /// The file that a call means by an open file or by its path.
+    fn opened(&mut self, pid: i32, open: bool, at: u64) -> Option<PathBuf> {
+        if open {
+            return fs::read_link(format!("/proc/{pid}/fd/{}", at as i32)).ok();
+        }
+        let path = whole(pid, None, text(pid, at)?)?;
+        self.look(pid, path.clone());
+        Some(path.into())
     }
     /// Whether there is something at this path.
     fn found(&mut self, pid: i32, path: Vec<u8>) -> Option<bool> {
@@ -1093,6 +1154,21 @@ fn long(pid: i32, mut at: u64) -> Option<String> {
             return Some(String::from_utf8_lossy(&all).into_owned());
         }
     }
+}
+/// Whether it is in OUT_DIR, where all is new.
+fn is_in_out(path: &Path) -> bool {
+    let out = env::var_os("OUT_DIR").and_then(|o| fs::canonicalize(o).ok());
+    out.is_some_and(|o| path.starts_with(o))
+}
+/// Whether a call that sets numbers of the user or the group sets only this one.
+fn stays(call: libc::c_long, args: &[u64; 6], own: u32) -> bool {
+    let count = match call {
+        libc::SYS_setuid | libc::SYS_setgid => 1,
+        libc::SYS_setreuid | libc::SYS_setregid => 2,
+        _ => 3,
+    };
+    let same = |n: &u64| [own, u32::MAX].contains(&(*n as u32));
+    args[..count].iter().all(same)
 }
 /// Let the call that `pid` has just made return this.
 fn returns(pid: i32, value: i64) -> Option<()> {

@@ -76,6 +76,11 @@ SCRIPTS = {
     # A tool that only this machine has under this name.
     'finds': 'println!("cargo::warning={}", said(&mut Command::new("make")));',
     'shells': 'println!("cargo::warning={}", said(Command::new("sh").args(["-c", "echo $(id -u) $(id -g) $SC_FLAG"])));',
+    # What `make install` does, and what asks about disks and attributes on the way.
+    'installs': '''
+        fs::write(out("sc_from"), "x").unwrap();
+        let say = "cd $OUT_DIR && install -d sc_a/sc_b && install -m 755 sc_from sc_a/sc_b/sc_to && cp -p sc_from sc_kept && ls -l sc_a >&2 && rm -rf sc_from";
+        run(Command::new("sh").args(["-c", say]));''',
     'becomes': '''
         println!("cargo::rerun-if-changed=build.rs");
         let e = std::os::unix::process::CommandExt::exec(Command::new("sh").args(["-c", "echo cargo::warning=became $SC_FLAG"]));
@@ -128,7 +133,7 @@ MORE = {
 # These ask what a worker cannot answer, or do there what it cannot bring here.
 HERE = {'leaves', 'writes', 'closed', 'tuned', 'tuned_by_file', 'host', 'first', 'group', 'lists_more'}
 # With variables of the user that stay here.
-UNHEARD = {'names_it', 'declares_it', 'asks_it', 'takes_all', 'shells', 'becomes', 'hears_tool', 'silent', 'probes', 'waits', 'finds'}
+UNHEARD = {'installs', 'names_it', 'declares_it', 'asks_it', 'takes_all', 'shells', 'becomes', 'hears_tool', 'silent', 'probes', 'waits', 'finds'}
 FILES.clear()
 DEPENDS.clear()
 FILES['Cargo.toml'] = '[workspace]\nresolver = "2"\nmembers = ["*"]\nexclude = ["target", "odd", "m_broken"]\n'

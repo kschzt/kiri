@@ -152,6 +152,8 @@ const ORDER: &str = "/.kiri/order";
 const MACHINE: &str = "/.kiri/machine";
 /// The numbers of the user's groups, for `watch`.
 const GROUPS: &str = "/.kiri/groups";
+/// What `statfs` says of OUT_DIR, for `watch`.
+const DISK: &str = "/.kiri/disk";
 const PRELOAD: &str = "/.kiri/preload";
 /// The option in CARGO_MAKEFLAGS with the numbers of the open pipe.
 const JOBSERVER: &str = "--jobserver-auth=";

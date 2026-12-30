@@ -3,8 +3,8 @@
 //! A script that does not find a tool or a header often goes on and builds something else, so a
 //! run counts only if the worker had all that the script looked for.
 use super::{
-    listing, looked_for, needed, ordinary, quote, Errand, Order, Told, GROUPS, JOBSERVER, MACHINE,
-    NEEDED,
+    listing, looked_for, needed, ordinary, quote, Errand, Order, Told, DISK, GROUPS, JOBSERVER,
+    MACHINE, NEEDED,
 };
 use crate::{
     execution::client::Client,
@@ -25,7 +25,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     env,
-    ffi::{OsStr, OsString},
+    ffi::{CString, OsStr, OsString},
     fs,
     os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Path, PathBuf},
@@ -108,6 +108,7 @@ impl Script<'_> {
             ("/.kiri/filesystems", fs::read(FILESYSTEMS)?),
             (MACHINE, machine()?),
             (GROUPS, groups()?),
+            (DISK, disk(self.out)?),
         ];
         for (at, text) in given {
             let from = errand.tmp.path().join(at.rsplit('/').next().unwrap_or(at));
@@ -138,6 +139,18 @@ impl Script<'_> {
         (self.install)(stage.dir())?;
         Ok((done.finished(), errand.facts))
     }
+}
+/// The answer of `statfs` for this folder as programs get it.
+fn disk(dir: &Path) -> Result<Vec<u8>> {
+    let dir = CString::new(dir.as_os_str().as_bytes())?;
+    // Safety: all zeros is one of its values, and it holds nothing but numbers.
+    let mut all: libc::statfs = unsafe { std::mem::zeroed() };
+    ensure!(
+        unsafe { libc::statfs(dir.as_ptr(), &mut all) } == 0,
+        "no statfs"
+    );
+    let start = (&raw const all).cast::<u8>();
+    Ok(unsafe { std::slice::from_raw_parts(start, size_of_val(&all)) }.to_vec())
 }
 /// The answer of `getgroups` as programs get it.
 fn groups() -> Result<Vec<u8>> {
