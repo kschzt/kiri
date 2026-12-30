@@ -982,7 +982,7 @@ fn shared(p: &Path) -> bool {
     p.extension() == Some(OsStr::new(DLL_EXTENSION))
 }
 /// Change it together with the rule for what comes with a library.
-const BELOW: &str = "below/1";
+const BELOW: &str = "below/2";
 /// Remember what is below the library `name` that this unit made or restored, for the
 /// units that use it. Without a note they ask rustc.
 fn note(c: &Compile, inputs: &Inputs, name: &str, contents: &Blob) {

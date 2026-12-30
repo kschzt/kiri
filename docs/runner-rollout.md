@@ -6,7 +6,15 @@ This page is also the reference for what is restored, what the keys cover and wh
 
 ## Set it up
 
-Build `kiri-build-worker` with `--features runner-worker` and give it to Cargo as `RUSTC_WRAPPER`. It is one file with no helper programs. The same environment works for every Rust project; the worker never looks at a crate, package or path name to decide what to do. Run Cargo as usual.
+The worker is the `kiri` program itself. Give its full path to Cargo as `RUSTC_WRAPPER`:
+
+```sh
+cargo install --locked cargo-kiri
+export RUSTC_WRAPPER="$(command -v kiri)"
+cargo build
+```
+
+It is one file with no helper programs. The same environment works for every Rust project; the worker never looks at a crate, package or path name to decide what to do. Run Cargo as usual.
 
 Like `kiri build`, it keeps a [local store](cache.md#local-and-shared-stores) in your cache folder unless you name one. In CI with a shared store it keeps none.
 
@@ -32,7 +40,7 @@ Like `kiri build`, it keeps a [local store](cache.md#local-and-shared-stores) in
 
 **`cargo check` and Clippy.** Units that are only checked are restored too, with every warning and lint they printed. For Clippy the key also holds its version, its settings and its configuration file, so a changed `clippy.toml` or `-D warnings` checks again. A check and a build don't share compiled units, because they leave different files. Units with `clippy::cargo` lints always run, because those lints read the manifests of other packages.
 
-**Build script runs.** What a build script printed and its `OUT_DIR` are restored too, so a bundled C library is not compiled again on a new runner. Cargo starts these programs itself, so after compiling one the worker puts a copy of itself in its place and the program beside it, as `build_script_build.program`. The copy asks the stores and runs the program when they have no answer. With `KIRI=off` it just runs the program, and it does not need the worker's own file, so a target directory stays usable. Each build script takes up as much more space as the worker, about 12 MB, unless the file system shares copied blocks. This also covers `cargo check` and Clippy.
+**Build script runs.** What a build script printed and its `OUT_DIR` are restored too, so a bundled C library is not compiled again on a new runner. Cargo starts these programs itself, so after compiling one the worker puts a copy of itself in its place and the program beside it, as `build_script_build.program`. The copy asks the stores and runs the program when they have no answer. With `KIRI=off` it just runs the program, and it does not need the worker's own file, so a target directory stays usable. Each build script takes up as much more space as the worker, 10 to 14 MB, unless the file system shares copied blocks. This also covers `cargo check` and Clippy.
 
 The key holds the program, the compiler, the working directory, `OUT_DIR`, the variables Cargo sets for scripts, `PATH`, and the variables that C compilers and pkg-config read. It also holds what the script declared: the contents of `rerun-if-changed` files and directories and the values of `rerun-if-env-changed` variables, on Linux also the values of other variables that the script asked for, or all files of the package when it declares nothing. Files that another script's `DEP_*` metadata points at are included. The C toolchain is represented by the usual tools on `PATH` (compiler, assembler, linker, archiver, pkg-config, CMake and a few more), those that variables such as `CC` name, and the list of installed packages. After a package is installed or updated, and on a runner image with other packages, every script therefore runs once more, because it could use any system library without saying so. Units above a script are restored if its results are the same. Like Cargo, the worker takes files under `registry` and `git` in the Cargo home as unchanging.
 

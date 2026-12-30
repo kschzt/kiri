@@ -13,9 +13,16 @@ To use it, type `kiri` where you would type `cargo`.
 You need Linux or macOS, and Rust from [rustup](https://rustup.rs).
 
 ```sh
-git clone https://github.com/kschzt/kiri.git
-cargo install --locked --path kiri --bin kiri --bin cargo-kiri
+cargo install --locked cargo-kiri
 ```
+
+This gives you `kiri` and `cargo kiri`. Until the release, install the main branch:
+
+```sh
+cargo install --locked --git https://github.com/kschzt/kiri
+```
+
+You can also unpack a ready-made program from the [releases](https://github.com/kschzt/kiri/releases) into a folder on your `PATH`, both names together: one is a link to the other. The one for Linux needs glibc 2.17 or later, as in every common distribution since 2014 except Alpine and others with musl; the one for macOS needs version 11 or later.
 
 Then, in any Rust project:
 
@@ -25,7 +32,7 @@ rm -r target
 kiri test
 ```
 
-The second run restores what the first one compiled. Your tests run again both times: Kiri keeps programs, never verdicts. `cargo kiri test` does exactly the same.
+The second run restores what the first one compiled. Kiri stores it in the seconds after a build; if you delete the folder sooner, for example in a script, run `kiri finish` before that, which waits until all is stored. Your tests run again both times: Kiri keeps programs, never verdicts. `cargo kiri test` does exactly the same.
 
 Every Cargo command works this way: `kiri build --release`, `kiri run`, `kiri clippy`. To leave Kiri out of one build, use `cargo` as before or set `KIRI=off`.
 
@@ -67,7 +74,7 @@ On a machine that disappears after the build, set `CI=true`. Kiri then stores re
 
 Use `grpcs://` for an encrypted connection. Share a store only among people and machines that trust each other: whoever can write to it decides what the others run.
 
-If you can't start builds with `kiri`, for example because another tool runs Cargo, set Cargo's `RUSTC_WRAPPER` to the worker instead. The [worker guide](docs/runner-rollout.md) has the details.
+If you can't start builds with `kiri`, for example because another tool runs Cargo, set `RUSTC_WRAPPER` to the full path of `kiri` instead. The [worker guide](docs/runner-rollout.md) has the details.
 
 Already using sccache or a compiler wrapper of your own? Cargo has room for only one, and Kiri leaves yours in place. It says so in one line and caches only what your wrapper hands on to it, as `kiri /path/to/rustc ARGUMENTS`. If it hands on nothing, remove `RUSTC_WRAPPER` from your environment or `rustc-wrapper` from Cargo's configuration.
 
@@ -77,12 +84,13 @@ Linux on x86-64 and ARM64, and macOS on Apple Silicon, with Rust 1.94 or later. 
 
 ## Limits
 
+- **What still compiles every time:** [very little](docs/results.md#what-still-compiles-locally) in the public projects that we tried.
 - **First build:** 2 to 6 % longer in the two projects where we could measure it.
 - **An edit with your target folder kept:** plain Cargo is hard to beat. Kiri took 0 to 0.13 s longer after a small edit and 3 to 6 % longer after one deep in the project.
 - **Another folder:** your own crates, build scripts, and crates that use a macro are made again there.
 - **Your own store** holds 10 GB. A shared one is as large as you make it.
 - **A store that hangs** costs a build 3 seconds once, or 30 while something is being sent.
-- **Each build script** takes about 12 MB more in the target folder, because a copy of Kiri starts it. On file systems that share copied blocks it takes nothing.
+- **Each build script** takes 10 to 14 MB more in the target folder, because a copy of Kiri starts it. On file systems that share copied blocks it takes nothing.
 - **State of sixteen versions** is kept for each of your crates and commands, and none for crates that compile in under half a second.
 
 When something is built again and you don't see why, look at [troubleshooting](docs/troubleshooting.md).
@@ -104,6 +112,10 @@ When something is built again and you don't see why, look at [troubleshooting](d
 Medians of three to nine rounds on 24 December 2026, with development versions. The last row is a single run a day later; its 24 worker slots are on another machine.
 
 The [results page](docs/results.md) has the ranges and more: remote builds, other projects, a comparison with Bazel, and where Kiri is slower.
+
+## Versions
+
+The [changelog](CHANGELOG.md) says what is new, and what stays the same in every 1.x version.
 
 ## Getting involved
 

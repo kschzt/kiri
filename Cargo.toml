@@ -3,15 +3,22 @@ resolver = "2"
 
 [package]
 name = "cargo-kiri"
+description = "A build cache for Cargo that needs no setup, with a shared store and remote workers if you want them"
 license = "MIT"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.94"
+repository = "https://github.com/kschzt/kiri"
+readme = "README.md"
+keywords = ["cargo", "cache", "build", "remote-execution", "ci"]
+categories = ["development-tools::cargo-plugins", "development-tools::build-utils", "caching"]
+include = ["/src", "/build.rs", "/README.md", "/CHANGELOG.md", "/LICENSE"]
+# Until the release is approved.
 publish = false
 default-run = "cargo-kiri"
 
 [features]
-# Runner-only experiment; never selected by the normal Cargo CLI.
+# Also builds the program under the name that existing runners use. `cargo install` leaves it out.
 runner-worker = []
 
 [[bin]]

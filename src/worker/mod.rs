@@ -292,6 +292,64 @@ mod tests {
             }
         });
     }
+    /// In a library the length of a text can look like the dot of an assembler's `.include`.
+    #[test]
+    fn only_an_exported_include_keeps_a_user_from_being_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let (services, state) = (services(&dir), dir.join("state"));
+        let write = |name: &str, text: &str| fs::write(dir.join(name), text).unwrap();
+        let here = format!("--edition=2021 -C debuginfo=0 --out-dir {}", dir.display());
+        let low = format!("--crate-name low low.rs --crate-type lib --emit=dep-info,link {here}");
+        let app = format!(
+            "--crate-name app main.rs --crate-type bin --emit=dep-info,link {here} \
+             -C incremental={} --extern low={}",
+            state.display(),
+            dir.join("liblow.rlib").display()
+        );
+        let built = |args: &str| {
+            let _ = fs::remove_dir_all(&state);
+            let mut host = Counting(0, || ());
+            assert!(serve(services, request(Path::new("rustc"), args, &dir), &mut host).unwrap());
+            assert!(services.queue.wait(Duration::from_secs(60)));
+            host.0
+        };
+        let program = || Command::new(dir.join("app")).status().unwrap().code();
+        let text = "Include context from all of the other servers.";
+        assert_eq!(text.len(), usize::from(b'.'));
+        let low_source = format!("#[doc = {text:?}] pub fn n() -> i32 {{ 1 }}\n");
+        write("low.rs", &low_source);
+        write("main.rs", "fn main() { std::process::exit(low::n()) }");
+        assert_eq!((built(&low), built(&app)), (1, 1));
+        let library = fs::read(dir.join("liblow.rlib")).unwrap();
+        let looks = format!(".{text}");
+        let looks = |w: &[u8]| w == looks.as_bytes();
+        assert!(library.windows(text.len() + 1).any(looks), "not in it");
+        assert_eq!((built(&low), built(&app)), (0, 0), "not restored");
+        write("main.rs", "fn main() { std::process::exit(low::n() + 1) }");
+        assert_eq!((built(&app), program()), (1, Some(2)));
+
+        // rustc does not tell that it reads this file.
+        let assembler = dir.join("n.s");
+        let include = format!(".include \\\"{}\\\"", assembler.display());
+        let exported = "#[macro_export] macro_rules! n { () => { core::arch::global_asm!";
+        write(
+            "low.rs",
+            &format!("{low_source}{exported}(\"{include}\"); }} }}"),
+        );
+        write(
+            "main.rs",
+            "low::n!(); extern \"C\" { static kiri_n: u8; }
+             fn main() { std::process::exit(unsafe { kiri_n } as i32) }",
+        );
+        assert_eq!(built(&low), 1);
+        for n in [3, 4] {
+            let label = |l: &str| format!(".globl {l}\n{l}:\n");
+            let labels = label("kiri_n") + &label("_kiri_n");
+            write("n.s", &format!("{labels}.byte {n}\n.balign 4\n"));
+            assert_eq!((built(&app), program()), (1, Some(n)));
+        }
+    }
     /// A test may delete the target folder, and the next build replace a library, as soon as
     /// Cargo has ended.
     #[test]
