@@ -265,7 +265,7 @@ fn compiled(request: &Request, driver: &Path, cc: bool) -> Result<BTreeSet<OsStr
 }
 /// The same path in the packages beside this one: whoever reads a workspace asks each member the
 /// same.
-fn in_other_members(p: &OsStr) -> Vec<OsString> {
+pub fn in_other_members(p: &OsStr) -> Vec<OsString> {
     let is_package = |d: &&Path| d.join("Cargo.toml").is_file();
     let mut packages = Path::new(p).ancestors().skip(1).filter(is_package);
     let (Some(own), Some(_)) = (packages.next(), packages.next()) else {
@@ -374,7 +374,6 @@ impl Errand<'_> {
                 more.extend(all.into_iter().map(PathBuf::into_os_string));
             }
         }
-        more.extend(missing.iter().flat_map(|p| in_other_members(p)));
         more
     }
     /// For a command that can start anything: what a program can ask about the machine and the user.
