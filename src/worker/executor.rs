@@ -3,6 +3,7 @@ use super::{
     kinds::{doctest, launcher},
     remote,
     rustc::operand,
+    toolchain::executable,
 };
 use crate::process::Process;
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{self, BufRead, BufReader, Write},
-    os::unix::process::{parent_id, ExitStatusExt},
+    os::unix::process::{parent_id, CommandExt, ExitStatusExt},
     panic::resume_unwind,
     path::{Path, PathBuf},
     process::{self, Command, ExitStatus, Stdio},
@@ -183,8 +184,10 @@ impl Request {
         c
     }
     pub fn command(&self) -> Command {
-        let mut c = self.start(&self.program);
-        c.args(&self.args);
+        // With a name to look for in another PATH, std copies this process to start one.
+        let file = executable(self, &self.program);
+        let mut c = self.start(file.as_deref().unwrap_or(self.program.as_ref()));
+        c.arg0(&self.program).args(&self.args);
         c
     }
 }
