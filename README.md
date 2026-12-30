@@ -13,9 +13,16 @@ To use it, type `kiri` where you would type `cargo`.
 You need Linux or macOS, and Rust from [rustup](https://rustup.rs).
 
 ```sh
-git clone https://github.com/kschzt/kiri.git
-cargo install --locked --path kiri --bin kiri --bin cargo-kiri
+cargo install --locked cargo-kiri
 ```
+
+This gives you `kiri` and `cargo kiri`. Until the release, install the main branch:
+
+```sh
+cargo install --locked --git https://github.com/kschzt/kiri
+```
+
+You can also unpack a ready-made program from the [releases](https://github.com/kschzt/kiri/releases) into a folder on your `PATH`, both names together: one is a link to the other. The one for Linux needs glibc 2.17 or later, as in every common distribution since 2014 except Alpine and others with musl; the one for macOS needs version 11 or later.
 
 Then, in any Rust project:
 
@@ -67,7 +74,7 @@ On a machine that disappears after the build, set `CI=true`. Kiri then stores re
 
 Use `grpcs://` for an encrypted connection. Share a store only among people and machines that trust each other: whoever can write to it decides what the others run.
 
-If you can't start builds with `kiri`, for example because another tool runs Cargo, set Cargo's `RUSTC_WRAPPER` to the worker instead. The [worker guide](docs/runner-rollout.md) has the details.
+If you can't start builds with `kiri`, for example because another tool runs Cargo, set `RUSTC_WRAPPER` to the full path of `kiri` instead. The [worker guide](docs/runner-rollout.md) has the details.
 
 Already using sccache or a compiler wrapper of your own? Cargo has room for only one, and Kiri leaves yours in place. It says so in one line and caches only what your wrapper hands on to it, as `kiri /path/to/rustc ARGUMENTS`. If it hands on nothing, remove `RUSTC_WRAPPER` from your environment or `rustc-wrapper` from Cargo's configuration.
 
@@ -104,6 +111,10 @@ When something is built again and you don't see why, look at [troubleshooting](d
 Medians of three to nine rounds on 24 December 2026, with development versions. The last row is a single run a day later; its 24 worker slots are on another machine.
 
 The [results page](docs/results.md) has the ranges and more: remote builds, other projects, a comparison with Bazel, and where Kiri is slower.
+
+## Versions
+
+The [changelog](CHANGELOG.md) says what is new, and what stays the same in every 1.x version.
 
 ## Getting involved
 
