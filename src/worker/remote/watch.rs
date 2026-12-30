@@ -1169,21 +1169,17 @@ fn started(pid: i32) -> Option<(OsString, OsString)> {
     let by = program(parent.trim()).unwrap_or_default();
     Some((program(&pid.to_string()).ok()?.into(), by.into()))
 }
-/// Whether it has the output of the first program open, or cannot be asked as it has just ended.
+/// Whether it has the output of the first program open, or is ending. That will be told.
 fn writes_to_cargo(pid: i32) -> bool {
-    let of = |pid: &str| {
-        let all = fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
-        let all = all.flatten().filter_map(|e| fs::read_link(e.path()).ok());
-        Some(all.collect::<Vec<_>>())
-    };
+    let all = fs::read_dir(format!("/proc/{pid}/fd"))
+        .into_iter()
+        .flatten();
+    let all = all.flatten().filter_map(|e| fs::read_link(e.path()).ok());
+    let all: Vec<_> = all.collect();
     let own = [1, 2].map(|n| fs::read_link(format!("/proc/self/fd/{n}")).ok());
-    let Some(all) = of(&pid.to_string()).filter(|all| !all.is_empty()) else {
-        // One that has ended has nothing open. It will be told.
-        let state = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-        let state = state.rsplit(") ").next().unwrap_or_default();
-        return state.is_empty() || state.starts_with(['Z', 'X']);
-    };
-    own.into_iter().flatten().any(|o| all.contains(&o))
+    let mut own = own.into_iter().flatten();
+    // The kernel takes its program away before what it has open.
+    own.any(|o| all.contains(&o)) || fs::read_link(format!("/proc/{pid}/exe")).is_err()
 }
 /// What `pid` runs now. A process that is gone runs nothing.
 fn program(pid: i32) -> OsString {

@@ -124,3 +124,19 @@ fn lists_what_it_cannot_compare() {
         assert!(looked.contains(p.as_bytes()), "{p}");
     }
 }
+/// The kernel takes away what a process has open a moment before it says that it has ended.
+#[test]
+fn who_ends_after_the_first_program_is_not_in_the_background() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    for d in ["out", "package"] {
+        fs::create_dir(dir.join(d)).unwrap();
+    }
+    for _ in 0..150 {
+        let several = "for i in 1 2 3 4; do /bin/sh -c ':; exit' & done";
+        assert_eq!(watch(&dir, several).0, 0);
+        let strange = part(&dir, "strange");
+        let strange: Vec<_> = strange.iter().map(|s| OsStr::from_bytes(s)).collect();
+        assert!(strange.is_empty(), "{strange:?}");
+    }
+}
