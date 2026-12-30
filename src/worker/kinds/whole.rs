@@ -45,6 +45,8 @@ use std::{
 /// What is in the folder, and Cargo's records. The other files have their digests as names.
 const TREE: &str = "tree";
 const RECORDS: &str = "records";
+/// Says what the project's files were. Without it a store has no result for them.
+const SOURCES: &str = "sources";
 
 pub struct Whole {
     services: &'static Services,
@@ -55,7 +57,9 @@ pub struct Whole {
     out: PathBuf,
     within: Within,
     places: Places,
-    names: [String; 2],
+    names: [String; 3],
+    /// What the files of each list are, which is asked twice.
+    sources: Mutex<BTreeMap<Blob, Blob>>,
     /// Before anything was read for the key.
     began: Time,
     /// What was put there, for `learn`.
@@ -84,7 +88,8 @@ type Tree = BTreeMap<PathBuf, Placed>;
 impl Action for Whole {
     type Reads = Outside;
     const LIST: &'static str = "outside.json";
-    const AT_ONCE: bool = true;
+    /// Cargo waits.
+    const SOON: bool = true;
     type Before = ();
     type After = ();
 
@@ -125,12 +130,13 @@ impl Action for Whole {
             .key(&("kiri/whole/selector/1", args, target, vars, configured))
     }
     fn key(&self, selector: &Blob, reads: &Outside, _: Option<&()>) -> Result<(Blob, Seen)> {
-        // An edit after this has a later time than what is restored.
-        while files::now()? <= self.began {
-            thread::sleep(Duration::from_millis(1));
-        }
-        let now = reads.now(&self.services.digests, &self.request, &self.within, None)?;
+        let sources = self.sources(reads)?;
+        let now = reads.now(&self.services.digests, &self.request, &sources)?;
         Ok((made(selector, &now)?, Seen::default()))
+    }
+    /// After an edit nobody waits until all programs of the system are looked at.
+    fn needs(&self, reads: &Outside) -> Result<Blob> {
+        Ok(Blob::bytes(self.sources(reads)?.hash.as_bytes()))
     }
     fn before(&self) -> Result<()> {
         Ok(())
@@ -244,9 +250,23 @@ impl Whole {
             request,
             target,
             out,
-            names: [TREE, RECORDS].map(Into::into),
+            names: [TREE, RECORDS, SOURCES].map(Into::into),
+            sources: Mutex::default(),
             put: Mutex::default(),
         })
+    }
+    fn sources(&self, reads: &Outside) -> Result<Blob> {
+        let list = digest::key(reads)?;
+        if let Some(known) = self.sources.lock().unwrap().get(&list) {
+            return Ok(known.clone());
+        }
+        // An edit after this has a later time than what is restored.
+        while files::now()? <= self.began {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let now = reads.sources(&self.services.digests, &self.within, None)?;
+        self.sources.lock().unwrap().insert(list, now.clone());
+        Ok(now)
     }
     fn put(
         &self,
@@ -338,7 +358,7 @@ struct State {
     /// Cargo's records, once it has ended.
     records: Option<Stage>,
     /// Then what the inputs were.
-    now: Option<Blob>,
+    now: Option<(Blob, Blob)>,
 }
 impl State {
     /// Everything that Cargo itself has written about this build. An error if another build has
@@ -432,22 +452,19 @@ impl State {
     fn look(&mut self) -> Result<()> {
         let whole = &self.whole;
         self.outside.without(&whole.within);
-        let now = self.outside.now(
-            &whole.services.digests,
-            &whole.request,
-            &whole.within,
-            Some(whole.began),
-        )?;
+        let (digests, since) = (&whole.services.digests, Some(whole.began));
+        let sources = self.outside.sources(digests, &whole.within, since)?;
+        let now = self.outside.now(digests, &whole.request, &sources)?;
         let same = pipeline::selector(&**whole)? == self.selector;
         ensure!(same, "the configuration changed");
-        self.now = Some(now);
+        self.now = Some((sources, now));
         Ok(())
     }
     /// The answer is of how many results it is made.
     fn publish(self) -> Result<usize> {
         let (whole, digests) = (&*self.whole, &self.whole.services.digests);
         let stage = self.records.context("Cargo did not end")?;
-        let now = self.now.context("the inputs are not known")?;
+        let (sources, now) = self.now.context("the inputs are not known")?;
         let (mut tree, mut items) = (Tree::new(), BTreeMap::new());
         let count = self.parts.len();
         for part in self.parts {
@@ -474,6 +491,7 @@ impl State {
             }
         }
         fs::write(stage.join(TREE), serde_json::to_vec(&tree)?)?;
+        fs::write(stage.join(SOURCES), &sources.hash)?;
         let key = made(&self.selector, &now)?;
         let items = items.into_values().collect();
         let keys = (&self.selector, &key);

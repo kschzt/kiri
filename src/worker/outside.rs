@@ -88,30 +88,24 @@ impl Outside {
         self.linked.retain(|p| counts(p));
         self.searched.retain(|p| counts(p));
     }
-    /// What all this is now, for `request`, the command that the user gave. With `since`: an
-    /// error if any of it may have changed after that.
-    pub fn now(
-        &self,
-        digests: &Digests,
-        request: &Request,
-        within: &Within,
-        since: Option<Time>,
-    ) -> Result<Blob> {
+    /// What the files of the project are now, which is where most edits are. With `since`: an
+    /// error if any of them may have changed after that.
+    pub fn sources(&self, digests: &Digests, within: &Within, since: Option<Time>) -> Result<Blob> {
         // Cargo waits for this.
-        let (files, trees, programs) = thread::scope(|s| {
+        let (files, trees) = thread::scope(|s| {
             let trees = s.spawn(|| self.trees(digests, within, since));
-            let programs = s.spawn(|| self.programs(digests, request));
             let files = self.files(digests, within, since);
-            let done = "no panics";
-            (
-                files,
-                trees.join().expect(done),
-                programs.join().expect(done),
-            )
+            (files, trees.join().expect("no panics"))
         });
+        key(&("kiri/sources/1", files?, trees?))
+    }
+    /// What all this is now, for `request`, the command that the user gave, if its files are
+    /// `sources`.
+    pub fn now(&self, digests: &Digests, request: &Request, sources: &Blob) -> Result<Blob> {
         let vars = self.vars.iter();
         let vars: Vec<_> = vars.map(|k| (k, request.var(k).map(Text::from))).collect();
-        let now = key(&("kiri/outside/1", files?, trees?, vars, programs?))?;
+        let programs = self.programs(digests, request)?;
+        let now = key(&("kiri/outside/1", sources, vars, programs))?;
         processor::bind(now, self.native.then_some("-Ctarget-cpu=native"))
     }
     /// The contents of each file, where a folder of that name leads, and whether a module has two.

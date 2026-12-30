@@ -16,8 +16,8 @@ use super::{
     why::{Memory, Seen},
 };
 use crate::{remote::within, Blob};
-use anyhow::{ensure, Result};
-use futures_util::future::{join, select, Either};
+use anyhow::{bail, ensure, Result};
+use futures_util::future::{join, join_all, select, Either};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -56,9 +56,12 @@ pub trait Action: Send + Sync + 'static {
     /// Whether compiles read the outputs.
     fn read_by_compiles(&self) -> bool;
     fn event(&self, what: &str) -> Value;
-    /// Whether to ask for the lists of earlier runs together with the newest one: a hit does not
-    /// need them, and a miss is known sooner.
-    const AT_ONCE: bool = false;
+    /// With `SOON`: a stored file of every result with these inputs, known before the key is.
+    fn needs(&self, _: &Self::Reads) -> Result<Blob> {
+        bail!("nothing")
+    }
+    /// Whether a miss must be known soon, even if a hit then takes one more question.
+    const SOON: bool = false;
 
     /// If its result is a part of what the user's command builds: where its files are.
     fn part(&self) -> Description {
@@ -194,9 +197,8 @@ struct Way<A: Action> {
 impl<A: Action> Way<A> {
     /// An error if a listed file is gone, for example.
     fn new(action: &A, selector: &Blob, list: Vec<u8>) -> Result<Self> {
-        let List { reads, bound } = serde_json::from_slice(&list)?;
+        let (reads, bound) = listed_in(action, &list)?;
         let places = action.places();
-        let reads = places.located(reads)?;
         let (key, seen) = action.key(selector, &reads, None)?;
         Ok(Self {
             list,
@@ -206,6 +208,11 @@ impl<A: Action> Way<A> {
             memory: Memory { key, seen },
         })
     }
+}
+/// What a list names here.
+fn listed_in<A: Action>(action: &A, list: &[u8]) -> Result<(A::Reads, Bound)> {
+    let List { reads, bound } = serde_json::from_slice(list)?;
+    Ok((action.places().located(reads)?, bound))
 }
 /// What became of an action.
 pub struct Done<A: Action> {
@@ -677,12 +684,16 @@ pub fn lookup<A: Action>(
                 within(LOOKUP, others).await
             };
             // Most of them name a file that is not in this branch.
-            let ways_of = |others: Vec<Vec<u8>>| -> Result<Vec<_>> {
+            let ways_of = async |all: Vec<Vec<u8>>| -> Result<Vec<_>> {
+                let all = match A::SOON {
+                    true => possible(&db, action, all).await?,
+                    false => all,
+                };
                 let way = |l: &Vec<u8>| Way::new(action, selector, l.clone()).ok();
-                let made = each(0..others.len(), |n| Ok(way(&others[n])))?;
+                let made = each(0..all.len(), |n| Ok(way(&all[n])))?;
                 Ok(made.into_values().flatten().collect())
             };
-            let at_once = A::AT_ONCE && tier.is_server();
+            let at_once = A::SOON && tier.is_server();
             let early = async {
                 match at_once {
                     true => others(None).await.unwrap_or_default(),
@@ -701,11 +712,11 @@ pub fn lookup<A: Action>(
             let first = fs::read(dir.join(A::LIST))?;
             let latest = Blob::bytes(&first);
             early.retain(|l| *l != first);
-            let mut ways = ways_of([vec![first], early].concat())?;
+            let mut ways = ways_of([vec![first], early].concat()).await?;
             let mut hit = restore(&db, action, &ways, dir).await?;
             if hit.is_none() && !at_once {
                 // Asked only now, so that what is found at once costs nothing more.
-                ways = ways_of(others(Some(&latest)).await?)?;
+                ways = ways_of(others(Some(&latest)).await?).await?;
                 hit = restore(&db, action, &ways, dir).await?;
                 if hit.is_some() {
                     let _ = db.used(&lists);
@@ -798,6 +809,19 @@ pub fn lookup<A: Action>(
         }
     }
     None
+}
+/// Those of `lists` for which `db` can have a result of `action`.
+async fn possible<A: Action>(db: &Store, action: &A, lists: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>> {
+    let needs = |l: &Vec<u8>| action.needs(&listed_in(action, l)?.0);
+    let needs = each(0..lists.len(), |n| Ok(needs(&lists[n]).ok()))?;
+    let there = needs.into_values().map(async |b| match b {
+        Some(b) => db.has(&[b].into()).await,
+        None => Ok(false),
+    });
+    let there = within(LOOKUP, async { Ok(join_all(there).await) }).await?;
+    let there = there.into_iter().collect::<Result<Vec<_>>>()?;
+    let all = lists.into_iter().zip(there);
+    Ok(all.filter(|(_, there)| *there).map(|(l, _)| l).collect())
 }
 /// Put the first result there is into `dir`, and tell which of `ways` led to it.
 async fn restore<A: Action>(
