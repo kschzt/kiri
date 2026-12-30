@@ -328,6 +328,15 @@ def commands():
     p.empty()
     out, _ = p.run('test', ok=False)
     assert 'runs ... FAILED' in out and ran() == 4, out
+    # What fails is not stored, also if it is the first command, and Kiri says so.
+    for args in (('build',), ('build', '-p', 'other')):
+        for part in ('app/src/part.rs', 'other/src/lib.rs'):
+            write(p.dir / part, 'nothing!();\n')
+        p.settle()
+        p.build(*args, ok=False)
+        reasons = [e['reason'] for e in p.events() if e['phase'] == 'whole_local']
+        assert reasons == ['the build failed'], (args, p.events())
+    write(p.dir / 'other/src/lib.rs', '')
     write(p.dir / 'app/src/part.rs', 'pub const PART: u32 = 1;\n')
     p.settle()
     for args in (('check',), ('clippy',), ('build', '-p', 'low'), ('build', '--release'), ('test', '--workspace', '--no-run'), ('check', '--all-targets')):

@@ -588,7 +588,8 @@ impl Collected {
         self.wanted.store(false, Relaxed);
         let state = self.state.lock().unwrap().take();
         // Many commands of Cargo build nothing.
-        if let Some(s) = state.filter(|s| !s.parts.is_empty()) {
+        let built = |s: &State| s.cargo.is_some() || !s.parts.is_empty();
+        if let Some(s) = state.filter(built) {
             let event = json!({"phase":"whole_local","reason":format!("{why:#}")});
             s.whole.services.events.note(&s.whole.request, event);
         }
