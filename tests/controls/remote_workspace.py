@@ -316,6 +316,7 @@ class Workspace:
                     'KIRI_NATIVE_METRICS': str(events), 'KIRI_REMOTE': 'on' if remote else 'off'}
         if kiri:
             del env['RUSTC_WRAPPER']
+        env = {k: v for k, v in env.items() if v is not None}
         built = threading.Event()
         writer = threading.Thread(target=self.meddle, args=(built,))
         writer.start()

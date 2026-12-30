@@ -760,15 +760,19 @@ impl<'a> Errand<'a> {
             if any {
                 self.asks_alike(&told)?;
             }
-            // It found the system closed only if it can start anything.
-            for [p, may] in told.tried.iter().filter(|_| any) {
+            // It found the modes of this machine only if it can start anything. What it only asked
+            // for is no change, which would be noticed below.
+            for [p, may] in &told.tried {
+                let here = writable(Path::new(p));
+                let asked = *may == *format!("{:?}", here.0);
+                let same = asked || *may == *format!("{here:?}");
                 ensure!(
-                    self.is_written(p) || *may == *format!("{:?}", writable(Path::new(p))),
+                    same || self.is_written(p) || !any && may.as_bytes().starts_with(b"("),
                     "it tries to change {}, and not the same users may do that there",
                     p.display()
                 );
             }
-            // A linker asks whether it may write there. What it makes in it is gone again.
+            // What a linker makes in it is gone again.
             let temporary = self.request.var("TMPDIR").unwrap_or("/tmp".as_ref());
             let temporary = self.sent.real(Path::new(temporary));
             // Then it was refused there too.

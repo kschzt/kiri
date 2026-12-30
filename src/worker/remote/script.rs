@@ -88,12 +88,6 @@ impl Script<'_> {
         for p in files.into_iter().chain([program]) {
             errand.sent.give(&p);
         }
-        // Cargo names folders in the last, and the loader looks for them.
-        let folders = ["TMPDIR", "LD_LIBRARY_PATH"].map(|k| request.var(k).unwrap_or_default());
-        let folders = folders.into_iter().flat_map(env::split_paths);
-        for dir in folders.chain(["/tmp".into()]).filter(|d| d.is_absolute()) {
-            errand.sent.look(dir)?;
-        }
         let targets = ["TARGET", "HOST"].map(|t| request.var(t).unwrap_or_default());
         // Every shell takes all variables, so what can go at all goes at once.
         let first = |k: &str| of_a_session(k) || read_by_scripts(k) || for_compilers(k, &targets);
@@ -366,6 +360,13 @@ impl Errand<'_> {
         for p in SHOWN {
             self.tell(&shown(Path::new(p)).to_string_lossy(), fs::read(p)?)?;
         }
+        // Cargo names folders in the last, and the loader looks for them.
+        let folders =
+            ["TMPDIR", "LD_LIBRARY_PATH"].map(|k| self.request.var(k).unwrap_or_default());
+        let folders = folders.into_iter().flat_map(env::split_paths);
+        for dir in folders.chain(["/tmp".into()]).filter(|d| d.is_absolute()) {
+            self.sent.look(dir)?;
+        }
         Ok(())
     }
     /// Give it what its programs read, which `first` and `ordinary` know, and what the package's
@@ -465,12 +466,16 @@ impl Errand<'_> {
         if told.all || !trapped {
             return Some(first.clone());
         }
-        if let Some(p) = told.unheard.first() {
+        let others = self.others(told);
+        // What a linker reads is known, so rustc's own one need not be heard.
+        let known = |p: &Path| self.only_hands_on(first) && !others.contains(&p);
+        let mut unheard = told.unheard.iter().map(Path::new);
+        if let Some(p) = unheard.find(|p| !known(p)) {
             return Some(p.into());
         }
         // A macro can do in rustc what it likes, and is heard only in the first program.
         let later = told.started.iter().skip(1);
-        let unheard = !self.only_hands_on(first) || { later }.any(|[p, _]| self.is_rustc(p));
+        let deaf = !self.only_hands_on(first) || { later }.any(|[p, _]| self.is_rustc(p));
         let macros = |p: &&OsString| {
             let p = Path::new(p);
             p.extension() == Some(OsStr::new("so"))
@@ -478,11 +483,11 @@ impl Errand<'_> {
                 && p.is_file()
                 && self.own.iter().any(|d| p.starts_with(d))
         };
-        if let Some(p) = told.looked.iter().filter(|_| unheard).find(macros) {
+        if let Some(p) = told.looked.iter().filter(|_| deaf).find(macros) {
             return Some(p.into());
         }
-        let mut others = self.others(told).into_iter();
         others
+            .into_iter()
             .find(|p| !any || self.can_read_all(p, told))
             .map(Into::into)
     }

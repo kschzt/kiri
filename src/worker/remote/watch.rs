@@ -202,7 +202,8 @@ struct Seen {
     listed: BTreeMap<(OsString, OsString), OsString>,
     /// What it wrote to, made or removed, and whether that was there before.
     changed: BTreeMap<OsString, bool>,
-    /// All that it tried to change except what is in a folder of its own, and `writable` then.
+    /// All that it tried to change except what is in a folder of its own, and `writable` then. Of
+    /// that only the first if it just asked whether it may.
     tried: BTreeSet<(OsString, OsString)>,
     /// What nobody here can compare with the user's machine, in words.
     strange: BTreeSet<OsString>,
@@ -823,13 +824,20 @@ impl Seen {
             true => place(Path::new(&path), follows),
             false => OsString::new(),
         };
+        let asks = matches!(does, Access(_));
         if changes && !self.changed.contains_key(&to) {
             let own = |p: &Path| self.changed.get(p.as_os_str()) == Some(&false);
             if !Path::new(&to).ancestors().any(own) {
-                let may = format!("{:?}", writable(to.as_ref()));
+                let may = writable(to.as_ref());
+                let may = match asks {
+                    true => format!("{:?}", may.0),
+                    false => format!("{may:?}"),
+                };
                 self.tried.insert((to.clone(), may.into()));
             }
-            self.changed.insert(to, there);
+            if !asks {
+                self.changed.insert(to, there);
+            }
         }
         let library = matches!(does, Open(_)) && path.as_bytes().windows(3).any(|w| w == b".so");
         let own = Path::new(&path).starts_with("/.kiri");
