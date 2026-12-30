@@ -4,7 +4,7 @@ use super::{
     digest::{each, key, Digests},
     executor::{Request, Text},
     files::{self, newest, Time},
-    kinds::script_run::{found, Walk},
+    kinds::script_run::{found, Found, Walk},
     linker, processor,
     toolchain::{compiler, described, tools},
 };
@@ -16,6 +16,7 @@ use std::{
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
+    thread,
 };
 
 /// Each names what a command of the build has in its own key.
@@ -96,21 +97,39 @@ impl Outside {
         within: &Within,
         since: Option<Time>,
     ) -> Result<Blob> {
+        // Cargo waits for this.
+        let (files, trees, programs) = thread::scope(|s| {
+            let trees = s.spawn(|| self.trees(digests, within, since));
+            let programs = s.spawn(|| self.programs(digests, request));
+            let files = self.files(digests, within, since);
+            let done = "no panics";
+            (
+                files,
+                trees.join().expect(done),
+                programs.join().expect(done),
+            )
+        });
+        let vars = self.vars.iter();
+        let vars: Vec<_> = vars.map(|k| (k, request.var(k).map(Text::from))).collect();
+        let now = key(&("kiri/outside/1", files?, trees?, vars, programs?))?;
+        processor::bind(now, self.native.then_some("-Ctarget-cpu=native"))
+    }
+    /// The contents of each file, where a folder of that name leads, and whether a module has two.
+    fn files(
+        &self,
+        digests: &Digests,
+        within: &Within,
+        since: Option<Time>,
+    ) -> Result<Vec<(PathBuf, File)>> {
         let mut names: BTreeSet<_> = self.files.union(&self.linked).cloned().collect();
-        for root in &self.packages {
-            let inside = files::below(vec![root.clone()])?;
-            names.extend(inside.iter().filter(|p| !within.covers(p)).cloned());
-        }
-        let old = |p: &Path, m: &fs::Metadata| {
-            let old = since.is_none_or(|t| newest(m) < t);
-            ensure!(old, "changed during the build: {}", p.display());
-            Ok(())
-        };
+        let inside = each(&self.packages, |root| files::below(vec![root.clone()]))?;
+        let inside = inside.values().flat_map(|all| all.iter());
+        names.extend(inside.filter(|p| !within.covers(p)).cloned());
         let look = |p: &PathBuf| {
             // A link of the same name counts too: it can lead elsewhere since.
             if let Ok(m) = fs::symlink_metadata(p) {
                 if !m.is_dir() {
-                    old(p, &m)?;
+                    old(p, newest(&m), since)?;
                 }
             }
             let now = fs::metadata(p).ok();
@@ -119,7 +138,7 @@ impl Outside {
                 && files::other_module(p).is_some_and(|p| p.exists());
             anyhow::Ok(match now {
                 Some(m) if m.is_file() => {
-                    old(p, &m)?;
+                    old(p, newest(&m), since)?;
                     let known = digests.known(p, &m);
                     (Some(known.map_or_else(|| digests.of(p), Ok)?), None, other)
                 }
@@ -128,10 +147,17 @@ impl Outside {
             })
         };
         let read = each(&names, look)?;
-        let read: Vec<_> = read.into_iter().collect();
         if let Some(since) = since {
             unmoved(names.iter().map(|p| &**p), since)?;
         }
+        Ok(read.into_iter().map(|(p, f)| (p.clone(), f)).collect())
+    }
+    fn trees(
+        &self,
+        digests: &Digests,
+        within: &Within,
+        since: Option<Time>,
+    ) -> Result<Vec<Vec<Found>>> {
         let mut trees = vec![];
         for (root, package) in &self.trees {
             let walk = Walk {
@@ -140,13 +166,14 @@ impl Outside {
             };
             let all = found(digests, root, walk, Some(&within.target))?;
             for f in &all {
-                let old = since.is_none_or(|t| f.time.is_none_or(|f| f < t));
-                ensure!(old, "changed during the build: {}", f.path.display());
+                f.time.map_or(Ok(()), |t| old(&f.path, t, since))?;
             }
-            trees.push((root, package, all));
+            trees.push(all);
         }
-        let vars = self.vars.iter();
-        let vars: Vec<_> = vars.map(|k| (k, request.var(k).map(Text::from))).collect();
+        Ok(trees)
+    }
+    /// Those of the toolchain and the system.
+    fn programs(&self, digests: &Digests, request: &Request) -> Result<Blob> {
         let compilers = self.compilers.iter();
         let compilers = compilers.map(|c| Ok((Text::from(c), compiler(digests, request, c)?)));
         let compilers = compilers.collect::<Result<Vec<_>>>()?;
@@ -161,8 +188,10 @@ impl Outside {
             targets.push((name, described(digests, &request, sys, name)?));
         }
         let (mut linkers, mut dirs) = (vec![], BTreeSet::new());
-        for (args, sys, cwd) in &self.linkers {
-            let found = linker::programs(digests, &elsewhere(args, cwd), sys)?;
+        let programs = |(args, sys, cwd): &(Vec<OsString>, PathBuf, PathBuf)| {
+            linker::programs(digests, &elsewhere(args, cwd), sys)
+        };
+        for ((_, _, cwd), found) in each(&self.linkers, programs)? {
             linkers.push(found.key);
             dirs.extend(found.libraries.iter().map(|d| cwd.join(d)));
         }
@@ -172,12 +201,15 @@ impl Outside {
             .map(|d| (d, linker::names(d, &self.linked)))
             .collect();
         let tools = self.scripts.then(|| tools(digests, request)).transpose()?;
-        let now = key(&(
-            ("kiri/outside/1", read, trees, vars),
-            (compilers, targets, linkers, first, searched, tools),
-        ))?;
-        processor::bind(now, self.native.then_some("-Ctarget-cpu=native"))
+        key(&(compilers, targets, linkers, first, searched, tools))
     }
+}
+/// The digest of a file, where a folder leads, and whether a module has a second file.
+type File = (Option<Blob>, Option<PathBuf>, bool);
+fn old(p: &Path, time: Time, since: Option<Time>) -> Result<()> {
+    let old = since.is_none_or(|t| time < t);
+    ensure!(old, "changed during the build: {}", p.display());
+    Ok(())
 }
 /// An error if a folder around one of these got another name, or another folder its name, since.
 /// The files in it keep their times. Whatever comes into a folder or goes moves both its times,

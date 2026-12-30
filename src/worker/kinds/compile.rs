@@ -351,7 +351,14 @@ impl Action for Compile {
         }
         if self.link.is_some() {
             let options = linker::options(&self.given.args);
-            all.linkers.insert((options, self.sys.clone(), cwd.clone()));
+            // Only an option can name something from this folder.
+            let cwd = if options.is_empty() {
+                Path::new("/")
+            } else {
+                cwd
+            };
+            all.linkers
+                .insert((options, self.sys.clone(), cwd.to_owned()));
         }
         all.searched
             .extend(self.unit.search.iter().map(|(_, d)| d.clone()));
