@@ -417,7 +417,7 @@ impl<A: Action> Ran<A> {
             }
         };
         let (events, ended) = (&services.events, self.ended);
-        let decided = match self.decide(&mut alone) {
+        let decided = match digest::alone(|| self.decide(&mut alone)) {
             Ok(decided) => decided,
             Err(e) => {
                 events.ran_unstored(action.request(), ended, &e);
