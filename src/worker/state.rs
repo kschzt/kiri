@@ -943,6 +943,34 @@ mod tests {
         assert!(kept().is_empty());
     }
     #[test]
+    fn a_worker_packs_the_state_that_another_goes_on_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let [from, out, to] = ["from", "out", "to"].map(|n| dir.path().join(n));
+        let session = "s-abc-def-hash";
+        fs::create_dir_all(from.join("a-1").join(session)).unwrap();
+        fs::create_dir_all(from.join("b-2/s-abc-def-working")).unwrap();
+        fs::create_dir(&out).unwrap();
+        fs::write(from.join("a-1").join(session).join("dep-graph.bin"), "x").unwrap();
+        let packed = |took, limits| {
+            pack(&from, &out, took, limits).unwrap();
+            out.join(LIST).exists()
+        };
+        assert!(!packed(5000, [6000, 0]) && !packed(10, [0, 0]) && packed(5000, [4000, 0]));
+        let place: Place = serde_json::from_slice(&fs::read(out.join(LIST)).unwrap()).unwrap();
+        assert_eq!((&*place.folder, &*place.session), ("a-1", session));
+        assert_eq!((place.ms, place.size), (5000, 1));
+        let pieces = || vec![out.join(piece(0))];
+        fill(&to, &place.folder, &place.session, pieces()).unwrap();
+        assert!(to.join("a-1/s-abc-def.lock").exists());
+        let there = fs::read(to.join("a-1").join(session).join("dep-graph.bin"));
+        assert_eq!(there.unwrap(), b"x");
+        // With damaged state rustc begins without.
+        fs::write(out.join(piece(0)), "damaged").unwrap();
+        let _ = fs::remove_dir_all(&to);
+        assert!(fill(&to, &place.folder, &place.session, pieces()).is_err());
+        assert!(!to.join("a-1").exists());
+    }
+    #[test]
     fn state_of_a_quick_compile_is_not_worth_a_load() {
         assert!(quick(300, 0) && !quick(1000, 10 << 20));
         assert!(quick(3000, 400 << 20) && !quick(4000, 400 << 20));
