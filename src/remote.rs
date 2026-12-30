@@ -125,7 +125,9 @@ pub struct Remote {
     write_calls: AtomicU64,
     updates: AtomicU64,
     uploaded: AtomicU64,
-    downloaded: Arc<AtomicU64>,
+    downloaded: AtomicU64,
+    /// What has arrived, whether or not it proves to be right.
+    arrived: Arc<AtomicU64>,
     /// What that will be when the present fetch has ended, or 0.
     until: AtomicU64,
     /// Bytes on the line, in both directions.
@@ -504,7 +506,8 @@ impl Remote {
             write_calls: 0.into(),
             updates: 0.into(),
             uploaded: 0.into(),
-            downloaded: Default::default(),
+            downloaded: 0.into(),
+            arrived: Default::default(),
             until: 0.into(),
             moved: Default::default(),
             hangs: false.into(),
@@ -545,12 +548,12 @@ impl Remote {
         f: impl Future<Output = Result<T>>,
     ) -> Result<T> {
         let mut f = pin!(f);
-        let mut last = self.downloaded.load(Relaxed);
+        let mut last = self.arrived.load(Relaxed);
         loop {
             if let Ok(done) = tokio::time::timeout(limit, &mut f).await {
                 return done;
             }
-            let there = self.downloaded.load(Relaxed);
+            let there = self.arrived.load(Relaxed);
             let left = self.until.load(Relaxed).saturating_sub(there);
             ensure!(there - last >= left.min(AT_ONCE), Unreachable);
             last = there;
@@ -917,8 +920,7 @@ impl Remote {
             key.validate()?;
         }
         let size: u64 = files.keys().map(|b| b.size).sum();
-        self.until
-            .store(self.downloaded.load(Relaxed) + size, Relaxed);
+        self.until.store(self.arrived.load(Relaxed) + size, Relaxed);
         let _end = Until(&self.until);
         stream::iter(batches(files.keys().cloned()))
             .map(|chunk| async move {
@@ -933,6 +935,7 @@ impl Remote {
                 let response: p::BatchReadResponse =
                     self.unary(BATCH_GET, self.many(&chunk)).await?;
                 for (b, data) in checked_batch(chunk, response)? {
+                    self.arrived.fetch_add(b.size, Relaxed);
                     let dest = &files[&b];
                     let (mut file, path) = staging(dest)?;
                     file.write_all(&data).await?;
@@ -972,7 +975,7 @@ impl Remote {
         let mut file = file.into_std().await;
         let (tx, rx) = mpsc::channel(4);
         let limit = b.size + 1;
-        let count = Arc::clone(&self.downloaded);
+        let count = Arc::clone(&self.arrived);
         let made = tokio::task::spawn_blocking(move || {
             let from = Receiving(rx, io::Cursor::default());
             let mut to = Counted(&mut file, &count);
@@ -991,6 +994,7 @@ impl Remote {
         drop(tx);
         ensure!(made.await?? == *b, "corrupt stream");
         path.persist_noclobber(dest)?;
+        self.downloaded.fetch_add(b.size, Relaxed);
         Ok(())
     }
 }

@@ -305,7 +305,7 @@ async fn a_long_fetch_ends_if_the_line_is_too_slow() -> Result<()> {
             remote.until.store(size, Relaxed);
             for _ in 0..size / part {
                 tokio::time::sleep(limit / 10).await;
-                remote.downloaded.fetch_add(part, Relaxed);
+                remote.arrived.fetch_add(part, Relaxed);
             }
             // The programs of this machine are still being read. An object can have been gone.
             remote.until.fetch_add(1, Relaxed);
