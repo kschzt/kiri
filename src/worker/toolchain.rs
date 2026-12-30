@@ -253,32 +253,32 @@ pub fn is_for(k: &str, tool: &str, targets: &[&OsStr]) -> bool {
                 { targets }.any(|t| !t.is_empty() && (r == t || r == t.replace('-', "_")))
             })
 }
+/// The variables for C tools and their options, each also for one target.
+pub const C_TOOLS: [&str; 16] = [
+    "CC",
+    "CXX",
+    "CPP",
+    "AR",
+    "AS",
+    "LD",
+    "NM",
+    "RANLIB",
+    "CFLAGS",
+    "CXXFLAGS",
+    "CPPFLAGS",
+    "ASFLAGS",
+    "ARFLAGS",
+    "LDFLAGS",
+    "CMAKE",
+    "PKG_CONFIG",
+];
 /// CC, HOST_CC, CC_x86_64_unknown_linux_gnu, TARGET_CFLAGS and so on.
 pub fn c_tool(k: &str) -> bool {
     let k = k
         .strip_prefix("HOST_")
         .or_else(|| k.strip_prefix("TARGET_"))
         .unwrap_or(k);
-    [
-        "CC",
-        "CXX",
-        "CPP",
-        "AR",
-        "AS",
-        "LD",
-        "NM",
-        "RANLIB",
-        "CFLAGS",
-        "CXXFLAGS",
-        "CPPFLAGS",
-        "ASFLAGS",
-        "ARFLAGS",
-        "LDFLAGS",
-        "CMAKE",
-        "PKG_CONFIG",
-    ]
-    .iter()
-    .any(|t| {
+    C_TOOLS.iter().any(|t| {
         k.strip_prefix(t)
             .is_some_and(|r| r.is_empty() || r.starts_with('_'))
     })

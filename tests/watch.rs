@@ -40,7 +40,7 @@ fn lists_what_a_program_looks_for() {
     fs::create_dir(dir.join("out")).unwrap();
     fs::create_dir(dir.join("package")).unwrap();
     fs::write(dir.join("package/here"), "").unwrap();
-    let script = "cat here gone; ls .. >/dev/null; test -d ../out/; /bin/sh -c 'test -e deeper/x' & wait; exit 3";
+    let script = "cat here gone; echo ../* >/dev/null; test -d ../out/; /bin/sh -c 'test -e deeper/x' & wait; exit 3";
     let (code, looked) = watch(&dir, script);
     assert_eq!(code, 3);
     let has = |name: &str| looked.contains(dir.join("package").join(name).as_os_str().as_bytes());
@@ -51,14 +51,14 @@ fn lists_what_a_program_looks_for() {
             looked.iter().map(|p| OsStr::from_bytes(p))
         );
     }
-    let (_, top) = watch(&dir, "ls / >/dev/null; test -d /");
+    let (_, top) = watch(&dir, "echo /* >/dev/null; test -d /");
     assert!(top.contains(&b"/"[..]) && top.contains(&b"//"[..]));
     // It listed the one and not the other.
     assert!(looked.contains(dir.join("").as_os_str().as_bytes()));
     assert!(!looked.contains(dir.join("out/").as_os_str().as_bytes()));
     assert_eq!(watch(&dir, "kill -9 $$").0, 137);
     // In this order; the first was started by whoever watches.
-    watch(&dir, "/bin/cat /proc/version; :");
+    watch(&dir, "/bin/cat here; :");
     let real = |p: &str| {
         fs::canonicalize(p)
             .unwrap()
@@ -91,12 +91,16 @@ fn lists_what_it_cannot_compare() {
     assert_eq!(texts("changed"), changed);
     assert!(texts("strange").is_empty(), "{:?}", texts("strange"));
     // Which system this is, and in which groups the user is.
-    for script in ["uname", "id -G"] {
+    for script in ["uname", "groups"] {
         watch(&dir, script);
         assert!(texts("strange")[0].contains("system call"), "{script}");
     }
-    let (_, looked) = watch(&dir, "test -e /proc/nothing; test -e /proc/version");
+    // The run ends with what a worker cannot answer.
+    let script = "test -e /proc/nothing; test -e /proc/version; echo >late";
+    let (code, looked) = watch(&dir, script);
+    assert!(code == 137 && !dir.join("package/late").exists());
     assert!(looked.contains(&b"/proc/version"[..]));
+    assert!(texts("strange")[0].contains("/proc/version"));
     assert_eq!(texts("gone"), ["/proc/nothing"]);
     // Nobody waits for the first, and the second holds the output of the program.
     watch(&dir, "sleep 9 >/dev/null 2>&1 &");

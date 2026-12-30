@@ -30,7 +30,7 @@ pub struct Sent {
     own: Vec<PathBuf>,
     real: BTreeMap<PathBuf, PathBuf>,
     /// How many of all these were added.
-    count: usize,
+    pub count: usize,
 }
 /// Not files of this machine that a worker could be given: it has its own.
 pub fn is_special(p: &Path) -> bool {
@@ -50,6 +50,12 @@ impl Sent {
             own,
             ..Self::default()
         }
+    }
+    /// These and all folders on the way to them.
+    pub fn all(&self) -> BTreeSet<&Path> {
+        let all = self.files.iter().chain(self.links.keys());
+        let all = all.chain(&self.names).chain(&self.folders);
+        all.flat_map(|p| p.ancestors()).collect()
     }
     /// Have there what is here at a path that a tool looked for; a slash at the end means
     /// that it listed the directory. False if nothing is new. An error if a worker cannot

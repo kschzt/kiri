@@ -110,9 +110,11 @@ impl Compile<'_> {
             errand.sent.look(p)?;
         }
         let made = u.slots.iter().map(|n| u.out.join(n).with_extension(""));
-        errand.writes.extend(made);
         // Kiri keeps no state of a compile that ran elsewhere.
-        errand.writes.extend(u.incremental.clone());
+        for p in made.chain(u.incremental.clone()) {
+            let at = errand.sent.real(&p);
+            errand.writes.push(at);
+        }
         if let Some(dir) = request.var("TMPDIR") {
             errand.sent.look(dir)?;
         }
@@ -136,9 +138,9 @@ impl Compile<'_> {
             },
             after: &self.after(),
             hears: true,
-            own: None,
+            own: false,
         };
-        let (done, told) = errand.run(&mut order, |_| BTreeSet::new()).await?;
+        let (done, told) = errand.run(&mut order, |_, _| BTreeSet::new()).await?;
         errand.heard(&told, &first, linkers)?;
         let began = Instant::now();
         let made = tempfile::tempdir_in(&u.out)?;

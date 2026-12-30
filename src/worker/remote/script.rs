@@ -3,19 +3,18 @@
 //! A script that does not find a tool or a header often goes on and builds something else, so a
 //! run counts only if the worker had all that the script looked for.
 use super::{
-    listing, looked_for, needed, ordinary, quote, Errand, Order, Told, DISK, GROUPS, JOBSERVER,
-    MACHINE, NEEDED,
+    listing, looked_for, needed, ordinary, quote, shown, Errand, Order, Told, DISK, GROUPS,
+    JOBSERVER, MACHINE, NEEDED,
 };
 use crate::{
     execution::client::Client,
     worker::{
         asked,
         executor::{Request, Run},
-        files::modified,
         sent::{shared, Sent},
         services::Services,
         stage::Stage,
-        toolchain::{self, c_tools, executable, is_for},
+        toolchain::{self, c_tools, executable, is_for, C_TOOLS},
     },
     Blob,
 };
@@ -28,7 +27,7 @@ use std::{
     ffi::{CString, OsStr, OsString},
     fs,
     io::Read,
-    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 
@@ -38,8 +37,6 @@ const ROUNDS: u32 = 10;
 /// The worker shows those of this machine. Every `ls` looks for SELinux in the first, and `sort`
 /// takes a part of the memory.
 pub const SHOWN: [&str; 3] = ["/proc/filesystems", "/proc/meminfo", "/proc/version"];
-/// The list for `super::own`, on the worker.
-const FILES: &str = "/.kiri/files";
 type Install<'a> = Box<dyn Fn(&Path) -> Result<()> + Send + Sync + 'a>;
 /// What the run of a build script on another machine needs.
 pub struct Script<'a> {
@@ -95,31 +92,21 @@ impl Script<'_> {
         for dir in folders.chain(["/tmp".into()]).filter(|d| d.is_absolute()) {
             errand.sent.look(dir)?;
         }
-        let named = Blob::of(&("variables", &tools))?;
-        errand.variables(&named)?;
+        errand.variables()?;
         let compilers = compilers.into_keys().chain([rustc]);
         let mut compilers: BTreeSet<_> = compilers.filter_map(|p| p.canonicalize().ok()).collect();
         compilers.insert(sys.join("bin/rustc").canonicalize()?);
         // With `KIRI=off` it only starts rustc.
         compilers.insert(env::current_exe()?.canonicalize()?);
         errand.compilers = Some(compilers);
-        errand.writes.push(self.out.join(""));
+        let out = errand.sent.real(self.out);
+        errand.writes.push(out.join(""));
 
-        let given = [
-            (FILES, modes(&errand.sent, &self.trees)?),
-            (MACHINE, machine()?),
-            (GROUPS, groups()?),
-            (DISK, disk(self.out)?),
-        ];
-        for (at, text) in given {
-            let from = errand.tmp.path().join(at.rsplit('/').next().unwrap_or(at));
-            fs::write(&from, text)?;
-            errand.extra.insert(at.into(), from);
-        }
+        errand.tell(MACHINE, machine()?)?;
+        errand.tell(GROUPS, groups()?)?;
+        errand.tell(DISK, disk(self.out)?)?;
         for p in SHOWN {
-            let from = errand.tmp.path().join(p.replace('/', "."));
-            fs::write(&from, fs::read(p)?)?;
-            errand.extra.insert(format!("/.kiri{p}").into(), from);
+            errand.tell(&shown(Path::new(p)).to_string_lossy(), fs::read(p)?)?;
         }
         let text = |p: &OsString| p.to_str().map(quote).context("non-UTF-8 argument");
         let words = [&request.program].into_iter().chain(&request.args);
@@ -131,10 +118,11 @@ impl Script<'_> {
             split: vec![],
             after: "",
             hears: true,
-            own: Some(FILES.into()),
+            own: true,
         };
-        let with =
-            |missing: &[OsString]| around(services, request, sys, &tools, &self.trees, missing);
+        let with = |sent: &Sent, missing: &[OsString]| {
+            around(services, request, sys, &tools, &self.trees, sent, missing)
+        };
         let (done, told) = errand.run(&mut order, with).await?;
         if let (Some(list), Some(names)) = (&self.asked, &told.asked) {
             let names = names.iter().filter(|n| *n != asked::SET);
@@ -175,27 +163,6 @@ fn machine() -> Result<Vec<u8>> {
     let start = (&raw const all).cast::<u8>();
     Ok(unsafe { std::slice::from_raw_parts(start, size_of_val(&all)) }.to_vec())
 }
-/// For `super::own`: how the files in these folders are here.
-fn modes(sent: &Sent, folders: &[PathBuf]) -> Result<Vec<u8>> {
-    let mut list = vec![];
-    let folders: Vec<_> = folders
-        .iter()
-        .filter_map(|d| d.canonicalize().ok())
-        .collect();
-    for p in sent
-        .files
-        .iter()
-        .filter(|p| folders.iter().any(|d| p.starts_with(d)))
-    {
-        let m = fs::metadata(p)?;
-        let (mode, (s, ns)) = (m.permissions().mode() & 0o777, modified(&m));
-        list.extend(format!("{mode:o} {s} {ns} ").bytes());
-        list.extend(p.as_os_str().as_bytes());
-        list.push(0);
-    }
-    Ok(list)
-}
-
 /// For `watch`: the names in these folders, in the order in which a program gets them.
 pub fn order(folders: &BTreeSet<PathBuf>) -> Vec<u8> {
     let mut list = vec![];
@@ -221,6 +188,7 @@ fn around(
     sys: &Path,
     key: &Blob,
     trees: &[PathBuf],
+    sent: &Sent,
     missing: &[OsString],
 ) -> BTreeSet<OsString> {
     let mut more: BTreeSet<_> = missing.iter().cloned().collect();
@@ -249,7 +217,8 @@ fn around(
             .is_some_and(|d| programs.iter().any(|b| b == d))
     };
     if missing.iter().any(started) {
-        let named = named(&programs, trees);
+        let own = |p: &&PathBuf| trees.iter().any(|t| p.starts_with(t));
+        let named = named(&programs, sent.files.iter().filter(own));
         let loaded = shared(&services.digests, request, &named).unwrap_or_default();
         more.extend(named.into_iter().chain(loaded).map(Into::into));
     }
@@ -275,9 +244,9 @@ fn around(
     }
     more
 }
-/// The programs in these folders that a script in the package names, such as `configure`. It
-/// starts one after the other.
-fn named(programs: &[PathBuf], trees: &[PathBuf]) -> BTreeSet<PathBuf> {
+/// The programs in these folders that one of the files names, if it is a script such as
+/// `configure`. It starts one after the other.
+fn named<'a>(programs: &[PathBuf], files: impl Iterator<Item = &'a PathBuf>) -> BTreeSet<PathBuf> {
     let mut all = BTreeMap::new();
     for e in programs
         .iter()
@@ -288,24 +257,16 @@ fn named(programs: &[PathBuf], trees: &[PathBuf]) -> BTreeSet<PathBuf> {
         all.entry(e.file_name()).or_insert(e.path());
     }
     let mut found = BTreeSet::new();
-    let mut todo = trees.to_vec();
-    while let Some(dir) = todo.pop() {
-        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
-            let p = e.path();
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
-                todo.push(p);
-                continue;
-            }
-            let mut start = [0; 2];
-            let script = fs::File::open(&p).and_then(|mut f| f.read_exact(&mut start));
-            if script.is_err() || start != *b"#!" {
-                continue;
-            }
-            let text = fs::read(&p).unwrap_or_default();
-            let part = |b: &u8| b.is_ascii_alphanumeric() || b"_-+.".contains(b);
-            let words = text.split(|b| !part(b)).filter(|w| !w.is_empty());
-            found.extend(words.filter_map(|w| all.get(OsStr::from_bytes(w)).cloned()));
+    for p in files {
+        let mut start = [0; 2];
+        let script = fs::File::open(p).and_then(|mut f| f.read_exact(&mut start));
+        if script.is_err() || start != *b"#!" {
+            continue;
         }
+        let text = fs::read(p).unwrap_or_default();
+        let part = |b: &u8| b.is_ascii_alphanumeric() || b"_-+.".contains(b);
+        let words = text.split(|b| !part(b)).filter(|w| !w.is_empty());
+        found.extend(words.filter_map(|w| all.get(OsStr::from_bytes(w)).cloned()));
     }
     found
 }
@@ -365,7 +326,7 @@ fn small(dir: &Path, found: &mut Vec<PathBuf>, size: &mut u64) -> bool {
             if !p.is_symlink() && !small(&p, found, size) {
                 return false;
             }
-        } else if fs::File::open(&p).is_ok() {
+        } else if p.is_file() && fs::File::open(&p).is_ok() {
             *size += fs::metadata(&p).map_or(0, |m| m.len());
             found.push(p);
         }
@@ -377,13 +338,11 @@ fn small(dir: &Path, found: &mut Vec<PathBuf>, size: &mut u64) -> bool {
 }
 
 impl Errand<'_> {
-    /// Give it what every script or its compilers read. Whatever else is known not to be a secret
-    /// it gets once somebody asks: the service keeps the values.
-    fn variables(&mut self, key: &Blob) -> Result<()> {
+    /// Give it what scripts and their compilers read, and what is known not to be a secret. The
+    /// service keeps the values. Every shell takes all variables, so all of these go at once.
+    fn variables(&mut self) -> Result<()> {
         let request = self.request;
         let targets = ["TARGET", "HOST"].map(|t| request.var(t).unwrap_or_default());
-        let known = needed(self.services, key).unwrap_or_default();
-        self.names = Some(key.clone());
         for (k, v) in &request.env {
             let (Some(k), Some(v)) = (k.to_str(), v.to_str()) else {
                 continue;
@@ -393,14 +352,14 @@ impl Errand<'_> {
                 let auth = v.split_whitespace().find_map(|w| w.strip_prefix(JOBSERVER));
                 auth.is_some_and(|a| a.bytes().all(|b| b == b',' || b.is_ascii_digit()))
             };
-            let first = match k {
+            let goes = match k {
                 "CARGO_MAKEFLAGS" => numbers(v),
-                _ => ordinary(k) || read_by_scripts(k) || for_compilers(k, &targets),
+                _ => [ordinary, read_by_scripts, of_a_session]
+                    .iter()
+                    .any(|f| f(k)),
             };
-            if first || known.contains(OsStr::new(&format!("${k}"))) && of_a_session(k) {
+            if goes || for_compilers(k, &targets) {
                 self.vars.insert(k.into(), v.into());
-            } else if of_a_session(k) {
-                self.later.insert(k.into(), v.into());
             }
         }
         // The program that Cargo starts around rustc is Kiri itself, which only starts rustc there.
@@ -424,50 +383,31 @@ impl Errand<'_> {
         let unsent = |k: &str| !self.vars.contains_key(k) && !k.starts_with("KIRI");
         names.filter(|k| unsent(k)).collect()
     }
-    /// The variables that it asked for and did not get, which the next run has. An error if one
-    /// of them stays here. Only names are told: the value may be a token, and others can read
-    /// the store.
-    /// If it lacked files, it can have done something else than here, and only that counts which
-    /// it gets.
-    pub fn wants(&mut self, told: &Told, whole: bool) -> Result<Vec<OsString>> {
+    /// An error if a variable that stays here can have been read. Only names are told: the value
+    /// may be a token, and others can read the store.
+    pub fn wants(&self, told: &Told) -> Result<()> {
         let unsent = self.unsent();
-        if unsent.is_empty() {
-            return Ok(vec![]);
+        let Some(any) = unsent.first() else {
+            return Ok(());
+        };
+        let mut names = told.asked.iter().flatten().chain(&told.heard);
+        if let Some(k) = names.find(|k| unsent.contains(k.as_str())) {
+            bail!("it reads a variable that stays here: {k}");
         }
-        let names = told.asked.iter().flatten().chain(&told.heard);
-        let names = names.filter(|k| unsent.contains(k.as_str()));
-        let mut wanted: BTreeSet<_> = names.cloned().collect();
-        let mut why = "it reads a variable that stays here".to_owned();
         if let Some(who) = self.reads_all(told) {
-            wanted = unsent.iter().map(|k| k.to_string()).collect();
-            why = format!("nobody hears which variables {} reads", who.display());
+            bail!(
+                "nobody hears which variables {} reads: {any}",
+                who.display()
+            );
         }
-        drop(unsent);
-        let mut new = vec![];
-        for k in wanted {
-            let value = self.later.remove(&k);
-            if value.is_none() && !whole {
-                continue;
-            }
-            let value = value.with_context(|| format!("{why}: {k}"))?;
-            new.push(OsString::from(format!("${k}")));
-            self.vars.insert(k, value);
-        }
-        if !new.is_empty() {
-            if let Some(key) = &self.names {
-                self.learn(key, new.iter().cloned());
-            }
-            let few = new.iter().take(5).map(|n| n.to_string_lossy().into_owned());
-            self.lacked.push(few.collect());
-        }
-        Ok(new)
+        Ok(())
     }
     /// Who can have read all variables at once, or some without being heard.
     fn reads_all(&self, told: &Told) -> Option<PathBuf> {
         let first = PathBuf::from(&self.request.program);
         // Without the trap nobody can tell whether it did.
         let trapped = told.asked.iter().flatten().any(|n| n == asked::SET);
-        if told.all || !trapped {
+        if !trapped {
             return Some(first);
         }
         if let Some(p) = told.unheard.first() {
@@ -599,28 +539,10 @@ fn for_compilers(k: &str, targets: &[&OsStr]) -> bool {
         "TZ",
         "TZDIR",
     ];
-    let tools = [
-        "CC",
-        "CXX",
-        "CPP",
-        "AR",
-        "AS",
-        "LD",
-        "NM",
-        "RANLIB",
-        "CFLAGS",
-        "CXXFLAGS",
-        "CPPFLAGS",
-        "ASFLAGS",
-        "ARFLAGS",
-        "LDFLAGS",
-        "CMAKE",
-        "PKG_CONFIG",
-        "PKG_CONFIG_PATH",
-        "PKG_CONFIG_LIBDIR",
-        "PKG_CONFIG_SYSROOT_DIR",
-    ];
-    names.contains(&k) || k.starts_with("MALLOC_") || tools.iter().any(|t| is_for(k, t, targets))
+    let settings = ["PATH", "LIBDIR", "SYSROOT_DIR"].map(|s| format!("PKG_CONFIG_{s}"));
+    let settings = settings.iter().map(String::as_str);
+    let mut tools = settings.chain(C_TOOLS);
+    names.contains(&k) || k.starts_with("MALLOC_") || tools.any(|t| is_for(k, t, targets))
 }
 /// What describes a session or a build of any user, and is no secret.
 fn of_a_session(k: &str) -> bool {

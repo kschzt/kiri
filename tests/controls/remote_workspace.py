@@ -172,7 +172,7 @@ ASKS = {
     'closed': 'std::fs::read_to_string(home() + "/closed/token").map(|t| t.len()).ok()',
     'settings': 'std::fs::read_to_string(home() + "/app.conf").map(|t| t.len()).ok()',
 }
-HERE = {'all_vars', 'connects', 'newer', 'ring', 'memory', 'groups', 'foreign', 'starts', 'cleared', 'whole',
+HERE = {'all_vars', 'connects', 'ring', 'memory', 'groups', 'foreign', 'starts', 'cleared', 'whole',
         'below', 'leaves', 'secret', 'closed'}
 FILES['sees/src/lib.rs'] = (
     '#![allow(unused_must_use)]\nextern "C" {\n    fn open(p: *const std::ffi::c_char, flags: i32, ...) -> i32;\n'

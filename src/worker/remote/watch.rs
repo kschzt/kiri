@@ -5,14 +5,15 @@
 //! done, so that the lists have what is there and what is not. A call that nobody here
 //! knows is listed too: then the answer may be another one than on the user's machine.
 use super::{
-    listing, ALL, ASKED, ASKS, CHANGED, CODE, GONE, HEARD, LISTED, LOOKED, MADE, PRELOAD, SEEN,
-    STARTED, STRANGE, TOOK, TRIED, UNHEARD,
+    differs, listing, shown, ASKED, ASKS, CHANGED, CODE, GONE, HEARD, LISTED, LOOKED, MADE,
+    PRELOAD, SEEN, STARTED, STRANGE, TOOK, TRIED, UNHEARD,
 };
 use crate::worker::{
     asked::{self, loader, Listener, ENVIRONMENT, EVERY, STEP, TRAP, WANTED},
     files::writable,
     kinds::archive::pack,
     processor::native,
+    sent::is_special,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -28,7 +29,7 @@ use std::{
             fs::{FileExt, MetadataExt},
         },
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     ptr,
     time::Instant,
 };
@@ -58,6 +59,7 @@ pub fn run(args: &[OsString]) -> io::Result<i32> {
         File::create(asked::HEARD)?;
         fs::write(PRELOAD, library.as_os_str().as_bytes())?;
     }
+    let expanded = place(Path::new(expanded), true);
     let mut seen = Seen {
         orders: orders(super::ORDER.as_ref()),
         machine: fs::read(super::MACHINE).ok(),
@@ -66,7 +68,7 @@ pub fn run(args: &[OsString]) -> io::Result<i32> {
         ..Seen::default()
     };
     let began = Instant::now();
-    let code = watch(command, expanded, &mut seen)?;
+    let code = watch(command, &expanded, &mut seen)?;
     let took = began.elapsed().as_micros();
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap_or_default());
     let packs = code == 0 && !archive.is_empty();
@@ -132,9 +134,6 @@ pub fn run(args: &[OsString]) -> io::Result<i32> {
             .iter()
             .filter(|(pid, all)| loads(**pid) < all.len());
         part(UNHEARD, &mut unheard.flat_map(|(_, all)| all))?;
-    }
-    if seen.all {
-        part(ALL, &mut [OsString::from("1")].iter())?;
     }
     file.flush()?;
     if packs {
@@ -218,8 +217,6 @@ struct Seen {
     waits: HashMap<i32, Answer>,
     /// It has made links. The user's machine does not know where those lead.
     links: bool,
-    /// The first program read all variables at once, and was ended.
-    all: bool,
 }
 
 /// Calls whose answer does not depend on the machine, or only in ways in which it differs
@@ -394,7 +391,10 @@ enum Does {
     Look,
     /// Nothing, if there is something already.
     Make,
+    /// The thing itself, also if it is a link.
     Change,
+    /// What a link leads to, unless the flags in this argument say no.
+    Write(Option<usize>),
     Open(usize),
     /// It asks whether it may read, write or start it.
     Access(usize),
@@ -423,13 +423,14 @@ const PATHS: &[Takes] = &[
     (RENAMEAT, Some(2), 3, Change),
     (libc::SYS_renameat2, Some(0), 1, Change),
     (libc::SYS_renameat2, Some(2), 3, Change),
-    (libc::SYS_fchmodat, Some(0), 1, Change),
-    (libc::SYS_utimensat, Some(0), 1, Change),
-    (libc::SYS_truncate, None, 0, Change),
+    (libc::SYS_fchmodat, Some(0), 1, Write(None)),
+    (FCHMODAT2, Some(0), 1, Write(Some(3))),
+    (libc::SYS_utimensat, Some(0), 1, Write(Some(3))),
+    (libc::SYS_truncate, None, 0, Write(None)),
     #[cfg(target_arch = "x86_64")]
     (libc::SYS_open, None, 0, Open(1)),
     #[cfg(target_arch = "x86_64")]
-    (libc::SYS_creat, None, 0, Change),
+    (libc::SYS_creat, None, 0, Write(None)),
     #[cfg(target_arch = "x86_64")]
     (libc::SYS_stat, None, 0, Look),
     #[cfg(target_arch = "x86_64")]
@@ -457,13 +458,14 @@ const PATHS: &[Takes] = &[
     #[cfg(target_arch = "x86_64")]
     (libc::SYS_rename, None, 1, Change),
     #[cfg(target_arch = "x86_64")]
-    (libc::SYS_chmod, None, 0, Change),
+    (libc::SYS_chmod, None, 0, Write(None)),
     #[cfg(target_arch = "x86_64")]
-    (libc::SYS_utime, None, 0, Change),
+    (libc::SYS_utime, None, 0, Write(None)),
     #[cfg(target_arch = "x86_64")]
-    (libc::SYS_utimes, None, 0, Change),
+    (libc::SYS_utimes, None, 0, Write(None)),
 ];
-/// Not in `libc` for ARM.
+/// These two are not in `libc` for ARM.
+const FCHMODAT2: libc::c_long = 452;
 const RENAMEAT: libc::c_long = if cfg!(target_arch = "aarch64") {
     38
 } else {
@@ -536,6 +538,14 @@ impl Seen {
     }
     /// None if it cannot be told whether the answer is the same on the user's machine.
     fn understood(&mut self, pid: i32, call: libc::c_long, args: &[u64; 6]) -> Option<()> {
+        let (mut call, mut args) = (call, *args);
+        // The same with its flags in memory.
+        if call == libc::SYS_openat2 {
+            let mut flags = [0; 8];
+            memory(pid)?.read_exact_at(&mut flags, args[2]).ok()?;
+            (call, args[2]) = (libc::SYS_openat, u64::from_ne_bytes(flags));
+        }
+        let args = &args;
         let start = match call {
             libc::SYS_execve => Some(1),
             libc::SYS_execveat => Some(2),
@@ -726,6 +736,15 @@ impl Seen {
         }
         if machine {
             self.asks.insert((program(pid), path.clone()));
+            let above = Path::new(&path)
+                .components()
+                .any(|c| c == Component::ParentDir);
+            let known =
+                |p: &Path| !differs(p, path.as_bytes().ends_with(b"/")) || shown(p).exists();
+            if !above && exists(&path) && !known(Path::new(&path)) {
+                let what = format!("it asks about the machine: {}", Path::new(&path).display());
+                self.strange.insert(what.into());
+            }
         } else if self.links {
             let to = behind(Path::new(&path));
             self.looked.extend(to.into_iter().map(Into::into));
@@ -773,7 +792,7 @@ impl Seen {
         let changes = match does {
             Look => false,
             Make => !there,
-            Change => true,
+            Change | Write(_) => true,
             Access(mode) => args[*mode] as i32 & libc::W_OK != 0,
             Open(flags) => {
                 let writes = libc::O_ACCMODE | libc::O_CREAT | libc::O_TRUNC;
@@ -781,14 +800,24 @@ impl Seen {
             }
         };
         // Also one that it moves to another place.
-        self.links |= changes && !matches!(does, Open(_) | Access(_));
-        if changes && !self.changed.contains_key(&path) {
+        self.links |= changes && !matches!(does, Open(_) | Access(_) | Write(_));
+        let stays = |flags: usize| args[flags] as i32 & libc::AT_SYMLINK_NOFOLLOW != 0;
+        let follows = match does {
+            Look | Make | Change => false,
+            Write(flags) => !flags.is_some_and(stays),
+            Open(_) | Access(_) => true,
+        };
+        let to = match changes {
+            true => place(Path::new(&path), follows),
+            false => OsString::new(),
+        };
+        if changes && !self.changed.contains_key(&to) {
             let own = |p: &Path| self.changed.get(p.as_os_str()) == Some(&false);
-            if !Path::new(&path).ancestors().any(own) {
-                let may = format!("{:?}", writable(path.as_ref()));
-                self.tried.insert((path.clone(), may.into()));
+            if !Path::new(&to).ancestors().any(own) {
+                let may = format!("{:?}", writable(to.as_ref()));
+                self.tried.insert((to.clone(), may.into()));
             }
-            self.changed.insert(path.clone(), there);
+            self.changed.insert(to, there);
         }
         let library = matches!(does, Open(_)) && path.as_bytes().windows(3).any(|w| w == b".so");
         let own = Path::new(&path).starts_with("/.kiri");
@@ -868,6 +897,28 @@ fn behind(path: &Path) -> Vec<PathBuf> {
         });
     }
     all
+}
+/// Where a change of `path` is made. `follows`: also if that is a link.
+fn place(path: &Path, follows: bool) -> OsString {
+    let mut at = path.to_owned();
+    for _ in 0..40 {
+        // Below `/proc` a link can lead to what has no path.
+        let above = at.parent().filter(|_| !is_special(&at));
+        let above = above.and_then(|d| d.canonicalize().ok());
+        let (Some(above), Some(name)) = (above, at.file_name()) else {
+            break;
+        };
+        at = above.join(name);
+        match fs::read_link(&at) {
+            Ok(to) if follows => at = above.join(to),
+            _ => break,
+        }
+    }
+    // One that ends with `..` has no name.
+    match at.file_name() {
+        Some(_) => at.into(),
+        None => at.canonicalize().unwrap_or(at).into(),
+    }
 }
 fn exists(path: impl AsRef<Path>) -> bool {
     fs::symlink_metadata(path).is_ok()
@@ -999,12 +1050,13 @@ fn watch(command: &[OsString], expanded: &OsStr, seen: &mut Seen) -> io::Result<
         } else if event == 0 {
             if signal == libc::SIGSEGV && trapped(pid) {
                 seen.strange(pid, "it reads all variables at once");
-                seen.all = true;
-                // All others end with this process.
-                unsafe { libc::kill(main, libc::SIGKILL) };
-                return Ok(128 + libc::SIGKILL);
             }
             go_on.1 = signal;
+        }
+        // The run does not count any more. All others end with this process.
+        if !seen.strange.is_empty() {
+            unsafe { libc::kill(main, libc::SIGKILL) };
+            return Ok(128 + libc::SIGKILL);
         }
         // It may have been killed in the meantime.
         let _ = ptrace(go_on.0 as _, pid, 0, go_on.1 as usize);
