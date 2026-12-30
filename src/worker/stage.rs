@@ -21,6 +21,9 @@ use std::{
 };
 use tempfile::TempDir;
 
+/// How the names of folders begin that are gone when the work is done.
+pub const TEMPORARY: &str = ".kiri-";
+
 /// Files in a directory of their own, and finished outputs that are only kept open. An
 /// open file needs no copy and no space, and stays when its name is deleted or replaced.
 pub struct Stage {
@@ -50,7 +53,7 @@ impl Stage {
     /// For restoring to `out`: on the same file system, so that files can be moved there.
     pub fn beside(out: &Path) -> io::Result<Self> {
         let dir = tempfile::Builder::new()
-            .prefix(".kiri-")
+            .prefix(TEMPORARY)
             .tempdir_in(out.parent().unwrap_or(out))?;
         Ok(Self::in_dir(dir))
     }

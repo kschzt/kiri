@@ -565,11 +565,17 @@ fn answer(
     state.lock().unwrap().active -= 1;
 }
 /// Whether the Cargo of the `kiri` command `owner` itself wants this, and not one that a script or
-/// a test runs.
+/// a test runs. That is its child, or that of a subcommand such as Clippy, which Cargo becomes.
 fn started_by(request: &Request, owner: &Process) -> bool {
-    let parent = |p: u32| Process::read(p).map(|p| p.parent);
     let asks = request.id.split_once('-').and_then(|(p, _)| p.parse().ok());
-    asks.and_then(parent).and_then(parent) == Some(owner.pid)
+    let above = |p: &Process| Process::read(p.parent);
+    let Some(cargo) = asks.and_then(Process::read).as_ref().and_then(above) else {
+        return false;
+    };
+    let named = request.var("CARGO").and_then(|p| fs::canonicalize(p).ok());
+    named.is_some()
+        && cargo.program() == named
+        && (cargo.parent == owner.pid || above(&cargo).is_some_and(|p| p.parent == owner.pid))
 }
 /// The process that Cargo started for one command.
 struct Asker<'a> {

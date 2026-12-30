@@ -59,7 +59,9 @@ impl Listener {
         let Some(dir) = [dir, &temporary].into_iter().find(|d| whole(d)) else {
             return Ok(None);
         };
-        let dir = tempfile::Builder::new().prefix(".kiri-").tempdir_in(dir)?;
+        let dir = tempfile::Builder::new()
+            .prefix(super::stage::TEMPORARY)
+            .tempdir_in(dir)?;
         let library = if trap { TRAPPING } else { LIBRARY };
         fs::write(dir.path().join("listen.so"), library)?;
         let listener = Self(dir);

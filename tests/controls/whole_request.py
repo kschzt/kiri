@@ -1,0 +1,385 @@
+"""A whole request that is restored before Cargo starts, on Linux or macOS with a C compiler:
+
+    python3 -I whole_request.py KIRI SDK_BIN
+
+Builds a small project with `kiri` in an empty target folder, again and again. What nothing has
+changed must come back at once, and Cargo must find all of it fresh. After each edit the program
+must say what plain Cargo's says, whatever is stored.
+"""
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from machine import TEMPORARY, side_by_side
+
+kiri, sdk = (Path(a).resolve(strict=True) for a in sys.argv[1:3])
+top = Path(tempfile.mkdtemp(prefix='whole-request.', dir=TEMPORARY)).resolve()
+
+
+def write(p, text):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+
+
+MACRO = '''use proc_macro::TokenStream;
+#[proc_macro] pub fn notes(_: TokenStream)->TokenStream {
+    let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("notes");
+    let mut all: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap()).collect();
+    all.sort();
+    format!("{:?}", all.concat()).parse().unwrap()
+}
+'''
+DECLARES = '''fn main() {
+    println!("cargo:rerun-if-changed=input.txt");
+    println!("cargo:rerun-if-env-changed=CHOSEN");
+    let made = format!("pub const MADE: &str = {:?};", (std::fs::read_to_string("input.txt").unwrap(), std::env::var("CHOSEN")));
+    std::fs::write(std::env::var("OUT_DIR").unwrap() + "/made.rs", made.replace("= (", "= stringify!((").replace(");", "));")).unwrap();
+}
+'''
+# Cargo runs it again after any change to its package.
+SILENT = '''fn main() {
+    let mut all: Vec<_> = std::fs::read_dir("data").unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    all.sort();
+    println!("cargo:rustc-env=DATA={}", all.join("+"));
+}
+'''
+MAIN = '''mod part;
+fn main() {
+    println!("{} {} {}", low::MADE, low::NAME, part::PART);
+    println!("{} {:?} {:?}", silent::DATA, option_env!("SEEN"), option_env!("SET"));
+    println!("{} {}", macros::notes!(), cfg!(feature = "more"));
+    println!("{} {}", cfg!(debug_assertions), cfg!(chosen));
+}
+#[test] fn runs() {
+    use std::io::Write;
+    writeln!(std::fs::File::options().append(true).create(true).open(env!("CARGO_MANIFEST_DIR").to_owned() + "/../ran").unwrap(), "ran").unwrap();
+    assert!(part::PART < 100);
+}
+'''
+
+
+class Project:
+    def __init__(self, name):
+        self.dir = top / name / 'project'
+        self.target = self.dir / 'target'
+        self.log = top / name / 'events'
+        d = self.dir
+        write(d / 'Cargo.toml', '[workspace]\nresolver="2"\nmembers=["app","low","macros","silent","other"]\n[workspace.lints.rust]\nunexpected_cfgs="allow"\n')
+        head = '[package]\nname="{}"\nversion="1.0.0"\nedition="2021"\n'
+        write(d / 'app/Cargo.toml', head.format('app') + '[features]\nmore=[]\n[lints]\nworkspace=true\n[dependencies]\n' + ''.join(f'{n}={{path="../{n}"}}\n' for n in ('low', 'macros', 'silent')))
+        write(d / 'app/src/main.rs', MAIN)
+        write(d / 'app/src/part.rs', 'pub const PART: u32 = 1;\n')
+        write(d / 'app/notes/one', 'one')
+        write(d / 'low/Cargo.toml', head.format('low') + 'description="first"\n')
+        write(d / 'low/build.rs', DECLARES)
+        write(d / 'low/input.txt', 'input')
+        write(d / 'low/src/lib.rs', 'include!(concat!(env!("OUT_DIR"), "/made.rs"));\npub const NAME: &str = env!("CARGO_PKG_DESCRIPTION");\nfn unused() {}\n')
+        write(d / 'macros/Cargo.toml', head.format('macros') + '[lib]\nproc-macro=true\n')
+        write(d / 'macros/src/lib.rs', MACRO)
+        write(d / 'silent/Cargo.toml', head.format('silent'))
+        write(d / 'silent/build.rs', SILENT)
+        write(d / 'silent/data/a', '')
+        write(d / 'silent/src/lib.rs', 'pub const DATA: &str = env!("DATA");\n')
+        write(d / 'other/Cargo.toml', head.format('other'))
+        write(d / 'other/src/lib.rs', '')
+        home = top / name / 'home'
+        home.mkdir()
+        self.env = dict(PATH=f'{sdk}:/usr/bin:/bin', HOME=str(home), CARGO_HOME=str(home / 'cargo'), LC_ALL='C',
+                        TMPDIR=str(top / name), KIRI_NATIVE_METRICS=str(self.log), CARGO_NET_OFFLINE='true')
+        subprocess.run([sdk / 'cargo', 'generate-lockfile'], cwd=d, env=self.env, check=True, capture_output=True)
+        self.settle()
+
+    def settle(self):
+        """Nothing was written just before the next build."""
+        time.sleep(.1)
+
+    def start(self, *args, program=kiri, **env):
+        return subprocess.Popen([program, *args], cwd=self.dir, env=self.env | env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def run(self, *args, ok=True, **more):
+        child = self.start(*args, **more)
+        out, err = child.communicate()
+        assert (child.returncode == 0) == ok, (args, child.returncode, out, err)
+        return out, err
+
+    def events(self):
+        return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def empty(self):
+        shutil.rmtree(self.target, ignore_errors=True)
+
+    def build(self, *args, **env):
+        """In an empty folder. Returns what happened to the whole, how many commands ran or were restored alone, and what Cargo said."""
+        self.empty()
+        self.log.unlink(missing_ok=True)
+        args = args or ('build',)
+        said = self.run(*args, **env)
+        self.run('finish')
+        phases = [e['phase'] for e in self.events()]
+        whole = [p for p in phases if p.startswith('whole_')]
+        single = [p for p in phases if p.split('_', 1)[-1] in ('hit', 'local', 'published') and not p.startswith('whole_')]
+        return whole, len(single), said
+
+    def program(self, *args, **env):
+        return self.run(program=self.target / 'debug/app', *args, **env)[0]
+
+    def plain(self, *args, **env):
+        """The program that Cargo alone makes, in a folder of its own."""
+        target = self.dir.parent / 'plain'
+        shutil.rmtree(target, ignore_errors=True)
+        self.run(*(args or ('build',)), program=sdk / 'cargo', CARGO_TARGET_DIR=str(target), **env)
+        return self.run(program=target / 'debug/app')[0]
+
+    def hit(self, *args, **env):
+        whole, single, said = self.build(*args, **env)
+        assert whole == ['whole_hit'] and not single, ('not restored at once', args, env, whole, single, self.events())
+        return said
+
+    def miss(self, *args, **env):
+        whole, single, said = self.build(*args, **env)
+        assert whole[0] == 'whole_miss' and single, ('restored', args, env, whole, single)
+        return said
+
+    def filled(self, *args, **env):
+        whole, _, said = self.build(*args, **env)
+        assert whole == ['whole_miss', 'whole_published'], (whole, [e for e in self.events() if e['phase'].startswith('whole')])
+        return said
+
+
+def hits():
+    p = Project('hits')
+    first = p.filled()
+    want = p.program()
+    assert want == p.plain(), want
+    files = lambda t: {str(f.relative_to(t)): f for f in t.rglob('*') if f.is_file() and 'incremental' not in f.parts and not f.name.startswith('.cargo')}
+    before = {n: (f.read_bytes(), f.stat().st_mode) for n, f in files(p.target).items()}
+    second = p.hit()
+    assert p.program() == want
+    after = {n: (f.read_bytes(), f.stat().st_mode) for n, f in files(p.target).items()}
+    assert before == after, sorted(n for n in before.keys() | after.keys() if before.get(n) != after.get(n))
+    # Cargo shows the warnings again, as in a folder that it finds fresh.
+    warned = lambda said: [line for line in said[1].splitlines() if 'unused' in line]
+    assert warned(first) and warned(first) == warned(second), (first, second)
+    # Plain Cargo has the same files there, except the program behind each launcher, and finds what was restored fresh.
+    out, err = p.run('build', '-v', program=sdk / 'cargo')
+    assert 'Running' not in err and 'Fresh app' in err, err
+    p.empty()
+    p.run('build', program=sdk / 'cargo')
+    names = {n for n in files(p.target)}
+    assert names == {n for n in after if not n.endswith('.program')}, names ^ after.keys()
+
+
+def edits():
+    p = Project('edits')
+    d = p.dir
+    p.filled()
+    other = d.parent / 'rustc'
+    write(other, f'#!/bin/sh\nexec {sdk}/rustc "$@"\n')
+    other.chmod(0o755)
+    replace = lambda name, a, b: lambda: write(d / name, (d / name).read_text().replace(a, b))
+    more = lambda name, text: lambda: write(d / name, text)
+    cases = {
+        'a source': (replace('app/src/part.rs', '= 1', '= 2'), (), {}),
+        'a library': (replace('low/src/lib.rs', 'env!("CARGO_PKG_DESCRIPTION")', '"edited"'), (), {}),
+        'a manifest': (replace('low/Cargo.toml', 'first', 'second'), (), {}),
+        'a default feature': (replace('app/Cargo.toml', 'more=[]', 'more=[]\ndefault=["more"]'), (), {}),
+        'a profile': (replace('Cargo.toml', '[workspace.lints', '[profile.dev]\ndebug-assertions=false\n[workspace.lints'), (), {}),
+        'a script': (replace('silent/build.rs', 'join("+")', 'join("-")+"!"'), (), {}),
+        'a macro': (replace('macros/src/lib.rs', 'all.concat()', 'all.concat()+"!"'), (), {}),
+        'what a script declares': (more('low/input.txt', 'changed'), (), {}),
+        'a file for a silent script': (more('silent/data/b', ''), (), {}),
+        'a file for a macro': (more('app/notes/two', 'two'), (), {}),
+        'a setting': (more('.cargo/config.toml', '[build]\nrustflags=["--cfg=chosen"]\n'), (), {}),
+        'a variable in the settings': (more('.cargo/config.toml', '[env]\nSET="set"\n'), (), {}),
+        'included settings': (more('.cargo/config.toml', 'include=[{path="more.toml", optional=true}]\n'), (), {}),
+        'a feature': (lambda: None, ('build', '--features', 'app/more'), {}),
+        'a variable in the source': (lambda: None, (), dict(SEEN='seen')),
+        'a variable of a script': (lambda: None, (), dict(CHOSEN='chosen')),
+        'compiler flags': (lambda: None, (), dict(RUSTFLAGS='--cfg=chosen')),
+        'a profile in a variable': (lambda: None, (), dict(CARGO_PROFILE_DEV_DEBUG_ASSERTIONS='false')),
+        'another compiler': (lambda: None, (), dict(RUSTC=str(other))),
+        'without incremental state': (lambda: None, (), dict(CARGO_INCREMENTAL='0')),
+    }
+    kept = d.parent / 'kept'
+    shutil.copytree(d, kept, ignore=shutil.ignore_patterns('target'))
+    for name, (edit, args, env) in cases.items():
+        edit()
+        p.settle()
+        want = p.plain(*args, **env)
+        p.miss(*args, **env)
+        assert p.program() == want, (name, want)
+        # The next time this is known as well.
+        p.hit(*args, **env)
+        assert p.program() == want, (name, 'restored', want)
+        for f in [f for f in d.rglob('*') if f.is_file() and 'target' not in f.parts]:
+            old = kept / f.relative_to(d)
+            if not old.exists():
+                f.unlink()
+            elif old.read_bytes() != f.read_bytes():
+                write(f, old.read_text())
+        shutil.rmtree(d / '.cargo', ignore_errors=True)
+        p.settle()
+        # The files have new times. Cargo has the newest one in its record of a script that
+        # declares nothing, so it runs that again, and what uses it.
+        whole, _, _ = p.build()
+        again = {e.get('crate') or e.get('package') for e in p.events() if e['phase'] in ('library_hit', 'script_hit')}
+        others = [e for e in p.events() if e['phase'].endswith(('_published', '_local'))]
+        assert whole == ['whole_hit'] and again <= {'silent', 'app'} and not others, (name, whole, again, others)
+    # rustc refuses two files for one module.
+    write(d / 'app/src/part/mod.rs', '')
+    p.empty()
+    _, err = p.run('build', ok=False)
+    assert 'E0761' in err, err
+
+
+def beside():
+    """An edit between the restore and Cargo's first look, and one during a build."""
+    p = Project('beside')
+    source = p.dir / 'app/src/part.rs'
+    bin = p.dir.parent / 'bin'
+    # It is in PATH from the start, as that counts.
+    p.env['PATH'] = f'{bin}:{p.env["PATH"]}'
+    write(bin / 'cargo', f'#!/bin/sh\nexec {sdk}/cargo "$@"\n')
+    (bin / 'cargo').chmod(0o755)
+    p.filled()
+    write(bin / 'cargo', f'#!/bin/sh\necho "pub const PART: u32 = 7;" > {source}\nexec {sdk}/cargo "$@"\n')
+    whole, single, _ = p.build()
+    assert whole == ['whole_hit'] and single == 1, (whole, single)
+    assert ' 7\n' in p.program(), p.program()
+    write(bin / 'cargo', f'#!/bin/sh\nexec {sdk}/cargo "$@"\n')
+    write(source, 'pub const PART: u32 = 1;\n')
+    p.settle()
+    p.hit()
+    assert ' 1\n' in p.program()
+    # The same for a build that is to be stored: it fits neither the old sources nor the new ones.
+    write(bin / 'cargo', f'#!/bin/sh\necho "pub const PART: u32 = 8;" > {source}\nexec {sdk}/cargo "$@"\n')
+    write(source, 'pub const PART: u32 = 3;\n')
+    p.settle()
+    whole, _, _ = p.build()
+    assert whole == ['whole_miss', 'whole_local'], whole
+    write(bin / 'cargo', f'#!/bin/sh\nexec {sdk}/cargo "$@"\n')
+    assert ' 8\n' in p.program()
+    write(source, 'pub const PART: u32 = 3;\n')
+    p.settle()
+    p.miss()
+    assert ' 3\n' in p.program()
+    # After a restore an edit is compiled, and nothing else.
+    p.hit()
+    write(source, 'pub const PART: u32 = 4;\n')
+    p.log.unlink()
+    p.run('build')
+    p.run('finish')
+    ran = [e['crate'] for e in p.events() if e['phase'] in ('library_published', 'library_local', 'library_hit')]
+    assert ran == ['app'] and ' 4\n' in p.program(), ran
+
+
+def commands():
+    """Tests run every time. Checks and Clippy say the same again."""
+    p = Project('commands')
+    ran = lambda: len((p.dir / 'ran').read_text().splitlines())
+    p.filled('test')
+    assert ran() == 1
+    p.hit('test')
+    assert ran() == 2
+    write(p.dir / 'app/src/part.rs', 'pub const PART: u32 = 100;\n')
+    p.settle()
+    p.empty()
+    p.run('test', ok=False)
+    p.run('finish')
+    p.empty()
+    out, _ = p.run('test', ok=False)
+    assert 'runs ... FAILED' in out and ran() == 4, out
+    write(p.dir / 'app/src/part.rs', 'pub const PART: u32 = 1;\n')
+    p.settle()
+    for args in (('check',), ('clippy',), ('build', '-p', 'low'), ('build', '--release'), ('test', '--workspace', '--no-run'), ('check', '--all-targets')):
+        warned = lambda said: sorted(line for line in said[1].splitlines() if line.startswith('warning'))
+        first = warned(p.filled(*args))
+        assert warned(p.hit(*args)) == first, args
+    assert ran() == 4
+    out, _ = p.run('run')
+    p.empty()
+    assert p.run('run')[0] == out
+
+
+def folders():
+    """Another target folder or another checkout is another place."""
+    p = Project('folders')
+    p.filled()
+    want = p.program()
+    elsewhere = p.dir.parent / 'elsewhere'
+    for _ in range(2):
+        shutil.rmtree(elsewhere, ignore_errors=True)
+        p.run('build', '--target-dir', str(elsewhere))
+        p.run('finish')
+        assert p.run(program=elsewhere / 'debug/app')[0] == want
+    whole = [e['phase'] for e in p.events() if e['phase'].startswith('whole_')]
+    assert whole[-1] == 'whole_hit', whole
+    copy = p.dir.parent / 'copy'
+    shutil.copytree(p.dir, copy, ignore=shutil.ignore_patterns('target'))
+    write(copy / 'app/src/part.rs', 'pub const PART: u32 = 5;\n')
+    p.settle()
+    first, p.dir, p.target = p.dir, copy, copy / 'target'
+    p.miss()
+    assert ' 5\n' in p.program()
+    p.hit()
+    assert ' 5\n' in p.program()
+    p.dir, p.target = first, first / 'target'
+    p.hit()
+    assert p.program() == want
+    # Below the workspace Cargo builds in the same folder.
+    p.dir = first / 'app'
+    p.filled()
+    p.hit()
+    assert p.program() == want
+    p.dir = first
+
+
+def losses():
+    """A store that has lost something, a restore that is killed, and several builds at once."""
+    p = Project('losses')
+    p.filled()
+    want = p.program()
+    store = next(p.dir.parent.glob('home/**/kiri/store'))
+    objects = sorted((store / 'objects').iterdir(), key=lambda o: o.stat().st_size)
+    for n, spoil in enumerate([lambda o: o.unlink(), lambda o: o.write_bytes(b'damaged')] * 2):
+        for o in objects[n::5]:
+            if o.exists():
+                spoil(o)
+        p.empty()
+        p.run('build')
+        assert p.program() == want
+        p.run('finish')
+        left = [f.name for f in p.target.iterdir() if f.name.startswith('.kiri')]
+        assert not left, left
+    p.build()
+    p.hit()
+    for delay in range(0, 60, 3):
+        p.empty()
+        child = p.start('build')
+        time.sleep(delay / 1000)
+        child.send_signal(signal.SIGKILL)
+        child.communicate()
+        p.run('build')
+        assert p.program() == want
+    for _ in range(5):
+        p.empty()
+        builds = [p.start('build') for _ in range(4)]
+        for b in builds:
+            _, err = b.communicate()
+            assert b.returncode == 0, err
+        assert p.program() == want
+        out, err = p.run('build', '-v', program=sdk / 'cargo')
+        assert 'Running' not in err, err
+    p.hit()
+
+
+side_by_side({f.__name__: f for f in (edits, commands, losses, folders, beside, hits)})
+shutil.rmtree(top)
+print('a whole request comes back at once, and nothing else does')

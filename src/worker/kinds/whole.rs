@@ -21,7 +21,7 @@ use crate::{
         places::Places,
         queue::Step,
         services::Services,
-        stage::{Item, Stage},
+        stage::{Item, Stage, TEMPORARY},
         why::Seen,
     },
     Blob,
@@ -32,7 +32,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    os::unix::fs::PermissionsExt,
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -359,8 +359,17 @@ impl State {
                 if outputs.contains(&Some(&*dir)) || !dir.exists() {
                     continue;
                 }
-                ensure!(!dir.ends_with("out"), "another build: {}", dir.display());
-                for (p, m) in inside(&dir)? {
+                let all = inside(&dir)?;
+                // Cargo makes an empty one for documentation tests.
+                let foreign = dir.ends_with("out") && !all.is_empty();
+                ensure!(!foreign, "another build: {}", dir.display());
+                for (p, m) in all {
+                    // Results are still being stored.
+                    if p.file_name()
+                        .is_some_and(|n| n.as_bytes().starts_with(TEMPORARY.as_bytes()))
+                    {
+                        continue;
+                    }
                     if m.is_dir() {
                         todo.push(p);
                     } else if m.is_file() {
