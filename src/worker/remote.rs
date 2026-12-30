@@ -479,13 +479,18 @@ fn tops(sent: &Sent, out: &Path) -> BTreeSet<PathBuf> {
     });
     first.collect()
 }
-/// The folders at the top where this user may write to nothing that was sent.
+/// The topmost folders in which this user may write to nothing that was sent.
 fn closed(sent: &Sent, tops: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
-    let all = sent.all().into_iter().filter(|p| *p != Path::new("/"));
-    let first = all.map(|p| p.components().take(2).collect::<PathBuf>());
-    let open = |d: &PathBuf| tops.iter().any(|t| t.starts_with(d) || d.starts_with(t));
-    let first = first.filter(|d| !sent.links.contains_key(d) && !open(d));
-    first.filter(|d| d.is_dir()).collect()
+    let all = sent.all().into_iter();
+    let all = all.filter(|p| !tops.iter().any(|t| p.starts_with(t)));
+    let first = all.filter_map(|p| {
+        let mut above: Vec<_> = p.ancestors().collect();
+        above.reverse();
+        let has_none = |d: &&Path| !tops.iter().any(|t| t.starts_with(d));
+        above.into_iter().skip(1).find(has_none).map(Path::to_owned)
+    });
+    let first: BTreeSet<_> = first.filter(|d| !sent.links.contains_key(d)).collect();
+    first.into_iter().filter(|d| d.is_dir()).collect()
 }
 /// The mode bits that new files do not get. A program can only ask for them by changing them.
 fn umask() -> Result<String> {
@@ -1113,6 +1118,22 @@ fn ordinary(k: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_folder_that_may_be_written_to_leaves_those_beside_it_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().canonicalize().unwrap();
+        for d in ["usr/lib/python", "usr/local/bin", "usr/local/share", "etc"] {
+            fs::create_dir_all(top.join(d)).unwrap();
+            fs::write(top.join(d).join("x"), "").unwrap();
+        }
+        let mut sent = Sent::new([top.clone()], BTreeSet::new());
+        sent.tree(&top).unwrap();
+        let all = |names: &[&str]| names.iter().map(|n| top.join(n)).collect::<BTreeSet<_>>();
+        let tops = all(&["usr/local/bin"]);
+        let expected = all(&["etc", "usr/lib", "usr/local/share"]);
+        assert_eq!(closed(&sent, &tops), expected);
+        assert_eq!(closed(&sent, &[top.clone()].into()), BTreeSet::new());
+    }
     #[test]
     fn one_killed_run_says_nothing_about_workers_that_did_their_work() {
         let pool = Pool::new(USUAL, "");
