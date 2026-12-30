@@ -185,6 +185,25 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
     said = dict(reasons(rows)).get('quotes', '')
     assert said.startswith('it failed there') and 'pub fn place()' not in said, said
 
+    # One more run is enough for a file that a dependency includes too, and for a library with all
+    # that it loads. A build after an edit has the new contents.
+    ws.chain(7)
+    first = {'shares': str(ws.root / 'shares/src/../../shared.txt'), 'chained': str(ws.root / 'loads/../odd/chain/lib1.so')}
+    said = {'shares': 'shared shared', 'chained': '7'}
+    only = ('-p', 'shares', '-p', 'chained')
+    for turn in range(2):
+        code, messages, _, rows = ws.build(remote=True, only=only)
+        assert code == 0 and {p: output(ws, p).strip() for p in said} == said, (turn, messages, reasons(rows))
+        for name in said:
+            got = [r['lacked'] for r in rows if r['phase'] == 'library_remote' and r['crate'] == name and r.get('lacked')]
+            # Of the first, both the library and the program.
+            assert turn or got == [[[first[name]]]] * (2 if name == 'shares' else 1), (name, got, reasons(rows))
+        assert not crates(rows, 'library_remote_declined'), reasons(rows)
+        ws.write('shared.txt', 'edited')
+        ws.chain(8)
+        time.sleep(2.1)
+        said = {'shares': 'edited edited', 'chained': '8'}
+
     # A macro reads a file that nothing names.
     ws.write('expands/src/lib.rs', 'exports::make!(Made);\npub fn expanded() -> i32 { Made(4).get() }\n')
     ws.write('hidden.txt', '6')
