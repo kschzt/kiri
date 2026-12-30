@@ -185,6 +185,9 @@ impl Made {
     pub fn remove(&self, metadata: &Path) {
         self.0.lock().unwrap().remove(metadata);
     }
+    pub fn has(&self, metadata: &Path) -> bool {
+        self.0.lock().unwrap().contains_key(metadata)
+    }
     /// The digest, if it was compiled here. It is read once for all who ask.
     pub fn digest(&self, metadata: &Path) -> Option<Blob> {
         let once = self.0.lock().unwrap().get(metadata)?.clone();

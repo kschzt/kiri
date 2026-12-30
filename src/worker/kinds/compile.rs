@@ -373,13 +373,11 @@ impl Action for Compile {
     }
     /// The metadata is much smaller than the library, and there before it.
     fn new_inputs(&self) -> Result<BTreeSet<Blob>> {
-        let externs = self
-            .unit
-            .externs
-            .iter()
-            .map(|(_, p)| p.with_extension("rmeta"));
-        let externs: Vec<_> = externs.collect();
-        let new = each(&externs, |p| Ok(self.services.made.digest(p)))?;
+        let made = &self.services.made;
+        let externs = self.unit.externs.iter();
+        let externs = externs.map(|(_, p)| p.with_extension("rmeta"));
+        let new: Vec<_> = externs.filter(|p| made.has(p)).collect();
+        let new = each(&new, |p| Ok(made.digest(p)))?;
         Ok(new.into_values().flatten().collect())
     }
     fn unknown(&self) {
