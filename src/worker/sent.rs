@@ -24,6 +24,8 @@ pub struct Sent {
     pub folders: BTreeSet<PathBuf>,
     /// Files of which the worker has only the names, and nothing in them.
     pub names: BTreeSet<PathBuf>,
+    /// Directories of which the worker has all the names.
+    pub listed: BTreeSet<PathBuf>,
     /// Files below these belong to the build, also those that only the user can read.
     own: Vec<PathBuf>,
     real: BTreeMap<PathBuf, PathBuf>,
@@ -106,6 +108,7 @@ impl Sent {
             if other || !seen.insert(at.clone()) {
                 continue;
             }
+            self.listed.insert(at.clone());
             for (p, entry) in entries(&at)? {
                 match entry {
                     Entry::Special => {}
@@ -155,6 +158,7 @@ impl Sent {
         // The worker has some of its own there.
         ensure!(at != Path::new("/"), "it lists /");
         self.folder(at.into());
+        self.count += usize::from(self.listed.insert(at.into()));
         for (p, entry) in entries(at)? {
             match entry {
                 Entry::Folder => self.folder(p),

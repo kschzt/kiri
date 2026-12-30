@@ -1,7 +1,9 @@
 //! Loaded into a build script, this notes the name of every variable that the script
 //! asks for. See `asked.rs`; `build.rs` compiles it, and once more with `trap`: then nobody
-//! can read all variables at once without being noticed.
+//! can read all variables at once without being noticed. With `every` it is for all programs
+//! on a worker: the loader there finds it without a variable, and it says that it was loaded.
 #![no_std]
+#![cfg_attr(every, allow(dead_code))]
 use core::{ffi::c_char, ptr};
 
 extern "C" {
@@ -9,6 +11,8 @@ extern "C" {
     fn open(path: *const c_char, flags: i32, ...) -> i32;
     fn write(fd: i32, from: *const u8, len: usize) -> isize;
     fn close(fd: i32) -> i32;
+    #[cfg(every)]
+    fn getpid() -> i32;
     fn __errno_location() -> *mut i32;
 }
 const APPEND: i32 = 0o1 | 0o2000 | 0o2000000; // O_WRONLY | O_APPEND | O_CLOEXEC
@@ -37,6 +41,24 @@ mod trap {
 #[used]
 #[link_section = ".init_array"]
 static START: unsafe extern "C" fn(i32, *mut *mut c_char, *mut *mut c_char) = start;
+#[cfg(every)]
+unsafe extern "C" fn start(_: i32, _: *mut *mut c_char, _: *mut *mut c_char) {
+    // As in `asked.rs`: `=`, and the number of the process.
+    TO = c"/.kiri/heard".as_ptr();
+    let mut text = [0u8; 12];
+    // Without checks, as this library has nothing that a panic needs.
+    let mut at = text.as_mut_ptr().add(text.len() - 1);
+    let (end, mut rest) = (at, getpid() as u32);
+    while rest > 0 {
+        at = at.sub(1);
+        *at = b'0' + (rest % 10) as u8;
+        rest /= 10;
+    }
+    at = at.sub(1);
+    *at = b'=';
+    note(TO, core::slice::from_raw_parts(at, end.offset_from(at) as usize));
+}
+#[cfg(not(every))]
 unsafe extern "C" fn start(_: i32, _: *mut *mut c_char, given: *mut *mut c_char) {
     // glibc hands over the environment, and may not have set its own variable yet.
     // musl has set that, and hands over nothing.

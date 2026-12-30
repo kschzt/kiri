@@ -31,7 +31,7 @@ use std::{
 const LINKED: &str = "linked";
 
 /// What a compile on another machine needs.
-pub struct Job<'a> {
+pub struct Compile<'a> {
     pub request: &'a Request,
     pub unit: &'a Unit,
     pub sys: &'a Path,
@@ -48,7 +48,7 @@ pub struct Job<'a> {
     /// and the service has it then.
     pub split: bool,
 }
-impl Job<'_> {
+impl Compile<'_> {
     pub async fn run(&self, client: &Client, services: &Services) -> Result<(Run, Value)> {
         let (request, u, sys) = (self.request, self.unit, self.sys);
         let real = executable(request, &request.program)?.canonicalize()?;
@@ -122,9 +122,10 @@ impl Job<'_> {
         errand.listed = listed;
 
         let first = clippy.as_ref().unwrap_or(&rustc).canonicalize()?;
-        let order = Order {
+        let mut order = Order {
             words: self.words(clippy.into_iter().chain([rustc]))?,
             out: &u.out,
+            archive: "",
             expanded: &u.out.join(&u.slots[0]),
             split: match self.split {
                 true => u.slots[1..]
@@ -134,9 +135,11 @@ impl Job<'_> {
                 false => vec![],
             },
             after: &self.after(),
+            hears: true,
+            own: None,
         };
-        let (done, asked) = errand.run(&order).await?;
-        errand.heard(&asked, &first, linkers)?;
+        let (done, told) = errand.run(&mut order, |_| BTreeSet::new()).await?;
+        errand.heard(&told, &first, linkers)?;
         let began = Instant::now();
         let made = tempfile::tempdir_in(&u.out)?;
         let debug = done.names().filter(|n| u.debug_file(n));
