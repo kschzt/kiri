@@ -39,7 +39,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     future::Future,
-    io,
+    io::{self, Read},
     os::unix::{ffi::OsStrExt, fs::PermissionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
     process::ExitStatus,
@@ -485,8 +485,10 @@ impl<'a> Errand<'a> {
             let looked = part(LOOKED).context("the list is not whole")?;
             let new = self.lacks(&looked)?;
             let failed = number(part(CODE))? != 0;
-            // It fails with a source that its message quotes too.
-            let vain = failed && new.iter().all(|p| self.left.contains(Path::new(p)));
+            // It fails with a source that its message quotes too. Any other file of a dependency
+            // it can only include itself.
+            let quoted = |p: &Path| self.left.contains(p) && p.extension() == Some("rs".as_ref());
+            let vain = failed && new.iter().all(|p| quoted(Path::new(p)));
             if !new.is_empty() && !vain {
                 let lacked = &self.lacked;
                 let rounds = lacked.len() as u32;
@@ -571,6 +573,20 @@ impl<'a> Errand<'a> {
             .cloned()
             .partition::<Vec<_>, _>(|p| self.left.contains(Path::new(p)));
         self.learn(&messages()?, left);
+        // The loader stops at the first library that it misses, and each would cost a run.
+        let mut more = more;
+        let libraries: Vec<_> = more
+            .iter()
+            .map(PathBuf::from)
+            .filter(|p| is_elf(p))
+            .collect();
+        if !libraries.is_empty() {
+            let loaded = shared(&self.services.digests, self.request, &libraries);
+            for p in loaded.unwrap_or_default() {
+                let _ = self.sent.look(&p);
+                more.push(p.into());
+            }
+        }
         let shared = more.into_iter().filter(|p| self.is_shared(Path::new(p)));
         self.learn(&self.tools, shared);
         Ok(new)
@@ -635,6 +651,12 @@ impl Done {
             cost: None,
         }
     }
+}
+/// Whether it is a program or a library.
+fn is_elf(p: &Path) -> bool {
+    let mut magic = [0; 4];
+    let read = fs::File::open(p).and_then(|mut f| f.read_exact(&mut magic));
+    read.is_ok() && magic == *b"\x7fELF"
 }
 fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))

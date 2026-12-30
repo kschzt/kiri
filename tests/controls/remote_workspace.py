@@ -93,6 +93,23 @@ FILES = {
     'flagged/src/lib.rs': 'pub const SEEN: &str = knows::seen!();\n',
     # The warning quotes `Held` in the other crate.
     'quotes/src/lib.rs': 'pub fn same(x: plain::Held) { (&x).clone(); placed::place(); }\n',
+    # The program includes a file that its library includes too, by the same path.
+    'shares/src/lib.rs': 'pub const NOTE: &str = include_str!("../../shared.txt");\n',
+    'shares/src/main.rs': 'fn main() {\n    println!("{} {}", shares::NOTE, include_str!("../../shared.txt"));\n}\n',
+    'shared.txt': 'shared',
+    # A macro that loads a library, which loads another, and so on.
+    'loads/src/lib.rs': (
+        'extern "C" {\n    fn dlopen(p: *const std::ffi::c_char, how: i32) -> *mut u8;\n'
+        '    fn dlsym(l: *mut u8, n: *const std::ffi::c_char) -> *mut u8;\n}\n'
+        '#[proc_macro]\npub fn loaded(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n'
+        '    let first = std::ffi::CString::new(env!("CARGO_MANIFEST_DIR").to_owned() + "/../odd/chain/lib1.so").unwrap();\n'
+        '    let f = unsafe { dlsym(dlopen(first.as_ptr(), 2), c"n1".as_ptr()) };\n'
+        '    assert!(!f.is_null(), "it does not load");\n'
+        '    let f: extern "C" fn() -> i32 = unsafe { std::mem::transmute(f) };\n    f().to_string().parse().unwrap()\n}\n'
+    ),
+    # Declares only the last one, so that a worker has to look for the others.
+    'chained/build.rs': 'fn main() {\n    println!("cargo::rerun-if-changed=../odd/chain/lib4.so");\n}\n',
+    'chained/src/main.rs': 'fn main() {\n    println!("{}", loads::loaded!());\n}\n',
     # rustc itself asks for this one too, for another reason.
     'jobs/src/lib.rs': 'pub const JOBS: Option<&str> = option_env!("MAKEFLAGS");\n',
     'sleeps/src/lib.rs': (
@@ -117,7 +134,8 @@ FILES = {
 DEPENDS = {
     'plain': [], 'exports': [], 'expands': ['exports'], 'generated': [], 'placed': [],
     'outside': [], 'derives': [], 'assembled': [], 'native': [], 'asks': [], 'knows': [],
-    'flagged': ['knows'], 'quotes': ['plain', 'placed'], 'jobs': [], 'sleeps': ['relays'],
+    'flagged': ['knows'], 'quotes': ['plain', 'placed'], 'shares': [], 'loads': [], 'chained': ['loads'],
+    'jobs': [], 'sleeps': ['relays'],
     'app': ['plain', 'expands', 'generated', 'placed', 'outside', 'derives', 'assembled',
             'native', 'asks', 'traces', '../away', 'relays', 'flagged'],
     'traces': [], '../away': [], 'relays': ['traces', '../away'],
@@ -210,7 +228,7 @@ class Workspace:
             self.write(f'{name}/Cargo.toml', f'[package]\nname = "{Path(name).name}"\nversion = "0.1.0"\n'
                        f'edition = "2021"\n'
                        + f'[dependencies]\n{deps}'
-                       + ('[lib]\nproc-macro = true\n' if name in ('derives', 'knows', 'sees') else ''))
+                       + ('[lib]\nproc-macro = true\n' if name in ('derives', 'knows', 'sees', 'loads') else ''))
         # What Python makes is closed to others, and so is all that is in it.
         top.chmod(0o755)
         (top / 'cached.bin').write_text('here')
@@ -234,6 +252,16 @@ class Workspace:
             + struct.pack('<HHIIIIIHHHHHH', 2, 3, 1, start + 84, 52, 0, 0, 52, 32, 1, 0, 0, 0)
             + struct.pack('<IIIIIIII', 1, 0, start, start, 96, 96, 5, 4096) + code)
         (odd / 'small').chmod(0o755)
+
+    def chain(self, number):
+        """Libraries of which each needs the next, and the last one gives the number."""
+        (self.root / 'odd/chain').mkdir(exist_ok=True)
+        for n in (4, 3, 2, 1):
+            text = f'int n{n + 1}(void); int n{n}(void) {{ return n{n + 1}(); }}' if n < 4 else (
+                f'int n4(void) {{ return {number}; }}')
+            needs = ['-L.', f'-l{n + 1}'] if n < 4 else []
+            subprocess.run(['cc', '-shared', '-fPIC', '-xc', '-', '-o', f'lib{n}.so', '-Wl,-rpath,$ORIGIN', *needs],
+                           cwd=self.root / 'odd/chain', input=text, text=True, check=True)
 
     def renew(self):
         """New contents, so that nothing of an earlier build is in the store."""
@@ -360,8 +388,8 @@ def lacking(rows):
     return {r['crate'] for r in rows if 'crate' in r and r.get('reason', '').startswith(lacked)}
 
 
-def output(ws):
-    app = ws.root / 'target/debug/app'
+def output(ws, program='app'):
+    app = ws.root / 'target/debug' / program
     return subprocess.run([app], capture_output=True, text=True, check=True).stdout
 
 
