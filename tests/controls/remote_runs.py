@@ -117,13 +117,19 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
     os.chdir('/')
     shared = Path('/dev/shm', uuid.uuid4().hex)
     shared.write_text('')
+    # In memory the names have another order than on a disk, where the worker has them.
+    memory = os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
+    assets = Path(tempfile.mkdtemp(dir=memory if os.access(memory, os.W_OK) else ws.top))
+    for n in range(40):
+        (assets / f'{n * 7919 % 101}').write_text('')
+    ws.write('m_unsorted/build.rs', FILES['m_unsorted/build.rs'].replace('ASSETS', str(assets)))
     only = [w for n in (*(f'm_{n}' for n in ASKS), 'jobs', 'declares') for w in ('-p', n)]
     given = {'APP_MODE': 'on', 'APP_TOKEN': TOKEN, 'MAKEFLAGS': 'MODE=fast', 'LD_PRELOAD': 'libm.so.6'}
     for more in ({}, given):
         for name in only[1::2]:
             file = f'{name}/src/lib.rs'
             ws.write(file, FILES[file] + f'// {uuid.uuid4()}\n')
-        ws.write('sees/src/lib.rs', FILES['sees/src/lib.rs'].replace('/dev/shm/NAME', str(shared)))
+        ws.write('sees/src/lib.rs', FILES['sees/src/lib.rs'].replace('/dev/shm/NAME', str(shared)).replace('ASSETS', str(assets)))
         time.sleep(2.1)
         code, messages, plain, _ = ws.build(only=only, **more)
         assert code == 0, messages
@@ -139,6 +145,7 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
         code, local_messages, local, rows = ws.build(remote=False, only=only, **more)
         assert code == 0 and local_messages == messages and local == plain, set(messages) ^ set(local_messages)
     shared.unlink()
+    shutil.rmtree(assets)
     listener.close()
 
     # What a macro gets from the program that it starts is stored as from here: an edit misses, and the
@@ -151,6 +158,21 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
         code, messages, _, rows = ws.build(remote=True, only=only)
         assert code == 0 and 'm_located' in crates(rows, want), (want, messages, reasons(rows))
 
+    # Cargo reads the settings in its home, which can hold a token, and is not asked for its credentials.
+    settings, credentials = ws.top / 'cargo/config.toml', ws.top / 'cargo/credentials.toml'
+    credentials.write_text(f'[registry]\ntoken = "{TOKEN}"\n')
+    for more, want in (('', 'library_remote'), (f'[registries.own]\ntoken = "{TOKEN}"\n', 'library_remote_declined')):
+        settings.write_text('[net]\nretry = 3\n' + more)
+        # It has run here before, faster than a second attempt would be. So the next build has the file.
+        for _ in range(2):
+            ws.renewed(['m_located'])
+            code, messages, _, rows = ws.build(remote=True, only=only)
+        assert code == 0 and 'm_located' in crates(rows, want), (want, messages, reasons(rows))
+    settings.unlink()
+    credentials.unlink()
+    for folder in kept_in:
+        assert not received(folder, {TOKEN}), 'the service has the token'
+
     # Variables that the project sets: a worker gets those from its own file, and no other value.
     # `asks` compiles SC_FLAG in. The script of `flagged` names both for a macro, which tells only how long
     # the second one is, so that no result has it.
@@ -160,10 +182,13 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
         settings.parent.mkdir(exist_ok=True)
         place = '{ value = "note.txt", relative = true }'
         settings.write_text(f'[env]\nSC_FLAG = "{flag}"\nSC_TOKEN = "{token}"\nSC_PLACE = {place}\n')
+        only = [w for n in sorted(names) for w in ('-p', n)]
         if renew:
+            # They have run here before, faster than a second attempt would be. So the next build has all.
+            ws.renewed(sorted(names))
+            assert ws.build(remote=True, only=only, **more)[0] == 0
             ws.renewed(sorted(names))
         time.sleep(2.1)
-        only = [w for n in sorted(names) for w in ('-p', n)]
         code, messages, plain, _ = ws.build(only=only, **more)
         assert code == 0, messages
         code, remote_messages, remote, rows = ws.build(remote=True, only=only, **more)

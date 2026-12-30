@@ -6,7 +6,7 @@ use super::{
     files::{self, Listing, Time},
     places::{Bound, Places},
     queue::Step,
-    remote::Job,
+    remote::{self, Job},
     services::Services,
     space::{is_full, Full},
     stage::{Item, Stage},
@@ -230,7 +230,11 @@ pub fn run<A: Action>(
     let run = ready.is_ok().then(elsewhere).flatten();
     let (run, replace) = match run {
         Some(run) => (run, false),
-        None => here(services, &*action, filled, &mut execute)?,
+        None => {
+            let (run, replace) = here(services, &*action, filled, &mut execute)?;
+            remote::ran_here(services, &*action, &run);
+            (run, replace)
+        }
     };
     let (status, ended) = (run.status, Instant::now());
     let unsaid = (!run.printed).then(|| (run.stdout.clone(), run.stderr.clone()));
