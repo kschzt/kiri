@@ -686,9 +686,11 @@ impl<'a> Errand<'a> {
         self.own = folders;
     }
     /// Whether other commands may send it too, also those of other projects: a part of the
-    /// system that this user can read.
+    /// system that this user can read. A project can be in `/opt` too.
     fn is_shared(&self, p: &Path) -> bool {
-        self.is_system(p) && fs::File::open(p).is_ok()
+        let in_package = |p: &Path| p.ancestors().any(|d| d.join("Cargo.toml").exists());
+        let other = p.starts_with(self.sys) || !in_package(p);
+        self.is_system(p) && fs::File::open(p).is_ok() && other
     }
     /// Commands with the same key send these too, also in later builds.
     fn learn(&self, key: &Blob, paths: impl IntoIterator<Item = OsString>) {
