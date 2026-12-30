@@ -624,6 +624,11 @@ fn lookup<A: Action>(
         let mut why = json!({"tier":tier.name});
         let found = services.stores.block_on(async {
             let db = tier.open().await?;
+            // On this machine that is one look for each. A server gets it with the next question.
+            if !tier.is_server() && !db.has(&new).await? {
+                why["new_input"] = json!(true);
+                return Ok(None);
+            }
             let stage = Stage::beside(action.out())?;
             let dir = stage.dir();
             let list = [A::LIST.into()];
