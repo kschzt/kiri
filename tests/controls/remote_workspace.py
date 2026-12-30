@@ -170,8 +170,8 @@ ASKS = {
     'closed': 'std::fs::read_to_string(home() + "/closed/token").map(|t| t.len()).ok()',
     'settings': 'std::fs::read_to_string(home() + "/app.conf").map(|t| t.len()).ok()',
 }
-HERE = {'all_vars', 'connects', 'newer', 'ring', 'memory', 'groups', 'foreign', 'starts', 'cleared', 'around',
-        'whole', 'below', 'leaves', 'secret', 'closed'}
+HERE = {'all_vars', 'connects', 'newer', 'ring', 'memory', 'groups', 'foreign', 'starts', 'cleared', 'whole',
+        'below', 'leaves', 'secret', 'closed'}
 FILES['sees/src/lib.rs'] = (
     '#![allow(unused_must_use)]\nextern "C" {\n    fn open(p: *const std::ffi::c_char, flags: i32, ...) -> i32;\n'
     '    fn syscall(n: i64, ...) -> i64;\n    fn getgroups(n: i32, to: usize) -> i32;\n}\n'
