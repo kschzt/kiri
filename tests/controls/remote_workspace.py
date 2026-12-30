@@ -177,12 +177,16 @@ ASKS = {
     'preload': 'std::env::var("LD_PRELOAD").ok()',
     'secret': 'std::fs::read("/etc/shadow").is_ok()',
     'closed': 'std::fs::read_to_string(home() + "/closed/token").map(|t| t.len()).ok()',
+    # A program of many files, which it opens one after the other.
+    'python': 'shell("python3 -c \'import json, decimal; print(json.dumps([1]))\'")',
+    # The control puts a folder here. The build script names it, so its files are sent from the start.
+    'unsorted': 'std::fs::read_dir("ASSETS").into_iter().flatten().flatten().map(|e| e.file_name()).collect::<Vec<_>>()',
     'settings': 'std::fs::read_to_string(home() + "/app.conf").map(|t| t.len()).ok()',
 }
 HERE = {'connects', 'ring', 'memory', 'foreign', 'whole', 'below', 'leaves', 'secret', 'closed', 'limited',
         'touches', 'tuned'}
 # These can have read a variable of the user's, if one is set that stays here.
-READ = {'all_vars', 'starts', 'cleared', 'located', 'asks_around', 'jobserver', 'preload'}
+READ = {'python', 'all_vars', 'starts', 'cleared', 'located', 'asks_around', 'jobserver', 'preload'}
 FILES['sees/src/lib.rs'] = (
     '#![allow(unused_must_use)]\nextern "C" {\n    fn open(p: *const std::ffi::c_char, flags: i32, ...) -> i32;\n'
     '    fn syscall(n: i64, ...) -> i64;\n    fn getgroups(n: i32, to: usize) -> i32;\n}\n'
@@ -218,6 +222,7 @@ DEPENDS['sees'] = []
 for n in ASKS:
     FILES[f'm_{n}/src/lib.rs'] = f'pub const SEEN: &str = sees::{n}!();\n'
     DEPENDS[f'm_{n}'] = ['sees']
+FILES['m_unsorted/build.rs'] = 'fn main() {\n    println!("cargo::rerun-if-changed=ASSETS");\n}\n'
 # It declares a file that only the user can read, and nobody opens it.
 FILES['declares/build.rs'] = 'fn main() {\n    println!("cargo::rerun-if-changed={}/.mytoken", std::env::var("HOME").unwrap());\n}\n'
 FILES['declares/src/lib.rs'] = 'pub const FIVE: i32 = derives::five!();\n'

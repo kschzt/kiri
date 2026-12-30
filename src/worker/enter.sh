@@ -19,3 +19,9 @@ shut() {
     for dir; do [ ! -d "$ROOT$dir" ] || mount --bind "$ROOT$dir" "$ROOT$dir"; done
     mount -o remount,bind,ro "$ROOT"
 } 2>/dev/null
+# Nobody can write in these.
+close() {
+    for dir; do
+        mount --bind "$ROOT$dir" "$ROOT$dir" && mount -o remount,bind,ro "$ROOT$dir"
+    done
+} 2>/dev/null

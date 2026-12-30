@@ -28,6 +28,8 @@ pub struct Sent {
     pub listed: BTreeSet<PathBuf>,
     /// Files below these belong to the build, also those that only the user can read.
     own: Vec<PathBuf>,
+    /// Files with a secret of the user's, which stay here also if they belong to the build.
+    private: BTreeSet<PathBuf>,
     real: BTreeMap<PathBuf, PathBuf>,
     /// How many of all these were added.
     pub count: usize,
@@ -42,12 +44,13 @@ fn closed(p: &Path) -> bool {
     fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o077 == 0)
 }
 impl Sent {
-    /// `own`: the folders of the build.
-    pub fn new(own: impl IntoIterator<Item = PathBuf>) -> Self {
+    /// `own`: the folders of the build. `private`: the real places of what never goes.
+    pub fn new(own: impl IntoIterator<Item = PathBuf>, private: BTreeSet<PathBuf>) -> Self {
         let mut paths = Self::default();
         let own = own.into_iter().map(|p| paths.real(&p)).collect();
         Self {
             own,
+            private,
             ..Self::default()
         }
     }
@@ -126,10 +129,9 @@ impl Sent {
         Ok(())
     }
     fn file(&mut self, at: PathBuf) {
-        // `.git/config` can hold the token of a checkout. The other is such as `~/.netrc` and
-        // Cargo's credentials.
+        // `.git/config` can hold the token of a checkout. The last is such as `~/.netrc`.
         let git = at.components().any(|c| c.as_os_str() == ".git");
-        if git || closed(&at) && !self.is_own(&at) {
+        if git || self.private.contains(&at) || closed(&at) && !self.is_own(&at) {
             self.name(at);
         } else {
             self.names.remove(&at);
@@ -296,7 +298,7 @@ mod tests {
         fs::write(top.join("usr/lib/x.so.1"), "").unwrap();
         symlink("usr/lib", top.join("lib")).unwrap();
         symlink("../lib/x.so.1", top.join("usr/lib/x.so")).unwrap();
-        let mut sent = Sent::new([top.clone()]);
+        let mut sent = Sent::new([top.clone()], BTreeSet::new());
         assert!(sent.look(top.join("lib/x.so")).unwrap());
         assert!(!sent.look(top.join("usr/lib/x.so.1")).unwrap());
         assert!(!sent.look(top.join("lib/gone")).unwrap());
@@ -313,7 +315,7 @@ mod tests {
         let top = tmp.path().canonicalize().unwrap();
         fs::create_dir(top.join("side")).unwrap();
         fs::write(top.join("x"), "").unwrap();
-        let mut sent = Sent::new([top.clone()]);
+        let mut sent = Sent::new([top.clone()], BTreeSet::new());
         assert!(sent.look(top.join("side/../x")).unwrap());
         assert!(!sent.look(top.join("gone/../x")).unwrap());
         assert_eq!(sent.files, [top.join("x")].into());
@@ -327,7 +329,7 @@ mod tests {
         fs::write(top.join("d/x"), "x").unwrap();
         fs::write(top.join("e"), "e").unwrap();
         symlink("gone", top.join("d/broken")).unwrap();
-        let mut sent = Sent::new([top.clone()]);
+        let mut sent = Sent::new([top.clone()], BTreeSet::new());
         let list = |d: &str| top.join(d).join("");
         assert!(sent.look(&top).unwrap() && !sent.look(&top).unwrap());
         assert!(sent.look(list("d")).unwrap() && !sent.look(list("d")).unwrap());
@@ -360,10 +362,12 @@ mod tests {
         // The folder that the test itself has is closed too.
         fs::set_permissions(&top, PermissionsExt::from_mode(0o755)).unwrap();
         symlink("../token", top.join("package/link")).unwrap();
-        let mut sent = Sent::new([top.join("package")]);
+        fs::write(top.join("package/known"), "x").unwrap();
+        let known = top.join("package/known");
+        let mut sent = Sent::new([top.join("package")], [known.clone()].into());
         sent.tree(&top.join("package")).unwrap();
         assert_eq!(sent.files, [top.join("package/key")].into());
-        assert_eq!(sent.names, [top.join("token")].into());
+        assert_eq!(sent.names, [known, top.join("token")].into());
         assert!(!sent.whole(&top.join("package/link")));
         let hidden = top.join("closed/in/x");
         assert!(sent.look(&hidden).unwrap() && !sent.whole(&hidden));

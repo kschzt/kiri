@@ -6,6 +6,7 @@
 //! is sent, and the command runs again. Whatever else the worker did not have, or may have
 //! had differently, means that the result does not count and the command runs here.
 mod compile;
+mod past;
 mod script;
 mod settings;
 #[cfg(target_os = "linux")]
@@ -35,6 +36,8 @@ use crate::{
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 pub use compile::Compile;
+pub use past::ran_here;
+use past::Past;
 pub use script::Script;
 use serde_json::{json, Value};
 use std::{
@@ -202,10 +205,10 @@ pub enum Job<'a> {
     Script(Script<'a>),
 }
 impl Job<'_> {
-    async fn run(&self, client: &Client, services: &Services) -> Result<(Run, Value)> {
+    async fn run(&self, client: &Client, services: &Services, past: Past) -> Result<(Run, Value)> {
         match self {
-            Self::Compile(c) => c.run(client, services).await,
-            Self::Script(s) => s.run(client, services).await,
+            Self::Compile(c) => c.run(client, services, past).await,
+            Self::Script(s) => s.run(client, services, past).await,
         }
     }
 }
@@ -245,7 +248,7 @@ pub fn run<A: Action>(
         let client = Client::over(service.clone(), limit, pool.clone());
         let job = job?;
         let done = tokio::select! {
-            done = job.run(&client, services) => done,
+            done = job.run(&client, services, Past::of(services, action)) => done,
             () = gone => bail!("nobody waits for it any more"),
         };
         parts = client.took();
@@ -313,10 +316,12 @@ pub async fn ask(service: Arc<Remote>, pool: &Pool) -> Result<()> {
         split: vec![],
         after: "",
         hears: true,
-        own: false,
+        any: false,
     };
     let (inputs, folders) = inputs(&sent, &digests)?;
-    let vars = environment(&request, &[]);
+    let vars = request.env.iter();
+    let vars = vars.filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v.to_str()?.to_owned())));
+    let vars = vars.filter(|(k, _)| ordinary(k)).collect();
     let script = script(&sent, &folders, &vars, &request.cwd, &order)?;
     let done = client.run(&script, inputs, OUT, tmp.path()).await?;
     started(&client.pool, &done)
@@ -404,7 +409,7 @@ fn script(
              --wd={cwd} {KIRI} {args} </dev/null"
         )
     };
-    if order.own {
+    if order.any {
         let own = inside("", &format!("{OWN} {FILES}"));
         enter += &format!("{own} || exit 1\n");
         if order.hears {
@@ -412,12 +417,18 @@ fn script(
         }
         enter += &format!("umask {}\n", umask()?);
     }
-    // What a compile makes is moved from its folder, which is quick only without mounts.
-    if !order.archive.is_empty() {
-        let tops = tops(sent, order.out).into_iter();
-        let tops = tops.map(|p| path(&p)).collect::<Result<Vec<_>>>()?;
-        if !tops.iter().any(|p| p == "'/'") {
-            enter += &format!("shut /.kiri {}\n", tops.join(" "));
+    // What a compile makes is moved from its folder, which is quick only without mounts. So only
+    // others are closed, for what a macro starts.
+    if order.any {
+        let tops = tops(sent, order.out);
+        let (what, folders) = match order.archive.is_empty() {
+            true => ("close", closed(sent, &tops)),
+            false => ("shut /.kiri", tops),
+        };
+        let folders = folders.iter().map(|p| path(p));
+        let folders = folders.collect::<Result<Vec<_>>>()?;
+        if !folders.iter().any(|p| p == "'/'") {
+            enter += &format!("{what} {}\n", folders.join(" "));
         }
     }
     let trap = match order.hears {
@@ -468,6 +479,14 @@ fn tops(sent: &Sent, out: &Path) -> BTreeSet<PathBuf> {
     });
     first.collect()
 }
+/// The folders at the top where this user may write to nothing that was sent.
+fn closed(sent: &Sent, tops: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
+    let all = sent.all().into_iter().filter(|p| *p != Path::new("/"));
+    let first = all.map(|p| p.components().take(2).collect::<PathBuf>());
+    let open = |d: &PathBuf| tops.iter().any(|t| t.starts_with(d) || d.starts_with(t));
+    let first = first.filter(|d| !sent.links.contains_key(d) && !open(d));
+    first.filter(|d| d.is_dir()).collect()
+}
 /// The mode bits that new files do not get. A program can only ask for them by changing them.
 fn umask() -> Result<String> {
     let status = fs::read_to_string("/proc/self/status")?;
@@ -500,16 +519,22 @@ struct Errand<'a> {
     services: &'a Services,
     request: &'a Request,
     sys: &'a Path,
-    /// Commands with the same tools tell each other what those look for.
+    /// The crates that rustc reads.
+    libraries: BTreeSet<PathBuf>,
+    /// What the tools are, without the package.
+    kind: Blob,
+    /// Commands with the same tools, and scripts of the same package, tell each other what those
+    /// look for.
     tools: Blob,
+    past: Past,
+    /// Whether the last error is about what the command did there.
+    judged: bool,
     sent: Sent,
     /// Sources of dependencies that were left out.
     left: BTreeSet<PathBuf>,
     vars: BTreeMap<String, String>,
     /// Those that it gets once it asks for them.
     later: BTreeMap<String, String>,
-    /// Where it is known which of those others asked for.
-    names: Option<Blob>,
     /// The program that Cargo started.
     first: PathBuf,
     /// Programs that only hand on the variables which they do not ask for.
@@ -546,7 +571,7 @@ struct Order<'a> {
     hears: bool,
     /// Whether it can start anything. Then files have their own modes and times, and it finds the
     /// system closed, as far as this user may not write to it here.
-    own: bool,
+    any: bool,
 }
 /// What `watch` told about a run.
 #[derive(Default)]
@@ -621,12 +646,15 @@ impl<'a> Errand<'a> {
             services,
             request,
             sys,
+            kind: key.clone(),
             tools: key,
+            past: Past::default(),
+            judged: false,
             sent: Sent::default(),
+            libraries: BTreeSet::new(),
             left: BTreeSet::new(),
             vars: BTreeMap::new(),
             later: BTreeMap::new(),
-            names: None,
             first: PathBuf::new(),
             compilers: BTreeSet::new(),
             own: vec![],
@@ -650,7 +678,11 @@ impl<'a> Errand<'a> {
     }
     /// The folders of this command. Before anything is sent.
     fn belongs(&mut self, folders: Vec<PathBuf>) {
-        self.sent = Sent::new(folders.iter().cloned().chain([self.sys.to_owned()]));
+        // Sources that Cargo has fetched go to the service whenever they are compiled.
+        let fetched = settings::fetched(self.request);
+        let own = folders.iter().cloned().chain(fetched);
+        let own = own.chain([self.sys.to_owned()]);
+        self.sent = Sent::new(own, settings::private(self.request));
         self.own = folders;
     }
     /// Whether other commands may send it too, also those of other projects: a part of the
@@ -669,16 +701,41 @@ impl<'a> Errand<'a> {
             digests.remember(&(NEEDED, key), known);
         }
     }
-    /// Run it until the worker had all files that it looked for. An error if it failed.
-    /// `around` finds what probably goes with those that it lacked.
-    async fn run(
-        &mut self,
-        order: &mut Order<'_>,
-        around: impl Fn(&Sent, &[OsString]) -> BTreeSet<OsString>,
-    ) -> Result<(Done, Told)> {
+    /// Run it until the worker had all files that it looked for, and keep what is known then. An
+    /// error if it failed.
+    async fn run(&mut self, order: &mut Order<'_>) -> Result<(Done, Told)> {
+        let done = self.rounds(order).await;
+        match &done {
+            Ok(_) => self.past.worked(),
+            Err(e) if self.judged => {
+                let stay = self.stay();
+                self.past
+                    .failed(format!("{e:#}"), self.began.elapsed(), stay);
+            }
+            Err(_) => {}
+        }
+        self.past.keep(self.services);
+        done
+    }
+    /// The next run has these, and what probably goes with them, which is returned.
+    fn bring(&mut self, new: &BTreeSet<OsString>) -> BTreeSet<OsString> {
+        for p in new.iter().map(Path::new).filter(|p| p.is_absolute()) {
+            // Best effort, to save a run.
+            let _ = self.sent.look(p);
+            let _ = self.sent.open(p);
+        }
+        let more = self.around(new);
+        for p in &more {
+            let _ = self.sent.look(p);
+        }
+        more
+    }
+    async fn rounds(&mut self, order: &mut Order<'_>) -> Result<(Done, Told)> {
         let digests = &self.services.digests;
         let (mut since, mut rounds) = (self.began, 0);
+        self.bring(&self.past.needs.clone());
         loop {
+            self.judged = false;
             // Also what others have found meanwhile.
             let needed = needed(self.services, &self.tools);
             for p in needed.into_iter().flatten() {
@@ -688,7 +745,7 @@ impl<'a> Errand<'a> {
             self.sent.look(&self.request.cwd)?;
             self.sent.look(order.out)?;
             let (mut inputs, folders) = inputs(&self.sent, digests)?;
-            if order.own {
+            if order.any {
                 self.ordered = self.sent.listed.clone();
                 self.tell(ORDER, script::order(&self.ordered))?;
                 self.tell(FILES, self.modes()?)?;
@@ -713,9 +770,9 @@ impl<'a> Errand<'a> {
             self.client.add("fetch", since.elapsed());
             since = Instant::now();
             self.client.add("command", told.took);
+            self.judged = true;
             let mut new = self.lacks(&told.looked)?;
-            // Then it can start anything, and all that it starts is heard.
-            let any = order.own;
+            let any = order.any;
             if any {
                 new.extend(self.lists_alike(&told, new.is_empty())?);
             }
@@ -726,19 +783,26 @@ impl<'a> Errand<'a> {
             let quoted = |p: &Path| self.left.contains(p) && p.extension() == Some("rs".as_ref());
             let vain = told.failed && new.iter().all(|p| quoted(Path::new(p)));
             if !new.is_empty() && !vain {
-                let lacked = &self.lacked;
+                // The loader stops at the first library that it misses, and each would cost a run.
+                let libraries = self.loaded_by(&new);
+                self.past.needs.extend(new.iter().cloned());
+                let new = new.into_iter().chain(libraries).collect();
+                let more = self.bring(&new);
+                // With all commands of a compiler the whole folder of some macro's tool would go.
+                let compile = self.only_hands_on(&self.first);
+                let learned = if compile { new } else { more };
+                let learned = learned.into_iter();
+                let learned = learned.filter(|p| self.is_shared(Path::new(p)));
+                self.learn(&self.tools, learned);
                 rounds += 1;
+                // The next build goes on from here.
+                self.judged = false;
+                let quicker = self.past.is_quicker(self.began.elapsed());
+                let lacked = &self.lacked;
                 ensure!(
-                    rounds < ROUNDS,
+                    rounds < ROUNDS && !quicker,
                     "it lacked files in {rounds} runs: {lacked:?}"
                 );
-                let more = around(&self.sent, &new);
-                for p in &more {
-                    let _ = self.sent.look(p);
-                }
-                let more = more.into_iter();
-                let more = more.filter(|p| self.is_shared(Path::new(p)));
-                self.learn(&self.tools, more);
                 continue;
             }
             if let Some(what) = told.strange.first() {
@@ -747,6 +811,9 @@ impl<'a> Errand<'a> {
             // It may be the lack of something, which a program can report in any words.
             let error = String::from_utf8_lossy(&done.stderr);
             ensure!(!told.failed, "it failed there: {}", error.trim());
+            if !self.others(&told).is_empty() {
+                script::loads_nothing_more(self.request)?;
+            }
             for p in &told.looked {
                 let at = self.sent.real(Path::new(p));
                 let same = || told.gone.contains(p) && fs::symlink_metadata(&at).is_err();
@@ -823,8 +890,6 @@ impl<'a> Errand<'a> {
                     "it may hold a credential: {}",
                     at.display()
                 );
-                // Best effort, to save a run.
-                let _ = self.sent.open(at);
                 new.push(p);
             }
         }
@@ -833,28 +898,15 @@ impl<'a> Errand<'a> {
         }
         let few = new.iter().take(5).map(|p| p.to_string_lossy().into_owned());
         self.lacked.push(few.collect());
-        let (left, more) = new
-            .iter()
-            .cloned()
-            .partition::<Vec<_>, _>(|p| self.left.contains(Path::new(p)));
-        self.learn(&messages()?, left);
-        // The loader stops at the first library that it misses, and each would cost a run.
-        let mut more = more;
-        let libraries: Vec<_> = more
-            .iter()
-            .map(PathBuf::from)
-            .filter(|p| is_elf(p))
-            .collect();
-        if !libraries.is_empty() {
-            let loaded = shared(&self.services.digests, self.request, &libraries);
-            for p in loaded.unwrap_or_default() {
-                let _ = self.sent.look(&p);
-                more.push(p.into());
-            }
-        }
-        let shared = more.into_iter().filter(|p| self.is_shared(Path::new(p)));
-        self.learn(&self.tools, shared);
+        let left = new.iter().filter(|p| self.left.contains(Path::new(p)));
+        self.learn(&messages()?, left.cloned());
         Ok(new)
+    }
+    /// What these load. Each alone, as `ldd` fails for one that is not for this machine.
+    fn loaded_by(&self, files: &[OsString]) -> BTreeSet<OsString> {
+        let files = files.iter().map(PathBuf::from).filter(|p| is_elf(p));
+        let loaded = files.filter_map(|p| shared(&self.services.digests, self.request, [&p]).ok());
+        loaded.flatten().map(Into::into).collect()
     }
     /// Whether this path leads to one that it writes to, or that is only the worker's.
     fn is_written(&mut self, p: &OsStr) -> bool {
@@ -873,12 +925,14 @@ impl<'a> Errand<'a> {
         self.extra.insert(at.into(), from);
         Ok(())
     }
-    /// For `own`: how all is here that was sent and is no part of the system.
+    /// For `own`: how all is here that was sent and is no part of the system. Without the
+    /// libraries for rustc, which asks for neither: each would be copied there.
     fn modes(&self) -> Result<Vec<u8>> {
         let mut list = vec![];
         let all = self.sent.all().into_iter().filter(|p| !self.is_system(p));
         // Each before the folder that it is in.
-        for p in all.rev().filter(|p| !self.sent.names.contains(*p)) {
+        let known = |p: &&Path| self.sent.names.contains(*p) || self.libraries.contains(*p);
+        for p in all.rev().filter(|p| !known(p)) {
             let m = fs::symlink_metadata(p)?;
             let (mode, (s, ns)) = (m.permissions().mode() & 0o7777, modified(&m));
             list.extend(format!("{mode:o} {s} {ns} ").bytes());
@@ -1022,17 +1076,8 @@ fn ms(since: Instant) -> u64 {
 /// rustc asks for these once, to share the processors with other jobs, and goes on without.
 /// They name what is open on this machine.
 const JOBS: [&str; 3] = ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"];
-/// The variables that a worker gets: those named below, and those that the package's build
-/// script set, `made`. The action is stored where others can read it, so all others stay
-/// here, whoever set them; see `Errand::wants`.
-fn environment(request: &Request, made: &[&str]) -> BTreeMap<String, String> {
-    let text = |s: &OsString| s.to_str().map(str::to_owned);
-    let all = request.env.iter();
-    let all = all.filter_map(|(k, v)| Some((text(k)?, text(v)?)));
-    all.filter(|(k, v)| ordinary(k) || made.contains(&&*format!("{k}={v}")))
-        .collect()
-}
-/// What Cargo sets for a compile, and what rustc and linkers read.
+/// The variables that a worker gets at once: what Cargo sets for a compile, and what rustc and
+/// linkers read. The action is stored where others can read it; see `Errand::wants`.
 fn ordinary(k: &str) -> bool {
     let names = [
         "CARGO",
