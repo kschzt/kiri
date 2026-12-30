@@ -4,6 +4,64 @@ Everything here can be repeated on public projects. Each table says what was com
 
 Measured in December 2026 with development builds, each section with the version of its day. The first section is the newest. A single run shows the size of an effect, not a precise speedup.
 
+## What still compiles locally
+
+30 December 2026, version [`49abc77a`](https://github.com/kschzt/kiri/commit/49abc77a), Rust 1.100.1 (nativelink 1.97.1), on an x86-64 machine with 24 threads. Eleven public projects, `build`, `test --no-run` and `clippy` with Cargo's own settings; the projects, their commits and packages are in [`check-projects.toml`](../scripts/check-projects.toml). One run each while others used the machine, so take the seconds as sizes and the counts as exact.
+
+### The same source again, in an empty target folder
+
+**9,584 of 9,588 commands were restored.** 4 ran again, with 0.8 s of 7,156 s.
+
+| Project | Commands | Compiler time | Compiled again |
+|---|---:|---:|---:|
+| ripgrep | 228 | 58 s | 0 |
+| serde | 126 | 43 s | 0 |
+| blake3 | 210 | 32 s | 0 |
+| tokio | 417 | 423 s | 0 |
+| atuin | 2,989 | 2,852 s | 0 |
+| pydantic-core | 375 | 198 s | 0 |
+| helix | 1,073 | 365 s | 0 |
+| embassy (no tests) | 284 | 55 s | **3, 0.5 s** |
+| nativelink | 1,491 | 788 s | 0 |
+| ruff | 1,149 | 718 s | **1, 0.3 s** |
+| bevy | 1,246 | 1,624 s | 0 |
+
+"Compiler time" adds up what the commands took in plain Cargo. How long the builds take is in the [next tables](#same-source-empty-target-folder).
+
+- **embassy's 3 are its programs,** linked for a microcontroller. Kiri doesn't restore programs for another platform yet; their libraries it does.
+- **ruff's one is Clippy** on `annotate_snippets`, which turns on a lint that reads other packages' manifests. Kiri can't tell which.
+- **Also not stored, but in none of these projects:** what the [worker guide](runner-rollout.md#set-it-up) lists under "What always runs".
+
+### With remote workers, from an empty store
+
+Built with `KIRI_REMOTE=on`. The service, NativeLink 1.10.3 with 16 slots, ran on the same machine. The three commands of a project are added up, and each cell has the number of commands and their time. atuin and helix ran with the version above, the others with [`e3c72918`](https://github.com/kschzt/kiri/commit/e3c72918), the one before.
+
+| Project | On workers | Build scripts, on the client | Other commands on the client |
+|---|---:|---:|---:|
+| ripgrep | 189, 77 s | 39, 0.4 s | 0 |
+| serde | 100, 169 s | 26, 3.4 s | 0 |
+| blake3 | 172, 97 s | 38, 4.5 s | 0 |
+| tokio | 400, 403 s | 17, 0.6 s | 0 |
+| atuin | 2,697, 2,107 s | 277, 572.6 s | **15, 347.5 s** |
+| pydantic-core | 321, 164 s | 54, 1.1 s | 0 |
+| helix | 963, 410 s | 110, 5.4 s | 0 |
+| embassy (no tests) | 190, 63 s | 52, 1.1 s | **42, 92.9 s** |
+| nativelink | 1,365, 1,378 s | 126, 48.9 s | 0 |
+| ruff | 1,049, 933 s | 99, 92.7 s | 1, 0.0 s |
+| bevy | 1,120, 1,245 s | 126, 23.7 s | 0 |
+
+Of Cargo's 9,588 commands, 8,566 ran on workers. 964 were build scripts, and 58 others stayed on the client, with 440 s of 7,486 s of compiler time:
+
+| Why it stayed | Commands | Time | Where |
+|---|---:|---:|---|
+| **A macro starts a program.** `rstest` asks Cargo where the workspace is, through `proc-macro-crate`. What a program reads on a worker could be something else than here. | 15 | 347.5 s | atuin, all test programs with `rstest` |
+| **The compile reads a variable of yours.** `DEFMT_LOG` is set under `[env]` in the project's Cargo configuration, and a worker gets [only some variables](remote-execution.md#what-happens). | 39 | 92.9 s | embassy |
+| **Programs linked for another platform** | 3 | 0.0 s | embassy |
+| **The Clippy lint from above** | 1 | 0.0 s | ruff |
+
+- **Build scripts** always run on the client in this version: 964 runs with 754 s, of which 573 s are atuin's, mostly the C code of SQLite and Lua. Some start the compiler to try it out; those 70 tiny compiles stay too and are not in the table.
+- **Restored results don't need a worker.** This is the cost of the first build only.
+
 ## Compared with Bazel
 
 26 December 2026, development version [`1f085be1`](https://github.com/kschzt/kiri/commit/1f085be1). Both tools built the `nativelink` executable from revision [`f22e642f`](https://github.com/TraceMachina/nativelink/tree/f22e642f2a416d091888955525edbabc9e8e4513), Kiri with Cargo and Bazel 9.3.1 with the project's own rules, both with Rust 1.97.1. The client is an x86-64 machine with 24 threads (Core i7-13700T). The store and the workers, NativeLink 1.10.3, are on a second one (Ryzen 9 5900X) in the same 1 Gbit/s network, and send large files compressed to both tools.
