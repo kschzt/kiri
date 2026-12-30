@@ -329,8 +329,8 @@ def main():
               kept_local=crates(second, 'library_local') + crates(second, 'script_local'))), flush=True)
         if remote:
             # All that was compiled went to a worker, but for code for this machine's processor and
-            # what is instrumented and writes into its package when it runs.
-            fine = ("this machine's processor", '.profraw')
+            # macros that are instrumented: those read where to write what they counted.
+            fine = ("this machine's processor", '.profraw', 'LLVM_PROFILE_FILE')
             ran = first + second
             here = [e for e in ran if e.get('phase') == 'library_remote_declined']
             unexpected = [(e['crate'], e['reason']) for e in here if not any(f in e['reason'] for f in fine)]
