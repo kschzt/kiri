@@ -3,12 +3,12 @@ use crate::worker::files::wait_for_writers;
 use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, BufRead, BufReader, BufWriter, Write},
     os::unix::fs::{symlink, MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
-    time::{Duration, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const MODE: u32 = 0o600;
@@ -35,8 +35,38 @@ pub fn pack(dir: &Path, to: &Path, room: impl FnOnce(u64) -> Result<()>) -> Resu
     f.set_permissions(fs::Permissions::from_mode(MODE))?;
     contents(dir, &list, f)
 }
+/// Only `files`, which are below `dir`, and the folders that lead to them.
+pub fn pack_these(
+    dir: &Path,
+    files: &BTreeSet<PathBuf>,
+    to: &Path,
+    room: impl FnOnce(u64) -> Result<()>,
+) -> Result<()> {
+    let (mut list, mut folders, mut size) = (vec![], BTreeSet::new(), 0);
+    for p in files {
+        let below = p.strip_prefix(dir)?;
+        let mut above: Vec<_> = below.ancestors().skip(1).collect();
+        above.pop();
+        for d in above.into_iter().rev() {
+            if folders.insert(d) {
+                let mode = dir.join(d).metadata()?.mode() & 0o7777;
+                list.push(Entry::Dir(d.into(), mode));
+            }
+        }
+        let m = p.metadata()?;
+        size += m.len();
+        let mode = m.mode() & 0o7777;
+        list.push(Entry::File(below.into(), mode, m.len(), (0, 0)));
+    }
+    room(size)?;
+    contents(dir, &list, File::create(to)?)
+}
 pub fn unpack(from: &Path, dir: &Path) -> Result<()> {
     read(BufReader::new(File::open(from)?), dir)
+}
+/// The same, and every file gets this time.
+pub fn unpack_at(from: &Path, dir: &Path, time: SystemTime) -> Result<()> {
+    read_at(BufReader::new(File::open(from)?), dir, Some(time))
 }
 pub fn write(dir: &Path, to: impl Write) -> Result<()> {
     contents(dir, &list(dir)?, to)
@@ -97,7 +127,10 @@ fn contents(dir: &Path, list: &[Entry], to: impl Write) -> Result<()> {
     w.flush()?;
     Ok(())
 }
-pub fn read(mut r: impl BufRead, dir: &Path) -> Result<()> {
+pub fn read(r: impl BufRead, dir: &Path) -> Result<()> {
+    read_at(r, dir, None)
+}
+fn read_at(mut r: impl BufRead, dir: &Path, time: Option<SystemTime>) -> Result<()> {
     let mut line = Vec::new();
     r.read_until(b'\n', &mut line)?;
     let list: Vec<Entry> = serde_json::from_slice(&line)?;
@@ -126,7 +159,8 @@ pub fn read(mut r: impl BufRead, dir: &Path) -> Result<()> {
                     left -= n as u64;
                 }
                 f.set_permissions(mode(*m))?;
-                f.set_modified(UNIX_EPOCH + Duration::new(*s, *ns))?;
+                let own = UNIX_EPOCH + Duration::new(*s, *ns);
+                f.set_modified(time.unwrap_or(own))?;
                 drop(f);
                 wait_for_writers(&at(p)?);
             }

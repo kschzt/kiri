@@ -53,18 +53,11 @@ pub fn place(services: &Services, request: &Request) {
 /// dependencies, and a linker may write over it. A shell script would not do: dash
 /// drops variables such as CFLAGS_x86_64-unknown-linux-gnu.
 fn launcher(services: &Services, request: &Request, program: &Path) -> Result<()> {
-    let mut real = request.operand("--crate-name").context("name")?.to_owned();
-    real.push(".program");
-    let real = program.with_file_name(real);
+    let real = real(request, program).context("name")?;
     let mode = fs::metadata(program)?.permissions();
     let t = tempfile::NamedTempFile::new_in(program.parent().context("program directory")?)?;
     let t = t.into_temp_path();
-    if cfg!(target_os = "macos") {
-        checked(services, program, &t)?;
-    } else {
-        // Its own file may be gone: a session can start from a launcher that is compiled anew.
-        fs::copy(own_program()?, &t)?;
-    }
+    copy(services, program, &t)?;
     fs::set_permissions(&t, mode)?;
     wait_for_writers(&t);
     fs::rename(program, &real)?;
@@ -72,6 +65,21 @@ fn launcher(services: &Services, request: &Request, program: &Path) -> Result<()
         fs::rename(&real, program)?;
         return Err(e.into());
     }
+    Ok(())
+}
+/// Where the launcher at `program` finds the build script of this command.
+pub fn real(request: &Request, program: &Path) -> Option<PathBuf> {
+    let mut real = request.operand("--crate-name")?.to_owned();
+    real.push(".program");
+    Some(program.with_file_name(real))
+}
+/// Make the file `to`, which gets the name `program`, a launcher.
+pub fn copy(services: &Services, program: &Path, to: &Path) -> Result<()> {
+    if cfg!(target_os = "macos") {
+        return checked(services, program, to);
+    }
+    // Its own file may be gone: a session can start from a launcher that is compiled anew.
+    fs::copy(own_program()?, to)?;
     Ok(())
 }
 /// The first start of every new file takes macOS a tenth of a second or two, more than most
@@ -82,7 +90,7 @@ fn checked(services: &Services, program: &Path, to: &Path) -> Result<()> {
     let kept = services.digests.folder().map(|d| d.join(name));
     let same = |kept: &PathBuf| fs::read(kept).is_ok_and(|b| Some(b) == fs::read(&own).ok());
     if let Some(kept) = kept.as_ref().filter(|p| same(p)) {
-        fs::remove_file(to)?;
+        let _ = fs::remove_file(to);
         if fs::hard_link(kept, to).is_ok() {
             File::open(to)?.set_modified(SystemTime::now())?;
             return Ok(());

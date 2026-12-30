@@ -89,6 +89,10 @@ impl Stage {
         self.held.insert(name.into(), held);
         Ok(())
     }
+    /// A held file as it was when it was finished.
+    pub fn finished(&self, name: &str) -> Option<&fs::Metadata> {
+        self.held.get(name).map(|h| &h.finished)
+    }
     /// The length of a held file.
     pub fn size(&self, name: &str) -> u64 {
         self.held.get(name).map_or(0, |h| h.finished.len())

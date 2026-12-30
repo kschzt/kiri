@@ -1,0 +1,198 @@
+//! What a build depends on outside of its target folder: the names, which are stored, and what
+//! they stand for now, which is only in the key.
+use super::{
+    digest::{each, key, Digests},
+    executor::{Request, Text},
+    files::{self, newest, Time},
+    kinds::script_run::{found, Walk},
+    linker, processor,
+    toolchain::{compiler, described, tools},
+};
+use crate::Blob;
+use anyhow::{ensure, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeSet,
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// Each names what a command of the build has in its own key.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Outside {
+    /// Contents, or that there is no such file.
+    pub files: BTreeSet<PathBuf>,
+    /// Everything below, for macros. True: only what belongs to the package.
+    pub packages: BTreeSet<(PathBuf, bool)>,
+    /// The same as a build script declares it, or as Cargo does if that declares nothing.
+    pub trees: BTreeSet<(PathBuf, bool)>,
+    pub vars: BTreeSet<String>,
+    /// By the program that Cargo started and the folder it ran in.
+    pub compilers: BTreeSet<OsString>,
+    /// A target, the toolchain and the folder.
+    pub targets: BTreeSet<(String, PathBuf, PathBuf)>,
+    /// The options that choose a linker, the toolchain and the folder.
+    pub linkers: BTreeSet<(Vec<OsString>, PathBuf, PathBuf)>,
+    /// What linkers read.
+    pub linked: BTreeSet<PathBuf>,
+    /// Where they looked by name.
+    pub searched: BTreeSet<PathBuf>,
+    /// A build script ran, and could start any C tool.
+    pub scripts: bool,
+    /// Something was compiled for this machine's processor.
+    pub native: bool,
+}
+/// Where nothing counts: `target` follows from the rest, and Cargo never looks for changes in the
+/// packages that it downloaded.
+pub struct Within {
+    target: PathBuf,
+    immutable: Vec<PathBuf>,
+}
+impl Within {
+    pub fn new(request: &Request, target: &Path) -> Self {
+        let home = request.cargo_home();
+        let kinds = ["registry", "git"].iter();
+        Self {
+            target: target.into(),
+            immutable: kinds.flat_map(|k| Some(home.as_ref()?.join(k))).collect(),
+        }
+    }
+    pub fn covers(&self, p: &Path) -> bool {
+        p.starts_with(&self.target) || self.fixed(p)
+    }
+    pub fn fixed(&self, p: &Path) -> bool {
+        self.immutable.iter().any(|d| p.starts_with(d))
+    }
+}
+impl Outside {
+    pub fn add(&mut self, other: Self) {
+        self.files.extend(other.files);
+        self.packages.extend(other.packages);
+        self.trees.extend(other.trees);
+        self.vars.extend(other.vars);
+        self.compilers.extend(other.compilers);
+        self.targets.extend(other.targets);
+        self.linkers.extend(other.linkers);
+        self.linked.extend(other.linked);
+        self.searched.extend(other.searched);
+        self.scripts |= other.scripts;
+        self.native |= other.native;
+    }
+    pub fn without(&mut self, within: &Within) {
+        let counts = |p: &Path| !within.covers(p);
+        self.files.retain(|p| counts(p));
+        self.packages.retain(|(p, _)| counts(p));
+        self.trees.retain(|(p, _)| counts(p));
+        self.linked.retain(|p| counts(p));
+        self.searched.retain(|p| counts(p));
+    }
+    /// What all this is now, for `request`, the command that the user gave. With `since`: an
+    /// error if any of it may have changed after that.
+    pub fn now(
+        &self,
+        digests: &Digests,
+        request: &Request,
+        within: &Within,
+        since: Option<Time>,
+    ) -> Result<Blob> {
+        let mut names: BTreeSet<_> = self.files.union(&self.linked).cloned().collect();
+        for root in &self.packages {
+            let inside = files::below(vec![root.clone()])?;
+            names.extend(inside.iter().filter(|p| !within.covers(p)).cloned());
+        }
+        let old = |p: &Path, m: &fs::Metadata| {
+            let old = since.is_none_or(|t| newest(m) < t);
+            ensure!(old, "changed during the build: {}", p.display());
+            Ok(())
+        };
+        let look = |p: &PathBuf| {
+            // A link of the same name counts too: it can lead elsewhere since.
+            if let Ok(m) = fs::symlink_metadata(p) {
+                if !m.is_dir() {
+                    old(p, &m)?;
+                }
+            }
+            let now = fs::metadata(p).ok();
+            // Both x.rs and x/mod.rs are an error.
+            let other = p.extension().is_some_and(|e| e == "rs")
+                && files::other_module(p).is_some_and(|p| p.exists());
+            anyhow::Ok(match now {
+                Some(m) if m.is_file() => {
+                    old(p, &m)?;
+                    let known = digests.known(p, &m);
+                    (Some(known.map_or_else(|| digests.of(p), Ok)?), None, other)
+                }
+                Some(_) => (None, Some(p.canonicalize()?), other),
+                None => (None, None, other),
+            })
+        };
+        let read = each(&names, look)?;
+        let read: Vec<_> = read.into_iter().collect();
+        if let Some(since) = since {
+            unmoved(names.iter().map(|p| &**p), since)?;
+        }
+        let mut trees = vec![];
+        for (root, package) in &self.trees {
+            let walk = Walk {
+                package: *package,
+                read: true,
+            };
+            let all = found(digests, root, walk, Some(&within.target))?;
+            for f in &all {
+                let old = since.is_none_or(|t| f.time.is_none_or(|f| f < t));
+                ensure!(old, "changed during the build: {}", f.path.display());
+            }
+            trees.push((root, package, all));
+        }
+        let vars = self.vars.iter();
+        let vars: Vec<_> = vars.map(|k| (k, request.var(k).map(Text::from))).collect();
+        let compilers = self.compilers.iter();
+        let compilers = compilers.map(|c| Ok((Text::from(c), compiler(digests, request, c)?)));
+        let compilers = compilers.collect::<Result<Vec<_>>>()?;
+        let elsewhere = |args: &[OsString], cwd: &PathBuf| Request {
+            args: args.to_vec(),
+            cwd: cwd.clone(),
+            ..request.clone()
+        };
+        let mut targets = vec![];
+        for (name, sys, cwd) in &self.targets {
+            let request = elsewhere(&[], cwd);
+            targets.push((name, described(digests, &request, sys, name)?));
+        }
+        let (mut linkers, mut dirs) = (vec![], BTreeSet::new());
+        for (args, sys, cwd) in &self.linkers {
+            let found = linker::programs(digests, &elsewhere(args, cwd), sys)?;
+            linkers.push(found.key);
+            dirs.extend(found.libraries.iter().map(|d| cwd.join(d)));
+        }
+        let first = linker::candidates(&Vec::from_iter(dirs), &self.linked);
+        let searched = self.searched.iter();
+        let searched: Vec<_> = searched
+            .map(|d| (d, linker::names(d, &self.linked)))
+            .collect();
+        let tools = self.scripts.then(|| tools(digests, request)).transpose()?;
+        let now = key(&(
+            ("kiri/outside/1", read, trees, vars),
+            (compilers, targets, linkers, first, searched, tools),
+        ))?;
+        processor::bind(now, self.native.then_some("-Ctarget-cpu=native"))
+    }
+}
+/// An error if a folder around one of these got another name, or another folder its name, since.
+/// The files in it keep their times. Whatever comes into a folder or goes moves both its times,
+/// and a new name only one.
+fn unmoved<'a>(names: impl Iterator<Item = &'a Path>, since: Time) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for dir in names.flat_map(|p| p.ancestors().skip(1)) {
+        if !seen.insert(dir) {
+            continue;
+        }
+        let Ok(m) = fs::symlink_metadata(dir) else {
+            continue;
+        };
+        let same = newest(&m) < since || (m.is_dir() && newest(&m) == files::modified(&m));
+        ensure!(same, "moved during the build: {}", dir.display());
+    }
+    Ok(())
+}

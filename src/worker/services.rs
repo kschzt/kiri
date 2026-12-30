@@ -2,6 +2,7 @@
 use super::{
     digest::{Digests, Made},
     events::Events,
+    kinds::whole::Collected,
     limit,
     queue::Queue,
     space::Space,
@@ -33,6 +34,8 @@ pub struct Services {
     /// The sources of the libraries that workers got, and whether each defines a macro. By the
     /// dep-info and the folder that its paths start from.
     pub sources: Mutex<BTreeMap<(PathBuf, PathBuf), Sources>>,
+    /// What this build makes, if that is to be stored as one result too.
+    pub whole: Collected,
 }
 impl Services {
     /// As the environment of this process asks for them.
@@ -51,6 +54,7 @@ impl Services {
             made: Default::default(),
             needed: Mutex::default(),
             sources: Mutex::default(),
+            whole: Collected::default(),
         })
     }
 }

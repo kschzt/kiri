@@ -1,11 +1,15 @@
 //! Running a build script: what it printed and its OUT_DIR.
 use crate::{
     worker::{
-        asked::{names, Listener},
-        digest::each,
+        asked::{self, Listener},
+        digest::{each, Digests},
         executor::{Request, Run, Text},
         files::{at, identities, modified, newest, Listing, Time},
-        kinds::archive::{pack, unpack},
+        kinds::{
+            archive::{pack, unpack},
+            whole::Description,
+        },
+        outside::Outside,
         pipeline::Action,
         places::Places,
         processor,
@@ -105,6 +109,53 @@ impl Action for Script {
     }
     fn places(&self) -> &Places {
         &self.places
+    }
+    fn part(&self) -> Description {
+        let beside = self.out.parent().unwrap_or(&self.out);
+        // Newer Cargo has a folder for each run.
+        let all = [beside.join("output"), beside.join("run/stdout")];
+        Description {
+            folder: Some((ARCHIVE.into(), self.out.clone())),
+            printed: Some(all[usize::from(beside.join("run").is_dir())].clone()),
+            ..Description::default()
+        }
+    }
+    fn outside(&self, d: &Declared) -> Outside {
+        let cwd = &self.given.cwd;
+        let mut trees: BTreeSet<_> = d.files.iter().map(|p| (cwd.join(p), false)).collect();
+        if d.files.is_empty() && d.env.is_empty() {
+            trees.insert((cwd.clone(), true));
+        }
+        for (k, v) in &self.given.env {
+            // What another script found, such as an installed library.
+            if k.as_bytes().starts_with(b"DEP_") {
+                let found = paths(v).into_iter();
+                let found = found.filter(|p| !IMAGE.iter().any(|d| p.starts_with(d)));
+                trees.extend(found.map(|p| (p, false)));
+            }
+        }
+        let vars = self.given.env.keys().filter_map(|k| k.to_str());
+        let vars = vars.filter(|k| relevant(k)).map(Into::into);
+        let read = d.env.union(&d.asked).filter(|k| !unrelated(k)).cloned();
+        let names = ["Cargo.toml", "Cargo.lock"];
+        let values = self.given.env.values().filter_map(|v| v.to_str());
+        Outside {
+            files: cwd
+                .ancestors()
+                .flat_map(|d| names.map(|n| d.join(n)))
+                .collect(),
+            trees,
+            vars: vars.chain(read).collect(),
+            compilers: self
+                .given
+                .var("RUSTC")
+                .map(Into::into)
+                .into_iter()
+                .collect(),
+            scripts: true,
+            native: processor::native(values),
+            ..Outside::default()
+        }
     }
     fn selector(&self) -> Result<Blob> {
         let needed = |k: &OsStr| k.to_str().is_none_or(relevant);
@@ -209,7 +260,7 @@ impl Action for Script {
         }
         let mut read = declared(&run.stdout);
         if self.listener.is_some() {
-            read.asked = names(&stage.source(ASKED)?)?;
+            read.asked = asked::names(&stage.source(ASKED)?)?;
             read.asked
                 .retain(|k| !unrelated(k) && !read.env.contains(k));
         }
@@ -311,71 +362,8 @@ impl Script {
         self.tree(&self.given.cwd, walk, &mut found)?;
         Ok(found)
     }
-    /// Names and contents below `p`, following links like Cargo does.
-    fn tree(&self, p: &Path, walk: Walk, found: &mut Vec<Found>) -> Result<()> {
-        let first = found.len();
-        self.walk(p, walk, &mut Vec::new(), found)?;
-        if walk.read {
-            // S_IFMT and S_IFREG, whose type depends on the system.
-            let file = |f: &&mut Found| f.mode & 0o170000 == 0o100000;
-            let files: Vec<_> = found[first..].iter_mut().filter(file).collect();
-            let read = each(files.iter().map(|f| &f.path), |p| {
-                self.services.digests.of(p)
-            })?;
-            let read: Vec<_> = files.iter().map(|f| read[&f.path].clone()).collect();
-            for (f, b) in files.into_iter().zip(read) {
-                f.contents = Some(b);
-            }
-        }
-        Ok(())
-    }
-    /// The same without contents.
-    fn walk(
-        &self,
-        p: &Path,
-        walk: Walk,
-        above: &mut Vec<(u64, u64)>,
-        found: &mut Vec<Found>,
-    ) -> Result<()> {
-        let mut add = |mode, time| {
-            found.push(Found {
-                path: p.into(),
-                mode,
-                contents: None,
-                time,
-            })
-        };
-        let Ok(m) = fs::metadata(p) else {
-            // A dangling link.
-            add(0, None);
-            return Ok(());
-        };
-        if !m.is_dir() {
-            add(m.mode(), Some(newest(&m)));
-            return Ok(());
-        }
-        let id = (m.dev(), m.ino());
-        if above.contains(&id) {
-            return Ok(());
-        }
-        // It moves when a name is added or removed.
-        let time = (!walk.package).then(|| modified(&m));
-        add(m.mode(), time);
-        let mut names: Vec<_> = at(p, fs::read_dir(p))?
-            .map(|e| e.map(|e| e.path()))
-            .collect::<io::Result<_>>()?;
-        names.sort();
-        above.push(id);
-        for q in names {
-            // Cargo's own output directory, and what is not part of the package.
-            let output = q.join("CACHEDIR.TAG").exists() || Some(&*q) == self.profile();
-            let foreign = walk.package
-                && (q.file_name() == Some(OsStr::new(".git")) || q.join("Cargo.toml").exists());
-            if !output && !foreign {
-                self.walk(&q, walk, above, found)?;
-            }
-        }
-        above.pop();
+    fn tree(&self, p: &Path, walk: Walk, all: &mut Vec<Found>) -> Result<()> {
+        all.extend(found(&self.services.digests, p, walk, self.profile())?);
         Ok(())
     }
     /// `target/debug` for `target/debug/build/PACKAGE-HASH/out`.
@@ -424,18 +412,83 @@ impl Script {
 }
 #[derive(Serialize)]
 pub struct Found {
-    path: PathBuf,
+    pub path: PathBuf,
     mode: u32,
     contents: Option<Blob>,
     /// For comparing with the start of a run; not part of any key.
     #[serde(skip)]
-    time: Option<Time>,
+    pub time: Option<Time>,
 }
 #[derive(Clone, Copy)]
-struct Walk {
+pub struct Walk {
     /// Leave out what Cargo does not count as files of this package.
-    package: bool,
-    read: bool,
+    pub package: bool,
+    pub read: bool,
+}
+/// Names and contents below `p`, following links like Cargo does, without the folder `output`.
+pub fn found(digests: &Digests, p: &Path, walk: Walk, output: Option<&Path>) -> Result<Vec<Found>> {
+    let mut found = vec![];
+    names(p, walk, output, &mut vec![], &mut found)?;
+    if walk.read {
+        // S_IFMT and S_IFREG, whose type depends on the system.
+        let file = |f: &&mut Found| f.mode & 0o170000 == 0o100000;
+        let files: Vec<_> = found.iter_mut().filter(file).collect();
+        let read = each(files.iter().map(|f| &f.path), |p| digests.of(p))?;
+        let read: Vec<_> = files.iter().map(|f| read[&f.path].clone()).collect();
+        for (f, b) in files.into_iter().zip(read) {
+            f.contents = Some(b);
+        }
+    }
+    Ok(found)
+}
+/// The same without contents.
+fn names(
+    p: &Path,
+    walk: Walk,
+    output: Option<&Path>,
+    above: &mut Vec<(u64, u64)>,
+    found: &mut Vec<Found>,
+) -> Result<()> {
+    let mut add = |mode, time| {
+        found.push(Found {
+            path: p.into(),
+            mode,
+            contents: None,
+            time,
+        })
+    };
+    let Ok(m) = fs::metadata(p) else {
+        // A dangling link.
+        add(0, None);
+        return Ok(());
+    };
+    if !m.is_dir() {
+        add(m.mode(), Some(newest(&m)));
+        return Ok(());
+    }
+    let id = (m.dev(), m.ino());
+    if above.contains(&id) {
+        return Ok(());
+    }
+    // It moves when a name is added or removed.
+    let time = (!walk.package).then(|| modified(&m));
+    add(m.mode(), time);
+    let mut inside: Vec<_> = at(p, fs::read_dir(p))?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<io::Result<_>>()?;
+    inside.sort();
+    above.push(id);
+    for q in inside {
+        // Cargo's own output directory, and what is not part of the package.
+        let made = q.join("CACHEDIR.TAG").exists() || Some(&*q) == output;
+        let foreign = walk.package
+            && (q.file_name() == Some(OsStr::new(".git")) || q.join("Cargo.toml").exists());
+        if !made && !foreign {
+            names(&q, walk, output, above, found)?;
+        }
+    }
+    above.pop();
+    Ok(())
 }
 const DECLARED: Walk = Walk {
     package: false,
@@ -493,7 +546,7 @@ fn unrelated(k: &str) -> bool {
     names.contains(&k) || k.starts_with("KIRI_")
 }
 /// Variables Cargo sets for scripts, and those compilers and pkg-config read.
-fn relevant(k: &str) -> bool {
+pub fn relevant(k: &str) -> bool {
     if let Some(c) = k.strip_prefix("CARGO_") {
         // The job server and Cargo's own settings. Those that matter to a script
         // reach it as OPT_LEVEL, CARGO_ENCODED_RUSTFLAGS and so on.

@@ -3,6 +3,7 @@ use super::{
     server::{named, reach, tell},
     turns::Shared,
 };
+use crate::process::Process;
 use crate::worker::{
     executor::{local, Cost, Request},
     print, Streams,
@@ -21,6 +22,11 @@ pub const ENDPOINT: &str = "KIRI_SESSION";
 #[derive(Serialize, Deserialize)]
 pub enum Ask {
     Do(Request),
+    /// Before Cargo starts with this command: is everything stored that it builds in this target
+    /// folder, which has nothing yet? The answer is whether it is there now.
+    Whole(Request, PathBuf),
+    /// Cargo runs. Nobody waits for an answer.
+    Started(Process),
     /// Cargo has just started and asks this compiler for its version. Nobody waits for an
     /// answer.
     Compiler(Request),

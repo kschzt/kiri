@@ -1,5 +1,6 @@
 //! The local and the shared store: which there are, and one entry in either.
 use super::{
+    digest::each,
     executor::when_idle,
     limit::{self, Filed},
     remote,
@@ -353,7 +354,7 @@ impl Store {
     /// may drop objects that an entry still names.
     async fn fetch(&self, objects: &BTreeMap<Blob, PathBuf>) -> Result<bool> {
         let done = match self {
-            Self::Directory(d) => objects.iter().try_for_each(|(b, to)| {
+            Self::Directory(d) => all(objects, |b, to| {
                 b.validate()?;
                 let mut to = File::create(to)?;
                 let made = open(d, b).map_err(Into::into);
@@ -749,6 +750,17 @@ fn holds(store: &Path, b: &Blob) -> bool {
 fn is(f: impl io::Read, b: &Blob) -> bool {
     Blob::read(f).is_ok_and(|x| x == *b)
 }
+/// Several at a time if there are many. A command has few, and others run beside it.
+fn all(
+    objects: &BTreeMap<Blob, PathBuf>,
+    fetch: impl Fn(&Blob, &Path) -> Result<()> + Sync,
+) -> Result<()> {
+    if objects.len() <= MANY {
+        return objects.iter().try_for_each(|(b, to)| fetch(b, to));
+    }
+    each(objects.keys(), |b| fetch(b, &objects[b])).map(|_| ())
+}
+const MANY: usize = 16;
 /// JSON with sorted object keys, which every version writes alike.
 fn sorted(v: &impl Serialize) -> Result<Vec<u8>> {
     let mut j = serde_json::to_value(v)?;

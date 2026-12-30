@@ -40,6 +40,8 @@ pub struct Request {
     pub watch: Option<PathBuf>,
     /// Cargo already knows that the metadata is ready, and must not hear it twice.
     pub announced: bool,
+    /// The Cargo of the `kiri` command started it, so its result is a part of what that builds.
+    pub part: bool,
 }
 /// An argument or a variable. serde writes each byte of an `OsString` as a number, and every
 /// compile sends all of them to the session and back and makes keys from them.
@@ -115,6 +117,22 @@ impl Request {
             id: format!("{}-{}", process::id(), now.as_nanos()),
             watch: None,
             announced: false,
+            part: false,
+        })
+    }
+    /// The command that the user gave, for Cargo.
+    pub fn of_cargo(args: &[OsString]) -> io::Result<Self> {
+        Ok(Self {
+            program: "cargo".into(),
+            args: args.to_vec(),
+            cwd: env::current_dir()?,
+            env: env::vars_os().collect(),
+            script: false,
+            doctest: None,
+            id: String::new(),
+            watch: None,
+            announced: false,
+            part: false,
         })
     }
     pub fn var(&self, name: impl AsRef<OsStr>) -> Option<&OsStr> {

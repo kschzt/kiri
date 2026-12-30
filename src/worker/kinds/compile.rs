@@ -6,12 +6,18 @@ use crate::{
         digest::{each, key, Digests},
         executor::{Cost, Request, Run, Text},
         files::{
-            at, declared, generated, identities, library_files, listing, macro_inputs, modified,
-            newest, printed, unreplaced, wait_for_writers, Around, Listing, Time,
+            at, declared, generated, identities, library_files, listing, macro_inputs, macro_roots,
+            modified, newest, other_module, printed, unreplaced, wait_for_writers, Around, Listing,
+            Time,
         },
         held::Held,
-        kinds::archive::{pack, unpack},
+        kinds::{
+            archive::{pack, unpack},
+            launcher,
+            whole::Description,
+        },
         linker,
+        outside::Outside,
         pipeline::Action,
         places::{Bound, Places},
         processor::{self, native},
@@ -299,6 +305,58 @@ impl Action for Compile {
     /// Cargo links programs to where the user looks for them, but not those of tests.
     fn left_alone(&self) -> bool {
         self.unit.test && !self.read_by_compiles()
+    }
+    /// The program of a build script goes to another place when it has ended.
+    fn part(&self) -> Description {
+        let real = |p: PathBuf| Some((p.clone(), launcher::real(&self.given, &p)?));
+        Description {
+            launcher: launcher::program(&self.given).and_then(real),
+            ..Description::default()
+        }
+    }
+    fn outside(&self, reads: &Inputs) -> Outside {
+        let mut all = Outside {
+            files: reads
+                .files
+                .union(&reads.macros)
+                .chain(&reads.absent)
+                .cloned()
+                .collect(),
+            linked: reads.linked.clone(),
+            vars: reads.env.clone(),
+            compilers: [self.given.program.clone()].into(),
+            ..Outside::default()
+        };
+        if !reads.macros.is_empty() {
+            let around = macro_roots(&self.given, &self.unit, self.printed());
+            let (roots, vars) = around.unwrap_or_default();
+            all.packages.extend(roots);
+            all.vars.extend(vars);
+        }
+        if let Some(d) = self.given.var("CARGO_MANIFEST_DIR") {
+            // Cargo has the manifests in its hashes. This keeps what does not fit apart.
+            let names = ["Cargo.toml", "Cargo.lock"];
+            let above = Path::new(d).ancestors();
+            all.files
+                .extend(above.flat_map(|d| names.map(|n| d.join(n))));
+        }
+        if self.given.wrapped() {
+            all.files
+                .extend(clippy_files(&self.given).unwrap_or_default());
+        }
+        let cwd = &self.given.cwd;
+        if let Some(t) = &self.unit.target {
+            all.targets
+                .insert((t.clone(), self.sys.clone(), cwd.clone()));
+        }
+        if self.link.is_some() {
+            let options = linker::options(&self.given.args);
+            all.linkers.insert((options, self.sys.clone(), cwd.clone()));
+        }
+        all.searched
+            .extend(self.unit.search.iter().map(|(_, d)| d.clone()));
+        all.native = native(self.given.args.iter().filter_map(|a| a.to_str()));
+        all
     }
     fn event(&self, what: &str) -> Value {
         json!({"phase":format!("library_{what}"),"crate":self.unit.name,"identify_ms":self.identified})
@@ -627,14 +685,6 @@ pub struct Inputs {
     /// Where the linker looked for a library and found none, if its list says so.
     absent: BTreeSet<PathBuf>,
 }
-/// `mod x;` is an error when both x.rs and x/mod.rs exist.
-fn other_module(p: &Path) -> Option<PathBuf> {
-    if p.file_name() == Some(OsStr::new("mod.rs")) {
-        p.parent().map(|d| d.with_extension("rs"))
-    } else {
-        Some(p.with_extension("").join("mod.rs"))
-    }
-}
 pub fn package_variable(k: &str) -> bool {
     k.starts_with("CARGO_PKG_")
         || k.starts_with("CARGO_MANIFEST_")
@@ -938,6 +988,16 @@ fn note(c: &Compile, inputs: &Inputs, name: &str, contents: &Blob) {
         _ => return,
     };
     c.services.digests.remember(&(BELOW, &p, contents), &below);
+}
+/// What `note` has for the library `p`.
+pub fn below_library(digests: &Digests, p: &Path, contents: &Blob) -> Option<Vec<PathBuf>> {
+    let library = ["rlib", "rmeta", DLL_EXTENSION].map(OsStr::new);
+    library
+        .contains(&p.extension()?)
+        .then(|| digests.recall(&(BELOW, p, contents)))?
+}
+pub fn remember_below(digests: &Digests, p: &Path, contents: &Blob, below: &[PathBuf]) {
+    digests.remember(&(BELOW, p, contents), &below);
 }
 /// What leads to the sources of a library that Cargo compiles incrementally, so one of the
 /// user's own. Noted before its compile: a crate that uses it can be done first, since Cargo

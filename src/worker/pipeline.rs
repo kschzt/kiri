@@ -3,7 +3,9 @@
 use super::{
     digest::{self, each},
     executor::{announces, crashed, is_artifact, when_idle, Cost, Request, Run},
-    files::{self, Listing, Time},
+    files::{self, identity, Listing, Time},
+    kinds::whole::Description,
+    outside::Outside,
     places::{Bound, Places},
     queue::Step,
     remote::Job,
@@ -19,9 +21,10 @@ use futures_util::future::{join, select, Either};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     pin::pin,
     process::ExitStatus,
@@ -53,6 +56,15 @@ pub trait Action: Send + Sync + 'static {
     /// Whether compiles read the outputs.
     fn read_by_compiles(&self) -> bool;
     fn event(&self, what: &str) -> Value;
+
+    /// If its result is a part of what the user's command builds: where its files are.
+    fn part(&self) -> Description {
+        Description::default()
+    }
+    /// And what it depends on outside of the target folder, of all that is in its key.
+    fn outside(&self, _: &Self::Reads) -> Outside {
+        Outside::default()
+    }
 
     /// The folders whose place does not count, unless a result depends on it.
     fn places(&self) -> &Places;
@@ -243,6 +255,9 @@ pub fn run<A: Action>(
         let (selector, before, start) = ready?;
         let mut stage = Stage::new(&services.space)?;
         let (read, after) = action.collect(start, &run, &mut stage)?;
+        let names = stored(&*action, &stage)?;
+        let finished = |n: &str| stage.finished(n).map(identity);
+        let part = services.whole.add(&*action, &names, finished, &run.stdout);
         anyhow::Ok(Upload::Ran(Ran {
             services,
             action: Arc::clone(&action),
@@ -255,6 +270,7 @@ pub fn run<A: Action>(
             ended,
             replace,
             stage,
+            part,
             times: times.clone(),
         }))
     });
@@ -268,6 +284,7 @@ pub fn run<A: Action>(
     });
     if upload.is_none() {
         action.unknown();
+        apart(services, &*action);
     }
     Ok(Done {
         status,
@@ -371,6 +388,8 @@ pub struct Ran<A: Action> {
     ended: Instant,
     replace: bool,
     stage: Stage,
+    /// Its number in the whole request.
+    part: Option<usize>,
     times: Value,
 }
 /// Its inputs are as they were. What it made is held, and is still to be read.
@@ -412,7 +431,7 @@ impl<A: Action> Ran<A> {
                 services.queue.add(Step::State, None, keep);
             }
         };
-        let (events, ended) = (&services.events, self.ended);
+        let (events, ended, part) = (&services.events, self.ended, self.part);
         let decided = match self.decide(&mut alone) {
             Ok(decided) => decided,
             Err(e) => {
@@ -424,6 +443,7 @@ impl<A: Action> Ran<A> {
                 return;
             }
         };
+        services.whole.depends(&*action, &decided.reads);
         let why = decided.memory.keep(services, &*action);
         events.ran(action.request(), ended, &why);
         why.note(&mut times);
@@ -463,6 +483,11 @@ impl<A: Action> Ran<A> {
                         events.lose(&e);
                     }
                     return not_stored(services, &*action, times, &e);
+                }
+                if part.is_some() {
+                    if let Ok(files) = described(&*action, &ready.stage) {
+                        services.whole.stored(part, files);
+                    }
                 }
                 tell(services, &*action, "published", times);
                 keep();
@@ -602,10 +627,10 @@ impl Ready {
 }
 /// Folders that cannot share a result do not share a list of inputs either: each would
 /// replace the other's.
-fn selector<A: Action>(action: &A) -> Result<Blob> {
+pub fn selector<A: Action>(action: &A) -> Result<Blob> {
     action.places().bind(&action.selector()?, &action.belongs())
 }
-fn lookup<A: Action>(
+pub fn lookup<A: Action>(
     services: &'static Services,
     owned: &Arc<A>,
     selector: &Blob,
@@ -717,6 +742,17 @@ fn lookup<A: Action>(
                 }
             }
             let streams = (places.real(&streams.0), places.real(&streams.1));
+            if services.whole.wanted() {
+                let all = files.iter().zip(&put);
+                let all: BTreeMap<_, _> = all.map(|((n, b), m)| (n.clone(), (m, b))).collect();
+                let names: Vec<_> = all.keys().cloned().collect();
+                let there = |n: &str| Some(identity(all[n].0));
+                let part = services.whole.add(action, &names, there, &streams.0);
+                let mode = |m: &fs::Metadata| m.permissions().mode() & 0o7777;
+                let stored = all.into_iter().map(|(n, (m, b))| (n, (mode(m), b.clone())));
+                services.whole.stored(part, stored.collect());
+                services.whole.depends(action, &reads);
+            }
             Ok(Some((key, streams, copy, other, memory)))
         });
         match found {
@@ -847,6 +883,58 @@ impl<'a> Parcel<'a> {
         Ok(Some(others.into_iter().take(LISTS - 1).collect()))
     }
 }
+/// Store the result of `action` that is made of `parts`, whose contents every store must have
+/// already, and of the files of `action` in `stage`.
+pub fn publish<A: Action>(
+    services: &Services,
+    action: &A,
+    (selector, key): (&Blob, &Blob),
+    reads: &A::Reads,
+    parts: Vec<Item>,
+    stage: &Stage,
+) -> Result<()> {
+    let places = action.places();
+    let bound = action.belongs();
+    let list = List {
+        reads: places.named(reads)?,
+        bound: bound.clone(),
+    };
+    fs::write(stage.join(A::LIST), serde_json::to_vec(&list)?)?;
+    let there: BTreeSet<_> = parts.iter().map(|i| i.contents.clone()).collect();
+    let mut files = stage.items(action.names())?;
+    files.extend(parts);
+    let key = places.bind(key, &bound)?;
+    let parcel = Parcel {
+        keys: (selector, &key, &places.bind(&action.group()?, &bound)?),
+        since: files::now()?,
+        files,
+        list: stage.items(&[A::LIST.into()])?,
+        streams: &Streams::default(),
+        dir: stage.dir(),
+    };
+    services.stores.everywhere(
+        async |db| {
+            ensure!(db.has(&there).await?, "a part of it is gone");
+            parcel.publish(services, db).await
+        },
+        |_, _| (),
+    )
+}
+/// The mode and the contents of each file of a result.
+fn described<A: Action>(action: &A, stage: &Stage) -> Result<BTreeMap<String, (u32, Blob)>> {
+    let one = |n: String| {
+        let (contents, mode) = stage.describe(&n)?;
+        Ok((n, (mode, contents)))
+    };
+    stored(action, stage)?.into_iter().map(one).collect()
+}
+/// The result of this command is not stored, so neither is that of the whole request.
+fn apart<A: Action>(services: &Services, action: &A) {
+    if action.request().part {
+        let e = anyhow::anyhow!("the result of a command is not stored");
+        services.whole.give_up(&e);
+    }
+}
 /// The names of all files that belong to the result.
 fn stored<A: Action>(action: &A, stage: &Stage) -> Result<Vec<String>> {
     let added = stage.names()?.into_iter().filter(|n| action.may_add(n));
@@ -865,6 +953,7 @@ fn tell<A: Action>(services: &Services, action: &A, what: &str, more: Value) {
 /// Nobody can find the result of this run later.
 fn not_stored<A: Action>(services: &Services, action: &A, mut event: Value, e: &anyhow::Error) {
     action.unknown();
+    apart(services, action);
     if is_full(e) {
         let text = format!("some results were not stored: {e:#}");
         services.events.say_sometime(text);

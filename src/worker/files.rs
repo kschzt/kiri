@@ -44,6 +44,15 @@ pub fn printed(request: &Request) -> Option<String> {
 /// What a macro may read without reporting it: the files of the package being
 /// compiled, and the files and variables its build script told Cargo to watch in `script`.
 pub fn macro_inputs(request: &Request, unit: &Unit, script: &str) -> Result<Around> {
+    let (roots, vars) = macro_roots(request, unit, script)?;
+    Ok((below(roots)?, vars))
+}
+/// The files and folders in which those are, and the variables.
+pub fn macro_roots(
+    request: &Request,
+    unit: &Unit,
+    script: &str,
+) -> Result<(Roots, BTreeSet<String>)> {
     let root = PathBuf::from(
         request
             .var("CARGO_MANIFEST_DIR")
@@ -59,15 +68,15 @@ pub fn macro_inputs(request: &Request, unit: &Unit, script: &str) -> Result<Arou
         }
     }
     let vars = declared(script, "rerun-if-env-changed").map(Into::into);
-    Ok((below(roots)?, vars.collect()))
+    Ok((roots, vars.collect()))
 }
 /// Files, and the names of variables.
 pub type Around = (Arc<BTreeSet<PathBuf>>, BTreeSet<String>);
 /// And whether it is a package.
-type Roots = Vec<(PathBuf, bool)>;
+pub type Roots = Vec<(PathBuf, bool)>;
 /// All of `roots`, for `walk`. Every compile of a package asks for them three times. So they are
 /// walked again only after a change: whatever comes into a folder, or goes, moves its time.
-fn below(roots: Roots) -> Result<Arc<BTreeSet<PathBuf>>> {
+pub fn below(roots: Roots) -> Result<Arc<BTreeSet<PathBuf>>> {
     static KNOWN: LazyLock<Mutex<HashMap<Roots, Arc<Walked>>>> = LazyLock::new(Mutex::default);
     let known = KNOWN.lock().unwrap().get(&roots).cloned();
     if let Some(known) = known.filter(|w| w.is_same()) {
@@ -108,6 +117,14 @@ impl Walked {
         let mut folders = self.folders.iter();
         folders.all(|(p, then)| now(p).as_ref().map(stamp) == *then)
             && self.marks.iter().all(|p| p.exists())
+    }
+}
+/// `mod x;` is an error when both x.rs and x/mod.rs exist.
+pub fn other_module(p: &Path) -> Option<PathBuf> {
+    if p.file_name() == Some(OsStr::new("mod.rs")) {
+        p.parent().map(|d| d.with_extension("rs"))
+    } else {
+        Some(p.with_extension("").join("mod.rs"))
     }
 }
 /// What a build script that printed `script` told Cargo with this directive.

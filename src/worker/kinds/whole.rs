@@ -1,0 +1,644 @@
+//! The whole request: the target folder that Cargo leaves when it has built everything that a
+//! command needs, without what programs wrote there that Cargo ran.
+//!
+//! It is made of the results of the single commands, which are stored already, and of Cargo's
+//! own records about them. Cargo checks a restored folder as it checks its own: most of it by
+//! hashes, which it makes again from the command, the manifests and its configuration. Only files
+//! it judges by their times. So the key has their contents, and what is restored has the time
+//! from before the key was made.
+use super::{
+    archive::{pack_these, unpack_at},
+    launcher,
+    script_run::relevant,
+};
+use crate::{
+    worker::{
+        digest::{self, each},
+        executor::{Request, Run, Text},
+        files::{self, identity, same, Identity, Listing, Time},
+        outside::{Outside, Within},
+        pipeline::{self, Action},
+        places::Places,
+        queue::Step,
+        services::Services,
+        stage::{Item, Stage},
+        why::Seen,
+    },
+    Blob,
+};
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    os::unix::fs::PermissionsExt,
+    path::{Component, Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+/// What is in the folder, and Cargo's records. The other files have their digests as names.
+const TREE: &str = "tree";
+const RECORDS: &str = "records";
+
+pub struct Whole {
+    services: &'static Services,
+    /// The command that the user gave, as this machine's Cargo gets it.
+    request: Request,
+    target: PathBuf,
+    /// Somewhere in it.
+    out: PathBuf,
+    within: Within,
+    places: Places,
+    names: [String; 2],
+    /// Before anything was read for the key.
+    began: Time,
+    /// What was put there, for `learn`.
+    put: Mutex<Vec<(PathBuf, Placed)>>,
+}
+/// A file of the target folder.
+#[derive(Clone, Serialize, Deserialize)]
+struct Placed {
+    mode: u32,
+    contents: Blob,
+    form: Form,
+    /// What a library brings along, see `compile::note`.
+    #[serde(default)]
+    below: Option<Vec<PathBuf>>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+enum Form {
+    File,
+    /// A folder as an archive.
+    Folder,
+    /// A build script. This is the path that Cargo starts, where the launcher belongs.
+    Script(PathBuf),
+}
+type Tree = BTreeMap<PathBuf, Placed>;
+
+impl Action for Whole {
+    type Reads = Outside;
+    const LIST: &'static str = "outside.json";
+    type Before = ();
+    type After = ();
+
+    fn request(&self) -> &Request {
+        &self.request
+    }
+    fn out(&self) -> &Path {
+        &self.out
+    }
+    fn names(&self) -> &[String] {
+        &self.names
+    }
+    fn may_add(&self, name: &str) -> bool {
+        name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+    /// They are not where `out` says. See `learn`.
+    fn read_by_compiles(&self) -> bool {
+        false
+    }
+    fn event(&self, what: &str) -> Value {
+        json!({ "phase": format!("whole_{what}") })
+    }
+    /// It belongs to all of them: Cargo's records have their paths.
+    fn places(&self) -> &Places {
+        &self.places
+    }
+    /// Without what a changed file makes different. Cargo has most of it in its hashes, and
+    /// would compile again if it differed. Here it keeps apart what does not fit together.
+    fn selector(&self) -> Result<Blob> {
+        let vars = self.request.variables(|k| k.to_str().is_none_or(chooses));
+        let args: Vec<_> = self.request.args.iter().map(Text::from).collect();
+        let configured = configuration(&self.request)?;
+        let digests = &self.services.digests;
+        let read = |p: &PathBuf| p.is_file().then(|| digests.of(p)).transpose();
+        let configured = each(&configured, read)?.into_iter().collect::<Vec<_>>();
+        let target = &self.target;
+        self.places
+            .key(&("kiri/whole/selector/1", args, target, vars, configured))
+    }
+    fn key(&self, selector: &Blob, reads: &Outside, _: Option<&()>) -> Result<(Blob, Seen)> {
+        // An edit after this has a later time than what is restored.
+        while files::now()? <= self.began {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let now = reads.now(&self.services.digests, &self.request, &self.within, None)?;
+        Ok((made(selector, &now)?, Seen::default()))
+    }
+    fn before(&self) -> Result<()> {
+        Ok(())
+    }
+    /// It is put together from the results of commands.
+    fn collect(&self, _: Time, _: &Run, _: &mut Stage) -> Result<(Listing, ())> {
+        bail!("not a command")
+    }
+    fn reads(&self, _: &Run, _: &Stage, _: &()) -> Result<Outside> {
+        bail!("not a command")
+    }
+    fn unchanged(&self, _: (), _: Time, _: &Outside, _: &()) -> Result<()> {
+        bail!("not a command")
+    }
+    /// First everything in a folder of its own. Then each folder of the target gets its name at
+    /// once: what someone else has begun there meanwhile stays, and Cargo checks what it finds.
+    fn install(&self, stage: &Path, _: &Outside, _: &[(String, Blob)]) -> Result<()> {
+        let tree: Tree = serde_json::from_slice(&fs::read(stage.join(TREE))?)?;
+        let new = stage.join("new");
+        fs::create_dir(&new)?;
+        let time = UNIX_EPOCH + Duration::new(self.began.0.try_into()?, self.began.1 as u32);
+        unpack_at(&stage.join(RECORDS), &new, time)?;
+        let folders = tree.keys().filter_map(|p| p.parent());
+        for d in BTreeSet::from_iter(folders) {
+            fs::create_dir_all(new.join(d))?;
+        }
+        // Files with the same contents: the first one gets the file, and the others copies.
+        let mut users: BTreeMap<&str, Vec<&PathBuf>> = BTreeMap::new();
+        for (p, f) in &tree {
+            users.entry(&f.contents.hash).or_default().push(p);
+        }
+        each(users.keys().copied(), |name| {
+            for (i, p) in users[name].iter().enumerate().rev() {
+                self.put(&stage.join(name), &new, p, &tree[*p], i == 0, time)?;
+            }
+            Ok(())
+        })?;
+        for e in fs::read_dir(&new)? {
+            let e = e?;
+            fs::rename(e.path(), self.target.join(e.file_name()))
+                .context("someone else builds in this target folder")?;
+        }
+        *self.put.lock().unwrap() = tree.into_iter().collect();
+        Ok(())
+    }
+}
+/// The key of a build whose surroundings are `now`.
+fn made(selector: &Blob, now: &Blob) -> Result<Blob> {
+    digest::key(&("kiri/whole/1", selector, now))
+}
+/// Variables that choose what Cargo builds, and those that tools read.
+fn chooses(k: &str) -> bool {
+    let cargo = k.strip_prefix("CARGO_").is_some_and(|c| {
+        let other = ["TERM_", "REGISTR", "NET_", "HTTP_", "LOG", "MAKEFLAGS"];
+        !other.iter().any(|p| c.starts_with(p))
+    });
+    let rust = k.starts_with("RUSTC") || k.starts_with("RUSTUP_") || k.ends_with("FLAGS");
+    cargo || rust || k == "CI" || relevant(k)
+}
+/// The files that choose the toolchain and configure Cargo, whether they are there or not.
+fn configuration(request: &Request) -> Result<BTreeSet<PathBuf>> {
+    let mut all = BTreeSet::new();
+    for d in request.cwd.ancestors() {
+        all.extend(["rust-toolchain", "rust-toolchain.toml"].map(|n| d.join(n)));
+        all.extend(["config", "config.toml"].map(|n| d.join(".cargo").join(n)));
+    }
+    let home = request.cargo_home();
+    all.extend(
+        ["config", "config.toml"]
+            .iter()
+            .flat_map(|n| Some(home.as_ref()?.join(n))),
+    );
+    let rustup = request.var("RUSTUP_HOME").map(PathBuf::from);
+    let rustup = rustup.or_else(|| Some(Path::new(request.var("HOME")?).join(".rustup")));
+    all.extend(rustup.map(|d| d.join("settings.toml")));
+    let mut todo: Vec<_> = all.iter().filter(|p| p.is_file()).cloned().collect();
+    // `--config` takes a setting or a file.
+    let given = request.args.iter().filter_map(|a| a.to_str());
+    let given = given.map(|a| request.cwd.join(a.strip_prefix("--config=").unwrap_or(a)));
+    todo.extend(given.filter(|p| p.is_file()));
+    // One file can include others.
+    while let Some(p) = todo.pop() {
+        let text = fs::read_to_string(&p).unwrap_or_default();
+        let dir = p.parent().unwrap_or(&p).to_owned();
+        all.insert(p);
+        let table = text.parse::<toml::Table>().unwrap_or_default();
+        let named = match table.get("include") {
+            Some(toml::Value::Array(all)) => all.clone(),
+            Some(one) => vec![one.clone()],
+            None => continue,
+        };
+        for one in named {
+            let path = one
+                .get("path")
+                .unwrap_or(&one)
+                .as_str()
+                .map(|p| dir.join(p));
+            todo.extend(path.filter(|p| all.insert(p.clone())));
+        }
+    }
+    Ok(all)
+}
+impl Whole {
+    fn new(services: &'static Services, request: Request, target: PathBuf) -> Result<Self> {
+        let out = target.join("all");
+        Ok(Self {
+            services,
+            began: files::now()?,
+            places: Places::new(&request, &out, &target),
+            within: Within::new(&request, &target),
+            request,
+            target,
+            out,
+            names: [TREE, RECORDS].map(Into::into),
+            put: Mutex::default(),
+        })
+    }
+    fn put(
+        &self,
+        from: &Path,
+        new: &Path,
+        p: &Path,
+        f: &Placed,
+        last: bool,
+        time: SystemTime,
+    ) -> Result<()> {
+        let to = new.join(p);
+        if let Form::Folder = f.form {
+            fs::create_dir(&to)?;
+            return unpack_at(from, &to, time);
+        }
+        match last {
+            true => fs::rename(from, &to)?,
+            false => fs::copy(from, &to).map(|_| ())?,
+        }
+        let mode = fs::Permissions::from_mode(f.mode);
+        fs::set_permissions(&to, mode.clone())?;
+        let mut there = vec![to];
+        if let Form::Script(program) = &f.form {
+            let to = new.join(program);
+            launcher::copy(self.services, &self.target.join(program), &to)?;
+            fs::set_permissions(&to, mode)?;
+            there.push(to);
+        }
+        for p in there {
+            File::open(p)?.set_modified(time)?;
+        }
+        Ok(())
+    }
+    /// For the commands that an edit makes necessary: what they would find out from the files.
+    fn learn(&self) {
+        let digests = &self.services.digests;
+        let put = std::mem::take(&mut *self.put.lock().unwrap());
+        let _ = each(0..put.len(), |n| {
+            let (p, f) = &put[n];
+            let p = self.target.join(p);
+            if let (Form::File, Ok(m)) = (&f.form, fs::metadata(&p)) {
+                // A change since then shows, as the file has the time of the restore.
+                let (then, seconds) = (files::modified(&m), self.began);
+                if then == seconds && m.len() == f.contents.size {
+                    digests.know(&p, &m, &f.contents);
+                }
+                if let Some(below) = &f.below {
+                    super::compile::remember_below(digests, &p, &f.contents, below);
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+/// The result of one command that Cargo started, on its way to the whole.
+struct Part {
+    /// Where each stored file is, and what it was like when the command ended. A folder has none.
+    /// Under the name in the command's own result.
+    files: BTreeMap<String, (PathBuf, Option<Identity>, Form)>,
+    /// Those that name the folders of the build. They go to Cargo's records as they are.
+    text: Vec<PathBuf>,
+    /// What a build script printed, and where Cargo keeps that.
+    printed: Option<(PathBuf, Vec<u8>)>,
+    /// Once it is stored: the mode and the contents of each file.
+    stored: Option<BTreeMap<String, (u32, Blob)>>,
+}
+/// How a kind describes one of its results. See `Action::part`.
+#[derive(Default)]
+pub struct Description {
+    /// The stored file that holds a folder, and where that is.
+    pub folder: Option<(String, PathBuf)>,
+    /// The program that Cargo starts, if this compiles a build script, and the real one.
+    pub launcher: Option<(PathBuf, PathBuf)>,
+    /// Where Cargo keeps what it prints.
+    pub printed: Option<PathBuf>,
+}
+/// Collects a build that began without a target folder.
+#[derive(Default)]
+pub struct Collected {
+    wanted: AtomicBool,
+    state: Mutex<Option<State>>,
+}
+struct State {
+    whole: Arc<Whole>,
+    selector: Blob,
+    parts: Vec<Part>,
+    outside: Outside,
+    /// Cargo's records, once it has ended.
+    records: Option<Stage>,
+    /// Then what the inputs were.
+    now: Option<Blob>,
+}
+impl State {
+    /// Everything that Cargo itself has written about this build. An error if another build has
+    /// used the folder meanwhile: its records do not fit the results of this one.
+    fn records(&self) -> Result<Stage> {
+        let target = &self.whole.target;
+        // Where commands put their outputs.
+        let mut outputs = BTreeSet::new();
+        let mut found: BTreeSet<_> = self.parts.iter().flat_map(|p| p.text.clone()).collect();
+        for (path, _, form) in self.parts.iter().flat_map(|p| p.files.values()) {
+            outputs.insert(match form {
+                Form::Folder => Some(&**path),
+                _ => path.parent(),
+            });
+        }
+        for profile in self.profiles()? {
+            let mut todo = vec![profile.join(".fingerprint"), profile.join("build")];
+            while let Some(dir) = todo.pop() {
+                if outputs.contains(&Some(&*dir)) || !dir.exists() {
+                    continue;
+                }
+                ensure!(!dir.ends_with("out"), "another build: {}", dir.display());
+                for (p, m) in inside(&dir)? {
+                    if m.is_dir() {
+                        todo.push(p);
+                    } else if m.is_file() {
+                        found.insert(p);
+                    }
+                }
+            }
+            // What leads from the user's own libraries to their sources, see `compile::Own`.
+            let notes = inside(&profile.join("incremental")).unwrap_or_default();
+            found.extend(
+                notes
+                    .into_iter()
+                    .filter(|(_, m)| m.is_file())
+                    .map(|(p, _)| p),
+            );
+        }
+        // What the compiler is, and that this is a cache.
+        let marks = [".rustc_info.json", "CACHEDIR.TAG"].map(|n| target.join(n));
+        found.extend(marks.into_iter().filter(|p| p.is_file()));
+        let stage = Stage::new(&self.whole.services.space)?;
+        pack_these(target, &found, &stage.join(RECORDS), |size| {
+            stage.take(size)
+        })?;
+        // Cargo writes them after the outputs. So if those are still the ones of this build, the
+        // records are.
+        for part in &self.parts {
+            for (path, then, _) in part.files.values() {
+                let now = fs::metadata(path).with_context(|| path.display().to_string())?;
+                let same = then.is_none_or(|then| same(path, &then, &identity(&now)));
+                ensure!(same, "another build replaced {}", path.display());
+            }
+            if let Some((path, printed)) = &part.printed {
+                let same = fs::read(path).is_ok_and(|now| now == *printed);
+                ensure!(same, "another build replaced {}", path.display());
+            }
+        }
+        Ok(stage)
+    }
+    /// `target/debug` or `target/TRIPLE/debug`.
+    fn profiles(&self) -> Result<BTreeSet<PathBuf>> {
+        let mut all = BTreeSet::new();
+        for (path, ..) in self.parts.iter().flat_map(|p| p.files.values()) {
+            let below = path.strip_prefix(&self.whole.target).ok();
+            let kind = |c: &Component| {
+                ["deps", "build", "examples"]
+                    .iter()
+                    .any(|k| c.as_os_str() == *k)
+            };
+            let profile =
+                below.map(|p| p.components().take_while(|c| !kind(c)).collect::<PathBuf>());
+            let profile = profile.filter(|p| matches!(p.components().count(), 1 | 2));
+            let profile =
+                profile.with_context(|| format!("built elsewhere: {}", path.display()))?;
+            all.insert(self.whole.target.join(profile));
+        }
+        ensure!(!all.is_empty(), "nothing was built");
+        Ok(all)
+    }
+    /// What the inputs are, which must be what they were before Cargo began.
+    fn look(&mut self) -> Result<()> {
+        let whole = &self.whole;
+        self.outside.without(&whole.within);
+        let now = self.outside.now(
+            &whole.services.digests,
+            &whole.request,
+            &whole.within,
+            Some(whole.began),
+        )?;
+        let same = pipeline::selector(&**whole)? == self.selector;
+        ensure!(same, "the configuration changed");
+        self.now = Some(now);
+        Ok(())
+    }
+    /// The answer is of how many results it is made.
+    fn publish(self) -> Result<usize> {
+        let (whole, digests) = (&*self.whole, &self.whole.services.digests);
+        let stage = self.records.context("Cargo did not end")?;
+        let now = self.now.context("the inputs are not known")?;
+        let (mut tree, mut items) = (Tree::new(), BTreeMap::new());
+        let count = self.parts.len();
+        for part in self.parts {
+            let stored = part.stored.context("a result is not stored")?;
+            for (name, (path, _, form)) in part.files {
+                let (mode, contents) = stored.get(&name).context("a file is not stored")?.clone();
+                let form = match form {
+                    Form::Script(p) => Form::Script(p.strip_prefix(&whole.target)?.to_owned()),
+                    form => form,
+                };
+                items.entry(contents.hash.clone()).or_insert_with(|| Item {
+                    name: contents.hash.clone(),
+                    mode: 0o600,
+                    contents: contents.clone(),
+                    path: path.clone(),
+                });
+                let placed = Placed {
+                    mode,
+                    form,
+                    below: super::compile::below_library(digests, &path, &contents),
+                    contents,
+                };
+                tree.insert(path.strip_prefix(&whole.target)?.to_owned(), placed);
+            }
+        }
+        fs::write(stage.join(TREE), serde_json::to_vec(&tree)?)?;
+        let key = made(&self.selector, &now)?;
+        let items = items.into_values().collect();
+        let keys = (&self.selector, &key);
+        pipeline::publish(whole.services, whole, keys, &self.outside, items, &stage)?;
+        Ok(count)
+    }
+}
+fn inside(dir: &Path) -> Result<Vec<(PathBuf, fs::Metadata)>> {
+    let entry = |e: std::io::Result<fs::DirEntry>| {
+        let e = e?;
+        Ok((e.path(), e.metadata()?))
+    };
+    files::at(dir, fs::read_dir(dir))?.map(entry).collect()
+}
+impl Collected {
+    /// Whether this build is to be stored as a whole.
+    pub fn wanted(&self) -> bool {
+        self.wanted.load(Relaxed)
+    }
+    fn begin(&self, whole: Arc<Whole>, selector: Blob) {
+        *self.state.lock().unwrap() = Some(State {
+            whole,
+            selector,
+            parts: vec![],
+            outside: Outside::default(),
+            records: None,
+            now: None,
+        });
+        self.wanted.store(true, Relaxed);
+    }
+    /// A part of it is not stored, or something else came between.
+    pub fn give_up(&self, why: &anyhow::Error) {
+        self.wanted.store(false, Relaxed);
+        let state = self.state.lock().unwrap().take();
+        // Many commands of Cargo build nothing.
+        if let Some(s) = state.filter(|s| !s.parts.is_empty()) {
+            let event = json!({"phase":"whole_local","reason":format!("{why:#}")});
+            s.whole.services.events.note(&s.whole.request, event);
+        }
+    }
+    /// The files of a command that has ended, before Cargo goes on. `finished` has what those are
+    /// like that are not copies. The answer is its number.
+    pub fn add<A: Action>(
+        &self,
+        action: &A,
+        names: &[String],
+        finished: impl Fn(&str) -> Option<Identity>,
+        printed: &[u8],
+    ) -> Option<usize> {
+        if !action.request().part || !self.wanted() {
+            return None;
+        }
+        let about = action.part();
+        let mut part = Part {
+            files: BTreeMap::new(),
+            text: vec![],
+            printed: about.printed.map(|p| (p, printed.to_vec())),
+            stored: None,
+        };
+        for n in names {
+            let path = action.out().join(n);
+            if action.text().contains(n) {
+                part.text.push(path);
+                continue;
+            }
+            let (path, form) = match (&about.folder, about.launcher.as_ref()) {
+                (Some((name, folder)), _) if name == n => (folder.clone(), Form::Folder),
+                (_, Some((program, real))) if *program == path => {
+                    (real.clone(), Form::Script(program.clone()))
+                }
+                // A folder with debug info.
+                _ if path.is_dir() => (path, Form::Folder),
+                _ => (path, Form::File),
+            };
+            let then = finished(n).filter(|_| !matches!(form, Form::Folder));
+            part.files.insert(n.clone(), (path, then, form));
+        }
+        let mut s = self.state.lock().unwrap();
+        let s = s.as_mut()?;
+        s.parts.push(part);
+        Some(s.parts.len() - 1)
+    }
+    /// What the result of a part depends on.
+    pub fn depends<A: Action>(&self, action: &A, reads: &A::Reads) {
+        if !action.request().part || !self.wanted() {
+            return;
+        }
+        let outside = action.outside(reads);
+        if let Some(s) = &mut *self.state.lock().unwrap() {
+            s.outside.add(outside);
+        }
+    }
+    /// It is stored: the mode and the contents of each file.
+    pub fn stored(&self, part: Option<usize>, files: BTreeMap<String, (u32, Blob)>) {
+        if let (Some(n), Some(s)) = (part, &mut *self.state.lock().unwrap()) {
+            s.parts[n].stored = Some(files);
+        }
+    }
+    /// Cargo has ended. Take its records before a later build changes them: the user waits for
+    /// this.
+    pub fn ended(&self) {
+        let mut state = self.state.lock().unwrap();
+        let Some(s) = &mut *state else { return };
+        match s.records() {
+            Ok(stage) => s.records = Some(stage),
+            Err(e) => {
+                drop(state);
+                self.give_up(&e);
+            }
+        }
+    }
+    /// Every command has told what it depends on. Look at that before the next edit.
+    pub fn look(&self) {
+        let mut state = self.state.lock().unwrap();
+        let Some(s) = state.as_mut().filter(|s| s.now.is_none()) else {
+            return;
+        };
+        if let Err(e) = s.look() {
+            drop(state);
+            self.give_up(&e);
+        }
+    }
+    /// Nothing is left of the single commands. Whether there is more to do now.
+    pub fn store(&self, services: &'static Services) -> bool {
+        self.wanted.store(false, Relaxed);
+        let Some(s) = self.state.lock().unwrap().take() else {
+            return false;
+        };
+        services.queue.add(Step::Store, None, move |_| {
+            let (whole, began) = (s.whole.clone(), Instant::now());
+            let mut event = match s.publish() {
+                Ok(parts) => json!({"phase":"whole_published","parts":parts}),
+                Err(e) => json!({"phase":"whole_local","reason":format!("{e:#}")}),
+            };
+            event["upload_ms"] = json!(began.elapsed().as_millis() as u64);
+            services.events.note(&whole.request, event);
+        });
+        true
+    }
+}
+
+/// Before Cargo starts, in a folder without results: put everything there that this command would
+/// build, or collect what it builds. If it is there: what is left to do, for which Cargo need not
+/// wait.
+pub fn restore(
+    services: &'static Services,
+    request: Request,
+    target: PathBuf,
+) -> Option<impl FnOnce()> {
+    if services.stores.none() {
+        return None;
+    }
+    let began = Instant::now();
+    let found = || -> Result<_> {
+        // Cargo marks a target folder that it makes itself.
+        let new = !target.exists();
+        fs::create_dir_all(&target)?;
+        let whole = Arc::new(Whole::new(services, request, target.clone())?);
+        let selector = pipeline::selector(&*whole)?;
+        let found = pipeline::lookup(services, &whole, &selector, began);
+        if found.is_none() && new {
+            let _ = fs::remove_dir(&target);
+        }
+        Ok((whole, selector, found))
+    };
+    match found() {
+        Ok((whole, _, Some((_, upload)))) => Some(move || {
+            whole.learn();
+            upload.publish();
+        }),
+        Ok((whole, selector, None)) => {
+            services.whole.begin(whole, selector);
+            None
+        }
+        Err(_) => None,
+    }
+}

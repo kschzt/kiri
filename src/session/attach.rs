@@ -1,6 +1,6 @@
 //! The session that a Cargo run has, and which commands are for it.
-use super::{jobs, server, signals, wire::ENDPOINT};
-use crate::worker::doctest;
+use super::{jobs, server, signals, whole, wire::ENDPOINT};
+use crate::worker::{doctest, executor::Request};
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -60,15 +60,30 @@ impl Attached {
         let (more, more_jobs) = more.unwrap_or_default();
         new.how.more_jobs = more_jobs;
         cargo.args(more.as_deref().unwrap_or(args));
+        // In a kept folder Cargo starts at once, and the session beside it.
+        if let Some(target) = new.socket.as_ref().and_then(|_| whole::empty_target(args)) {
+            new.begin();
+            let request = Request::of_cargo(args);
+            if let (Some(path), Ok(request)) = (&new.path, request) {
+                let _ = server::restore(path, request, target);
+            }
+        }
         new
     }
-    /// Cargo runs. While this command has one thread, as it forks.
-    pub(super) fn start(&mut self, cargo: u32) {
+    /// While this command has one thread, as it forks.
+    fn begin(&mut self) {
         // Closed here in any case: nobody may wait for a session that does not come.
         if let (Some(path), Some(socket)) = (&self.path, self.socket.take()) {
-            if let Err(e) = server::start_for(cargo, path, &socket, self.how) {
+            if let Err(e) = server::start_for(path, &socket, self.how) {
                 self.started = Some(Err(e.to_string()));
             }
+        }
+    }
+    /// Cargo runs.
+    pub(super) fn start(&mut self, cargo: u32) {
+        self.begin();
+        if let (Some(path), Some(Ok(_))) = (&self.path, &self.started) {
+            server::started(path, cargo);
         }
     }
     pub(super) fn finish(mut self) {

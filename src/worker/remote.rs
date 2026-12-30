@@ -200,6 +200,7 @@ pub async fn ask(service: Arc<Remote>, pool: &Pool) -> Result<()> {
         id: String::new(),
         watch: None,
         announced: false,
+        part: false,
     };
     let mut sent = Sent::default();
     // A static program loads nothing.

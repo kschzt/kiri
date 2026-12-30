@@ -373,6 +373,7 @@ mod tests {
             id: String::new(),
             watch: None,
             announced: false,
+            part: false,
         }
     }
     #[test]

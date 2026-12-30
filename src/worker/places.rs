@@ -465,6 +465,7 @@ mod tests {
             id: String::new(),
             watch: None,
             announced: false,
+            part: false,
         };
         let p = Places::new(&request, tmp.path(), &odd);
         assert_eq!(p.fixed, [("toolchain", odd.into_os_string())]);

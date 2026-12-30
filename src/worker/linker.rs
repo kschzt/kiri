@@ -83,6 +83,16 @@ fn unquoted(text: &str) -> Vec<String> {
     all.retain(|a| !a.is_empty());
     all
 }
+/// All options in `raw` that `programs` looks at.
+pub fn options(raw: &[OsString]) -> Vec<OsString> {
+    let all = codegen(raw).into_iter().map(|(_, _, o)| o);
+    let ours = all.filter(|o| {
+        ["linker=", "link-arg=", "link-args="]
+            .iter()
+            .any(|k| o.starts_with(k))
+    });
+    ours.map(|o| format!("-C{o}").into()).collect()
+}
 /// Those that choose which linker the driver starts.
 fn choosing(raw: &[OsString]) -> Vec<&str> {
     let mut v = link_args(raw);

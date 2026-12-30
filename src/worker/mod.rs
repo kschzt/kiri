@@ -10,6 +10,7 @@ mod kinds;
 pub mod limit;
 mod linker;
 mod native_tool;
+mod outside;
 mod pieces;
 mod pipeline;
 mod places;
@@ -27,7 +28,7 @@ mod store;
 pub mod toolchain;
 mod why;
 use executor::{propagate, Request, Run};
-pub use kinds::doctest;
+pub use kinds::{doctest, whole};
 use kinds::{launcher, recognise, Kind};
 use pipeline::Action;
 use services::Services;
@@ -144,15 +145,26 @@ pub fn serve(
         })?,
         Kind::Script(action) => reuse(services, action, host, || ())?,
         Kind::Other if launcher::program(request).is_some() => {
+            not_a_part(services, request);
             let status = host.run(request)?.status;
             if status.success() {
                 launcher::place(services, request);
             }
             host.done(status, None, false)?;
         }
-        Kind::Other => return Ok(false),
+        Kind::Other => {
+            not_a_part(services, request);
+            return Ok(false);
+        }
     }
     Ok(true)
+}
+/// Its result is not stored, so neither is that of the whole request.
+fn not_a_part(services: &Services, request: &Request) {
+    if request.part {
+        let e = anyhow::anyhow!("the result of a command cannot be stored");
+        services.whole.give_up(&e);
+    }
 }
 fn reuse<A: Action>(
     services: &'static Services,
@@ -199,6 +211,7 @@ mod tests {
             space: space::Space::new(dir).unwrap(),
             needed: Default::default(),
             sources: Default::default(),
+            whole: Default::default(),
         }));
         services.queue.start();
         services.queue.pace(queue::Pace::Full);
@@ -218,6 +231,7 @@ mod tests {
             id: String::new(),
             watch: None,
             announced: false,
+            part: false,
         }
     }
     /// Counts how often the command ran.

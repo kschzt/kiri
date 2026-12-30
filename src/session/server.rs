@@ -21,7 +21,7 @@ use crate::{
         services::{at, ci, folder, Services},
         state::ask_for_states,
         toolchain::compiler,
-        Host, Streams,
+        whole, Host, Streams,
     },
 };
 use std::{
@@ -99,15 +99,22 @@ pub(super) fn reach() -> Option<UnixStream> {
 pub(super) fn named() -> Option<UnixStream> {
     connect(Path::new(&env::var_os(ENDPOINT)?)).ok()
 }
-/// The session for this `kiri` command, which runs `cargo` and has bound its socket.
-pub(super) fn start_for(
-    cargo: u32,
-    path: &Path,
-    listener: &UnixListener,
-    how: How,
-) -> io::Result<()> {
+/// The session for this `kiri` command, which has bound its socket.
+pub(super) fn start_for(path: &Path, listener: &UnixListener, how: How) -> io::Result<()> {
     let owner = Process::read(id()).ok_or(io::ErrorKind::NotFound)?;
-    run(owner, path, Process::read(cargo), listener, how)
+    run(owner, path, true, None, listener, how)
+}
+/// Before Cargo starts: whether everything that `request` builds is in `target` now.
+pub(super) fn restore(path: &Path, request: Request, target: PathBuf) -> io::Result<bool> {
+    let mut session = connect(path)?;
+    send(&mut session, &Ask::Whole(request, target))?;
+    recv(&mut session)
+}
+/// Cargo has started.
+pub(super) fn started(path: &Path, cargo: u32) {
+    if let (Ok(mut session), Some(cargo)) = (connect(path), Process::read(cargo)) {
+        let _ = send(&mut session, &Ask::Started(cargo));
+    }
 }
 fn connect(path: &Path) -> io::Result<UnixStream> {
     shortly(path, |p| UnixStream::connect(p))
@@ -115,7 +122,8 @@ fn connect(path: &Path) -> io::Result<UnixStream> {
 fn start(owner: Process, path: &Path, cargo: Option<Process>) -> io::Result<UnixStream> {
     let (listener, session) = bind(path)?;
     if let Some(listener) = listener {
-        run(owner, path, cargo, &listener, How::default())?;
+        let command = cargo.is_some();
+        run(owner, path, command, cargo, &listener, How::default())?;
     }
     Ok(session)
 }
@@ -138,6 +146,7 @@ pub(super) fn bind(path: &Path) -> io::Result<(Option<UnixListener>, UnixStream)
 fn run(
     owner: Process,
     path: &Path,
+    command: bool,
     cargo: Option<Process>,
     listener: &UnixListener,
     how: How,
@@ -155,7 +164,18 @@ fn run(
                     if how.explain {
                         s.events.explain();
                     }
-                    listen(Box::leak(Box::new(s)), listener, &owner, cargo, path, how)
+                    let state = State {
+                        cargo,
+                        ..State::default()
+                    };
+                    listen(
+                        Box::leak(Box::new(s)),
+                        listener,
+                        &owner,
+                        (command, state),
+                        path,
+                        how,
+                    )
                 }
                 // Everybody sees that the session is gone. The first to connect is the `kiri`
                 // command, and that reads why at the end.
@@ -295,6 +315,8 @@ struct State {
     /// Of those that are active, whose command has ended.
     ending: usize,
     ended: bool,
+    /// The one that the `kiri` command runs.
+    cargo: Option<Process>,
     /// The `kiri` command, once its Cargo has ended.
     command: Option<UnixStream>,
     /// Somebody waits until everything is stored.
@@ -308,17 +330,17 @@ const LOOK: Duration = Duration::from_millis(100);
 const LONG: Duration = Duration::from_secs(10);
 
 /// Ends the process when its owner has ended and all uploads are done.
-/// `cargo`: the one that a `kiri` command runs.
+/// `command`: that is a `kiri` command.
 fn listen(
     services: &'static Services,
     listener: &UnixListener,
     owner: &Process,
-    cargo: Option<Process>,
+    (command, state): (bool, State),
     path: &Path,
     how: How,
 ) {
-    let (state, changed) = (&Mutex::new(State::default()), &Condvar::new());
-    let (command, queue) = (cargo.is_some(), &services.queue);
+    let (state, changed) = (&Mutex::new(state), &Condvar::new());
+    let queue = &services.queue;
     let turns = remote::wanted()
         .then(|| Turns::new(how.more_jobs))
         .and_then(Result::ok);
@@ -364,9 +386,15 @@ fn listen(
             s = changed.wait_timeout(s, LOOK).unwrap().0;
         }
         let mut command = s.command.take();
-        if let (None, Some(cargo)) = (&command, cargo) {
+        if let (None, Some(cargo)) = (&command, s.cargo.take()) {
             // `kiri` was killed. Linux has ended its Cargo then, macOS has not.
             cargo.signal(libc::SIGKILL);
+        }
+        if command.is_some() {
+            services.whole.ended();
+        } else {
+            // Nobody knows whether it had built everything.
+            services.whole.give_up(&anyhow::anyhow!("Cargo was ended"));
         }
         if let Some(command) = &mut command {
             // Cargo did not wait until the last ones have their keys and reasons. That does not
@@ -394,7 +422,8 @@ fn listen(
             }
             drop(s);
             ask_for_states(services);
-            let done = queue.wait(LOOK);
+            services.whole.look();
+            let done = queue.wait(LOOK) && !services.whole.store(services);
             s = state.lock().unwrap();
             if done && s.active == 0 {
                 break;
@@ -440,8 +469,28 @@ fn answer(
     owner: &Process,
     turns: Option<&Turns>,
 ) {
-    let request = match recv(&mut conn) {
+    let mut request = match recv(&mut conn) {
         Ok(Ask::Do(request)) => request,
+        Ok(Ask::Whole(request, target)) => {
+            state.lock().unwrap().active += 1;
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let rest = whole::restore(services, request, target);
+                let _ = send(&mut conn, &rest.is_some());
+                drop(conn);
+                if let Some(rest) = rest {
+                    let mut s = state.lock().unwrap();
+                    (s.served, s.restored) = (s.served + 1, s.restored + 1);
+                    drop(s);
+                    rest();
+                }
+            }));
+            state.lock().unwrap().active -= 1;
+            return;
+        }
+        Ok(Ask::Started(cargo)) => {
+            state.lock().unwrap().cargo = Some(cargo);
+            return;
+        }
         Ok(Ask::Compiler(request)) => {
             if !services.stores.none() {
                 let _ = compiler(&services.digests, &request, &request.program);
@@ -478,6 +527,7 @@ fn answer(
         }
         Err(_) => return,
     };
+    request.part = services.whole.wanted() && started_by(&request, owner);
     let _compiling = queue::compiling();
     if !state.lock().unwrap().hurry {
         services.queue.pace(Pace::Wait);
@@ -513,6 +563,13 @@ fn answer(
         io::Result::Ok(())
     }));
     state.lock().unwrap().active -= 1;
+}
+/// Whether the Cargo of the `kiri` command `owner` itself wants this, and not one that a script or
+/// a test runs.
+fn started_by(request: &Request, owner: &Process) -> bool {
+    let parent = |p: u32| Process::read(p).map(|p| p.parent);
+    let asks = request.id.split_once('-').and_then(|(p, _)| p.parse().ok());
+    asks.and_then(parent).and_then(parent) == Some(owner.pid)
 }
 /// The process that Cargo started for one command.
 struct Asker<'a> {

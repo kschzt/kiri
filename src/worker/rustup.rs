@@ -123,6 +123,7 @@ mod tests {
                 id: String::new(),
                 watch: None,
                 announced: false,
+                part: false,
             }
         };
         let found = Some(rustc.clone());

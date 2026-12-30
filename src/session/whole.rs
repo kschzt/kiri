@@ -1,0 +1,75 @@
+//! Whether to ask for the result of the whole request before Cargo starts.
+use super::attach::setting;
+use std::{
+    env,
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// Cargo's target folder for this command, if nothing was built in it yet. In a folder that is
+/// kept Cargo finds things fresh, and a finished one would not fit into it.
+///
+/// If this is not where Cargo builds after all, nothing is ever stored for it.
+pub(super) fn empty_target(args: &[OsString]) -> Option<PathBuf> {
+    let cwd = env::current_dir().ok()?;
+    let target = target(args, &cwd)?;
+    let Ok(inside) = fs::read_dir(&target) else {
+        return (!target.exists()).then_some(target);
+    };
+    // Cargo's own marks, and what a restore that was killed has left, are no results.
+    let mut inside = inside.flatten();
+    let built = inside.any(|e| {
+        let hidden = e.file_name().as_encoded_bytes().starts_with(b".");
+        !hidden && e.file_type().map_or(true, |t| !t.is_file())
+    });
+    (!built).then_some(target)
+}
+fn target(args: &[OsString], cwd: &Path) -> Option<PathBuf> {
+    let own: Vec<_> = args.iter().take_while(|a| *a != "--").collect();
+    let value = |name: &str| {
+        (0..own.len()).rev().find_map(|i| {
+            if own[i] == name {
+                return own.get(i + 1).map(PathBuf::from);
+            }
+            let rest = own[i].to_str()?.strip_prefix(name)?;
+            rest.strip_prefix('=').map(PathBuf::from)
+        })
+    };
+    let var = |name| env::var_os(name).filter(|v| !v.is_empty());
+    // It runs in another folder, or has its intermediate files in one.
+    let elsewhere = own.iter().any(|a| *a == "-C")
+        || var("CARGO_BUILD_BUILD_DIR").is_some()
+        || setting("build-dir", args, cwd).is_some();
+    if elsewhere {
+        return None;
+    }
+    let named = value("--target-dir").or_else(|| var("CARGO_TARGET_DIR").map(Into::into));
+    let set = || setting("target-dir", args, cwd).map(|(v, dir)| dir.join(v));
+    if let Some(target) = named.map(|t| cwd.join(t)).or_else(set) {
+        return Some(target);
+    }
+    let start = match value("--manifest-path") {
+        Some(p) => cwd.join(p).parent()?.to_owned(),
+        None => cwd.to_owned(),
+    };
+    Some(workspace(&start)?.join("target"))
+}
+/// The root of the workspace that `start` is in.
+fn workspace(start: &Path) -> Option<PathBuf> {
+    let read = |d: &Path| {
+        let text = fs::read_to_string(d.join("Cargo.toml")).ok()?;
+        text.parse::<toml::Table>().ok()
+    };
+    let mut found = start.ancestors().filter_map(|d| Some((d, read(d)?)));
+    let (package, manifest) = found.next()?;
+    if manifest.contains_key("workspace") {
+        return Some(package.into());
+    }
+    let named = manifest.get("package").and_then(|p| p.get("workspace"));
+    if let Some(root) = named.and_then(|r| r.as_str()) {
+        return package.join(root).canonicalize().ok();
+    }
+    let root = found.find(|(_, m)| m.contains_key("workspace"));
+    Some(root.map_or(package, |(d, _)| d).into())
+}

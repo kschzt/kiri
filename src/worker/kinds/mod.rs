@@ -4,6 +4,7 @@ pub mod compile;
 pub mod doctest;
 pub mod launcher;
 pub mod script_run;
+pub mod whole;
 
 use super::{executor::Request, services::Services};
 use std::sync::Arc;

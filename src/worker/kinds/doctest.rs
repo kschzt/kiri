@@ -411,6 +411,7 @@ mod tests {
             id: String::new(),
             watch: None,
             announced: false,
+            part: false,
         };
         parse(&Digests::new(None), &request)
     }
