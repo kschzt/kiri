@@ -320,7 +320,7 @@ impl Beside {
         let mut c = kiri(&self.app);
         c.arg("build").env("KIRI_NATIVE_METRICS", &self.log);
         c.env("XDG_CACHE_HOME", self.app.with_file_name("cache"));
-        let (mut child, session) = with_session(c.stderr(Stdio::null()), &self.app);
+        let (mut child, session) = with_session(&mut c, &self.app);
         assert!(child.wait().unwrap().success());
         session
     }
@@ -1239,9 +1239,11 @@ fn with_session(c: &mut Command, app: &Path) -> (Child, i32) {
         ),
     );
     let path = format!("{}:{path}", bin.display());
-    let child = c.env("PATH", path).spawn().unwrap();
+    let mut child = c.env("PATH", path).spawn().unwrap();
     let mut session = None;
     eventually("no session", || {
+        let ended = child.try_wait().unwrap();
+        assert!(ended.is_none(), "`kiri` ended at once: {ended:?}");
         session = child_of(&child, false);
         session.is_some()
     });
