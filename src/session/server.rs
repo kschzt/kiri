@@ -302,6 +302,8 @@ struct State {
     ended: bool,
     /// The target folder is being restored, and Cargo must not look into it.
     restoring: bool,
+    /// Cargo has asked for the version of the compiler.
+    asked: bool,
     /// The `kiri` command, once its Cargo has ended.
     command: Option<UnixStream>,
     /// Somebody waits until everything is stored.
@@ -473,7 +475,10 @@ fn answer(
                 if !services.stores.none() {
                     s.spawn(|| compiler(&services.digests, &request, &request.program));
                 }
-                restored(state, changed);
+                // Meanwhile Cargo asks for more and reads the manifests.
+                if std::mem::replace(&mut state.lock().unwrap().asked, true) {
+                    restored(state, changed);
+                }
                 let _ = send(&mut conn, &());
                 drop(conn);
             });

@@ -104,7 +104,11 @@ pub fn entry() -> io::Result<i32> {
     let compiles =
         request.script || request.doctest.is_some() || request.operand("--out-dir").is_some();
     if request.args.last().is_some_and(|a| a == "-vV") {
-        crate::session::announce(&request);
+        if let Some(ready) = crate::session::announce(&request) {
+            let status = request.command().status()?;
+            ready();
+            return propagate(status);
+        }
     }
     match compiles.then(|| crate::session::ask(&request)).flatten() {
         Some(status) => propagate(status),

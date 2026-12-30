@@ -21,8 +21,8 @@ pub const ENDPOINT: &str = "KIRI_SESSION";
 #[derive(Serialize, Deserialize)]
 pub enum Ask {
     Do(Request),
-    /// Cargo has just started and asks this compiler for its version. After that it looks into the
-    /// target folder, so the answer comes when what is stored is there.
+    /// Cargo asks this compiler for its version: when it has just started, and again before it
+    /// looks into the target folder. The second answer comes when what is stored is there.
     Compiler(Request),
     /// Cargo starts rustdoc for doctests. The answer is what to start so that Kiri sees their
     /// compiles, or None.
@@ -65,13 +65,14 @@ pub fn recv<T: DeserializeOwned>(from: &mut UnixStream) -> io::Result<T> {
     Ok(serde_json::from_slice(&body)?)
 }
 
-/// If this `kiri` command has a session, let it look at the compiler while Cargo gets ready, and
-/// wait for the target folder.
-pub fn announce(request: &Request) {
-    if let Some(mut session) = named() {
-        let _ = send(&mut session, &Ask::Compiler(request.clone()));
+/// If this `kiri` command has a session, let it look at the compiler while Cargo gets ready. The
+/// answer waits for the target folder.
+pub fn announce(request: &Request) -> Option<impl FnOnce()> {
+    let mut session = named()?;
+    send(&mut session, &Ask::Compiler(request.clone())).ok()?;
+    Some(move || {
         let _ = recv::<()>(&mut session);
-    }
+    })
 }
 /// What to start in place of this rustdoc, so that the session sees what it compiles.
 pub fn rustdoc(request: &Request) -> Option<Request> {
