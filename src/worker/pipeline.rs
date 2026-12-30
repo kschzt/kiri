@@ -767,6 +767,10 @@ pub fn lookup<A: Action>(
             let put = |(n, _): &(String, _)| fs::metadata(dir.join(n));
             let put = files.iter().map(put).collect::<io::Result<Vec<_>>>()?;
             action.install(dir, &reads, &files)?;
+            if let Some(copy) = &copy {
+                // The new names and times are ours. Otherwise all would be read again.
+                copy.stage.known_as_they_are();
+            }
             if action.read_by_compiles() {
                 // Nobody else writes to these files while Cargo waits for them.
                 for ((n, b), m) in files.iter().zip(&put) {
