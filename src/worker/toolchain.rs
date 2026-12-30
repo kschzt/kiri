@@ -205,6 +205,54 @@ fn ask(digests: &Digests, request: &Request, tool: &OsStr, file: &Path) -> Resul
     let id = key(&("compiler/4", front, cfg, id))?;
     Ok((sys, id))
 }
+/// The C compilers, assembler, linker and archiver as this command would find them, also those
+/// that its variables choose. True: for C++.
+pub fn c_tools(request: &Request) -> BTreeMap<PathBuf, Option<bool>> {
+    let usual = [
+        ("cc", Some(false)),
+        ("gcc", Some(false)),
+        ("clang", Some(false)),
+        ("c++", Some(true)),
+        ("g++", Some(true)),
+        ("clang++", Some(true)),
+        ("as", None),
+        ("ld", None),
+        ("ar", None),
+        ("ranlib", None),
+        ("nasm", None),
+    ];
+    let mut names: BTreeMap<OsString, _> = usual.map(|(n, c)| (n.into(), c)).into();
+    for (k, v) in &request.env {
+        let kind = ["CC", "CXX", "AS", "LD", "AR", "RANLIB"]
+            .into_iter()
+            .find(|t| {
+                let targets = ["TARGET", "HOST"].map(|t| request.var(t).unwrap_or_default());
+                k.to_str().is_some_and(|k| is_for(k, t, &targets))
+            });
+        // Options and a launcher such as `ccache` can be in there too.
+        let first = v.to_str().and_then(|v| v.split_whitespace().next());
+        if let (Some(kind), Some(first)) = (kind, first) {
+            let c = ["CC", "CXX"].contains(&kind).then_some(kind == "CXX");
+            names.insert(first.into(), c);
+        }
+    }
+    let found = names.into_iter();
+    found
+        .filter_map(|(n, c)| Some((executable(request, &n).ok().filter(|p| p.is_file())?, c)))
+        .collect()
+}
+/// Whether the variable `k` names a C tool or its options for one of these targets, or for any:
+/// CC, HOST_CC, TARGET_CC, CC_x86_64-unknown-linux-gnu or CC_x86_64_unknown_linux_gnu.
+pub fn is_for(k: &str, tool: &str, targets: &[&OsStr]) -> bool {
+    let any = ["", "HOST_", "TARGET_"];
+    any.iter().any(|p| k.strip_prefix(p) == Some(tool))
+        || k.strip_prefix(tool)
+            .and_then(|r| r.strip_prefix('_'))
+            .is_some_and(|r| {
+                let targets = targets.iter().filter_map(|t| t.to_str());
+                { targets }.any(|t| !t.is_empty() && (r == t || r == t.replace('-', "_")))
+            })
+}
 /// CC, HOST_CC, CC_x86_64_unknown_linux_gnu, TARGET_CFLAGS and so on.
 pub fn c_tool(k: &str) -> bool {
     let k = k

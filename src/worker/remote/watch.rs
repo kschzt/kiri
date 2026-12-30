@@ -4,30 +4,43 @@
 //! The kernel stops the processes at each system call that is not in HARMLESS, before it is
 //! done, so that the lists have what is there and what is not. A call that nobody here
 //! knows is listed too: then the answer may be another one than on the user's machine.
-use super::{ASKED, CHANGED, CODE, GONE, LOOKED, SEEN, STARTED, STRANGE, TOOK};
-use crate::worker::asked::{Listener, ENVIRONMENT, STEP, TRAP};
+use super::{
+    listing, ALL, ASKED, ASKS, CHANGED, CODE, GONE, HEARD, LISTED, LOOKED, MADE, PRELOAD, SEEN,
+    STARTED, STRANGE, TOOK, TRIED, UNHEARD,
+};
+use crate::worker::{
+    asked::{self, loader, Listener, ENVIRONMENT, EVERY, STEP, TRAP, WANTED},
+    files::writable,
+    kinds::archive::pack,
+    processor::native,
+};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     env,
     ffi::{CString, OsStr, OsString},
     fmt::Display,
     fs::{self, File},
     io::{self, Error, Read, Write},
-    os::unix::{
-        ffi::{OsStrExt, OsStringExt},
-        fs::FileExt,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::FileExt,
+        },
     },
     path::{Path, PathBuf},
     ptr,
     time::Instant,
 };
 
-/// TO EXPANDED PROGRAM ARGS: the folder for the lists, the file that rustc opens when it has
-/// run all macros, and what to run.
+/// TO ARCHIVE EXPANDED PROGRAM ARGS: the folder for the lists; there the name of a file for all
+/// that is in OUT_DIR then, if that is wanted; the file that rustc opens when it has run all
+/// macros, if this is rustc; and what to run.
 pub fn run(args: &[OsString]) -> io::Result<i32> {
-    let [to, expanded, command @ ..] = args else {
-        return Err(Error::other("expected TO EXPANDED PROGRAM"));
+    let [to, archive, expanded, command @ ..] = args else {
+        return Err(Error::other("expected TO ARCHIVE EXPANDED PROGRAM"));
     };
+    let jobs = jobserver()?;
     let to = Path::new(to);
     let program = command.first().ok_or(Error::other("no program"))?;
     let listener = Listener::new(Path::new(program), to, true)?;
@@ -35,11 +48,25 @@ pub fn run(args: &[OsString]) -> io::Result<i32> {
         for (k, v) in l.variables(env::var_os("LD_PRELOAD").as_deref()) {
             env::set_var(k, v);
         }
+    } else {
+        env::remove_var(WANTED);
     }
-    let mut seen = Seen::default();
+    let every = fs::read_link("/etc/ld.so.preload").is_ok_and(|p| p == Path::new(PRELOAD));
+    if every {
+        let library = Path::new(PRELOAD).with_extension("so");
+        fs::write(&library, EVERY)?;
+        File::create(asked::HEARD)?;
+        fs::write(PRELOAD, library.as_os_str().as_bytes())?;
+    }
+    let mut seen = Seen {
+        orders: orders(super::ORDER.as_ref()),
+        machine: fs::read(super::MACHINE).ok(),
+        ..Seen::default()
+    };
     let began = Instant::now();
     let code = watch(command, expanded, &mut seen)?;
     let took = began.elapsed().as_micros();
+    drop(jobs);
     // What was made and is gone again changed nothing.
     let changed = seen.changed.iter();
     let changed = changed.filter(|(p, before)| **before || exists(p));
@@ -52,48 +79,131 @@ pub fn run(args: &[OsString]) -> io::Result<i32> {
         }
         file.write_all(b"\0\0")
     };
+    let pairs = |all: &BTreeSet<(OsString, OsString)>| -> Vec<_> {
+        all.iter()
+            .flat_map(|(a, b)| [a.clone(), b.clone()])
+            .collect()
+    };
     part(CODE, &mut [code.to_string().into()].iter())?;
     part(TOOK, &mut [took.to_string().into()].iter())?;
     part(LOOKED, &mut seen.looked.iter())?;
     part(GONE, &mut seen.gone.iter())?;
     part(CHANGED, &mut changed.map(|(p, _)| p))?;
+    part(TRIED, &mut pairs(&seen.tried).iter())?;
     part(STRANGE, &mut seen.strange.iter())?;
+    part(MADE, &mut seen.made.iter())?;
+    part(ASKS, &mut pairs(&seen.asks).iter())?;
+    let listed = seen
+        .listed
+        .iter()
+        .flat_map(|((by, dir), names)| [by, dir, names]);
+    part(LISTED, &mut listed.into_iter())?;
     part(
         STARTED,
         &mut seen.started.iter().flat_map(|(p, by)| [p, by]),
     )?;
+    let names = |list: &Path| -> io::Result<Vec<OsString>> {
+        let all = fs::read(list)?;
+        let all = all.split(|b| *b == 0).map(|n| OsString::from_vec(n.into()));
+        Ok(all.collect())
+    };
     if let Some(l) = &listener {
-        let asked = fs::read(l.list())?;
-        let asked: Vec<_> = asked
-            .split(|b| *b == 0)
-            .map(|n| OsString::from_vec(n.into()))
-            .collect();
-        part(ASKED, &mut asked.iter())?;
+        part(ASKED, &mut names(&l.list())?.iter())?;
+    }
+    if every {
+        let (loads, names): (Vec<_>, Vec<_>) = names(asked::HEARD.as_ref())?
+            .into_iter()
+            .partition(|n| n.as_bytes().starts_with(b"="));
+        part(HEARD, &mut names.iter())?;
+        let loads = |pid: i32| {
+            let own = OsString::from(format!("={pid}"));
+            loads.iter().filter(|n| **n == own).count()
+        };
+        let unheard = seen
+            .runs
+            .iter()
+            .filter(|(pid, all)| loads(**pid) < all.len());
+        part(UNHEARD, &mut unheard.flat_map(|(_, all)| all))?;
+    }
+    if seen.all {
+        part(ALL, &mut [OsString::from("1")].iter())?;
     }
     file.flush()?;
+    if code == 0 && !archive.is_empty() {
+        let out = env::var_os("OUT_DIR").unwrap_or_default();
+        pack(Path::new(&out), &to.join(archive), |_| Ok(())).map_err(Error::other)?;
+    }
     // Whoever finds it has all of it.
     fs::rename(to.join(PART), to.join(SEEN))?;
     Ok(code)
 }
 const PART: &str = "part";
+/// Cargo shares the user's processors through a pipe that is open in all its commands, under the
+/// numbers that this variable names. Here there is another one for this command.
+fn jobserver() -> io::Result<Option<[OwnedFd; 2]>> {
+    let all = env::var("CARGO_MAKEFLAGS").unwrap_or_default();
+    let mut words = all.split_whitespace();
+    let Some(auth) = words.find_map(|w| w.strip_prefix(super::JOBSERVER)) else {
+        return Ok(None);
+    };
+    let number = |n: &str| n.parse::<i32>().ok().filter(|n| *n > 2);
+    let ends = auth.split_once(',');
+    let ends = ends.and_then(|(r, w)| Some((number(r)?, number(w)?)));
+    let (r, w) = ends.ok_or(Error::other("unknown job server"))?;
+    let (from, to) = io::pipe()?;
+    let jobs = env::var("NUM_JOBS").ok().and_then(|n| n.parse().ok());
+    let here = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let tokens = here.min(jobs.unwrap_or(1)).saturating_sub(1);
+    (&to).write_all(&vec![b'|'; tokens])?;
+    // Out of the way of both numbers first. Unlike those, a copy stays open in what is started.
+    let above =
+        |fd: i32| check(unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, r.max(w) + 1) }.into());
+    let own = |fd: libc::c_long| unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    let copies = (own(above(from.as_raw_fd())?), own(above(to.as_raw_fd())?));
+    // They may have those numbers.
+    drop((from, to));
+    let (from, to) = copies;
+    let place = |fd: &OwnedFd, at| check(unsafe { libc::dup2(fd.as_raw_fd(), at) }.into());
+    Ok(Some([own(place(&from, r)?), own(place(&to, w)?)]))
+}
 #[derive(Default)]
 struct Seen {
     /// Paths. One with a slash at the end was listed, `//` for the top.
     looked: BTreeSet<OsString>,
     /// Those of them about the machine that are not there.
     gone: BTreeSet<OsString>,
+    /// All of them about the machine, each after the program that looked.
+    asks: BTreeSet<(OsString, OsString)>,
+    /// The names in a folder in the order in which a program got them, by both.
+    listed: BTreeMap<(OsString, OsString), OsString>,
     /// What it wrote to, made or removed, and whether that was there before.
     changed: BTreeMap<OsString, bool>,
+    /// All that it tried to change except what is in a folder of its own, and `writable` then.
+    tried: BTreeSet<(OsString, OsString)>,
     /// What nobody here can compare with the user's machine, in words.
     strange: BTreeSet<OsString>,
     /// Programs in the order of their start, with the program that started each.
     started: Vec<(OsString, OsString)>,
+    /// What each process ran, one after the other.
+    runs: BTreeMap<i32, Vec<OsString>>,
+    /// Programs that it made itself, and that do not take all variables at once.
+    made: BTreeSet<OsString>,
+    /// The names in folders with their place on the user's machine.
+    orders: HashMap<OsString, HashMap<OsString, usize>>,
+    /// What `uname` says on the user's machine, if that was sent.
+    machine: Option<Vec<u8>>,
+    /// Processes in a call after which the answer is changed.
+    waits: HashMap<i32, Answer>,
+    /// It has made links. The user's machine does not know where those lead.
+    links: bool,
+    /// The first program read all variables at once, and was ended.
+    all: bool,
 }
 
 /// Calls whose answer does not depend on the machine, or only in ways in which it differs
 /// from run to run on the same one: the time, process numbers, random bytes.
 const HARMLESS: &[libc::c_long] = &[
-    // Files and pipes that are open already. The calls that open them are checked.
+    // Files, pipes and sockets that are open already. The calls that open them are checked.
     libc::SYS_read,
     libc::SYS_write,
     libc::SYS_readv,
@@ -113,8 +223,6 @@ const HARMLESS: &[libc::c_long] = &[
     libc::SYS_dup,
     libc::SYS_dup3,
     libc::SYS_pipe2,
-    libc::SYS_socketpair,
-    libc::SYS_recvfrom,
     libc::SYS_fsync,
     libc::SYS_fdatasync,
     libc::SYS_sync,
@@ -124,6 +232,9 @@ const HARMLESS: &[libc::c_long] = &[
     libc::SYS_readahead,
     libc::SYS_copy_file_range,
     libc::SYS_sendfile,
+    libc::SYS_splice,
+    libc::SYS_tee,
+    libc::SYS_vmsplice,
     libc::SYS_fchdir,
     libc::SYS_getcwd,
     libc::SYS_umask,
@@ -134,7 +245,19 @@ const HARMLESS: &[libc::c_long] = &[
     libc::SYS_epoll_pwait,
     libc::SYS_epoll_pwait2,
     libc::SYS_eventfd2,
+    libc::SYS_signalfd4,
+    libc::SYS_timerfd_create,
+    libc::SYS_timerfd_settime,
+    libc::SYS_timerfd_gettime,
     libc::SYS_memfd_create,
+    libc::SYS_socketpair,
+    libc::SYS_recvfrom,
+    libc::SYS_recvmsg,
+    libc::SYS_shutdown,
+    libc::SYS_getsockopt,
+    libc::SYS_setsockopt,
+    libc::SYS_getsockname,
+    libc::SYS_getpeername,
     // Memory.
     libc::SYS_brk,
     libc::SYS_mmap,
@@ -154,6 +277,7 @@ const HARMLESS: &[libc::c_long] = &[
     libc::SYS_exit_group,
     libc::SYS_wait4,
     libc::SYS_waitid,
+    libc::SYS_pidfd_send_signal,
     libc::SYS_futex,
     libc::SYS_futex_waitv,
     libc::SYS_set_robust_list,
@@ -185,6 +309,12 @@ const HARMLESS: &[libc::c_long] = &[
     libc::SYS_clock_nanosleep,
     libc::SYS_nanosleep,
     libc::SYS_gettimeofday,
+    libc::SYS_getitimer,
+    libc::SYS_setitimer,
+    libc::SYS_timer_create,
+    libc::SYS_timer_settime,
+    libc::SYS_timer_gettime,
+    libc::SYS_timer_delete,
     libc::SYS_getrandom,
     // The user is the same there.
     libc::SYS_getuid,
@@ -263,6 +393,7 @@ const PATHS: &[Takes] = &[
     (libc::SYS_execveat, Some(0), 1, Look),
     (libc::SYS_mkdirat, Some(0), 1, Make),
     (libc::SYS_mknodat, Some(0), 1, Make),
+    (libc::SYS_symlinkat, Some(1), 2, Make),
     (libc::SYS_linkat, Some(0), 1, Look),
     (libc::SYS_linkat, Some(2), 3, Make),
     (libc::SYS_unlinkat, Some(0), 1, Change),
@@ -289,6 +420,8 @@ const PATHS: &[Takes] = &[
     (libc::SYS_mkdir, None, 0, Make),
     #[cfg(target_arch = "x86_64")]
     (libc::SYS_mknod, None, 0, Make),
+    #[cfg(target_arch = "x86_64")]
+    (libc::SYS_symlink, None, 1, Make),
     #[cfg(target_arch = "x86_64")]
     (libc::SYS_link, None, 0, Look),
     #[cfg(target_arch = "x86_64")]
@@ -318,6 +451,7 @@ const RENAMEAT: libc::c_long = if cfg!(target_arch = "aarch64") {
 const LISTS: &[libc::c_long] = &[libc::SYS_getdents64, libc::SYS_getdents];
 #[cfg(not(target_arch = "x86_64"))]
 const LISTS: &[libc::c_long] = &[libc::SYS_getdents64];
+const GET_SYSCALL_INFO: u32 = 0x420e;
 /// The kernel's name for this kind of program, and an ELF file's.
 const ARCH: (u32, u16) = if cfg!(target_arch = "aarch64") {
     (0xc000_00b7, 183)
@@ -349,11 +483,16 @@ const PRCTLS: &[libc::c_int] = &[
     libc::PR_SET_THP_DISABLE,
 ];
 
+/// The address says where the kernel puts it.
+enum Answer {
+    /// Of which folder, and how many names there are.
+    List(OsString, usize, u64),
+    Machine(u64),
+}
 impl Seen {
     fn call(&mut self, pid: i32) {
         let mut at = Stopped::default();
         let place = (&raw mut at) as usize;
-        const GET_SYSCALL_INFO: u32 = 0x420e;
         if ptrace(GET_SYSCALL_INFO, pid, size_of::<Stopped>(), place).is_err() {
             return; // It has been killed.
         }
@@ -372,14 +511,19 @@ impl Seen {
     }
     /// None if it cannot be told whether the answer is the same on the user's machine.
     fn understood(&mut self, pid: i32, call: libc::c_long, args: &[u64; 6]) -> Option<()> {
-        // The environment that it hands over.
-        let given = match call {
-            libc::SYS_execve => args[2],
-            libc::SYS_execveat => args[3],
-            _ => 0,
+        let start = match call {
+            libc::SYS_execve => Some(1),
+            libc::SYS_execveat => Some(2),
+            _ => None,
         };
-        if given == TRAP as u64 {
-            return None;
+        if let Some(words) = start {
+            // After them is the environment that it hands over.
+            if args[words + 1] == TRAP as u64 {
+                return None;
+            }
+            if native(words_of(pid, args[words])?.iter().map(String::as_str)) {
+                self.strange(pid, "it asks for this machine's processor");
+            }
         }
         let mut takes = PATHS.iter().filter(|t| t.0 == call).peekable();
         if takes.peek().is_some() {
@@ -388,7 +532,7 @@ impl Seen {
                 if args[*path] != 0 {
                     let path = text(pid, args[*path])?;
                     let base = base.map(|i| args[i] as i32);
-                    self.path(pid, base, path, does, args)?;
+                    self.path(pid, start.is_some(), base, path, does, args)?;
                 }
             }
             return Some(());
@@ -398,8 +542,26 @@ impl Seen {
                 return Some(()); // It has not opened that.
             };
             let mut dir = OsString::from(dir);
+            let of = (program(pid), dir.clone());
+            let new = !self.listed.contains_key(&of);
+            if new || self.orders.contains_key(&dir) {
+                let names = fs::read_dir(&dir).into_iter().flatten().flatten();
+                let mut names: Vec<_> = names.map(|e| e.file_name()).collect();
+                if let Some(order) = self.orders.get(&dir) {
+                    let place = |n: &OsString| order.get(n);
+                    if call == libc::SYS_getdents64 && names.iter().all(|n| place(n).is_some()) {
+                        names.sort_by_key(place);
+                        // At the end of the call.
+                        let list = Answer::List(dir.clone(), names.len(), args[1]);
+                        self.waits.insert(pid, list);
+                    }
+                }
+                if new {
+                    self.listed.insert(of, listing(names));
+                }
+            }
             dir.push("/");
-            self.look(dir);
+            self.look(pid, dir);
             return Some(());
         }
         let fine = match call {
@@ -412,6 +574,37 @@ impl Seen {
                 memory(pid)?.read_exact_at(&mut flags, args[0]).ok()?;
                 u64::from_ne_bytes(flags) & 0x7e82_0080 == 0
             }
+            // One of the processes here.
+            libc::SYS_kill | libc::SYS_pidfd_open => {
+                let status = fs::read_to_string(format!("/proc/{}/status", args[0] as i32));
+                let own = format!("TracerPid:\t{}\n", std::process::id());
+                status.ok()?.contains(&own)
+            }
+            libc::SYS_uname if self.machine.is_some() => {
+                self.waits.insert(pid, Answer::Machine(args[0]));
+                true
+            }
+            libc::SYS_socket => args[0] as i32 == libc::AF_UNIX,
+            // To the other end, not to an address.
+            libc::SYS_sendto => args[4] == 0,
+            libc::SYS_sendmsg => {
+                let mut address = [0; 8];
+                memory(pid)?.read_exact_at(&mut address, args[1]).ok()?;
+                address == [0; 8]
+            }
+            // It looks whether somebody listens there, and mostly nobody does.
+            libc::SYS_connect => {
+                let mut address = vec![0; (args[2] as usize).min(110)];
+                memory(pid)?.read_exact_at(&mut address, args[1]).ok()?;
+                let path = address.get(2..)?.split(|b| *b == 0).next()?;
+                let unix = address[..2] == (libc::AF_UNIX as u16).to_ne_bytes();
+                unix && !path.is_empty() && !self.found(pid, path.to_vec())?
+            }
+            // What kind of disk there is, and how full.
+            libc::SYS_statfs => {
+                let path = text(pid, args[0])?;
+                !path.is_empty() && !self.found(pid, path)?
+            }
             libc::SYS_fchmod => {
                 let file = fs::read_link(format!("/proc/{pid}/fd/{}", args[0] as i32)).ok()?;
                 let there = exists(&file);
@@ -422,18 +615,51 @@ impl Seen {
         };
         fine.then_some(())
     }
-    fn look(&mut self, path: OsString) {
+    /// The call is done. Give it the answer of the user's machine.
+    fn answer(&mut self, pid: i32) {
+        match self.waits.remove(&pid) {
+            Some(Answer::List(dir, count, at)) => {
+                if sorted(pid, at, count, &self.orders[&dir]).is_none() {
+                    let dir = Path::new(&dir).display();
+                    self.strange(pid, format_args!("it lists {dir} in parts"));
+                }
+            }
+            Some(Answer::Machine(at)) => {
+                let machine = self.machine.as_deref().unwrap_or_default();
+                let memory = writable_memory(pid);
+                if !memory.is_some_and(|m| m.write_all_at(machine, at).is_ok()) {
+                    self.strange(pid, "it asks for the name of the machine");
+                }
+            }
+            None => {}
+        }
+    }
+    fn look(&mut self, pid: i32, path: OsString) {
         let below = |d: &str| Path::new(&path).starts_with(d);
         // What is below `/proc/self` is another thing for this process.
         let machine = ["/proc", "/sys", "/dev"].into_iter().any(below);
         if machine && !below("/proc/self") && !below("/proc/thread-self") && !exists(&path) {
             self.gone.insert(path.clone());
         }
+        if machine {
+            self.asks.insert((program(pid), path.clone()));
+        } else if self.links {
+            let to = behind(Path::new(&path));
+            self.looked.extend(to.into_iter().map(Into::into));
+        }
         self.looked.insert(path);
+    }
+    /// Whether there is something at this path.
+    fn found(&mut self, pid: i32, path: Vec<u8>) -> Option<bool> {
+        let path = whole(pid, None, path)?;
+        let there = exists(&path);
+        self.look(pid, path);
+        Some(there)
     }
     fn path(
         &mut self,
         pid: i32,
+        starts: bool,
         base: Option<i32>,
         path: Vec<u8>,
         does: &Does,
@@ -454,12 +680,94 @@ impl Seen {
                 args[*flags] as i32 & writes != 0
             }
         };
-        if changes {
-            self.changed.entry(path.clone()).or_insert(there);
+        // Also one that it moves to another place.
+        self.links |= changes && !matches!(does, Open(_) | Access(_));
+        if changes && !self.changed.contains_key(&path) {
+            let own = |p: &Path| self.changed.get(p.as_os_str()) == Some(&false);
+            if !Path::new(&path).ancestors().any(own) {
+                let may = format!("{:?}", writable(path.as_ref()));
+                self.tried.insert((path.clone(), may.into()));
+            }
+            self.changed.insert(path.clone(), there);
         }
-        self.look(path);
+        let library = matches!(does, Open(_)) && path.as_bytes().windows(3).any(|w| w == b".so");
+        let own = Path::new(&path).starts_with("/.kiri");
+        if library && there && !own && asked::takes_all(Path::new(&path)) {
+            self.made.remove(&program(pid));
+        }
+        if starts {
+            if let Some(reader) = reader(&path)? {
+                self.look(pid, reader);
+            }
+        }
+        self.look(pid, path);
         Some(())
     }
+}
+/// Sort the list at `at`, which the kernel has just made. None if it is not all `count` names.
+fn sorted(pid: i32, at: u64, count: usize, order: &HashMap<OsString, usize>) -> Option<()> {
+    let mut stopped = Stopped::default();
+    let place = (&raw mut stopped) as usize;
+    ptrace(GET_SYSCALL_INFO, pid, size_of::<Stopped>(), place).ok()?;
+    // At the end of a call the result is where its number was. Zero: there was no more.
+    let len = stopped.number as i64;
+    if len <= 0 {
+        return Some(());
+    }
+    let memory = writable_memory(pid)?;
+    let mut list = vec![0; len as usize];
+    memory.read_exact_at(&mut list, at).ok()?;
+    // Each: its number, the place after it, its length, its kind, its name.
+    let (mut all, mut places, mut rest) = (vec![], vec![], &list[..]);
+    while !rest.is_empty() {
+        let size = u16::from_ne_bytes(rest.get(16..18)?.try_into().ok()?);
+        let one = rest.get(..size.into()).filter(|o| o.len() > 19)?;
+        let name = OsStr::from_bytes(one[19..].split(|b| *b == 0).next()?);
+        places.push(&one[8..16]);
+        // `.` and `..` come first.
+        all.push((order.get(name), one));
+        rest = &rest[one.len()..];
+    }
+    if all.iter().filter(|(place, _)| place.is_some()).count() != count {
+        return None;
+    }
+    all.sort_by_key(|(place, _)| *place);
+    let mut new = Vec::with_capacity(list.len());
+    for ((_, one), place) in all.into_iter().zip(places) {
+        new.extend([&one[..8], place, &one[16..]].concat());
+    }
+    memory.write_all_at(&new, at).ok()
+}
+/// For each folder that is named in this file, the names after it in their order.
+fn orders(list: &Path) -> HashMap<OsString, HashMap<OsString, usize>> {
+    let list = fs::read(list).unwrap_or_default();
+    let name = |n: &[u8]| OsString::from_vec(n.into());
+    let folders = list.split(|b| *b == b'\n').map(|f| f.split(|b| *b == 0));
+    folders
+        .filter_map(|mut f| Some((name(f.next()?), f.map(name).zip(0..).collect())))
+        .collect()
+}
+/// The same path without its first link, then without the next one, and so on.
+fn behind(path: &Path) -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = vec![];
+    while all.len() < 40 {
+        let path = all.last().map_or(path, |p| p);
+        let mut above: Vec<_> = path.ancestors().collect();
+        above.reverse();
+        let mut links = above
+            .into_iter()
+            .filter_map(|p| Some((p, fs::read_link(p).ok()?)));
+        let Some((link, to)) = links.next() else {
+            break;
+        };
+        let rest = path.strip_prefix(link).unwrap_or(Path::new(""));
+        let next = link.parent().unwrap_or(link).join(to);
+        all.push(match rest.as_os_str().is_empty() {
+            true => next,
+            false => next.join(rest),
+        });
+    }
+    all
 }
 fn exists(path: impl AsRef<Path>) -> bool {
     fs::symlink_metadata(path).is_ok()
@@ -525,6 +833,7 @@ fn watch(command: &[OsString], expanded: &OsStr, seen: &mut Seen) -> io::Result<
         | libc::PTRACE_O_TRACEVFORK
         | libc::PTRACE_O_TRACECLONE
         | libc::PTRACE_O_TRACEEXEC
+        | libc::PTRACE_O_TRACESYSGOOD
         | libc::PTRACE_O_EXITKILL;
     let watched = ptrace(libc::PTRACE_SEIZE as _, main, 0, options as usize);
     if watched.is_err() {
@@ -532,18 +841,33 @@ fn watch(command: &[OsString], expanded: &OsStr, seen: &mut Seen) -> io::Result<
     }
     drop(go);
     watched?;
+    let (mut alive, mut ended) = (BTreeSet::new(), None);
     loop {
+        // Cargo goes on when nobody can write to it any more. Who runs on after that writes to
+        // OUT_DIR at any time, and ends with this process here.
+        if let Some(code) = ended {
+            if let Some(pid) = alive.iter().find(|p| !writes_to_cargo(**p)) {
+                seen.strange(*pid, "it goes on in the background");
+                return Ok(code);
+            }
+        }
         let mut status = 0;
-        let pid = check(unsafe { libc::waitpid(-1, &mut status, libc::__WALL) }.into())? as i32;
+        let pid = check(unsafe { libc::waitpid(-1, &mut status, libc::__WALL) }.into());
+        let pid = match (pid, ended) {
+            (Err(e), Some(code)) if e.raw_os_error() == Some(libc::ECHILD) => return Ok(code),
+            (pid, _) => pid? as i32,
+        };
         if !libc::WIFSTOPPED(status) {
-            // What it left running ends with this process.
+            alive.remove(&pid);
+            seen.waits.remove(&pid);
             if pid == main {
                 let signal = || 128 + libc::WTERMSIG(status);
                 let code = libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status));
-                return Ok(code.unwrap_or_else(signal));
+                ended = Some(code.unwrap_or_else(signal));
             }
             continue;
         }
+        alive.insert(pid);
         let (signal, event) = (libc::WSTOPSIG(status), status >> 16);
         let mut go_on = (libc::PTRACE_CONT, 0);
         if event == libc::PTRACE_EVENT_SECCOMP {
@@ -552,7 +876,17 @@ fn watch(command: &[OsString], expanded: &OsStr, seen: &mut Seen) -> io::Result<
                 // From here on it is rustc itself that reads variables, for the linker.
                 let _ = open_environment(pid);
             }
+            if seen.waits.contains_key(&pid) {
+                go_on.0 = libc::PTRACE_SYSCALL;
+            }
         } else if event == libc::PTRACE_EVENT_EXEC {
+            let program = program(pid);
+            let above = Path::new(&program).ancestors();
+            let made = { above }.any(|p| seen.changed.contains_key(p.as_os_str()));
+            if made && !asked::takes_all(Path::new(&program)) {
+                seen.made.insert(program.clone());
+            }
+            seen.runs.entry(pid).or_default().push(program);
             seen.started
                 .extend(started(pid).filter(|s| !seen.started.contains(s)));
         } else if event == libc::PTRACE_EVENT_STOP {
@@ -560,9 +894,12 @@ fn watch(command: &[OsString], expanded: &OsStr, seen: &mut Seen) -> io::Result<
             if signal != libc::SIGTRAP {
                 go_on.0 = libc::PTRACE_LISTEN;
             }
+        } else if signal == libc::SIGTRAP | 0x80 {
+            seen.answer(pid);
         } else if event == 0 {
             if signal == libc::SIGSEGV && trapped(pid) {
                 seen.strange(pid, "it reads all variables at once");
+                seen.all = true;
                 // All others end with this process.
                 unsafe { libc::kill(main, libc::SIGKILL) };
                 return Ok(128 + libc::SIGKILL);
@@ -584,10 +921,7 @@ fn trapped(pid: i32) -> bool {
 }
 /// Give it back its environment, if it has the trap.
 fn open_environment(pid: i32) -> io::Result<()> {
-    let memory = File::options()
-        .read(true)
-        .write(true)
-        .open(format!("/proc/{pid}/mem"))?;
+    let memory = writable_memory(pid).ok_or(Error::other("it is gone"))?;
     let mut variable = [0; 8];
     memory.read_exact_at(&mut variable, (TRAP + STEP) as u64)?;
     let mut now = [0; 8];
@@ -658,11 +992,99 @@ fn started(pid: i32) -> Option<(OsString, OsString)> {
     let by = program(parent.trim()).unwrap_or_default();
     Some((program(&pid.to_string()).ok()?.into(), by.into()))
 }
+/// Whether it has the output of the first program open, or cannot be asked as it has just ended.
+fn writes_to_cargo(pid: i32) -> bool {
+    let of = |pid: &str| {
+        let all = fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+        let all = all.flatten().filter_map(|e| fs::read_link(e.path()).ok());
+        Some(all.collect::<Vec<_>>())
+    };
+    let own = [1, 2].map(|n| fs::read_link(format!("/proc/self/fd/{n}")).ok());
+    let Some(all) = of(&pid.to_string()).filter(|all| !all.is_empty()) else {
+        // One that has ended has nothing open. It will be told.
+        let state = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let state = state.rsplit(") ").next().unwrap_or_default();
+        return state.is_empty() || state.starts_with(['Z', 'X']);
+    };
+    own.into_iter().flatten().any(|o| all.contains(&o))
+}
+/// What `pid` runs now. A process that is gone runs nothing.
+fn program(pid: i32) -> OsString {
+    let program = fs::read_link(format!("/proc/{pid}/exe"));
+    program.unwrap_or_else(|_| "?".into()).into()
+}
+/// What the kernel starts to read a program: for a script the one that its first line names,
+/// else the loader. Without it, `execvp` goes on to the next program of that name. None if
+/// this is neither.
+fn reader(program: &OsStr) -> Option<Option<OsString>> {
+    let mut start = Vec::new();
+    let Ok(file) = File::open(program) else {
+        return Some(None);
+    };
+    if file.metadata().is_ok_and(|m| m.is_dir()) {
+        return Some(None);
+    }
+    file.take(4096).read_to_end(&mut start).ok()?;
+    if let Some(line) = start.strip_prefix(b"#!") {
+        let line = line.split(|b| *b == b'\n').next()?;
+        let mut words = line.split(|b| b" \t".contains(b));
+        let program = words.find(|w| !w.is_empty())?;
+        return Some(Some(OsStr::from_bytes(program).into()));
+    }
+    let own = start.starts_with(b"\x7fELF\x02") && start.get(18..20)? == ARCH.1.to_ne_bytes();
+    own.then(|| loader(&start).map(|l| OsStr::from_bytes(l).into()))
+}
+/// The words that `pid` gives a program, and those in the files that `@FILE` names.
+fn words_of(pid: i32, at: u64) -> Option<Vec<String>> {
+    let (memory, mut words) = (memory(pid)?, vec![]);
+    for i in 0.. {
+        let mut word = [0; 8];
+        // Null stands for no words at all.
+        if at == 0 {
+            break;
+        }
+        memory.read_exact_at(&mut word, at + i * 8).ok()?;
+        let word = u64::from_ne_bytes(word);
+        if word == 0 {
+            break;
+        }
+        words.push(long(pid, word)?);
+    }
+    let cwd = PathBuf::from(format!("/proc/{pid}/cwd"));
+    let files = words.iter().filter_map(|w| w.strip_prefix('@'));
+    let files = files.filter_map(|f| fs::read(cwd.join(f)).ok());
+    let files: Vec<_> = files
+        .map(|t| String::from_utf8_lossy(&t).into_owned())
+        .collect();
+    words.extend(files);
+    Some(words)
+}
+/// Like `text`, for one of any length.
+fn long(pid: i32, mut at: u64) -> Option<String> {
+    let mut all = vec![];
+    loop {
+        let (part, whole) = piece(pid, at)?;
+        at += part.len() as u64;
+        all.extend(part);
+        if whole {
+            return Some(String::from_utf8_lossy(&all).into_owned());
+        }
+    }
+}
+fn writable_memory(pid: i32) -> Option<File> {
+    let memory = format!("/proc/{pid}/mem");
+    File::options().read(true).write(true).open(memory).ok()
+}
 fn memory(pid: i32) -> Option<File> {
     File::open(format!("/proc/{pid}/mem")).ok()
 }
-/// A string in the memory of `pid`.
-fn text(pid: i32, mut at: u64) -> Option<Vec<u8>> {
+/// A path in the memory of `pid`.
+fn text(pid: i32, at: u64) -> Option<Vec<u8>> {
+    let (text, whole) = piece(pid, at)?;
+    whole.then_some(text)
+}
+/// The beginning of a string there, as long as a path can be, and whether that is all of it.
+fn piece(pid: i32, mut at: u64) -> Option<(Vec<u8>, bool)> {
     let memory = memory(pid)?;
     let mut all = Vec::new();
     let mut part = [0; 256];
@@ -675,11 +1097,11 @@ fn text(pid: i32, mut at: u64) -> Option<Vec<u8>> {
             .filter(|n| *n > 0)?;
         if let Some(end) = part[..read].iter().position(|b| *b == 0) {
             all.extend(&part[..end]);
-            return Some(all);
+            return Some((all, true));
         }
         all.extend(&part[..read]);
         at += read as u64;
     }
-    None
+    Some((all, false))
 }
 const _: () = assert!(size_of::<Stopped>() == 88);

@@ -9,11 +9,13 @@ fn main() {
         return;
     }
     let out = env::var_os("OUT_DIR").unwrap();
-    // One for the user's machine, and one for a worker. That one uses `dlsym`, which may be in
-    // a library that the program does not have; then it matters only if it is used.
+    // One for the user's machine, and two for a worker: `trap` for the program itself, `every`
+    // for each one that it starts. The first uses `dlsym`, which may be in a library that the
+    // program does not have; then it matters only if it is used.
     for (name, more) in [
         ("listen", &[][..]),
         ("trap", &["--cfg=trap", "-Crelro-level=partial"]),
+        ("every", &["--cfg=every"]),
     ] {
         compile(
             source,

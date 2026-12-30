@@ -8,7 +8,7 @@ use anyhow::{ensure, Context, Result};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     env::consts::DLL_EXTENSION,
-    ffi::OsStr,
+    ffi::{CString, OsStr},
     fs, io,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
@@ -60,6 +60,15 @@ pub fn macro_inputs(request: &Request, unit: &Unit, script: &str) -> Result<Arou
     }
     let vars = declared(script, "rerun-if-env-changed").map(Into::into);
     Ok((below(roots)?, vars.collect()))
+}
+/// Whether this user may write to it, and put something else in its place.
+pub fn writable(p: &Path) -> (bool, bool) {
+    let may = |p: &Path| {
+        let p = CString::new(p.as_os_str().as_bytes());
+        // Safety: the text ends with a zero.
+        p.is_ok_and(|p| unsafe { libc::access(p.as_ptr(), libc::W_OK) } == 0)
+    };
+    (may(p), p.parent().is_some_and(may))
 }
 /// Files, and the names of variables.
 pub type Around = (Arc<BTreeSet<PathBuf>>, BTreeSet<String>);

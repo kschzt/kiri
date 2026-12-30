@@ -18,7 +18,12 @@ fn part(dir: &Path, name: &str) -> Vec<Vec<u8>> {
 }
 fn watch(dir: &Path, script: &str) -> (i32, BTreeSet<Vec<u8>>) {
     let done = Command::new(env!("CARGO_BIN_EXE_kiri"))
-        .args([OsStr::new("--watch"), dir.as_ref(), "".as_ref()])
+        .args([
+            OsStr::new("--watch"),
+            dir.as_ref(),
+            "".as_ref(),
+            "".as_ref(),
+        ])
         .args(["/bin/sh", "-c", script])
         .current_dir(dir.join("package"))
         .status()
@@ -86,13 +91,29 @@ fn lists_what_it_cannot_compare() {
     assert_eq!(texts("changed"), changed);
     assert!(texts("strange").is_empty(), "{:?}", texts("strange"));
     // Which system this is, and in which groups the user is.
-    for script in ["uname", "id -G", "ln -s no link"] {
+    for script in ["uname", "id -G"] {
         watch(&dir, script);
         assert!(texts("strange")[0].contains("system call"), "{script}");
     }
     let (_, looked) = watch(&dir, "test -e /proc/nothing; test -e /proc/version");
     assert!(looked.contains(&b"/proc/version"[..]));
     assert_eq!(texts("gone"), ["/proc/nothing"]);
+    // Nobody waits for the first, and the second holds the output of the program.
+    watch(&dir, "sleep 9 >/dev/null 2>&1 &");
+    assert!(texts("strange")[0].contains("in the background"));
+    watch(&dir, "sleep 0.1 &");
+    assert!(texts("strange").is_empty(), "{:?}", texts("strange"));
+    fs::write(dir.join("package/options"), "-O2 -march=native").unwrap();
+    for script in ["true -march=native; echo", "/bin/true @options"] {
+        watch(
+            &dir,
+            &format!("/bin/sh -c '/bin/{script}'").replace("/bin//bin", "/bin"),
+        );
+        assert!(texts("strange")[0].contains("processor"), "{script}");
+    }
+    // The user's machine does not know the link.
+    let (_, looked) = watch(&dir, "ln -s ../out link; test -e link/x");
+    assert!(looked.contains(package("../out/x").as_bytes()));
     // About itself, by its number.
     let (_, looked) = watch(&dir, "test -e /proc/$$/exe; test -e /proc/1/exe");
     for p in ["/proc/self/exe", "/proc/1/exe"] {
