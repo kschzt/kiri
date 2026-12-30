@@ -460,12 +460,7 @@ mod tests {
             args: vec![],
             cwd: tmp.path().into(),
             env: Default::default(),
-            script: false,
-            doctest: None,
-            id: String::new(),
-            watch: None,
-            announced: false,
-            part: false,
+            ..Request::default()
         };
         let p = Places::new(&request, tmp.path(), &odd);
         assert_eq!(p.fixed, [("toolchain", odd.into_os_string())]);

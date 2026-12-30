@@ -11,6 +11,7 @@ cannot start programs of this machine. `kiri` must be beside WORKER. SDK_BIN hol
 and cargo of one toolchain. The service needs none, and no C toolchain either.
 """
 import os
+import shutil
 import socket
 import socketserver
 import subprocess
@@ -22,8 +23,8 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from remote_workspace import (ASKS, FILES, HERE, LIBRARIES, LINKS, MANY, TOKEN, Workspace, crates, lacking, output,
-                              reasons, told)
+from remote_workspace import (ASKS, FILES, HERE, LIBRARIES, LINKS, MANY, READ, TOKEN, Workspace, crates, output, reasons,
+                              told)
 
 worker, sdk = (Path(p).resolve(strict=True) for p in sys.argv[1:3])
 url, instance = sys.argv[3:5]
@@ -86,7 +87,7 @@ def received(folder, words):
 with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
     ws = Workspace(Path(top).resolve(), worker, sdk, url, instance)
     expected = LIBRARIES | LINKS
-    late = ws.compare()
+    ws.compare()
 
     # Variables of the user, one of them from Cargo's settings. Whatever may read one runs
     # here, declared or not, and nobody is told the value.
@@ -116,13 +117,19 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
     os.chdir('/')
     shared = Path('/dev/shm', uuid.uuid4().hex)
     shared.write_text('')
+    # In memory the names have another order than on a disk, where the worker has them.
+    memory = os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
+    assets = Path(tempfile.mkdtemp(dir=memory if os.access(memory, os.W_OK) else ws.top))
+    for n in range(40):
+        (assets / f'{n * 7919 % 101}').write_text('')
+    ws.write('m_unsorted/build.rs', FILES['m_unsorted/build.rs'].replace('ASSETS', str(assets)))
     only = [w for n in (*(f'm_{n}' for n in ASKS), 'jobs', 'declares') for w in ('-p', n)]
     given = {'APP_MODE': 'on', 'APP_TOKEN': TOKEN, 'MAKEFLAGS': 'MODE=fast', 'LD_PRELOAD': 'libm.so.6'}
-    for turn, more in enumerate(({}, {}, given)):
+    for more in ({}, given):
         for name in only[1::2]:
             file = f'{name}/src/lib.rs'
             ws.write(file, FILES[file] + f'// {uuid.uuid4()}\n')
-        ws.write('sees/src/lib.rs', FILES['sees/src/lib.rs'].replace('/dev/shm/NAME', str(shared)))
+        ws.write('sees/src/lib.rs', FILES['sees/src/lib.rs'].replace('/dev/shm/NAME', str(shared)).replace('ASSETS', str(assets)))
         time.sleep(2.1)
         code, messages, plain, _ = ws.build(only=only, **more)
         assert code == 0, messages
@@ -132,15 +139,75 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
         differ = sorted(n for n in plain | remote if plain.get(n) != remote.get(n))
         assert not differ, (differ, reasons(rows))
         assert (ws.top / 'left').exists()
-        here = {f'm_{n}' for n in HERE} | ({'m_jobserver', 'm_preload', 'jobs'} if more else set())
-        if turn == 0:
-            here |= lacking(rows)
+        here = {f'm_{n}' for n in HERE | (READ if more else set())} | ({'jobs'} if more else set())
         assert crates(rows, 'library_remote_declined') == here, (
             crates(rows, 'library_remote_declined') ^ here, reasons(rows))
         code, local_messages, local, rows = ws.build(remote=False, only=only, **more)
         assert code == 0 and local_messages == messages and local == plain, set(messages) ^ set(local_messages)
     shared.unlink()
+    shutil.rmtree(assets)
     listener.close()
+
+    # What a macro gets from the program that it starts is stored as from here: an edit misses, and the
+    # old text is found again.
+    only = ('-p', 'm_located')
+    text = (ws.root / 'm_located/src/lib.rs').read_text()
+    for new, want in ((text, 'library_hit'), (text + 'pub const NEW: u8 = 1;\n', 'library_remote'), (text, 'library_hit')):
+        ws.write('m_located/src/lib.rs', new)
+        time.sleep(2.1)
+        code, messages, _, rows = ws.build(remote=True, only=only)
+        assert code == 0 and 'm_located' in crates(rows, want), (want, messages, reasons(rows))
+
+    # Cargo reads the settings in its home, which can hold a token, and is not asked for its credentials.
+    settings, credentials = ws.top / 'cargo/config.toml', ws.top / 'cargo/credentials.toml'
+    credentials.write_text(f'[registry]\ntoken = "{TOKEN}"\n')
+    for more, want in (('', 'library_remote'), (f'[registries.own]\ntoken = "{TOKEN}"\n', 'library_remote_declined')):
+        settings.write_text('[net]\nretry = 3\n' + more)
+        # It has run here before, faster than a second attempt would be. So the next build has the file.
+        for _ in range(2):
+            ws.renewed(['m_located'])
+            code, messages, _, rows = ws.build(remote=True, only=only)
+        assert code == 0 and 'm_located' in crates(rows, want), (want, messages, reasons(rows))
+    settings.unlink()
+    credentials.unlink()
+    for folder in kept_in:
+        assert not received(folder, {TOKEN}), 'the service has the token'
+
+    # Variables that the project sets: a worker gets those from its own file, and no other value.
+    # `asks` compiles SC_FLAG in. The script of `flagged` names both for a macro, which tells only how long
+    # the second one is, so that no result has it.
+    names, seen = {'asks', 'flagged'}, []
+
+    def configured(flag, token, want, names=names, renew=False, settings=ws.root / '.cargo/config.toml', **more):
+        settings.parent.mkdir(exist_ok=True)
+        place = '{ value = "note.txt", relative = true }'
+        settings.write_text(f'[env]\nSC_FLAG = "{flag}"\nSC_TOKEN = "{token}"\nSC_PLACE = {place}\n')
+        only = [w for n in sorted(names) for w in ('-p', n)]
+        if renew:
+            # They have run here before, faster than a second attempt would be. So the next build has all.
+            ws.renewed(sorted(names))
+            assert ws.build(remote=True, only=only, **more)[0] == 0
+            ws.renewed(sorted(names))
+        time.sleep(2.1)
+        code, messages, plain, _ = ws.build(only=only, **more)
+        assert code == 0, messages
+        code, remote_messages, remote, rows = ws.build(remote=True, only=only, **more)
+        assert code == 0 and remote_messages == messages and remote == plain, (remote_messages, reasons(rows))
+        shutil.rmtree(settings.parent)
+        assert crates(rows, want) >= names, (want, reasons(rows))
+        seen.append(remote)
+        return [why for name, why in reasons(rows) if name in names and 'variable' in why]
+    public = str(uuid.uuid4())
+    configured('one', public, 'library_remote', renew=True)
+    configured('two', public, 'library_remote')
+    configured('one', public, 'library_hit')
+    assert seen[0] == seen[2] != seen[1]
+    # The user's own value counts more than the file's, and stays here. So does one from the user's settings.
+    for given, more in ((public, {'SC_TOKEN': TOKEN}), (TOKEN, {'settings': ws.top / '.cargo/config.toml'})):
+        why = configured('one', given, 'library_remote_declined', {'flagged'}, renew=True, **more)
+        assert why and all('SC_' in w and TOKEN not in w for w in why), why
+    for folder in kept_in:
+        assert received(folder, {TOKEN, public}) == {public}, 'the service has the token'
     # What one project asked for outside of the system goes with no other command.
     unasked = str(uuid.uuid4())
     (ws.top / 'app.conf').write_text(unasked)
@@ -241,6 +308,19 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
     assert home == dict.fromkeys(LINKS, 'the linker is a script, which may read any variable'), home
     code, _, local, rows = ws.build(remote=False, **flags)
     assert code == 0 and local == plain and crates(rows, 'library_hit') == expected, reasons(rows)
+
+    # One that is a static program, which nobody hears, and that uses the system's folder for what
+    # is gone again. `app` also uses a macro, which could start anything.
+    (ws.top / 'static').mkdir()
+    (ws.top / 'static/cc.c').write_text('#include <sys/wait.h>\n#include <unistd.h>\nint main(int n, char **v) {\n    int s = 1, p = fork();\n'
+                                        '    v[0] = "/usr/bin/cc";\n    if (!p) return execv(v[0], v);\n    waitpid(p, &s, 0);\n    return s != 0;\n}\n')
+    subprocess.run(['cc', '-static', '-o', ws.top / 'static/cc', ws.top / 'static/cc.c'], check=True)
+    flags = {'RUSTFLAGS': f'-Clinker={ws.top}/static/cc', 'TMPDIR': None, 'SC_UNREAD': 'x'}
+    code, messages, plain, _ = ws.build(**flags)
+    assert code == 0, messages
+    code, remote_messages, remote, rows = ws.build(remote=True, **flags)
+    assert code == 0 and remote_messages == messages and remote == plain, (remote_messages, reasons(rows))
+    assert crates(rows, 'library_remote') >= {'derives', 'app'}, reasons(rows)
 
     # Clippy, with a setting that decides what it reports.
     ws.write('derives/src/lib.rs', FILES['derives/src/lib.rs'])
@@ -379,5 +459,5 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
         assert code == 0 and crates(rows, 'library_remote_declined') == {'long'}, (messages, reasons(rows))
         assert crates(rows, 'library_remote') == {'after'}, reasons(rows)
 
-print(f'remote runs: {len(expected)} compiles run remotely (late at first: {sorted(late)}) and restored locally, '
+print(f'remote runs: {len(expected)} compiles run remotely and restored locally, '
       f'bytes equal plain Cargo; {len(ASKS) - len(HERE)} of {len(ASKS)} macros too; {waits}')

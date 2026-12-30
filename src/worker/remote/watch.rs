@@ -5,8 +5,8 @@
 //! done, so that the lists have what is there and what is not. A call that nobody here
 //! knows is listed too: then the answer may be another one than on the user's machine.
 use super::{
-    differs, listing, shown, ASKED, ASKS, CHANGED, CODE, GONE, HEARD, LISTED, LOOKED, MADE,
-    PRELOAD, SEEN, STARTED, STRANGE, TOOK, TRIED, UNHEARD,
+    differs, listing, shown, ALL, ASKED, ASKS, CHANGED, CODE, GONE, HEARD, LISTED, LOOKED, MADE,
+    PRELOAD, SEEN, STARTED, STRANGE, TAKES, TOOK, TRIED, UNHEARD,
 };
 use crate::worker::{
     asked::{self, loader, Listener, ENVIRONMENT, EVERY, STEP, TRAP, WANTED},
@@ -61,6 +61,7 @@ pub fn run(args: &[OsString]) -> io::Result<i32> {
     }
     let expanded = place(Path::new(expanded), true);
     let mut seen = Seen {
+        first: fs::canonicalize(program).unwrap_or_default().into(),
         orders: orders(super::ORDER.as_ref()),
         machine: fs::read(super::MACHINE).ok(),
         groups: fs::read(super::GROUPS).ok(),
@@ -102,6 +103,7 @@ pub fn run(args: &[OsString]) -> io::Result<i32> {
     part(TRIED, &mut pairs(&seen.tried).iter())?;
     part(STRANGE, &mut seen.strange.iter())?;
     part(MADE, &mut seen.made.iter())?;
+    part(TAKES, &mut seen.takes.iter())?;
     part(ASKS, &mut pairs(&seen.asks).iter())?;
     let listed = seen
         .listed
@@ -134,6 +136,9 @@ pub fn run(args: &[OsString]) -> io::Result<i32> {
             .iter()
             .filter(|(pid, all)| loads(**pid) < all.len());
         part(UNHEARD, &mut unheard.flat_map(|(_, all)| all))?;
+    }
+    if seen.all {
+        part(ALL, &mut [OsString::from("1")].iter())?;
     }
     file.flush()?;
     if packs {
@@ -170,7 +175,7 @@ fn jobserver() -> io::Result<Option<[OwnedFd; 2]>> {
     let (from, to) = io::pipe()?;
     let jobs = env::var("NUM_JOBS").ok().and_then(|n| n.parse().ok());
     let here = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let tokens = here.min(jobs.unwrap_or(1)).saturating_sub(1);
+    let tokens = here.min(jobs.unwrap_or(here)).saturating_sub(1);
     (&to).write_all(&vec![b'|'; tokens])?;
     // Out of the way of both numbers first. Unlike those, a copy stays open in what is started.
     let above =
@@ -185,6 +190,8 @@ fn jobserver() -> io::Result<Option<[OwnedFd; 2]>> {
 }
 #[derive(Default)]
 struct Seen {
+    /// The program to run.
+    first: OsString,
     /// Paths. One with a slash at the end was listed, `//` for the top.
     looked: BTreeSet<OsString>,
     /// Those of them about the machine that are not there.
@@ -195,7 +202,8 @@ struct Seen {
     listed: BTreeMap<(OsString, OsString), OsString>,
     /// What it wrote to, made or removed, and whether that was there before.
     changed: BTreeMap<OsString, bool>,
-    /// All that it tried to change except what is in a folder of its own, and `writable` then.
+    /// All that it tried to change except what is in a folder of its own, and `writable` then. Of
+    /// that only the first if it just asked whether it may.
     tried: BTreeSet<(OsString, OsString)>,
     /// What nobody here can compare with the user's machine, in words.
     strange: BTreeSet<OsString>,
@@ -205,6 +213,9 @@ struct Seen {
     runs: BTreeMap<i32, Vec<OsString>>,
     /// Programs that it made itself, and that do not take all variables at once.
     made: BTreeSet<OsString>,
+    /// Programs with a library that can, and what is known of each library.
+    takes: BTreeSet<OsString>,
+    libraries: HashMap<OsString, bool>,
     /// The names in folders with their place on the user's machine.
     orders: HashMap<OsString, HashMap<OsString, usize>>,
     /// What `uname` says on the user's machine, if that was sent.
@@ -215,6 +226,8 @@ struct Seen {
     groups: Option<Vec<u8>>,
     /// Processes in a call after which the answer is changed.
     waits: HashMap<i32, Answer>,
+    /// The first program read all variables at once.
+    all: bool,
     /// It has made links. The user's machine does not know where those lead.
     links: bool,
 }
@@ -811,18 +824,30 @@ impl Seen {
             true => place(Path::new(&path), follows),
             false => OsString::new(),
         };
+        let asks = matches!(does, Access(_));
         if changes && !self.changed.contains_key(&to) {
             let own = |p: &Path| self.changed.get(p.as_os_str()) == Some(&false);
             if !Path::new(&to).ancestors().any(own) {
-                let may = format!("{:?}", writable(to.as_ref()));
+                let may = writable(to.as_ref());
+                let may = match asks {
+                    true => format!("{:?}", may.0),
+                    false => format!("{may:?}"),
+                };
                 self.tried.insert((to.clone(), may.into()));
             }
-            self.changed.insert(to, there);
+            if !asks {
+                self.changed.insert(to, there);
+            }
         }
         let library = matches!(does, Open(_)) && path.as_bytes().windows(3).any(|w| w == b".so");
         let own = Path::new(&path).starts_with("/.kiri");
-        if library && there && !own && asked::takes_all(Path::new(&path)) {
-            self.made.remove(&program(pid));
+        // The first one is heard whatever it loads.
+        let program = program(pid);
+        if library && there && !own && program != self.first {
+            let known = self.libraries.entry(path.clone());
+            if *known.or_insert_with(|| asked::takes_all(Path::new(&path))) {
+                self.takes.insert(program);
+            }
         }
         if starts {
             if let Some(reader) = reader(&path)? {
@@ -1049,12 +1074,12 @@ fn watch(command: &[OsString], expanded: &OsStr, seen: &mut Seen) -> io::Result<
             seen.answer(pid);
         } else if event == 0 {
             if signal == libc::SIGSEGV && trapped(pid) {
-                seen.strange(pid, "it reads all variables at once");
+                seen.all = true;
             }
             go_on.1 = signal;
         }
         // The run does not count any more. All others end with this process.
-        if !seen.strange.is_empty() {
+        if seen.all || !seen.strange.is_empty() {
             unsafe { libc::kill(main, libc::SIGKILL) };
             return Ok(128 + libc::SIGKILL);
         }
@@ -1144,21 +1169,17 @@ fn started(pid: i32) -> Option<(OsString, OsString)> {
     let by = program(parent.trim()).unwrap_or_default();
     Some((program(&pid.to_string()).ok()?.into(), by.into()))
 }
-/// Whether it has the output of the first program open, or cannot be asked as it has just ended.
+/// Whether it has the output of the first program open, or is ending. That will be told.
 fn writes_to_cargo(pid: i32) -> bool {
-    let of = |pid: &str| {
-        let all = fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
-        let all = all.flatten().filter_map(|e| fs::read_link(e.path()).ok());
-        Some(all.collect::<Vec<_>>())
-    };
+    let all = fs::read_dir(format!("/proc/{pid}/fd"))
+        .into_iter()
+        .flatten();
+    let all = all.flatten().filter_map(|e| fs::read_link(e.path()).ok());
+    let all: Vec<_> = all.collect();
     let own = [1, 2].map(|n| fs::read_link(format!("/proc/self/fd/{n}")).ok());
-    let Some(all) = of(&pid.to_string()).filter(|all| !all.is_empty()) else {
-        // One that has ended has nothing open. It will be told.
-        let state = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-        let state = state.rsplit(") ").next().unwrap_or_default();
-        return state.is_empty() || state.starts_with(['Z', 'X']);
-    };
-    own.into_iter().flatten().any(|o| all.contains(&o))
+    let mut own = own.into_iter().flatten();
+    // The kernel takes its program away before what it has open.
+    own.any(|o| all.contains(&o)) || fs::read_link(format!("/proc/{pid}/exe")).is_err()
 }
 /// What `pid` runs now. A process that is gone runs nothing.
 fn program(pid: i32) -> OsString {

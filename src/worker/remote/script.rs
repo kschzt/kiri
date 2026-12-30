@@ -3,15 +3,15 @@
 //! A script that does not find a tool or a header often goes on and builds something else, so a
 //! run counts only if the worker had all that the script looked for.
 use super::{
-    listing, looked_for, needed, ordinary, quote, shown, Errand, Order, Told, DISK, GROUPS,
-    JOBSERVER, MACHINE, NEEDED,
+    listing, looked_for, needed, ordinary, quote, settings, shown, Errand, Order, Past, Told, DISK,
+    GROUPS, JOBS, JOBSERVER, MACHINE, NEEDED,
 };
 use crate::{
     execution::client::Client,
     worker::{
         asked,
         executor::{Request, Run},
-        sent::{shared, Sent},
+        sent::shared,
         services::Services,
         stage::Stage,
         toolchain::{self, c_tools, executable, is_for, C_TOOLS},
@@ -31,9 +31,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// A run that lacks something mostly ends early, and a script can start tools one after the
-/// other of which none is known.
-const ROUNDS: u32 = 10;
 /// The worker shows those of this machine. Every `ls` looks for SELinux in the first, and `sort`
 /// takes a part of the memory.
 pub const SHOWN: [&str; 3] = ["/proc/filesystems", "/proc/meminfo", "/proc/version"];
@@ -55,16 +52,26 @@ pub struct Script<'a> {
     /// Puts the archive in this folder into OUT_DIR.
     pub install: Install<'a>,
 }
+/// An error if the loader puts a library of the user's into every program.
+pub fn loads_nothing_more(request: &Request) -> Result<()> {
+    for k in ["LD_PRELOAD", "LD_AUDIT"] {
+        ensure!(request.var(k).is_none(), "{k} is set");
+    }
+    ensure!(
+        !Path::new("/etc/ld.so.preload").exists(),
+        "this machine has /etc/ld.so.preload"
+    );
+    Ok(())
+}
 impl Script<'_> {
-    pub async fn run(&self, client: &Client, services: &Services) -> Result<(Run, Value)> {
+    pub async fn run(
+        &self,
+        client: &Client,
+        services: &Services,
+        past: Past,
+    ) -> Result<(Run, Value)> {
         let (request, sys) = (self.request, self.sys);
-        for k in ["LD_PRELOAD", "LD_AUDIT"] {
-            ensure!(request.var(k).is_none(), "{k} is set");
-        }
-        ensure!(
-            !Path::new("/etc/ld.so.preload").exists(),
-            "this machine has /etc/ld.so.preload"
-        );
+        loads_nothing_more(request)?;
         let compilers = c_tools(request);
         let tools = Blob::of(&("tools of a build script", self.tools, sys, &compilers))?;
         // Few scripts need a C compiler and its headers, and those are many files.
@@ -72,42 +79,49 @@ impl Script<'_> {
         let rustc = executable(request, request.var("RUSTC").context("no RUSTC")?)?;
         // Most scripts start rustc.
         let start = vec![sys.join("bin/rustc"), rustc.clone()];
-        let mut errand = Errand::new(client, services, request, sys, key, start, BTreeSet::new)?;
-        errand.rounds = ROUNDS;
+        let more = BTreeSet::new;
+        let mut errand = Errand::new(client, services, request, sys, key, start, more)?;
+        (errand.kind, errand.past) = (tools, past);
+        errand.first = PathBuf::from(&request.program);
         // Other scripts have packages of their own.
         let own = self.trees.iter().cloned().chain([self.out.to_owned()]);
         errand.belongs(own.collect());
+        let targets = ["TARGET", "HOST"].map(|t| request.var(t).unwrap_or_default());
+        // Every shell takes all variables, so what can go at all goes at once.
+        let first = |k: &str| of_a_session(k) || read_by_scripts(k) || for_compilers(k, &targets);
+        errand.variables(&[], first)?;
         let program = PathBuf::from(&request.program);
         let mut files: BTreeSet<_> = toolchain::files(sys)?.into_iter().collect();
         files.extend(shared(&services.digests, request, [&program]).unwrap_or_default());
         for t in &self.trees {
             errand.sent.tree(t)?;
         }
-        for p in files.into_iter().chain([program]) {
+        // The last can be rustup's, in a folder that is closed to others.
+        for p in files.into_iter().chain([program, rustc.clone()]) {
             errand.sent.give(&p);
         }
-        // Cargo names folders in the last, and the loader looks for them.
-        let folders = ["TMPDIR", "LD_LIBRARY_PATH"].map(|k| request.var(k).unwrap_or_default());
-        let folders = folders.into_iter().flat_map(env::split_paths);
-        for dir in folders.chain(["/tmp".into()]).filter(|d| d.is_absolute()) {
-            errand.sent.look(dir)?;
+        // The program that Cargo starts around rustc is Kiri itself, which only starts rustc there.
+        let wrapper = request.var("RUSTC_WRAPPER").filter(|w| {
+            let path = request.var("PATH");
+            crate::worker::is_this(w, &request.cwd, path)
+        });
+        if let Some(w) = wrapper {
+            let at = executable(request, w)?;
+            errand.sent.give(&at);
+            let loaded = shared(&services.digests, request, [&at]).unwrap_or_default();
+            loaded.iter().for_each(|p| errand.sent.give(p));
+            errand.vars.insert("KIRI".into(), "off".into());
         }
-        errand.variables()?;
         let compilers = compilers.into_keys().chain([rustc]);
         let mut compilers: BTreeSet<_> = compilers.filter_map(|p| p.canonicalize().ok()).collect();
         compilers.insert(sys.join("bin/rustc").canonicalize()?);
         // With `KIRI=off` it only starts rustc.
         compilers.insert(env::current_exe()?.canonicalize()?);
-        errand.compilers = Some(compilers);
+        errand.compilers = compilers;
         let out = errand.sent.real(self.out);
         errand.writes.push(out.join(""));
 
-        errand.tell(MACHINE, machine()?)?;
-        errand.tell(GROUPS, groups()?)?;
-        errand.tell(DISK, disk(self.out)?)?;
-        for p in SHOWN {
-            errand.tell(&shown(Path::new(p)).to_string_lossy(), fs::read(p)?)?;
-        }
+        errand.as_here(Some(self.out))?;
         let text = |p: &OsString| p.to_str().map(quote).context("non-UTF-8 argument");
         let words = [&request.program].into_iter().chain(&request.args);
         let mut order = Order {
@@ -118,12 +132,9 @@ impl Script<'_> {
             split: vec![],
             after: "",
             hears: true,
-            own: true,
+            any: true,
         };
-        let with = |sent: &Sent, missing: &[OsString]| {
-            around(services, request, sys, &tools, &self.trees, sent, missing)
-        };
-        let (done, told) = errand.run(&mut order, with).await?;
+        let (done, told) = errand.run(&mut order).await?;
         if let (Some(list), Some(names)) = (&self.asked, &told.asked) {
             let names = names.iter().filter(|n| *n != asked::SET);
             fs::write(list, names.map(|n| format!("{n}\0")).collect::<String>())?;
@@ -180,70 +191,6 @@ pub fn order(folders: &BTreeSet<PathBuf>) -> Vec<u8> {
     list
 }
 
-/// What goes with files that were missing, as a tool stops at the first that it cannot go on
-/// without: all of the C toolchain with one of its programs, and else the rest of the folder.
-fn around(
-    services: &Services,
-    request: &Request,
-    sys: &Path,
-    key: &Blob,
-    trees: &[PathBuf],
-    sent: &Sent,
-    missing: &[OsString],
-) -> BTreeSet<OsString> {
-    let mut more: BTreeSet<_> = missing.iter().cloned().collect();
-    let tools = c_tools(request);
-    // `/bin` and `/usr/bin` may be the same folder.
-    let real = |p: &Path| p.canonicalize().ok();
-    let programs: BTreeSet<_> = tools.keys().filter_map(|p| real(p)).collect();
-    let lacks = |p: &OsString| real(Path::new(p)).is_some_and(|p| programs.contains(&p));
-    if more.iter().any(lacks) {
-        let key = Blob::of(&("C toolchain", key)).ok();
-        let known = key.as_ref().and_then(|k| needed(services, k));
-        more.extend(known.unwrap_or_else(|| {
-            let all = toolchain(services, request, &tools);
-            if let Some(key) = key {
-                services.digests.remember(&(NEEDED, &key), &all);
-                services.needed.lock().unwrap().insert(key, all.clone());
-            }
-            all
-        }));
-    }
-    let path = request.var("PATH").unwrap_or_default();
-    let programs: Vec<_> = env::split_paths(path).collect();
-    let started = |p: &OsString| {
-        Path::new(p)
-            .parent()
-            .is_some_and(|d| programs.iter().any(|b| b == d))
-    };
-    if missing.iter().any(started) {
-        let own = |p: &&PathBuf| trees.iter().any(|t| p.starts_with(t));
-        let named = named(&programs, sent.files.iter().filter(own));
-        let loaded = shared(&services.digests, request, &named).unwrap_or_default();
-        more.extend(named.into_iter().chain(loaded).map(Into::into));
-    }
-    // Each alone, as `ldd` fails for what is no program.
-    for p in missing.iter().map(PathBuf::from).filter(|p| p.is_file()) {
-        let loaded = shared(&services.digests, request, [&p]).unwrap_or_default();
-        more.extend(loaded.into_iter().map(Into::into));
-    }
-    let installed = ["/usr", "/lib", "/opt"].map(Path::new);
-    let folders: BTreeSet<PathBuf> = missing
-        .iter()
-        .map(Path::new)
-        // What packages install. Settings and the user's own files go one by one.
-        .filter(|p| [sys].iter().chain(&installed).any(|d| p.starts_with(d)))
-        .filter_map(|p| if p.is_dir() { Some(p) } else { p.parent() })
-        .filter_map(|p| p.canonicalize().ok())
-        .collect();
-    for f in folders {
-        let mut all = vec![];
-        if small(&f, &mut all, &mut 0) {
-            more.extend(all.into_iter().map(PathBuf::into_os_string));
-        }
-    }
-    more
-}
 /// The programs in these folders that one of the files names, if it is a script such as
 /// `configure`. It starts one after the other.
 fn named<'a>(programs: &[PathBuf], files: impl Iterator<Item = &'a PathBuf>) -> BTreeSet<PathBuf> {
@@ -316,6 +263,25 @@ fn compiled(request: &Request, driver: &Path, cc: bool) -> Result<BTreeSet<OsStr
     let command = [&shell[..], &[driver.as_os_str(), source.as_ref()]].concat();
     looked_for(request, source, &text, &command)
 }
+/// The same path in the packages beside this one: whoever reads a workspace asks each member the
+/// same.
+pub fn in_other_members(p: &OsStr) -> Vec<OsString> {
+    let is_package = |d: &&Path| d.join("Cargo.toml").is_file();
+    let mut packages = Path::new(p).ancestors().skip(1).filter(is_package);
+    let (Some(own), Some(_)) = (packages.next(), packages.next()) else {
+        return vec![];
+    };
+    // With the slash that a listed folder has at its end.
+    let rest = &p.as_bytes()[own.as_os_str().len()..];
+    let beside = own.parent().and_then(|d| fs::read_dir(d).ok());
+    let beside = beside.into_iter().flatten().flatten().map(|e| e.path());
+    let there = beside.filter(|d| is_package(&&**d)).map(|d| {
+        let mut p = d.into_os_string();
+        p.push(OsStr::from_bytes(rest));
+        p
+    });
+    there.filter(|p| Path::new(p).exists()).collect()
+}
 /// The files below `dir` that this user can read, unless they are too many to send for the sake
 /// of one of them.
 fn small(dir: &Path, found: &mut Vec<PathBuf>, size: &mut u64) -> bool {
@@ -338,11 +304,108 @@ fn small(dir: &Path, found: &mut Vec<PathBuf>, size: &mut u64) -> bool {
 }
 
 impl Errand<'_> {
-    /// Give it what scripts and their compilers read, and what is known not to be a secret. The
-    /// service keeps the values. Every shell takes all variables, so all of these go at once.
-    fn variables(&mut self) -> Result<()> {
+    /// What goes with files that were missing, as a tool stops at the first that it cannot go on
+    /// without: all of the C toolchain with one of its programs, all of a package that Cargo has
+    /// fetched, and else the rest of the folder.
+    pub fn around(&self, missing: &BTreeSet<OsString>) -> BTreeSet<OsString> {
+        let (services, request) = (self.services, self.request);
+        let mut more = missing.clone();
+        let tools = c_tools(request);
+        // `/bin` and `/usr/bin` may be the same folder.
+        let real = |p: &Path| p.canonicalize().ok();
+        let programs: BTreeSet<_> = tools.keys().filter_map(|p| real(p)).collect();
+        let lacks = |p: &OsString| real(Path::new(p)).is_some_and(|p| programs.contains(&p));
+        if more.iter().any(lacks) {
+            let key = Blob::of(&("C toolchain", &self.kind)).ok();
+            let known = key.as_ref().and_then(|k| needed(services, k));
+            more.extend(known.unwrap_or_else(|| {
+                let all = toolchain(services, request, &tools);
+                if let Some(key) = key {
+                    services.digests.remember(&(NEEDED, &key), &all);
+                    services.needed.lock().unwrap().insert(key, all.clone());
+                }
+                all
+            }));
+        }
+        let path = request.var("PATH").unwrap_or_default();
+        let programs: Vec<_> = env::split_paths(path).collect();
+        let started = |p: &OsString| {
+            Path::new(p)
+                .parent()
+                .is_some_and(|d| programs.iter().any(|b| b == d))
+        };
+        if missing.iter().any(started) {
+            let own = |p: &&PathBuf| self.own.iter().any(|t| p.starts_with(t));
+            let named = named(&programs, self.sent.files.iter().filter(own));
+            let loaded = shared(&services.digests, request, &named).unwrap_or_default();
+            more.extend(named.into_iter().chain(loaded).map(Into::into));
+        }
+        let installed = ["/usr", "/lib", "/opt"].map(Path::new);
+        let fetched = settings::fetched(request);
+        let there = missing
+            .iter()
+            .filter_map(|p| Path::new(p).canonicalize().ok());
+        let packages: Vec<_> = there
+            .filter_map(|p| {
+                let below = |d: &&Path| fetched.iter().any(|f| d.starts_with(f));
+                let mut above = p.ancestors().take_while(below);
+                above
+                    .find(|d| d.join("Cargo.toml").is_file())
+                    .map(Path::to_owned)
+            })
+            .collect();
+        // What packages install. Settings and the user's own files go one by one, also if a link
+        // of the system leads there.
+        let sys = real(self.sys);
+        let installed = |d: &PathBuf| {
+            installed
+                .iter()
+                .copied()
+                .chain(sys.as_deref())
+                .any(|i| d.starts_with(i))
+        };
+        let folders = missing.iter().map(Path::new);
+        let folders = folders.filter_map(|p| if p.is_dir() { Some(p) } else { p.parent() });
+        let folders: BTreeSet<_> = folders
+            .filter_map(real)
+            .filter(installed)
+            .chain(packages)
+            .collect();
+        for f in folders {
+            let mut all = vec![];
+            if small(&f, &mut all, &mut 0) {
+                more.extend(all.into_iter().map(PathBuf::into_os_string));
+            }
+        }
+        more
+    }
+    /// For a command that can start anything: what a program can ask about the machine and the user.
+    pub fn as_here(&mut self, out: Option<&Path>) -> Result<()> {
+        self.tell(MACHINE, machine()?)?;
+        self.tell(GROUPS, groups()?)?;
+        if let Some(out) = out {
+            self.tell(DISK, disk(out)?)?;
+        }
+        for p in SHOWN {
+            self.tell(&shown(Path::new(p)).to_string_lossy(), fs::read(p)?)?;
+        }
+        // Cargo names folders in the last, and the loader looks for them.
+        let folders =
+            ["TMPDIR", "LD_LIBRARY_PATH"].map(|k| self.request.var(k).unwrap_or_default());
+        let folders = folders.into_iter().flat_map(env::split_paths);
+        for dir in folders.chain(["/tmp".into()]).filter(|d| d.is_absolute()) {
+            self.sent.look(dir)?;
+        }
+        Ok(())
+    }
+    /// Give it what its programs read, which `first` and `ordinary` know, and what the package's
+    /// build script set, `made`. Whatever else is known not to be a secret it gets once somebody
+    /// asks: the service keeps the values. With these tools others may have asked before. An error
+    /// if it is not worth a try with these.
+    pub fn variables(&mut self, made: &[&str], first: impl Fn(&str) -> bool) -> Result<()> {
         let request = self.request;
-        let targets = ["TARGET", "HOST"].map(|t| request.var(t).unwrap_or_default());
+        let known = needed(self.services, &self.names()?).unwrap_or_default();
+        let written = settings::written(request, &self.own);
         for (k, v) in &request.env {
             let (Some(k), Some(v)) = (k.to_str(), v.to_str()) else {
                 continue;
@@ -352,29 +415,31 @@ impl Errand<'_> {
                 let auth = v.split_whitespace().find_map(|w| w.strip_prefix(JOBSERVER));
                 auth.is_some_and(|a| a.bytes().all(|b| b == b',' || b.is_ascii_digit()))
             };
-            let goes = match k {
-                "CARGO_MAKEFLAGS" => numbers(v),
-                _ => [ordinary, read_by_scripts, of_a_session]
-                    .iter()
-                    .any(|f| f(k)),
-            };
-            if goes || for_compilers(k, &targets) {
+            if k == "CARGO_MAKEFLAGS" && !numbers(v) {
+                continue;
+            }
+            let told = made.contains(&&*format!("{k}={v}"));
+            let session = of_a_session(k) || read_by_scripts(k) || for_compilers(k, &[]);
+            let later = session || written.contains(k);
+            let name = OsString::from(format!("${k}"));
+            let asked = later && (known.contains(&name) || self.past.needs.contains(&name));
+            if ordinary(k) || first(k) || told || asked {
                 self.vars.insert(k.into(), v.into());
+            } else if later {
+                self.later.insert(k.into(), v.into());
             }
         }
-        // The program that Cargo starts around rustc is Kiri itself, which only starts rustc there.
-        let wrapper = request.var("RUSTC_WRAPPER").filter(|w| {
-            let path = request.var("PATH");
-            crate::worker::is_this(w, &request.cwd, path)
-        });
-        if let Some(w) = wrapper {
-            let at = executable(request, w)?;
-            self.sent.look(&at)?;
-            let loaded = shared(&self.services.digests, request, [&at]).unwrap_or_default();
-            loaded.iter().for_each(|p| self.sent.give(p));
-            self.vars.insert("KIRI".into(), "off".into());
-        }
-        Ok(())
+        self.past.is_worth(&self.stay())
+    }
+    /// Where it is known which variables others with these tools asked for.
+    fn names(&self) -> Result<Blob> {
+        Blob::of(&("variables", &self.kind))
+    }
+    /// The variables that it never gets.
+    pub fn stay(&self) -> BTreeSet<String> {
+        let unsent = self.unsent().into_iter();
+        let unsent = unsent.filter(|k| !self.later.contains_key(&**k));
+        unsent.map(Cow::into_owned).collect()
     }
     /// The variables that are set here and that the worker does not get. Those of Kiri are
     /// others for every build.
@@ -383,37 +448,66 @@ impl Errand<'_> {
         let unsent = |k: &str| !self.vars.contains_key(k) && !k.starts_with("KIRI");
         names.filter(|k| unsent(k)).collect()
     }
-    /// An error if a variable that stays here can have been read. Only names are told: the value
-    /// may be a token, and others can read the store.
-    pub fn wants(&self, told: &Told) -> Result<()> {
+    /// The variables that it asked for and did not get, which the next run has. An error if one
+    /// of them stays here. Only names are told: the value may be a token, and others can read
+    /// the store.
+    /// If it lacked files or was ended, it can have done something else than here, and only that
+    /// counts which it gets.
+    /// `any`: all that it starts is heard.
+    pub fn wants(&mut self, told: &Told, any: bool, whole: bool) -> Result<Vec<OsString>> {
         let unsent = self.unsent();
-        let Some(any) = unsent.first() else {
-            return Ok(());
-        };
-        let mut names = told.asked.iter().flatten().chain(&told.heard);
-        if let Some(k) = names.find(|k| unsent.contains(k.as_str())) {
-            bail!("it reads a variable that stays here: {k}");
+        if unsent.is_empty() {
+            return Ok(vec![]);
         }
-        if let Some(who) = self.reads_all(told) {
-            bail!(
-                "nobody hears which variables {} reads: {any}",
-                who.display()
-            );
+        // The first time it is rustc, unless it has found the first of them.
+        let mut once = BTreeSet::from(JOBS);
+        let rustc = self.only_hands_on(&self.first) && !self.vars.contains_key(JOBS[0]);
+        let asked = told.asked.iter().flatten();
+        let asked = asked.filter(|k| !(rustc && once.remove(k.as_str())));
+        let names = asked.chain(&told.heard);
+        let names = names.filter(|k| unsent.contains(k.as_str()));
+        let mut wanted: BTreeSet<_> = names.cloned().collect();
+        let mut why = "it reads a variable that stays here".to_owned();
+        if let Some(who) = self.reads_all(told, any) {
+            wanted = unsent.iter().map(|k| k.to_string()).collect();
+            why = format!("nobody hears which variables {} reads", who.display());
         }
-        Ok(())
+        drop(unsent);
+        let mut new = vec![];
+        for k in wanted {
+            let value = self.later.remove(&k);
+            if value.is_none() && !whole {
+                continue;
+            }
+            let value = value.with_context(|| format!("{why}: {k}"))?;
+            new.push(OsString::from(format!("${k}")));
+            self.vars.insert(k, value);
+        }
+        if !new.is_empty() {
+            self.learn(&self.names()?, new.iter().cloned());
+            let few = new.iter().take(5).map(|n| n.to_string_lossy().into_owned());
+            self.lacked.push(few.collect());
+        }
+        Ok(new)
     }
     /// Who can have read all variables at once, or some without being heard.
-    fn reads_all(&self, told: &Told) -> Option<PathBuf> {
-        let first = PathBuf::from(&self.request.program);
+    fn reads_all(&self, told: &Told, any: bool) -> Option<PathBuf> {
+        let first = &self.first;
         // Without the trap nobody can tell whether it did.
         let trapped = told.asked.iter().flatten().any(|n| n == asked::SET);
-        if !trapped {
-            return Some(first);
+        if told.all || !trapped {
+            return Some(first.clone());
         }
-        if let Some(p) = told.unheard.first() {
+        let others = self.others(told);
+        // What a linker reads is known, so rustc's own one need not be heard.
+        let known = |p: &Path| self.only_hands_on(first) && !others.contains(&p);
+        let mut unheard = told.unheard.iter().map(Path::new);
+        if let Some(p) = unheard.find(|p| !known(p)) {
             return Some(p.into());
         }
-        // A macro can do in rustc what it likes.
+        // A macro can do in rustc what it likes, and is heard only in the first program.
+        let later = told.started.iter().skip(1);
+        let deaf = !self.only_hands_on(first) || { later }.any(|[p, _]| self.is_rustc(p));
         let macros = |p: &&OsString| {
             let p = Path::new(p);
             p.extension() == Some(OsStr::new("so"))
@@ -421,38 +515,41 @@ impl Errand<'_> {
                 && p.is_file()
                 && self.own.iter().any(|d| p.starts_with(d))
         };
-        if let Some(p) = told.looked.iter().find(macros) {
+        if let Some(p) = told.looked.iter().filter(|_| deaf).find(macros) {
             return Some(p.into());
         }
-        // What a compiler starts is a part of it.
-        let mut parts = BTreeSet::new();
+        others
+            .into_iter()
+            .find(|p| !any || self.can_read_all(p, told))
+            .map(Into::into)
+    }
+    /// What it started, or what that started, that is no compiler. What a compiler starts is a part
+    /// of it.
+    pub fn others<'t>(&self, told: &'t Told) -> Vec<&'t Path> {
+        let (mut parts, mut others) = (BTreeSet::new(), vec![]);
         for [p, by] in &told.started {
-            if self.only_hands_on(p)
-                || by != &first && (self.only_hands_on(by) || parts.contains(by))
-            {
+            let part = *by != self.first && (self.only_hands_on(by) || parts.contains(by));
+            if part || self.only_hands_on(p) {
                 parts.insert(p);
-            } else if *p != first && self.can_read_all(p, told) {
-                return Some(p.into());
+            } else if *p != self.first {
+                others.push(&**p);
             }
         }
-        None
+        others
     }
     /// A compiler, or a part of one.
-    fn only_hands_on(&self, p: &Path) -> bool {
-        let compilers = self.compilers.as_ref();
-        compilers.is_some_and(|c| c.contains(p)) || p.starts_with(self.sys.join("lib"))
+    pub fn only_hands_on(&self, p: &Path) -> bool {
+        self.compilers.contains(p) || p.starts_with(self.sys.join("lib"))
+    }
+    fn is_rustc(&self, p: &Path) -> bool {
+        let rustc = self.sys.join("bin/rustc").canonicalize();
+        rustc.is_ok_and(|r| r == p) || *p == self.first && self.only_hands_on(p)
     }
     /// Whether it or a library of it can take all variables at once. The C library has them.
     fn can_read_all(&self, p: &Path, told: &Told) -> bool {
         // One that is not here was looked at there.
-        if told.made.contains(p.as_os_str()) {
-            return false;
-        }
-        let libraries = shared(&self.services.digests, self.request, [&p.to_owned()]);
-        let Ok(libraries) = libraries else {
-            return true;
-        };
-        asked::takes_all(p) || libraries.iter().any(|l| asked::takes_all(l))
+        let looked = told.made.contains(p.as_os_str());
+        told.takes.contains(p.as_os_str()) || !looked && asked::takes_all(p)
     }
     /// An error if a program that is no compiler can have seen by something else that it is not
     /// on this machine.
@@ -471,10 +568,15 @@ impl Errand<'_> {
     /// order. An error if this one had it already.
     pub fn lists_alike(&mut self, told: &Told, whole: bool) -> Result<Vec<OsString>> {
         let mut new = vec![];
+        // Where rustc looks for libraries. It sorts what it finds.
+        let known = self.listed.iter().map(PathBuf::as_path).chain([self.sys]);
+        let known: Vec<_> = known.map(|d| self.sent.real(d)).collect();
         for [by, dir, names] in &told.listed {
             let at = self.sent.real(Path::new(dir));
-            // What it made itself has another order every time.
-            if self.only_hands_on(Path::new(by)) || self.is_written(&dir_of(dir)) {
+            let rustc = self.only_hands_on(Path::new(by));
+            let known = rustc && (known.contains(&at) || at.starts_with(&known[known.len() - 1]));
+            // What it made itself has another order every time. That may be gone.
+            if known || !at.is_dir() || self.is_written(&dir_of(dir)) {
                 continue;
             }
             let here = fs::read_dir(&at).into_iter().flatten().flatten();
@@ -490,8 +592,6 @@ impl Errand<'_> {
             }
         }
         if !new.is_empty() {
-            let shared = new.iter().filter(|p| self.is_shared(Path::new(p)));
-            self.learn(&self.tools, shared.cloned());
             let few = new.iter().take(5);
             let few = few.map(|p| p.to_string_lossy().into_owned());
             self.lacked.push(few.collect());
@@ -507,6 +607,7 @@ fn dir_of(dir: &OsStr) -> OsString {
 fn read_by_scripts(k: &str) -> bool {
     let names = [
         "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_MAKEFLAGS",
         "DEBUG",
         "HOST",
         "NUM_JOBS",

@@ -118,12 +118,7 @@ mod tests {
                 args: vec!["-vV".into()],
                 cwd: "/".into(),
                 env: vars.map(|(k, v)| (k.into(), v)).into(),
-                script: false,
-                doctest: None,
-                id: String::new(),
-                watch: None,
-                announced: false,
-                part: false,
+                ..Request::default()
             }
         };
         let found = Some(rustc.clone());

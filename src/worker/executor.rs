@@ -1,6 +1,7 @@
 //! Running a command and handing its outcome to Cargo.
 use super::{
     kinds::{doctest, launcher},
+    remote,
     rustc::operand,
 };
 use crate::process::Process;
@@ -10,8 +11,9 @@ use std::{
     collections::BTreeMap,
     env,
     ffi::{OsStr, OsString},
+    fs,
     io::{self, BufRead, BufReader, Write},
-    os::unix::process::ExitStatusExt,
+    os::unix::process::{parent_id, ExitStatusExt},
     panic::resume_unwind,
     path::{Path, PathBuf},
     process::{self, Command, ExitStatus, Stdio},
@@ -22,7 +24,7 @@ use std::{
 
 /// A command to run as it is. Everything the worker knows about it is in here, not in
 /// the worker's own process, which may serve other commands too.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Request {
     pub program: OsString,
     #[serde(with = "texts")]
@@ -42,6 +44,8 @@ pub struct Request {
     pub announced: bool,
     /// The Cargo of the `kiri` command started it, so its result is a part of what that builds.
     pub part: bool,
+    /// The folder that Cargo runs in, or whoever started this process.
+    pub cargo: Option<PathBuf>,
 }
 /// An argument or a variable. serde writes each byte of an `OsString` as a number, and every
 /// compile sends all of them to the session and back and makes keys from them.
@@ -115,9 +119,12 @@ impl Request {
             cwd: env::current_dir()?,
             env: env::vars_os().collect(),
             id: format!("{}-{}", process::id(), now.as_nanos()),
-            watch: None,
-            announced: false,
-            part: false,
+            // Only `remote` needs it. On a worker the question itself would be another one than here.
+            cargo: remote::wanted()
+                .then(|| fs::read_link(format!("/proc/{}/cwd", parent_id())).ok())
+                .flatten()
+                .filter(|p| p.to_str().is_some()),
+            ..Self::default()
         })
     }
     /// The command that the user gave, for Cargo.
@@ -127,12 +134,7 @@ impl Request {
             args: args.to_vec(),
             cwd: env::current_dir()?,
             env: env::vars_os().collect(),
-            script: false,
-            doctest: None,
-            id: String::new(),
-            watch: None,
-            announced: false,
-            part: false,
+            ..Self::default()
         })
     }
     pub fn var(&self, name: impl AsRef<OsStr>) -> Option<&OsStr> {

@@ -228,12 +228,7 @@ mod tests {
             args: args.split_whitespace().map(Into::into).collect(),
             cwd: cwd.into(),
             env,
-            script: false,
-            doctest: None,
-            id: String::new(),
-            watch: None,
-            announced: false,
-            part: false,
+            ..Request::default()
         }
     }
     /// Counts how often the command ran.

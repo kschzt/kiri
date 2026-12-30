@@ -406,12 +406,8 @@ mod tests {
             args: args.split(' ').map(Into::into).collect(),
             cwd: "/w".into(),
             env: Default::default(),
-            script: false,
             doctest: Some(stdin.unwrap_or_default().into()),
-            id: String::new(),
-            watch: None,
-            announced: false,
-            part: false,
+            ..Request::default()
         };
         parse(&Digests::new(None), &request)
     }

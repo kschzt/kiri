@@ -1,5 +1,5 @@
 //! A compile on a worker.
-use super::{environment, messages, needed, quote, tried, Errand, Order};
+use super::{messages, needed, quote, tried, Errand, Order, Past};
 use crate::{
     execution::client::Client,
     worker::{
@@ -19,6 +19,7 @@ use memchr::memmem;
 use serde_json::Value;
 use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
+    env::consts::DLL_EXTENSION,
     ffi::{OsStr, OsString},
     fs, io,
     os::unix::fs::PermissionsExt,
@@ -49,7 +50,12 @@ pub struct Compile<'a> {
     pub split: bool,
 }
 impl Compile<'_> {
-    pub async fn run(&self, client: &Client, services: &Services) -> Result<(Run, Value)> {
+    pub async fn run(
+        &self,
+        client: &Client,
+        services: &Services,
+        past: Past,
+    ) -> Result<(Run, Value)> {
         let (request, u, sys) = (self.request, self.unit, self.sys);
         let real = executable(request, &request.program)?.canonicalize()?;
         let rustc = sys.join("bin/rustc");
@@ -78,11 +84,12 @@ impl Compile<'_> {
         listed.extend(u.dependency.iter().cloned());
         listed.extend(u.search.iter().map(|(_, dir)| dir.clone()));
         let mut errand = Errand::new(client, services, request, sys, key, tools, parts)?;
+        errand.past = past;
         // The linker's own parts can be in the user's folder too.
         let own = trees.iter().chain(&listed).chain(linkers).chain([&u.cwd]);
         errand.belongs(own.cloned().collect());
         // Whoever can read the store has these already, in the output of the script.
-        errand.vars = environment(request, &self.made);
+        errand.variables(&self.made, |_| false)?;
         for t in trees
             .iter()
             .chain([&sys.join("lib/rustlib/src/rust/library")])
@@ -124,6 +131,17 @@ impl Compile<'_> {
         errand.listed = listed;
 
         let first = clippy.as_ref().unwrap_or(&rustc).canonicalize()?;
+        let compilers = [&first, &rustc].into_iter().chain(linkers);
+        errand.compilers = compilers.filter_map(|p| p.canonicalize().ok()).collect();
+        errand.first = first;
+        let crates = self.crates.iter().filter_map(|p| p.canonicalize().ok());
+        errand.libraries = crates.collect();
+        // A macro can start any program.
+        let shared_library = |p: &PathBuf| p.extension() == Some(OsStr::new(DLL_EXTENSION));
+        let any = self.crates.iter().any(shared_library);
+        if any {
+            errand.as_here(request.var("OUT_DIR").map(Path::new))?;
+        }
         let mut order = Order {
             words: self.words(clippy.into_iter().chain([rustc]))?,
             out: &u.out,
@@ -138,10 +156,9 @@ impl Compile<'_> {
             },
             after: &self.after(),
             hears: true,
-            own: false,
+            any,
         };
-        let (done, told) = errand.run(&mut order, |_, _| BTreeSet::new()).await?;
-        errand.heard(&told, &first, linkers)?;
+        let (done, _) = errand.run(&mut order).await?;
         let began = Instant::now();
         let made = tempfile::tempdir_in(&u.out)?;
         let debug = done.names().filter(|n| u.debug_file(n));

@@ -433,12 +433,7 @@ mod tests {
             args: vec![],
             cwd: cwd.into(),
             env: env.into_iter().collect(),
-            script: false,
-            doctest: None,
-            id: String::new(),
-            watch: None,
-            announced: false,
-            part: false,
+            ..Request::default()
         }
     }
     #[test]

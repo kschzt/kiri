@@ -69,11 +69,25 @@ SCRIPTS = {
         println!("cargo::warning={:o} {:?}", m.permissions().mode(), m.modified().unwrap());''',
     # The system's files have another mode there.
     'copies_system': 'fs::copy("/etc/os-release", out("sc_system")).unwrap();',
+    # Through what Cargo starts around rustc, if there is something.
     'probes': '''
         let rustc = env::var("RUSTC").unwrap();
+        let probe = || match env::var("RUSTC_WRAPPER") {
+            Ok(w) => { let mut c = Command::new(w); c.arg(&rustc); c }
+            Err(_) => Command::new(&rustc),
+        };
         fs::write(out("probe.rs"), "pub const V: Option<&str> = option_env!(\\"SC_FLAG\\");").unwrap();
-        run(Command::new(&rustc).args(["--crate-type=lib", "--emit=metadata", "-o"]).arg(out("sc_probe")).arg(out("probe.rs")));
-        println!("cargo::warning={}", said(Command::new(&rustc).arg("-vV")));''',
+        run(probe().args(["--crate-type=lib", "--emit=metadata", "-o"]).arg(out("sc_probe")).arg(out("probe.rs")));
+        println!("cargo::warning={}", said(probe().arg("-vV")));''',
+    # Files of another package, of which each names the next.
+    'fetched': '''
+        let (mut at, mut n) = ("0".to_owned(), 0);
+        while at != "end" {
+            let far = Path::new(&env::var("CARGO_HOME").unwrap()).join("registry/src/index/far-1.0.0/src");
+            at = fs::read_to_string(far.join(at)).unwrap();
+            n += 1;
+        }
+        println!("cargo::warning={n}");''',
     # A name that Cargo is told, and one that it is not.
     'declares_it': '''
         println!("cargo::rerun-if-env-changed=SC_TOKEN");
@@ -82,6 +96,14 @@ SCRIPTS = {
     'takes_all': 'println!("cargo::warning={}", env::vars().filter(|v| v.0.starts_with("SC_")).count());',
     # A tool that only this machine has under this name.
     'finds': 'println!("cargo::warning={}", said(&mut Command::new("make")));',
+    # Files of the user's, of which each names the next: more than there are attempts.
+    'chain': '''
+        let mut at = "0".to_owned();
+        while at != "end" { at = fs::read_to_string(Path::new(&env::var("HOME").unwrap()).join("chain").join(at)).unwrap(); }''',
+    'home': '''
+        let home = PathBuf::from(env::var("CARGO_HOME").unwrap());
+        let read = |n: &str| fs::read_to_string(home.join(n)).map_or(0, |t| t.len());
+        println!("cargo::warning={} {}", read("note"), read("config.toml"));''',
     'pipes': 'println!("cargo::warning={}", said(Command::new("tac").arg("Cargo.toml")));',
     'shells': 'println!("cargo::warning={}", said(Command::new("sh").args(["-c", "echo $(id -u) $(id -g) $SC_FLAG"])));',
     # What `make install` does, and what asks about disks and attributes on the way.
@@ -160,13 +182,13 @@ MORE = {
     **{f'lists_more/many/a_long_name_of_a_file_{n}': '' for n in range(3000)},
 }
 # These ask what a worker cannot answer, or do there what it cannot bring here.
-HERE = {'writes_above', 'writes_by_link', 'works', 'copies_system', 'leaves', 'writes', 'closed', 'tuned', 'tuned_by_file', 'host', 'first', 'group', 'lists_more'}
+HERE = {'chain', 'writes_above', 'writes_by_link', 'works', 'copies_system', 'leaves', 'writes', 'closed', 'tuned', 'tuned_by_file', 'host', 'first', 'group', 'lists_more'}
 WRITTEN = {'writes_above': 'sc_above', 'writes_by_link': 'sc_by_link'}
 # With variables of the user that stay here.
-UNHEARD = {'archives', 'installs', 'names_it', 'declares_it', 'asks_it', 'takes_all', 'shells', 'becomes', 'hears_tool', 'silent', 'probes', 'waits', 'finds'}
+UNHEARD = {'chain', 'archives', 'installs', 'names_it', 'declares_it', 'asks_it', 'takes_all', 'shells', 'becomes', 'hears_tool', 'silent', 'probes', 'waits', 'finds'}
 FILES.clear()
 DEPENDS.clear()
-FILES['Cargo.toml'] = '[workspace]\nresolver = "2"\nmembers = ["*"]\nexclude = ["target", "odd", "m_broken"]\n'
+FILES['Cargo.toml'] = '[workspace]\nresolver = "2"\nmembers = ["*"]\nexclude = ["target", "odd", ".cargo", "m_broken"]\n'
 # `Workspace` puts something of its own in here.
 FILES['m_broken/file'] = ''
 for name, text in SCRIPTS.items():
@@ -209,10 +231,17 @@ def received(folder, words):
 
 with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
     top = Path(top).resolve()
+    # As in a home that is closed to others.
+    (top / 'private').mkdir(mode=0o700)
+    worker = Path(shutil.copy2(worker, top / 'private/kiri'))
     ws = Workspace(top, worker, sdk, url, instance)
+    for n in range(12):
+        ws.write(f'../chain/{n}', str(n + 1) if n < 11 else 'end')
     for name, text in MORE.items():
         ws.write(name, text)
     (ws.root / 'odd/to_linked').symlink_to('../linked/data.txt')
+    # Nobody may write to this one.
+    (ws.root / 'linked/src').chmod(0o555)
     for n, (path, mode) in enumerate((('odd/kept/sub/y', 0o664), ('odd/kept/sub', 0o2750), ('odd/kept', 0o750),
                                       ('archives/own/sub/x', 0o755), ('archives/own/sub', 0o775), ('archives/own', 0o750))):
         (ws.root / path).chmod(mode)
@@ -229,6 +258,9 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
     ws.write('../out/private/key', TOKEN)
     (top / 'out/private/key').chmod(0o600)
     (top / 'closed_to_all').mkdir(mode=0)
+    ws.write('../cargo/registry/src/index/far-1.0.0/Cargo.toml', '')
+    for n in range(12):
+        ws.write(f'../cargo/registry/src/index/far-1.0.0/src/{n}', str(n + 1) if n < 11 else 'end')
     (top / 'bin').mkdir()
 
     def tool(says):
@@ -272,7 +304,7 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
     for folder in kept_in:
         assert not received(folder, {TOKEN}), 'the service has the private file'
     assert rounds['works'] < 8000, rounds
-    words = {'writes_above': 'writes to', 'writes_by_link': 'writes to', 'works': '/proc/cpuinfo', 'copies_system': 'nobody may write', 'leaves': 'goes on', 'writes': 'writes to', 'closed': 'may not look', 'tuned': 'processor', 'tuned_by_file': 'processor',
+    words = {'chain': 'it lacked files in ', 'writes_above': 'writes to', 'writes_by_link': 'writes to', 'works': '/proc/cpuinfo', 'copies_system': 'nobody may write', 'leaves': 'goes on', 'writes': 'writes to', 'closed': 'may not look', 'tuned': 'processor', 'tuned_by_file': 'processor',
              'host': '/proc/cpuinfo', 'first': '/comm', 'group': 'how much of the machine', 'lists_more': 'lists'}
     for name in HERE:
         assert words[name] in told[name], (name, told[name])
@@ -311,10 +343,46 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
     proxy = proxy and Path(proxy).with_name('rustc')
     if proxy and proxy.exists():
         homes = subprocess.run([proxy.with_name('rustup'), 'show', 'home'], capture_output=True, text=True).stdout.strip()
+        proxied = {'RUSTC': str(proxy), 'RUSTUP_HOME': homes, 'RUSTUP_TOOLCHAIN': sdk.parent.name}
+        # It has run here before, faster than a second attempt would be. So a later build has all files.
+        for _ in range(4):
+            renew(['probes'])
+            code, messages, _, _ = ws.build(remote=True, only=packages(['probes']), **path | proxied)
+            assert code == 0, messages
         renew(['probes'])
-        same(['probes'], set(), RUSTC=str(proxy), RUSTUP_HOME=homes, RUSTUP_TOOLCHAIN=sdk.parent.name)
+        same(['probes'], set(), **proxied)
     else:
         print('no rustup here, so its rustc is not tried', file=sys.stderr)
+
+    # What it lacked is known the next time, and a run that is slower than here ends.
+    for _ in range(4):
+        renew(['chain'])
+        time.sleep(2.1)
+        code, messages, _, rows = ws.build(remote=True, only=packages(['chain']))
+        assert code == 0, messages
+        told, = (r for r in rows if r.get('package') == 'chain' and r['phase'].startswith('script_remote'))
+        if told['phase'] == 'script_remote':
+            break
+        assert 'in 1 runs' in told['reason'], told
+    assert told['phase'] == 'script_remote' and told['rounds'] == 1, told
+    # And one that no worker can run is not sent every time.
+    for again in (False, True):
+        renew(['first'])
+        _, told, _ = same(['first'], {'first'})
+        assert '/comm' in told['first'] and told['first'].startswith('not tried again yet: ') >= again, told
+
+    # Cargo's home in the project, in the package itself, and with a secret in its settings.
+    ws.write('.env', aside := str(uuid.uuid4()))
+    for home, secret, here in (('.cargo', '', set()), ('home/.cargo', '', set()), ('.cargo', f'[registry]\ntoken = "{TOKEN}"\n', {'home'})):
+        ws.write(f'{home}/note', 'note')
+        ws.write(f'{home}/credentials.toml', f'[registry]\ntoken = "{TOKEN}"\n')
+        ws.write(f'{home}/config.toml', '[net]\nretry = 3\n' + secret)
+        renew(['home'])
+        same(['home'], here, CARGO_HOME=str(ws.root / home))
+        shutil.rmtree(ws.root / home)
+        for folder in kept_in:
+            found = received(folder, {TOKEN, aside})
+            assert not found, f'the service has the token: {TOKEN in found}, another file: {aside in found}'
 
     # Edits: each result is a new one, and an old one comes back with the old input.
     only = packages(['native', 'finds', 'lists'])

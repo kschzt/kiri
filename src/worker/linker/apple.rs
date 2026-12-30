@@ -152,12 +152,7 @@ mod tests {
                 args: args.split_whitespace().map(Into::into).collect(),
                 cwd: "/".into(),
                 env: [("PATH".into(), path.into())].into(),
-                script: false,
-                doctest: None,
-                id: String::new(),
-                watch: None,
-                announced: false,
-                part: false,
+                ..Request::default()
             };
             seen(FALLBACK, &request, Path::new(driver))
         };
