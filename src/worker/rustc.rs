@@ -156,6 +156,8 @@ fn known_codegen(o: &str) -> bool {
         | "extra-filename"
         | "opt-level"
         | "embed-bitcode"
+        // See `known_unstable`.
+        | "embed-metadata"
         | "debug-assertions"
         | "overflow-checks"
         | "strip"
@@ -216,6 +218,7 @@ fn shows_folders(raw: &[OsString], kinds: &[&str], links: bool) -> bool {
         | "overflow-checks"
         | "panic"
         | "embed-bitcode"
+        | "embed-metadata"
         | "lto"
         | "linker-plugin-lto"
         | "prefer-dynamic"
@@ -245,7 +248,8 @@ fn shows_folders(raw: &[OsString], kinds: &[&str], links: bool) -> bool {
         && !(links && debug)
 }
 /// With `embed-metadata=no` the metadata is only in the file beside the library. Cargo
-/// then names both files for each dependency, so both are in the key.
+/// then names both files for each dependency, so both are in the key. It was a `-Z`
+/// option before it became a `-C` one.
 fn known_unstable(o: &str) -> bool {
     o.starts_with("threads=") || o.starts_with("embed-metadata=")
 }
@@ -562,9 +566,11 @@ mod tests {
             elsewhere.unwrap().target.unwrap(),
             "x86_64-unknown-linux-musl"
         );
-        let apart = "-Z embed-metadata=no --extern b=/t/libb.rlib --extern b=/t/libb.rmeta";
-        let u = of(&format!("{base} {apart}")).unwrap();
-        assert_eq!(u.externs.len(), 2);
+        for option in ["-Z", "-C"] {
+            let both = "--extern b=/t/libb.rlib --extern b=/t/libb.rmeta";
+            let u = of(&format!("{base} {option} embed-metadata=no {both}")).unwrap();
+            assert_eq!(u.externs.len(), 2);
+        }
         assert!(of(&format!("{base} --extern b=/t/b.rlib --extern b=/u/b.rlib")).is_err());
         let link = base.replace(",metadata", "");
         let kind = |k| of(&link.replace("type lib", k));
