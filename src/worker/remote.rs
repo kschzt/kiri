@@ -144,8 +144,6 @@ const HEARD: &str = "heard";
 const MADE: &str = "made";
 const UNHEARD: &str = "unheard";
 const ALL: &str = "all";
-/// Names the library that every program on the worker loads, if that is wanted.
-#[cfg(target_os = "linux")]
 /// The names in folders in their order here, for `watch`.
 const ORDER: &str = "/.kiri/order";
 /// What `uname` says here, for `watch`.
@@ -154,6 +152,8 @@ const MACHINE: &str = "/.kiri/machine";
 const GROUPS: &str = "/.kiri/groups";
 /// What `statfs` says of OUT_DIR, for `watch`.
 const DISK: &str = "/.kiri/disk";
+/// Names the library that every program on the worker loads, if that is wanted.
+#[cfg(target_os = "linux")]
 const PRELOAD: &str = "/.kiri/preload";
 /// The option in CARGO_MAKEFLAGS with the numbers of the open pipe.
 const JOBSERVER: &str = "--jobserver-auth=";
