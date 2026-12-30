@@ -125,7 +125,7 @@ impl Action for Script {
     }
     fn selector(&self) -> Result<Selector> {
         let mut noted = self.noted.clone();
-        let vars = noted.group(&self.given, Group::Script, |_| true);
+        let vars = noted.group(&self.given, Group::Script);
         // Another script's metadata names files it made or found. Cargo runs this
         // script again whenever that one ran again, so look at those files.
         let (mut names, mut upstream) = (BTreeSet::new(), Vec::new());

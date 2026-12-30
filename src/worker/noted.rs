@@ -164,14 +164,13 @@ impl Noted {
         let values = names.iter().map(value).collect();
         self.note(values, |l, _| l.vars.extend(names))
     }
-    /// All of a group that `count` and have a value.
+    /// All of a group that have a value.
     pub fn group<'a>(
         &self,
         request: &'a Request,
         group: Group,
-        count: impl Fn(&str) -> bool,
     ) -> Known<Vec<(Text<'a>, Text<'a>)>> {
-        let has = |k: &OsStr| k.to_str().is_none_or(|k| group.has(k) && count(k));
+        let has = |k: &OsStr| k.to_str().is_none_or(|k| group.has(k));
         Known(request.variables(has))
     }
     pub fn compiler(

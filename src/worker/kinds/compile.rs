@@ -578,7 +578,7 @@ fn asked(
 ) -> Result<Known<Blob>> {
     // Source-level env!() reads are listed in the depfile and bound by value; product()
     // adds those a proc macro commonly reads.
-    let vars = noted.group(request, Group::Compiler, |_| true);
+    let vars = noted.group(request, Group::Compiler);
     // Those of a doctest name the folder that is for it alone; see doctest::Names.
     let args = if unit.alone { &[][..] } else { &request.args };
     // The width of the terminal only changes how messages are wrapped.
@@ -617,6 +617,7 @@ fn clippy(
     let files = there
         .map(|p| Ok((digests.of(p)?, p)))
         .collect::<Result<Vec<_>>>()?;
+    // The key of the whole request has both groups, and the command tells what it names.
     noted::key_in(places, &(noted.files(&all, files), given(vars)))
 }
 /// Where Clippy looks for its configuration: it goes up from the real folder.
