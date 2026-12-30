@@ -213,6 +213,8 @@ pub fn shared<'a>(
 ) -> Result<BTreeSet<PathBuf>> {
     let search = request.var("LD_LIBRARY_PATH").map(Text::from);
     let (mut loaded, mut new) = (BTreeSet::new(), Vec::new());
+    // What `ldd` says about a file that it gets twice would count for one of them only.
+    let files: BTreeSet<_> = files.into_iter().collect();
     for f in files {
         let m = fs::metadata(f)?;
         let name = Blob::of(&("ldd/1", f, stamp(&m), &search))?;
