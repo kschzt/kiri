@@ -1229,14 +1229,14 @@ fn a_signal_to_kiri_alone_ends_everything() {
 fn with_session(c: &mut Command, app: &Path) -> (Child, i32) {
     let (bin, go) = (app.with_file_name("bin"), app.with_file_name("go"));
     let _ = fs::remove_file(&go);
-    let (wait, cargo) = (go.display(), std::env::var("CARGO").unwrap());
+    let (wait, path) = (go.display(), std::env::var("PATH").unwrap());
     script(
         &bin.join("cargo"),
         &format!(
-            "#!/bin/sh\nwhile [ ! -e '{wait}' ]; do sleep 0.02; done\nexec '{cargo}' \"$@\"\n"
+            "#!/bin/sh\nwhile [ ! -e '{wait}' ]; do sleep 0.02; done\nPATH='{path}'\nexec cargo \"$@\"\n"
         ),
     );
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let path = format!("{}:{path}", bin.display());
     let child = c.env("PATH", path).spawn().unwrap();
     let mut session = None;
     eventually("no session", || {
