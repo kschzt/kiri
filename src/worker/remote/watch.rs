@@ -61,6 +61,7 @@ pub fn run(args: &[OsString]) -> io::Result<i32> {
     let mut seen = Seen {
         orders: orders(super::ORDER.as_ref()),
         machine: fs::read(super::MACHINE).ok(),
+        groups: fs::read(super::GROUPS).ok(),
         ..Seen::default()
     };
     let began = Instant::now();
@@ -192,6 +193,8 @@ struct Seen {
     orders: HashMap<OsString, HashMap<OsString, usize>>,
     /// What `uname` says on the user's machine, if that was sent.
     machine: Option<Vec<u8>>,
+    /// The numbers of the user's groups there, if they were sent.
+    groups: Option<Vec<u8>>,
     /// Processes in a call after which the answer is changed.
     waits: HashMap<i32, Answer>,
     /// It has made links. The user's machine does not know where those lead.
@@ -488,6 +491,8 @@ enum Answer {
     /// Of which folder, and how many names there are.
     List(OsString, usize, u64),
     Machine(u64),
+    /// For how many there is room.
+    Groups(u64, u64),
 }
 impl Seen {
     fn call(&mut self, pid: i32) {
@@ -584,6 +589,10 @@ impl Seen {
                 self.waits.insert(pid, Answer::Machine(args[0]));
                 true
             }
+            libc::SYS_getgroups if self.groups.is_some() => {
+                self.waits.insert(pid, Answer::Groups(args[0], args[1]));
+                true
+            }
             libc::SYS_socket => args[0] as i32 == libc::AF_UNIX,
             // To the other end, not to an address.
             libc::SYS_sendto => args[4] == 0,
@@ -629,6 +638,20 @@ impl Seen {
                 let memory = writable_memory(pid);
                 if !memory.is_some_and(|m| m.write_all_at(machine, at).is_ok()) {
                     self.strange(pid, "it asks for the name of the machine");
+                }
+            }
+            Some(Answer::Groups(room, at)) => {
+                let groups = self.groups.as_deref().unwrap_or_default();
+                let count = groups.len() / 4;
+                let told = match room as i32 {
+                    0 => returns(pid, count as i64),
+                    room if room < count as i32 => returns(pid, -i64::from(libc::EINVAL)),
+                    _ => writable_memory(pid)
+                        .and_then(|m| m.write_all_at(groups, at).ok())
+                        .and_then(|()| returns(pid, count as i64)),
+                };
+                if told.is_none() {
+                    self.strange(pid, "it asks for the groups of the user");
                 }
             }
             None => {}
@@ -1070,6 +1093,24 @@ fn long(pid: i32, mut at: u64) -> Option<String> {
             return Some(String::from_utf8_lossy(&all).into_owned());
         }
     }
+}
+/// Let the call that `pid` has just made return this.
+fn returns(pid: i32, value: i64) -> Option<()> {
+    // Safety: all zeros is one of its values.
+    let mut all: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+    let mut place = libc::iovec {
+        iov_base: (&raw mut all).cast(),
+        iov_len: size_of_val(&all),
+    };
+    let (kind, at) = (libc::NT_PRSTATUS as usize, (&raw mut place) as usize);
+    ptrace(libc::PTRACE_GETREGSET as _, pid, kind, at).ok()?;
+    #[cfg(target_arch = "x86_64")]
+    let result = &mut all.rax;
+    #[cfg(target_arch = "aarch64")]
+    let result = &mut all.regs[0];
+    *result = value as u64;
+    ptrace(libc::PTRACE_SETREGSET as _, pid, kind, at).ok()?;
+    Some(())
 }
 fn writable_memory(pid: i32) -> Option<File> {
     let memory = format!("/proc/{pid}/mem");

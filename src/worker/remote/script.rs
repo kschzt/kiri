@@ -3,7 +3,8 @@
 //! A script that does not find a tool or a header often goes on and builds something else, so a
 //! run counts only if the worker had all that the script looked for.
 use super::{
-    listing, looked_for, needed, ordinary, quote, Errand, Order, Told, JOBSERVER, MACHINE, NEEDED,
+    listing, looked_for, needed, ordinary, quote, Errand, Order, Told, GROUPS, JOBSERVER, MACHINE,
+    NEEDED,
 };
 use crate::{
     execution::client::Client,
@@ -18,7 +19,7 @@ use crate::{
     },
     Blob,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 use std::{
     borrow::Cow,
@@ -32,7 +33,7 @@ use std::{
 
 /// A run that lacks something mostly ends early, and a script can start tools one after the
 /// other of which none is known.
-const ROUNDS: u32 = 5;
+const ROUNDS: u32 = 10;
 /// The worker shows the one of this machine.
 pub const FILESYSTEMS: &str = "/proc/filesystems";
 /// The list for `super::own`, on the worker.
@@ -97,18 +98,22 @@ impl Script<'_> {
         let compilers = compilers.into_keys().chain([rustc]);
         let mut compilers: BTreeSet<_> = compilers.filter_map(|p| p.canonicalize().ok()).collect();
         compilers.insert(sys.join("bin/rustc").canonicalize()?);
+        // With `KIRI=off` it only starts rustc.
+        compilers.insert(env::current_exe()?.canonicalize()?);
         errand.compilers = Some(compilers);
         errand.writes.push(self.out.join(""));
 
-        let list = errand.tmp.path().join("files");
-        fs::write(&list, modes(&errand.sent, &self.trees)?)?;
-        errand.extra.insert(FILES.into(), list);
-        let list = errand.tmp.path().join("filesystems");
-        fs::copy(FILESYSTEMS, &list)?;
-        errand.extra.insert("/.kiri/filesystems".into(), list);
-        let list = errand.tmp.path().join("machine");
-        fs::write(&list, machine()?)?;
-        errand.extra.insert(MACHINE.into(), list);
+        let given = [
+            (FILES, modes(&errand.sent, &self.trees)?),
+            ("/.kiri/filesystems", fs::read(FILESYSTEMS)?),
+            (MACHINE, machine()?),
+            (GROUPS, groups()?),
+        ];
+        for (at, text) in given {
+            let from = errand.tmp.path().join(at.rsplit('/').next().unwrap_or(at));
+            fs::write(&from, text)?;
+            errand.extra.insert(at.into(), from);
+        }
         let text = |p: &OsString| p.to_str().map(quote).context("non-UTF-8 argument");
         let words = [&request.program].into_iter().chain(&request.args);
         let mut order = Order {
@@ -133,6 +138,14 @@ impl Script<'_> {
         (self.install)(stage.dir())?;
         Ok((done.finished(), errand.facts))
     }
+}
+/// The answer of `getgroups` as programs get it.
+fn groups() -> Result<Vec<u8>> {
+    let mut all = vec![0; unsafe { libc::getgroups(0, std::ptr::null_mut()) }.max(0) as usize];
+    // Safety: there is room for as many.
+    let count = unsafe { libc::getgroups(all.len() as i32, all.as_mut_ptr()) };
+    ensure!(count == all.len() as i32, "no groups");
+    Ok(all.into_iter().flat_map(u32::to_ne_bytes).collect())
 }
 /// The answer of `uname` as programs get it.
 fn machine() -> Result<Vec<u8>> {
@@ -445,22 +458,38 @@ impl Errand<'_> {
                 by.display()
             );
         }
+        Ok(())
+    }
+    /// The folders that a program found in another order than here, which the next run has in this
+    /// order. An error if this one had it already.
+    pub fn lists_alike(&mut self, told: &Told, whole: bool) -> Result<Vec<OsString>> {
+        let mut new = vec![];
         for [by, dir, names] in &told.listed {
+            let at = self.sent.real(Path::new(dir));
             // What it made itself has another order every time.
             if self.only_hands_on(Path::new(by)) || self.is_written(&dir_of(dir)) {
                 continue;
             }
-            let here = fs::read_dir(self.sent.real(Path::new(dir)));
-            let here = here.into_iter().flatten().flatten();
-            let here = here.map(|e| e.file_name());
-            ensure!(
-                listing(here) == *names,
-                "{} lists {}, which has another order there",
-                by.display(),
-                dir.display()
-            );
+            let here = fs::read_dir(&at).into_iter().flatten().flatten();
+            if listing(here.map(|e| e.file_name())) == *names {
+                continue;
+            }
+            if !self.ordered.contains(&at) {
+                self.sent.look(dir_of(dir))?;
+                new.push(dir_of(dir));
+            } else if whole {
+                let (by, dir) = (by.display(), dir.display());
+                bail!("{by} lists {dir}, which has another order there");
+            }
         }
-        Ok(())
+        if !new.is_empty() {
+            let shared = new.iter().filter(|p| self.is_shared(Path::new(p)));
+            self.learn(&self.tools, shared.cloned());
+            let few = new.iter().take(5);
+            let few = few.map(|p| p.to_string_lossy().into_owned());
+            self.lacked.push(few.collect());
+        }
+        Ok(new)
     }
 }
 /// With a slash at the end, as OUT_DIR itself is written to.
@@ -572,6 +601,7 @@ fn of_a_session(k: &str) -> bool {
     ];
     let sets = [
         "CARGO_BUILD_",
+        "CARGO_NET_",
         "CARGO_PROFILE_",
         "CARGO_TARGET_",
         "CARGO_TERM_",
