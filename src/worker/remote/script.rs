@@ -354,19 +354,22 @@ impl Errand<'_> {
                     .map(Path::to_owned)
             })
             .collect();
-        let folders: BTreeSet<PathBuf> = missing
-            .iter()
-            .map(Path::new)
-            // What packages install. Settings and the user's own files go one by one.
-            .filter(|p| {
-                [self.sys]
-                    .iter()
-                    .chain(&installed)
-                    .any(|d| p.starts_with(d))
-            })
-            .filter_map(|p| if p.is_dir() { Some(p) } else { p.parent() })
-            .chain(packages.iter().map(PathBuf::as_path))
-            .filter_map(|p| p.canonicalize().ok())
+        // What packages install. Settings and the user's own files go one by one, also if a link
+        // of the system leads there.
+        let sys = real(self.sys);
+        let installed = |d: &PathBuf| {
+            installed
+                .iter()
+                .copied()
+                .chain(sys.as_deref())
+                .any(|i| d.starts_with(i))
+        };
+        let folders = missing.iter().map(Path::new);
+        let folders = folders.filter_map(|p| if p.is_dir() { Some(p) } else { p.parent() });
+        let folders: BTreeSet<_> = folders
+            .filter_map(real)
+            .filter(installed)
+            .chain(packages)
             .collect();
         for f in folders {
             let mut all = vec![];
