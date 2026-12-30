@@ -1,6 +1,6 @@
 //! The files a compile may read, and noticing when one of them changes.
 use super::{
-    digest::{settled, stamp, Stamp},
+    digest::{each, settled, stamp, Stamp},
     executor::Request,
     rustc::Unit,
 };
@@ -105,12 +105,12 @@ struct Walked {
     fresh: bool,
 }
 impl Walked {
-    /// Whether `p` is a folder.
-    fn note(&mut self, p: &Path) -> bool {
+    /// Which folder `p` is, if it is one.
+    fn note(&mut self, p: &Path) -> Option<(u64, u64)> {
         let m = fs::metadata(p).ok().filter(|m| m.is_dir());
         self.fresh |= m.as_ref().is_some_and(|m| !settled(m));
         self.folders.push((p.into(), m.as_ref().map(stamp)));
-        m.is_some()
+        m.map(|m| (m.dev(), m.ino()))
     }
     fn is_same(&self) -> bool {
         let now = |p| fs::metadata(p).ok().filter(|m| m.is_dir());
@@ -180,13 +180,15 @@ pub fn listing(request: &Request, unit: &Unit, script: &str) -> Listing {
 }
 /// What these names lead to now. None: nothing.
 pub fn identities(names: impl IntoIterator<Item = PathBuf>) -> Listing {
-    let now = |p: &Path| Some(identity(&fs::metadata(p).ok()?));
-    names
-        .into_iter()
-        .map(|p| (now(&p), p))
-        .map(|(m, p)| (p, m))
-        .collect()
+    let now = |p: &PathBuf| Some(identity(&fs::metadata(p).ok()?));
+    let now = |some: &[PathBuf]| -> Vec<_> { some.iter().map(|p| (p.clone(), now(p))).collect() };
+    let names: Vec<_> = names.into_iter().collect();
+    // A compiler waits for the files of a large package.
+    let found = each(names.chunks(MANY), |some| Ok(now(some))).expect("no errors");
+    found.into_values().flatten().collect()
 }
+/// It takes longer to start a thread than to look at so many files.
+const MANY: usize = 256;
 /// An error if something else is under one of these names now. What is gone was not read
 /// since either.
 pub fn unreplaced(then: &Listing) -> Result<()> {
@@ -237,16 +239,19 @@ fn walk(
 ) -> Result<()> {
     let aside = ASIDE.map(|d| root.join(d));
     let (mut seen, mut todo) = (BTreeSet::new(), vec![(walked.note(&root), root)]);
+    // In order, the last one first, so that nothing has to be sorted again.
+    let mut all = vec![];
     while let Some((dir, p)) = todo.pop() {
-        if !dir || !seen.insert(at(&p, p.canonicalize())?) {
-            found.insert(p);
+        if !dir.is_some_and(|d| seen.insert(d)) {
+            all.push(p);
             continue;
         }
         // A package can have thousands of files, and the folder tells which ones are folders.
         let mut inside = at(&p, fs::read_dir(&p))?
             .map(|e| e.and_then(|e| Ok((e.path(), !e.file_type()?.is_file()))))
             .collect::<io::Result<Vec<_>>>()?;
-        inside.sort();
+        // Paths compare part by part, and all of these begin with the same ones.
+        inside.sort_by(|a, b| a.0.file_name().cmp(&b.0.file_name()));
         for (p, folder) in inside {
             let name = p.file_name().map_or(&b""[..], OsStr::as_bytes);
             let other = name.starts_with(b".") || name.ends_with(b".md") || aside.contains(&p);
@@ -257,10 +262,14 @@ fn walk(
             let mut marks = marks.take(1 + package as usize).map(|n| p.join(n));
             match marks.find(|m| folder && m.exists()) {
                 Some(mark) => walked.marks.push(mark),
-                None => todo.push((folder && walked.note(&p), p)),
+                None => {
+                    let dir = if folder { walked.note(&p) } else { None };
+                    todo.push((dir, p))
+                }
             }
         }
     }
+    found.append(&mut all.into_iter().collect());
     Ok(())
 }
 /// Files in non-dependency `-L` directories, where rustc may find a static library to bundle.
