@@ -565,7 +565,9 @@ def cancelled():
         if n % 2:
             child.send_signal(signal.SIGKILL)
         else:
-            os.killpg(child.pid, signal.SIGINT)
+            # So macOS says that it has just ended by itself.
+            with contextlib.suppress(PermissionError):
+                os.killpg(child.pid, signal.SIGINT)
         child.wait()
         first = names()
         p.run('finish')

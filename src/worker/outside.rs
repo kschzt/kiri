@@ -262,7 +262,8 @@ fn old(p: &Path, time: Time, since: Option<Time>) -> Result<()> {
 }
 /// An error if a folder around one of these got another name, or another folder its name, since.
 /// The files in it keep their times. Whatever comes into a folder or goes moves both its times,
-/// and a new name only one.
+/// and a new name only one, and both of the folder around it. Without the latter only an attribute
+/// is new: on macOS each build of Cargo's says that nobody needs a backup of its registry.
 fn unmoved<'a>(names: impl Iterator<Item = &'a Path>, since: Time) -> Result<()> {
     let mut seen = BTreeSet::new();
     for dir in names.flat_map(|p| p.ancestors().skip(1)) {
@@ -272,7 +273,10 @@ fn unmoved<'a>(names: impl Iterator<Item = &'a Path>, since: Time) -> Result<()>
         let Ok(m) = fs::symlink_metadata(dir) else {
             continue;
         };
-        let same = newest(&m) < since || (m.is_dir() && newest(&m) == files::modified(&m));
+        let around = dir.parent().and_then(|p| fs::metadata(p).ok());
+        let same = newest(&m) < since
+            || (m.is_dir() && newest(&m) == files::modified(&m))
+            || around.is_none_or(|a| newest(&a) < since);
         ensure!(same, "moved during the build: {}", dir.display());
     }
     Ok(())
