@@ -100,9 +100,9 @@ With `KIRI_REMOTE=on`, `library_remote_declined` has one of these. The compile t
 | Reason | Meaning |
 |---|---|
 | `rustc has state from an earlier compile here` | With that state your machine is quicker. |
-| `it lacked files in 2 runs: …` | The worker missed other files each time. Kiri remembers them, so the next build sends them at once. Usual with a new toolchain. |
-| `it reads a variable that stays here: NAME`, `a macro starts PROGRAM`, `it asks about the machine: PATH`, `it writes to PATH, which would stay there` | A macro did something for which a worker could give another result. |
-| `it makes the system call N: PROGRAM`, `it reads all variables at once: PROGRAM` | The same: the answer could be another one on a worker. Number 59, or 221 on ARM64, is mostly a macro that starts a program with all your variables. |
+| `it lacked files in 10 runs: …` | The worker missed other files each time. Kiri remembers them, so the next build sends them at once. Usual with a new toolchain. |
+| `it reads a variable that stays here: NAME`, `nobody hears which variables PROGRAM reads: NAME`, `it asks about the machine: PATH`, `it writes to PATH, which would stay there` | A macro did something for which a worker could give another result. |
+| `it makes the system call N: PROGRAM` | The same: the answer could be another one on a worker. |
 | `it may hold a credential: FILE` | A macro opened a file that only you can read. |
 | `the linker is a script, which may read any variable` | A worker gets only some of your variables. [Name the real linker](remote-execution.md#what-happens), and it links there. |
 | `asks for this machine's processor` | The command compiles for the `native` processor. |

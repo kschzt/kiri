@@ -421,6 +421,7 @@ mod tests {
             id: String::new(),
             watch: None,
             announced: false,
+            cargo: None,
         }
     }
     #[test]

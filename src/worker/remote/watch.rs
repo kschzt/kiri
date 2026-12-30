@@ -5,8 +5,8 @@
 //! done, so that the lists have what is there and what is not. A call that nobody here
 //! knows is listed too: then the answer may be another one than on the user's machine.
 use super::{
-    differs, listing, shown, ASKED, ASKS, CHANGED, CODE, GONE, HEARD, LISTED, LOOKED, MADE,
-    PRELOAD, SEEN, STARTED, STRANGE, TOOK, TRIED, UNHEARD,
+    differs, listing, shown, ALL, ASKED, ASKS, CHANGED, CODE, GONE, HEARD, LISTED, LOOKED, MADE,
+    PRELOAD, SEEN, STARTED, STRANGE, TAKES, TOOK, TRIED, UNHEARD,
 };
 use crate::worker::{
     asked::{self, loader, Listener, ENVIRONMENT, EVERY, STEP, TRAP, WANTED},
@@ -61,6 +61,7 @@ pub fn run(args: &[OsString]) -> io::Result<i32> {
     }
     let expanded = place(Path::new(expanded), true);
     let mut seen = Seen {
+        first: fs::canonicalize(program).unwrap_or_default().into(),
         orders: orders(super::ORDER.as_ref()),
         machine: fs::read(super::MACHINE).ok(),
         groups: fs::read(super::GROUPS).ok(),
@@ -102,6 +103,7 @@ pub fn run(args: &[OsString]) -> io::Result<i32> {
     part(TRIED, &mut pairs(&seen.tried).iter())?;
     part(STRANGE, &mut seen.strange.iter())?;
     part(MADE, &mut seen.made.iter())?;
+    part(TAKES, &mut seen.takes.iter())?;
     part(ASKS, &mut pairs(&seen.asks).iter())?;
     let listed = seen
         .listed
@@ -134,6 +136,9 @@ pub fn run(args: &[OsString]) -> io::Result<i32> {
             .iter()
             .filter(|(pid, all)| loads(**pid) < all.len());
         part(UNHEARD, &mut unheard.flat_map(|(_, all)| all))?;
+    }
+    if seen.all {
+        part(ALL, &mut [OsString::from("1")].iter())?;
     }
     file.flush()?;
     if packs {
@@ -170,7 +175,7 @@ fn jobserver() -> io::Result<Option<[OwnedFd; 2]>> {
     let (from, to) = io::pipe()?;
     let jobs = env::var("NUM_JOBS").ok().and_then(|n| n.parse().ok());
     let here = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let tokens = here.min(jobs.unwrap_or(1)).saturating_sub(1);
+    let tokens = here.min(jobs.unwrap_or(here)).saturating_sub(1);
     (&to).write_all(&vec![b'|'; tokens])?;
     // Out of the way of both numbers first. Unlike those, a copy stays open in what is started.
     let above =
@@ -185,6 +190,8 @@ fn jobserver() -> io::Result<Option<[OwnedFd; 2]>> {
 }
 #[derive(Default)]
 struct Seen {
+    /// The program to run.
+    first: OsString,
     /// Paths. One with a slash at the end was listed, `//` for the top.
     looked: BTreeSet<OsString>,
     /// Those of them about the machine that are not there.
@@ -205,6 +212,9 @@ struct Seen {
     runs: BTreeMap<i32, Vec<OsString>>,
     /// Programs that it made itself, and that do not take all variables at once.
     made: BTreeSet<OsString>,
+    /// Programs with a library that can, and what is known of each library.
+    takes: BTreeSet<OsString>,
+    libraries: HashMap<OsString, bool>,
     /// The names in folders with their place on the user's machine.
     orders: HashMap<OsString, HashMap<OsString, usize>>,
     /// What `uname` says on the user's machine, if that was sent.
@@ -215,6 +225,8 @@ struct Seen {
     groups: Option<Vec<u8>>,
     /// Processes in a call after which the answer is changed.
     waits: HashMap<i32, Answer>,
+    /// The first program read all variables at once.
+    all: bool,
     /// It has made links. The user's machine does not know where those lead.
     links: bool,
 }
@@ -821,8 +833,13 @@ impl Seen {
         }
         let library = matches!(does, Open(_)) && path.as_bytes().windows(3).any(|w| w == b".so");
         let own = Path::new(&path).starts_with("/.kiri");
-        if library && there && !own && asked::takes_all(Path::new(&path)) {
-            self.made.remove(&program(pid));
+        // The first one is heard whatever it loads.
+        let program = program(pid);
+        if library && there && !own && program != self.first {
+            let known = self.libraries.entry(path.clone());
+            if *known.or_insert_with(|| asked::takes_all(Path::new(&path))) {
+                self.takes.insert(program);
+            }
         }
         if starts {
             if let Some(reader) = reader(&path)? {
@@ -1049,12 +1066,12 @@ fn watch(command: &[OsString], expanded: &OsStr, seen: &mut Seen) -> io::Result<
             seen.answer(pid);
         } else if event == 0 {
             if signal == libc::SIGSEGV && trapped(pid) {
-                seen.strange(pid, "it reads all variables at once");
+                seen.all = true;
             }
             go_on.1 = signal;
         }
         // The run does not count any more. All others end with this process.
-        if !seen.strange.is_empty() {
+        if seen.all || !seen.strange.is_empty() {
             unsafe { libc::kill(main, libc::SIGKILL) };
             return Ok(128 + libc::SIGKILL);
         }

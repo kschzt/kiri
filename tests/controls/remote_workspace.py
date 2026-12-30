@@ -37,7 +37,7 @@ FILES = {
     # Outside the workspace, so that Cargo names its sources by absolute paths.
     '../away/src/lib.rs': TRACES,
     'relays/src/lib.rs': 'pub fn relay() {\n' + USES + '}\n',
-    'Cargo.toml': '[workspace]\nresolver = "2"\nmembers = ["*"]\nexclude = ["target", "odd"]\n',
+    'Cargo.toml': '[workspace]\nresolver = "2"\nmembers = ["*"]\nexclude = ["target", "odd", ".cargo"]\n',
     'plain/src/lib.rs': 'mod part;\npub fn plain() -> i32 { part::X }\nfn unused() {}\npub struct Held(pub i32);\n',
     'plain/src/part.rs': 'pub const X: i32 = 1;\n',
     # rustc opens this source again when another crate expands the macro: it looks up
@@ -156,6 +156,13 @@ ASKS = {
     'groups': 'unsafe { getgroups(0, 0) }',
     'foreign': 'std::process::Command::new("odd/small").status().map(|s| s.code()).ok()',
     'starts': 'std::process::Command::new("sh").args(["-c", "echo $APP_MODE"]).output().map(|o| o.stdout).ok()',
+    # As `proc-macro-crate` finds the names of a package's dependencies. Cargo reads all variables.
+    'located': '''std::process::Command::new(std::env::var("CARGO").unwrap()).args(["locate-project", "--workspace",
+        "--message-format=plain", &format!("--manifest-path={}/Cargo.toml", package())]).output().map(|o| o.stdout).ok()''',
+    'asks_around': 'shell("uname -a; id; ls -U ../odd; cat ../note.txt")',
+    'limited': 'shell("cat /proc/self/cgroup")',
+    'touches': 'shell("echo x > $HOME/touched")',
+    'tuned': 'shell("cc -march=native -E -x c /dev/null || cc -mcpu=native -E -x c /dev/null")',
     # Its variables are given, so nothing reads all of them.
     'cleared': 'std::process::Command::new("/bin/sh").env_clear().args(["-c", "echo x"]).output().map(|o| o.stdout).ok()',
     'around': 'go_around()',
@@ -172,13 +179,17 @@ ASKS = {
     'closed': 'std::fs::read_to_string(home() + "/closed/token").map(|t| t.len()).ok()',
     'settings': 'std::fs::read_to_string(home() + "/app.conf").map(|t| t.len()).ok()',
 }
-HERE = {'all_vars', 'connects', 'ring', 'memory', 'groups', 'foreign', 'starts', 'cleared', 'whole',
-        'below', 'leaves', 'secret', 'closed'}
+HERE = {'connects', 'ring', 'memory', 'foreign', 'whole', 'below', 'leaves', 'secret', 'closed', 'limited',
+        'touches', 'tuned'}
+# These can have read a variable of the user's, if one is set that stays here.
+READ = {'all_vars', 'starts', 'cleared', 'located', 'asks_around', 'jobserver', 'preload'}
 FILES['sees/src/lib.rs'] = (
     '#![allow(unused_must_use)]\nextern "C" {\n    fn open(p: *const std::ffi::c_char, flags: i32, ...) -> i32;\n'
     '    fn syscall(n: i64, ...) -> i64;\n    fn getgroups(n: i32, to: usize) -> i32;\n}\n'
     'fn home() -> String { std::env::var("HOME").unwrap() }\n'
     'fn package() -> String { std::env::var("CARGO_MANIFEST_DIR").unwrap() }\n'
+    'fn shell(c: &str) -> Option<Vec<u8>> {\n'
+    '    std::process::Command::new("sh").args(["-c", c]).current_dir(package()).output().map(|o| o.stdout).ok()\n}\n'
     'fn enter() -> (bool, bool) {\n    let (cwd, to) = (std::env::current_dir().unwrap(), std::env::set_current_dir::<&str>);\n'
     '    let done = (to("odd/empty").is_ok(), to("../../odd").is_ok());\n    std::env::set_current_dir(cwd).unwrap();\n    done\n}\n'
     'fn list(d: &str) -> Vec<String> {\n    let mut all: Vec<_> = std::fs::read_dir(d).into_iter().flatten().flatten()\n'
@@ -337,13 +348,10 @@ class Workspace:
         return done.returncode, sorted(messages), digests, rows
 
     def compare(self, expected=frozenset(LIBRARIES | LINKS)):
-        """Plain Cargo, workers and a later build without them make the same. Returns what was late at first."""
-        # A command gets two runs on a worker. What it lacked in the second one too, the next
-        # build sends at once.
+        """Plain Cargo, workers and a later build without them make the same."""
         code, messages, _, rows = self.build(remote=True)
         assert code == 0, messages
-        late = lacking(rows)
-        assert crates(rows, 'library_remote') | late == expected, reasons(rows)
+        assert crates(rows, 'library_remote') == expected, reasons(rows)
         self.renew()
 
         code, messages, plain, _ = self.build()
@@ -367,7 +375,6 @@ class Workspace:
         code, local_messages, local, rows = self.build(remote=False)
         assert code == 0 and crates(rows, 'library_hit') == expected, reasons(rows)
         assert local == remote and local_messages == messages and output(self) == said
-        return late
 
     def renewed(self, names):
         """Arguments that build these, which have new contents."""
@@ -383,12 +390,6 @@ def crates(rows, phase):
 
 def reasons(rows):
     return [(r.get('crate') or r.get('package'), r['reason']) for r in rows if r.get('reason')]
-
-
-def lacking(rows):
-    """The crates that were compiled here because two runs on a worker were not enough."""
-    lacked = 'it lacked files in 2 runs'
-    return {r['crate'] for r in rows if 'crate' in r and r.get('reason', '').startswith(lacked)}
 
 
 def output(ws, program='app'):

@@ -10,8 +10,9 @@ use std::{
     collections::BTreeMap,
     env,
     ffi::{OsStr, OsString},
+    fs,
     io::{self, BufRead, BufReader, Write},
-    os::unix::process::ExitStatusExt,
+    os::unix::process::{parent_id, ExitStatusExt},
     panic::resume_unwind,
     path::{Path, PathBuf},
     process::{self, Command, ExitStatus, Stdio},
@@ -40,6 +41,8 @@ pub struct Request {
     pub watch: Option<PathBuf>,
     /// Cargo already knows that the metadata is ready, and must not hear it twice.
     pub announced: bool,
+    /// The folder that Cargo runs in, or whoever started this process.
+    pub cargo: Option<PathBuf>,
 }
 /// An argument or a variable. serde writes each byte of an `OsString` as a number, and every
 /// compile sends all of them to the session and back and makes keys from them.
@@ -115,6 +118,9 @@ impl Request {
             id: format!("{}-{}", process::id(), now.as_nanos()),
             watch: None,
             announced: false,
+            cargo: fs::read_link(format!("/proc/{}/cwd", parent_id()))
+                .ok()
+                .filter(|p| p.to_str().is_some()),
         })
     }
     pub fn var(&self, name: impl AsRef<OsStr>) -> Option<&OsStr> {

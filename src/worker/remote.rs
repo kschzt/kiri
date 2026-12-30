@@ -7,6 +7,7 @@
 //! had differently, means that the result does not count and the command runs here.
 mod compile;
 mod script;
+mod settings;
 #[cfg(target_os = "linux")]
 pub mod watch;
 
@@ -152,10 +153,13 @@ const STRANGE: &str = "strange";
 const TRIED: &str = "tried";
 const ASKS: &str = "asks";
 const LISTED: &str = "listed";
-/// what the programs asked for that it started, and those of them that nobody hears.
+/// what the programs asked for that it started, those of them that nobody hears, and those that
+/// loaded a library which can take all variables; and whether it read all variables at once.
 const HEARD: &str = "heard";
 const MADE: &str = "made";
+const TAKES: &str = "takes";
 const UNHEARD: &str = "unheard";
+const ALL: &str = "all";
 /// The list for `own`.
 const FILES: &str = "/.kiri/files";
 /// The names in folders in their order here, for `watch`.
@@ -293,6 +297,7 @@ pub async fn ask(service: Arc<Remote>, pool: &Pool) -> Result<()> {
         id: String::new(),
         watch: None,
         announced: false,
+        cargo: None,
     };
     let mut sent = Sent::default();
     // A static program loads nothing.
@@ -402,15 +407,18 @@ fn script(
     if order.own {
         let own = inside("", &format!("{OWN} {FILES}"));
         enter += &format!("{own} || exit 1\n");
-        let tops = tops(sent, order.out).into_iter();
-        let tops = tops.map(|p| path(&p)).collect::<Result<Vec<_>>>()?;
         if order.hears {
             enter += "link /.kiri/preload /etc/ld.so.preload\n";
         }
+        enter += &format!("umask {}\n", umask()?);
+    }
+    // What a compile makes is moved from its folder, which is quick only without mounts.
+    if !order.archive.is_empty() {
+        let tops = tops(sent, order.out).into_iter();
+        let tops = tops.map(|p| path(&p)).collect::<Result<Vec<_>>>()?;
         if !tops.iter().any(|p| p == "'/'") {
             enter += &format!("shut /.kiri {}\n", tops.join(" "));
         }
-        enter += &format!("umask {}\n", umask()?);
     }
     let trap = match order.hears {
         true => format!("{}=1", asked::WANTED),
@@ -467,10 +475,10 @@ fn umask() -> Result<String> {
     Ok(mask.context("no umask")?.trim().to_owned())
 }
 
-/// Each run finds what the one before could not get to, and costs a whole run. After one
-/// repeat of a compile this machine is quicker. What was found is there when the next build
-/// needs it.
-const ROUNDS: u32 = 2;
+/// Each run finds what the one before could not get to. One that lacks something mostly ends
+/// early, and a script or a macro can start tools one after the other of which none is known.
+/// What was found is there when the next build needs it.
+const ROUNDS: u32 = 10;
 const NEEDED: &str = "remote-needed/1";
 /// In the place of the tools: sources of dependencies that a message quoted.
 fn messages() -> Result<Blob> {
@@ -494,14 +502,18 @@ struct Errand<'a> {
     sys: &'a Path,
     /// Commands with the same tools tell each other what those look for.
     tools: Blob,
-    /// Whether it may start again when it lacked something.
-    rounds: u32,
     sent: Sent,
     /// Sources of dependencies that were left out.
     left: BTreeSet<PathBuf>,
     vars: BTreeMap<String, String>,
-    /// If it may start programs: those that only hand on the variables which they do not ask for.
-    compilers: Option<BTreeSet<PathBuf>>,
+    /// Those that it gets once it asks for them.
+    later: BTreeMap<String, String>,
+    /// Where it is known which of those others asked for.
+    names: Option<Blob>,
+    /// The program that Cargo started.
+    first: PathBuf,
+    /// Programs that only hand on the variables which they do not ask for.
+    compilers: BTreeSet<PathBuf>,
     /// What only this command knows of: its package, and the like.
     own: Vec<PathBuf>,
     /// The beginnings of real paths that it writes and that are brought here. What is there now
@@ -555,6 +567,8 @@ struct Told {
     asked: Option<Vec<String>>,
     heard: Vec<String>,
     unheard: Vec<OsString>,
+    takes: BTreeSet<OsString>,
+    all: bool,
 }
 impl Told {
     fn new(seen: &[u8]) -> Result<Self> {
@@ -586,6 +600,8 @@ impl Told {
             asked: part(ASKED).ok().map(texts),
             heard: part(HEARD).map(texts).unwrap_or_default(),
             unheard: part(UNHEARD).unwrap_or_default(),
+            takes: part(TAKES)?.into_iter().collect(),
+            all: part(ALL).is_ok(),
         })
     }
 }
@@ -606,11 +622,13 @@ impl<'a> Errand<'a> {
             request,
             sys,
             tools: key,
-            rounds: ROUNDS,
             sent: Sent::default(),
             left: BTreeSet::new(),
             vars: BTreeMap::new(),
-            compilers: None,
+            later: BTreeMap::new(),
+            names: None,
+            first: PathBuf::new(),
+            compilers: BTreeSet::new(),
             own: vec![],
             writes: vec![],
             listed: vec![],
@@ -683,7 +701,7 @@ impl<'a> Errand<'a> {
             let size: u64 = inputs.local.keys().map(|b| b.size).sum();
             self.facts = json!({"inputs":self.sent.files.len(),"input_bytes":size,
                 "rounds":rounds + 1,"lacked":self.lacked});
-            order.hears = self.compilers.is_none() || !self.unsent().is_empty();
+            order.hears = !self.unsent().is_empty();
             let script = script(&self.sent, &folders, &self.vars, &self.request.cwd, order)?;
             self.client.add("find", since.elapsed());
             let done = self.client.run(&script, inputs, OUT, self.tmp.path());
@@ -696,9 +714,13 @@ impl<'a> Errand<'a> {
             since = Instant::now();
             self.client.add("command", told.took);
             let mut new = self.lacks(&told.looked)?;
-            if self.compilers.is_some() {
+            // Then it can start anything, and all that it starts is heard.
+            let any = order.own;
+            if any {
                 new.extend(self.lists_alike(&told, new.is_empty())?);
             }
+            let finished = told.strange.is_empty() && new.is_empty();
+            new.extend(self.wants(&told, any, finished)?);
             // It fails with a source that its message quotes too. Any other file of a dependency
             // it can only include itself.
             let quoted = |p: &Path| self.left.contains(p) && p.extension() == Some("rs".as_ref());
@@ -707,7 +729,7 @@ impl<'a> Errand<'a> {
                 let lacked = &self.lacked;
                 rounds += 1;
                 ensure!(
-                    rounds < self.rounds,
+                    rounds < ROUNDS,
                     "it lacked files in {rounds} runs: {lacked:?}"
                 );
                 let more = around(&self.sent, &new);
@@ -719,12 +741,8 @@ impl<'a> Errand<'a> {
                 self.learn(&self.tools, more);
                 continue;
             }
-            // Then it was ended there, and may not have come to the rest.
             if let Some(what) = told.strange.first() {
                 bail!("{}", what.display());
-            }
-            if self.compilers.is_some() {
-                self.wants(&told)?;
             }
             // It may be the lack of something, which a program can report in any words.
             let error = String::from_utf8_lossy(&done.stderr);
@@ -739,12 +757,11 @@ impl<'a> Errand<'a> {
                     bail!("it asks about the machine: {}", at.display());
                 }
             }
-            if self.compilers.is_some() {
+            if any {
                 self.asks_alike(&told)?;
             }
-            let scripts = order.own;
             // It found the system closed only if it can start anything.
-            for [p, may] in told.tried.iter().filter(|_| scripts) {
+            for [p, may] in told.tried.iter().filter(|_| any) {
                 ensure!(
                     self.is_written(p) || *may == *format!("{:?}", writable(Path::new(p))),
                     "it tries to change {}, and not the same users may do that there",
@@ -755,7 +772,7 @@ impl<'a> Errand<'a> {
             let temporary = self.request.var("TMPDIR").unwrap_or("/tmp".as_ref());
             let temporary = self.sent.real(Path::new(temporary));
             // Then it was refused there too.
-            let refused = |p: &OsString| scripts && writable(Path::new(p)) == (false, false);
+            let refused = |p: &OsString| any && writable(Path::new(p)) == (false, false);
             let changed = told
                 .changed
                 .iter()
@@ -871,37 +888,6 @@ impl<'a> Errand<'a> {
         let system = ["/usr", "/lib", "/lib64", "/opt", "/etc"].map(Path::new);
         let system = system.iter().chain([&self.sys]).any(|d| p.starts_with(d));
         system && !self.own.iter().any(|d| p.starts_with(d))
-    }
-    /// An error if a variable that is set here can have been read, and the worker did not get
-    /// it; or a program ran that is no part of rustc. Only names are told: the value may be a
-    /// token, and others can read the store.
-    fn heard(&self, told: &Told, compiler: &Path, linkers: &[PathBuf]) -> Result<()> {
-        let names = told.asked.as_ref();
-        // Without the trap nobody can tell whether it read all at once.
-        let names = names.filter(|n| n.iter().any(|n| n == asked::SET));
-        let names = names.context("nobody hears which variables it reads")?;
-        let mut once = BTreeSet::from(JOBS);
-        for k in names {
-            let stays = self.request.var(k).is_some() && !self.vars.contains_key(k);
-            // The first time it is rustc.
-            if stays && !once.remove(k.as_str()) {
-                bail!("it reads a variable that stays here: {k}");
-            }
-        }
-        // rustc starts the linker, and that starts its parts. Any other program can only come
-        // from a macro, and nobody knows what it reads.
-        let real = |p: &PathBuf| p.canonicalize().ok();
-        let linkers: BTreeSet<_> = linkers.iter().filter_map(real).collect();
-        let mut parts = BTreeSet::new();
-        for [p, by] in &told.started {
-            let known = match p == compiler {
-                true => by == Path::new(KIRI),
-                false => parts.contains(by) || by == compiler && linkers.contains(p),
-            };
-            ensure!(known, "a macro starts {}", p.display());
-            parts.extend((p != compiler).then_some(p));
-        }
-        Ok(())
     }
     /// The contents of these files of the output.
     async fn read<'n>(
@@ -1034,7 +1020,7 @@ fn ms(since: Instant) -> u64 {
 const JOBS: [&str; 3] = ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"];
 /// The variables that a worker gets: those named below, and those that the package's build
 /// script set, `made`. The action is stored where others can read it, so all others stay
-/// here, whoever set them; see `Errand::heard`.
+/// here, whoever set them; see `Errand::wants`.
 fn environment(request: &Request, made: &[&str]) -> BTreeMap<String, String> {
     let text = |s: &OsString| s.to_str().map(str::to_owned);
     let all = request.env.iter();

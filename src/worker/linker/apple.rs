@@ -157,6 +157,7 @@ mod tests {
                 id: String::new(),
                 watch: None,
                 announced: false,
+                cargo: None,
             };
             seen(FALLBACK, &request, Path::new(driver))
         };

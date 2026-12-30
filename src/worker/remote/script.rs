@@ -3,8 +3,8 @@
 //! A script that does not find a tool or a header often goes on and builds something else, so a
 //! run counts only if the worker had all that the script looked for.
 use super::{
-    listing, looked_for, needed, ordinary, quote, shown, Errand, Order, Told, DISK, GROUPS,
-    JOBSERVER, MACHINE, NEEDED,
+    listing, looked_for, needed, ordinary, quote, settings, shown, Errand, Order, Told, DISK,
+    GROUPS, JOBS, JOBSERVER, MACHINE, NEEDED,
 };
 use crate::{
     execution::client::Client,
@@ -31,9 +31,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// A run that lacks something mostly ends early, and a script can start tools one after the
-/// other of which none is known.
-const ROUNDS: u32 = 10;
 /// The worker shows those of this machine. Every `ls` looks for SELinux in the first, and `sort`
 /// takes a part of the memory.
 pub const SHOWN: [&str; 3] = ["/proc/filesystems", "/proc/meminfo", "/proc/version"];
@@ -55,16 +52,21 @@ pub struct Script<'a> {
     /// Puts the archive in this folder into OUT_DIR.
     pub install: Install<'a>,
 }
+/// An error if the loader puts a library of the user's into every program.
+pub fn loads_nothing_more(request: &Request) -> Result<()> {
+    for k in ["LD_PRELOAD", "LD_AUDIT"] {
+        ensure!(request.var(k).is_none(), "{k} is set");
+    }
+    ensure!(
+        !Path::new("/etc/ld.so.preload").exists(),
+        "this machine has /etc/ld.so.preload"
+    );
+    Ok(())
+}
 impl Script<'_> {
     pub async fn run(&self, client: &Client, services: &Services) -> Result<(Run, Value)> {
         let (request, sys) = (self.request, self.sys);
-        for k in ["LD_PRELOAD", "LD_AUDIT"] {
-            ensure!(request.var(k).is_none(), "{k} is set");
-        }
-        ensure!(
-            !Path::new("/etc/ld.so.preload").exists(),
-            "this machine has /etc/ld.so.preload"
-        );
+        loads_nothing_more(request)?;
         let compilers = c_tools(request);
         let tools = Blob::of(&("tools of a build script", self.tools, sys, &compilers))?;
         // Few scripts need a C compiler and its headers, and those are many files.
@@ -73,7 +75,7 @@ impl Script<'_> {
         // Most scripts start rustc.
         let start = vec![sys.join("bin/rustc"), rustc.clone()];
         let mut errand = Errand::new(client, services, request, sys, key, start, BTreeSet::new)?;
-        errand.rounds = ROUNDS;
+        errand.first = PathBuf::from(&request.program);
         // Other scripts have packages of their own.
         let own = self.trees.iter().cloned().chain([self.out.to_owned()]);
         errand.belongs(own.collect());
@@ -92,22 +94,32 @@ impl Script<'_> {
         for dir in folders.chain(["/tmp".into()]).filter(|d| d.is_absolute()) {
             errand.sent.look(dir)?;
         }
-        errand.variables()?;
+        let targets = ["TARGET", "HOST"].map(|t| request.var(t).unwrap_or_default());
+        // Every shell takes all variables, so what can go at all goes at once.
+        let first = |k: &str| of_a_session(k) || read_by_scripts(k) || for_compilers(k, &targets);
+        errand.variables(&tools, &[], first)?;
+        // The program that Cargo starts around rustc is Kiri itself, which only starts rustc there.
+        let wrapper = request.var("RUSTC_WRAPPER").filter(|w| {
+            let path = request.var("PATH");
+            crate::worker::is_this(w, &request.cwd, path)
+        });
+        if let Some(w) = wrapper {
+            let at = executable(request, w)?;
+            errand.sent.look(&at)?;
+            let loaded = shared(&services.digests, request, [&at]).unwrap_or_default();
+            loaded.iter().for_each(|p| errand.sent.give(p));
+            errand.vars.insert("KIRI".into(), "off".into());
+        }
         let compilers = compilers.into_keys().chain([rustc]);
         let mut compilers: BTreeSet<_> = compilers.filter_map(|p| p.canonicalize().ok()).collect();
         compilers.insert(sys.join("bin/rustc").canonicalize()?);
         // With `KIRI=off` it only starts rustc.
         compilers.insert(env::current_exe()?.canonicalize()?);
-        errand.compilers = Some(compilers);
+        errand.compilers = compilers;
         let out = errand.sent.real(self.out);
         errand.writes.push(out.join(""));
 
-        errand.tell(MACHINE, machine()?)?;
-        errand.tell(GROUPS, groups()?)?;
-        errand.tell(DISK, disk(self.out)?)?;
-        for p in SHOWN {
-            errand.tell(&shown(Path::new(p)).to_string_lossy(), fs::read(p)?)?;
-        }
+        errand.as_here(Some(self.out))?;
         let text = |p: &OsString| p.to_str().map(quote).context("non-UTF-8 argument");
         let words = [&request.program].into_iter().chain(&request.args);
         let mut order = Order {
@@ -338,11 +350,32 @@ fn small(dir: &Path, found: &mut Vec<PathBuf>, size: &mut u64) -> bool {
 }
 
 impl Errand<'_> {
-    /// Give it what scripts and their compilers read, and what is known not to be a secret. The
-    /// service keeps the values. Every shell takes all variables, so all of these go at once.
-    fn variables(&mut self) -> Result<()> {
+    /// For a command that can start anything: what a program can ask about the machine and the user.
+    pub fn as_here(&mut self, out: Option<&Path>) -> Result<()> {
+        self.tell(MACHINE, machine()?)?;
+        self.tell(GROUPS, groups()?)?;
+        if let Some(out) = out {
+            self.tell(DISK, disk(out)?)?;
+        }
+        for p in SHOWN {
+            self.tell(&shown(Path::new(p)).to_string_lossy(), fs::read(p)?)?;
+        }
+        Ok(())
+    }
+    /// Give it what its programs read, which `first` and `ordinary` know, and what the package's
+    /// build script set, `made`. Whatever else is known not to be a secret it gets once somebody
+    /// asks: the service keeps the values. With these tools others may have asked before.
+    pub fn variables(
+        &mut self,
+        tools: &Blob,
+        made: &[&str],
+        first: impl Fn(&str) -> bool,
+    ) -> Result<()> {
         let request = self.request;
-        let targets = ["TARGET", "HOST"].map(|t| request.var(t).unwrap_or_default());
+        let key = Blob::of(&("variables", tools))?;
+        let known = needed(self.services, &key).unwrap_or_default();
+        self.names = Some(key);
+        let written = settings::written(request, &self.own);
         for (k, v) in &request.env {
             let (Some(k), Some(v)) = (k.to_str(), v.to_str()) else {
                 continue;
@@ -352,27 +385,18 @@ impl Errand<'_> {
                 let auth = v.split_whitespace().find_map(|w| w.strip_prefix(JOBSERVER));
                 auth.is_some_and(|a| a.bytes().all(|b| b == b',' || b.is_ascii_digit()))
             };
-            let goes = match k {
-                "CARGO_MAKEFLAGS" => numbers(v),
-                _ => [ordinary, read_by_scripts, of_a_session]
-                    .iter()
-                    .any(|f| f(k)),
-            };
-            if goes || for_compilers(k, &targets) {
-                self.vars.insert(k.into(), v.into());
+            if k == "CARGO_MAKEFLAGS" && !numbers(v) {
+                continue;
             }
-        }
-        // The program that Cargo starts around rustc is Kiri itself, which only starts rustc there.
-        let wrapper = request.var("RUSTC_WRAPPER").filter(|w| {
-            let path = request.var("PATH");
-            crate::worker::is_this(w, &request.cwd, path)
-        });
-        if let Some(w) = wrapper {
-            let at = executable(request, w)?;
-            self.sent.look(&at)?;
-            let loaded = shared(&self.services.digests, request, [&at]).unwrap_or_default();
-            loaded.iter().for_each(|p| self.sent.give(p));
-            self.vars.insert("KIRI".into(), "off".into());
+            let told = made.contains(&&*format!("{k}={v}"));
+            let session = of_a_session(k) || read_by_scripts(k) || for_compilers(k, &[]);
+            let later = session || written.contains(k);
+            let asked = later && known.contains(OsStr::new(&format!("${k}")));
+            if ordinary(k) || first(k) || told || asked {
+                self.vars.insert(k.into(), v.into());
+            } else if later {
+                self.later.insert(k.into(), v.into());
+            }
         }
         Ok(())
     }
@@ -383,37 +407,64 @@ impl Errand<'_> {
         let unsent = |k: &str| !self.vars.contains_key(k) && !k.starts_with("KIRI");
         names.filter(|k| unsent(k)).collect()
     }
-    /// An error if a variable that stays here can have been read. Only names are told: the value
-    /// may be a token, and others can read the store.
-    pub fn wants(&self, told: &Told) -> Result<()> {
+    /// The variables that it asked for and did not get, which the next run has. An error if one
+    /// of them stays here. Only names are told: the value may be a token, and others can read
+    /// the store.
+    /// If it lacked files or was ended, it can have done something else than here, and only that
+    /// counts which it gets.
+    /// `any`: all that it starts is heard.
+    pub fn wants(&mut self, told: &Told, any: bool, whole: bool) -> Result<Vec<OsString>> {
         let unsent = self.unsent();
-        let Some(any) = unsent.first() else {
-            return Ok(());
-        };
-        let mut names = told.asked.iter().flatten().chain(&told.heard);
-        if let Some(k) = names.find(|k| unsent.contains(k.as_str())) {
-            bail!("it reads a variable that stays here: {k}");
+        if unsent.is_empty() {
+            return Ok(vec![]);
         }
-        if let Some(who) = self.reads_all(told) {
-            bail!(
-                "nobody hears which variables {} reads: {any}",
-                who.display()
-            );
+        // The first time it is rustc, unless it has found the first of them.
+        let mut once = BTreeSet::from(JOBS);
+        let rustc = self.only_hands_on(&self.first) && !self.vars.contains_key(JOBS[0]);
+        let asked = told.asked.iter().flatten();
+        let asked = asked.filter(|k| !(rustc && once.remove(k.as_str())));
+        let names = asked.chain(&told.heard);
+        let names = names.filter(|k| unsent.contains(k.as_str()));
+        let mut wanted: BTreeSet<_> = names.cloned().collect();
+        let mut why = "it reads a variable that stays here".to_owned();
+        if let Some(who) = self.reads_all(told, any) {
+            wanted = unsent.iter().map(|k| k.to_string()).collect();
+            why = format!("nobody hears which variables {} reads", who.display());
         }
-        Ok(())
+        drop(unsent);
+        let mut new = vec![];
+        for k in wanted {
+            let value = self.later.remove(&k);
+            if value.is_none() && !whole {
+                continue;
+            }
+            let value = value.with_context(|| format!("{why}: {k}"))?;
+            new.push(OsString::from(format!("${k}")));
+            self.vars.insert(k, value);
+        }
+        if !new.is_empty() {
+            if let Some(key) = &self.names {
+                self.learn(key, new.iter().cloned());
+            }
+            let few = new.iter().take(5).map(|n| n.to_string_lossy().into_owned());
+            self.lacked.push(few.collect());
+        }
+        Ok(new)
     }
     /// Who can have read all variables at once, or some without being heard.
-    fn reads_all(&self, told: &Told) -> Option<PathBuf> {
-        let first = PathBuf::from(&self.request.program);
+    fn reads_all(&self, told: &Told, any: bool) -> Option<PathBuf> {
+        let first = &self.first;
         // Without the trap nobody can tell whether it did.
         let trapped = told.asked.iter().flatten().any(|n| n == asked::SET);
-        if !trapped {
-            return Some(first);
+        if told.all || !trapped {
+            return Some(first.clone());
         }
         if let Some(p) = told.unheard.first() {
             return Some(p.into());
         }
-        // A macro can do in rustc what it likes.
+        // A macro can do in rustc what it likes, and is heard only in the first program.
+        let later = told.started.iter().skip(1);
+        let unheard = !self.only_hands_on(first) || { later }.any(|[p, _]| self.is_rustc(p));
         let macros = |p: &&OsString| {
             let p = Path::new(p);
             p.extension() == Some(OsStr::new("so"))
@@ -421,38 +472,41 @@ impl Errand<'_> {
                 && p.is_file()
                 && self.own.iter().any(|d| p.starts_with(d))
         };
-        if let Some(p) = told.looked.iter().find(macros) {
+        if let Some(p) = told.looked.iter().filter(|_| unheard).find(macros) {
             return Some(p.into());
         }
-        // What a compiler starts is a part of it.
-        let mut parts = BTreeSet::new();
+        let mut others = self.others(told).into_iter();
+        others
+            .find(|p| !any || self.can_read_all(p, told))
+            .map(Into::into)
+    }
+    /// What it started, or what that started, that is no compiler. What a compiler starts is a part
+    /// of it.
+    pub fn others<'t>(&self, told: &'t Told) -> Vec<&'t Path> {
+        let (mut parts, mut others) = (BTreeSet::new(), vec![]);
         for [p, by] in &told.started {
-            if self.only_hands_on(p)
-                || by != &first && (self.only_hands_on(by) || parts.contains(by))
-            {
+            let part = *by != self.first && (self.only_hands_on(by) || parts.contains(by));
+            if part || self.only_hands_on(p) {
                 parts.insert(p);
-            } else if *p != first && self.can_read_all(p, told) {
-                return Some(p.into());
+            } else if *p != self.first {
+                others.push(&**p);
             }
         }
-        None
+        others
     }
     /// A compiler, or a part of one.
     fn only_hands_on(&self, p: &Path) -> bool {
-        let compilers = self.compilers.as_ref();
-        compilers.is_some_and(|c| c.contains(p)) || p.starts_with(self.sys.join("lib"))
+        self.compilers.contains(p) || p.starts_with(self.sys.join("lib"))
+    }
+    fn is_rustc(&self, p: &Path) -> bool {
+        let rustc = self.sys.join("bin/rustc").canonicalize();
+        rustc.is_ok_and(|r| r == p) || *p == self.first && self.only_hands_on(p)
     }
     /// Whether it or a library of it can take all variables at once. The C library has them.
     fn can_read_all(&self, p: &Path, told: &Told) -> bool {
         // One that is not here was looked at there.
-        if told.made.contains(p.as_os_str()) {
-            return false;
-        }
-        let libraries = shared(&self.services.digests, self.request, [&p.to_owned()]);
-        let Ok(libraries) = libraries else {
-            return true;
-        };
-        asked::takes_all(p) || libraries.iter().any(|l| asked::takes_all(l))
+        let looked = told.made.contains(p.as_os_str());
+        told.takes.contains(p.as_os_str()) || !looked && asked::takes_all(p)
     }
     /// An error if a program that is no compiler can have seen by something else that it is not
     /// on this machine.
@@ -507,6 +561,7 @@ fn dir_of(dir: &OsStr) -> OsString {
 fn read_by_scripts(k: &str) -> bool {
     let names = [
         "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_MAKEFLAGS",
         "DEBUG",
         "HOST",
         "NUM_JOBS",

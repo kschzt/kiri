@@ -1,5 +1,5 @@
 //! A compile on a worker.
-use super::{environment, messages, needed, quote, tried, Errand, Order};
+use super::{messages, needed, quote, script::loads_nothing_more, tried, Errand, Order};
 use crate::{
     execution::client::Client,
     worker::{
@@ -9,6 +9,7 @@ use crate::{
         kinds::compile::{clippy_files, Link},
         linker, pieces,
         rustc::{codegen, Unit},
+        sent::{shared, Sent},
         services::Services,
         toolchain::{self, executable},
     },
@@ -19,6 +20,7 @@ use memchr::memmem;
 use serde_json::Value;
 use std::{
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
+    env::consts::DLL_EXTENSION,
     ffi::{OsStr, OsString},
     fs, io,
     os::unix::fs::PermissionsExt,
@@ -82,7 +84,7 @@ impl Compile<'_> {
         let own = trees.iter().chain(&listed).chain(linkers).chain([&u.cwd]);
         errand.belongs(own.cloned().collect());
         // Whoever can read the store has these already, in the output of the script.
-        errand.vars = environment(request, &self.made);
+        errand.variables(&errand.tools.clone(), &self.made, |_| false)?;
         for t in trees
             .iter()
             .chain([&sys.join("lib/rustlib/src/rust/library")])
@@ -124,6 +126,15 @@ impl Compile<'_> {
         errand.listed = listed;
 
         let first = clippy.as_ref().unwrap_or(&rustc).canonicalize()?;
+        let compilers = [&first, &rustc].into_iter().chain(linkers);
+        errand.compilers = compilers.filter_map(|p| p.canonicalize().ok()).collect();
+        errand.first = first;
+        // A macro can start any program.
+        let shared_library = |p: &PathBuf| p.extension() == Some(OsStr::new(DLL_EXTENSION));
+        let macros = self.crates.iter().any(shared_library);
+        if macros {
+            errand.as_here(request.var("OUT_DIR").map(Path::new))?;
+        }
         let mut order = Order {
             words: self.words(clippy.into_iter().chain([rustc]))?,
             out: &u.out,
@@ -138,10 +149,18 @@ impl Compile<'_> {
             },
             after: &self.after(),
             hears: true,
-            own: false,
+            own: macros,
         };
-        let (done, told) = errand.run(&mut order, |_, _| BTreeSet::new()).await?;
-        errand.heard(&told, &first, linkers)?;
+        // A program, or a library that another one loads. Each alone, as `ldd` fails for others.
+        let with = |_: &Sent, missing: &[OsString]| {
+            let files = missing.iter().map(PathBuf::from).filter(|p| p.is_file());
+            let loaded = files.filter_map(|p| shared(&services.digests, request, [&p]).ok());
+            loaded.flatten().map(Into::into).collect()
+        };
+        let (done, told) = errand.run(&mut order, with).await?;
+        if !errand.others(&told).is_empty() {
+            loads_nothing_more(request)?;
+        }
         let began = Instant::now();
         let made = tempfile::tempdir_in(&u.out)?;
         let debug = done.names().filter(|n| u.debug_file(n));

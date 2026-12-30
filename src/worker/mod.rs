@@ -218,6 +218,7 @@ mod tests {
             id: String::new(),
             watch: None,
             announced: false,
+            cargo: None,
         }
     }
     /// Counts how often the command ran.
