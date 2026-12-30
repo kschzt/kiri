@@ -1371,6 +1371,44 @@ fn cargo_ends_when_kiri_is_killed() {
     );
 }
 
+/// A build that was killed leaves its last compile behind, which then has another parent. A session
+/// for that one would never end.
+#[test]
+fn a_compile_that_is_left_behind_starts_no_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    write(&dir.join("one.rs"), "");
+    let temporary = dir.join("tmp");
+    fs::create_dir(&temporary).unwrap();
+    let compile = |script: &str, name: &str| {
+        let mut shell = Command::new("sh");
+        for (k, v) in kiri(&dir).env("TMPDIR", &temporary).get_envs() {
+            match v {
+                Some(v) => shell.env(k, v),
+                None => shell.env_remove(k),
+            };
+        }
+        // Like a build in a terminal, it has a group of its own.
+        shell.process_group(0).current_dir(&dir);
+        shell.args(["-c", script, KIRI, name]);
+        assert!(shell.status().unwrap().success());
+        let made = dir.join(format!("lib{name}.rlib"));
+        eventually("it does not compile", || made.exists());
+    };
+    let rustc = "\"$0\" rustc --crate-name \"$1\" --crate-type lib --out-dir . one.rs";
+    // Each session is named after the process and the start of its owner.
+    let look = "ls \"$TMPDIR\"/kiri-runner-* | grep -c -e -";
+    compile(&format!("{rustc} && {look} > seen"), "with");
+    assert_eq!(fs::read_to_string(dir.join("seen")).unwrap().trim(), "1");
+    let left =
+        format!("me=$$; (while kill -0 $me 2>/dev/null; do sleep 0.05; done; exec {rustc}) &");
+    compile(&left, "without");
+    let none = |c: &mut Command| c.env("TMPDIR", &temporary).output().unwrap().stdout == b"0\n";
+    eventually("a session stays", || {
+        none(Command::new("sh").args(["-c", look]))
+    });
+}
+
 const TALK: &str = r#"
 extern "C" { fn signal(s: i32, f: extern "C" fn(i32)) -> usize; }
 use std::sync::atomic::*;
