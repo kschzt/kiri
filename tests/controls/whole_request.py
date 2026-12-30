@@ -165,6 +165,12 @@ def hits():
     after = {n: (f.read_bytes(), f.stat().st_mode) for n, f in files(p.target).items()}
     # What Cargo asked the compiler. It writes that anew, in some order.
     assert before.pop('.rustc_info.json') and after.pop('.rustc_info.json')
+    # On macOS debug information stays in the object files, and the program or library names those
+    # that it needs. A result has no others when the compile was incremental.
+    outputs = [body for n, (body, _) in before.items() if not n.endswith(('.o', '.d', '.rmeta'))]
+    unnamed = lambda n: n.endswith('.rcgu.o') and not any(n.rsplit('/', 1)[-1].encode() + b'\0' in body for body in outputs)
+    for n in [n for n in before.keys() - after.keys() if unnamed(n)]:
+        del before[n]
     assert before == after, sorted(n for n in before.keys() | after.keys() if before.get(n) != after.get(n))
     # Cargo shows the warnings again, as in a folder that it finds fresh.
     warned = lambda said: [line for line in said[1].splitlines() if 'unused' in line]
@@ -174,8 +180,9 @@ def hits():
     assert 'Running' not in err and 'Fresh app' in err, err
     p.empty()
     p.run('build', program=sdk / 'cargo')
-    names = files(p.target).keys() - {'.rustc_info.json'}
-    assert names == {n for n in after if not n.endswith('.program')}, names ^ after.keys()
+    # Object files have another name after every incremental compile.
+    names = lambda all: {n for n in all if not n.endswith(('.program', '.rcgu.o', '.rustc_info.json'))}
+    assert names(files(p.target)) == names(after), names(files(p.target)) ^ names(after)
 
 
 def edits():
@@ -246,12 +253,17 @@ def beside():
     p = Project('beside')
     source, edit, rustc = p.dir / 'app/src/part.rs', p.dir.parent / 'edit', p.dir.parent / 'rustc'
     part = lambda n: f'pub const PART: u32 = {n};\n'
-    # A compiler that edits. Cargo asks it for its version just before it looks into the target folder.
+    # A compiler that edits. Cargo asks it for its version twice, the second time just before it looks into the
+    # target folder. That answer comes when everything is restored, but the compiler runs meanwhile.
     write(rustc, f'#!/bin/sh\n[ -e {edit} ] && . {edit}\nexec {sdk}/rustc "$@"\n')
     rustc.chmod(0o755)
     p.env['RUSTC'] = str(rustc)
     p.filled()
-    write(edit, f'[ -d {p.target}/debug ] && [ "$1" = -vV ] && echo "{part(7).strip()}" > {source}\n')
+    write(edit, f'''if [ "$1" = -vV ] && ! mkdir {p.dir.parent}/asked 2> /dev/null; then
+        n=0; until [ -d {p.target}/debug ] || [ $n = 1000 ]; do sleep .01; n=$((n+1)); done
+        [ -d {p.target}/debug ] && echo "{part(7).strip()}" > {source}
+    fi
+    ''')
     whole, single, _ = p.build()
     assert whole == ['whole_hit'] and single == 1, (whole, single)
     assert ' 7\n' in p.program(), p.program()
@@ -272,6 +284,21 @@ def beside():
     p.settle()
     p.miss()
     assert ' 3\n' in p.program()
+    # Another Cargo builds a part of it in the same folder meanwhile. What is left is not the whole request.
+    write(source, part(5))
+    p.settle()
+    write(edit, f'''if [ "$1" = -vV ] && [ -e {p.dir.parent}/other ]; then
+        rm {p.dir.parent}/other; env -u RUSTC_WRAPPER {sdk}/cargo build -p macros > /dev/null 2>&1
+    fi
+    ''')
+    (p.dir.parent / 'other').touch()
+    whole, _, _ = p.build()
+    assert whole == ['whole_miss', 'whole_local'] and ' 5\n' in p.program(), whole
+    edit.unlink()
+    p.filled()
+    p.hit()
+    write(source, part(3))
+    p.settle()
     # After a restore an edit is compiled, and nothing else.
     p.hit()
     write(source, 'pub const PART: u32 = 4;\n')
