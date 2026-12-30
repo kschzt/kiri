@@ -2,15 +2,17 @@
 use super::{jobs, server, signals, whole, wire::ENDPOINT};
 use crate::{
     cargo_config::Config,
-    worker::{doctest, executor::Request},
+    process::{Given, Process},
+    worker::{doctest, executor::Request, Wanted},
 };
 use std::{
+    collections::BTreeMap,
     env,
     ffi::{OsStr, OsString},
     fs, io,
     os::unix::net::{UnixListener, UnixStream},
     path::PathBuf,
-    process::Command,
+    process::{id, Command},
 };
 
 /// The session of this command, if it has one.
@@ -24,7 +26,7 @@ pub(super) struct Attached {
     /// None: nobody wanted one.
     started: Option<Result<UnixStream, String>>,
     /// If nothing was built yet, what the session looks for while Cargo starts.
-    whole: Option<server::Whole>,
+    whole: Option<Wanted>,
     how: How,
 }
 /// What the session has to know of its command.
@@ -69,7 +71,15 @@ impl Attached {
         // Cargo waits for the target folder only through this program.
         if new.socket.is_some() && own_wrapper(args).is_none() {
             let target = whole::empty_target(args);
-            new.whole = target.and_then(|t| Some((Request::of_cargo(args).ok()?, t)));
+            let whole = |target| {
+                Some(Wanted {
+                    request: Request::of_cargo(args).ok()?,
+                    given: given(cargo),
+                    target,
+                    owner: Process::read(id())?,
+                })
+            };
+            new.whole = target.and_then(whole);
         }
         new
     }
@@ -95,6 +105,18 @@ impl Drop for Attached {
             let _ = fs::remove_file(path);
         }
     }
+}
+/// What `cargo` starts with.
+fn given(cargo: &Command) -> Given {
+    let mut env: BTreeMap<_, _> = env::vars_os().collect();
+    for (k, v) in cargo.get_envs() {
+        match v {
+            Some(v) => env.insert(k.into(), v.into()),
+            None => env.remove(k),
+        };
+    }
+    let args = cargo.get_args().map(Into::into).collect();
+    Given { args, env }
 }
 /// Whether Cargo is asked to say more.
 fn verbose(args: &[OsString]) -> bool {

@@ -5,7 +5,7 @@ use super::{
     executor::{announces, crashed, is_artifact, when_idle, Cost, Request, Run},
     files::{self, identity, Listing, Time},
     kinds::whole::Description,
-    outside::Outside,
+    noted::{Made, Selector},
     places::{Bound, Places},
     queue::Step,
     remote::{self, Job},
@@ -13,10 +13,10 @@ use super::{
     space::{is_full, Full},
     stage::{Item, Stage},
     store::{Member, Restored, Store, Streams, Tier, LOOKUP},
-    why::{Memory, Seen},
+    why::Memory,
 };
 use crate::{
-    remote::{within, Beside},
+    remote::{within, Beside, LOOK},
     Blob,
 };
 use anyhow::{ensure, Result};
@@ -34,7 +34,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
     time::Instant,
 };
-use tokio::{sync::oneshot::Receiver, task::spawn_blocking};
+use tokio::{sync::oneshot::Receiver, task::spawn_blocking, time::sleep};
 
 /// A command whose result can be stored, and what is particular to its kind.
 pub trait Action: Send + Sync + 'static {
@@ -60,8 +60,9 @@ pub trait Action: Send + Sync + 'static {
     /// Whether compiles read the outputs.
     fn read_by_compiles(&self) -> bool;
     fn event(&self, what: &str) -> Value;
-    /// Whether to ask for the lists of earlier runs together with the newest one: a hit does not
-    /// need them, and a miss is known sooner.
+    /// Whether the whole build waits for this. Then the lists of earlier runs are asked for
+    /// together with the newest one: a hit does not need them, and a miss is known sooner. And a
+    /// slow store is left alone.
     const SOON: bool = false;
     /// Whether what the key takes from the list is so here. This runs while the result is
     /// fetched, and nothing is installed before.
@@ -69,13 +70,14 @@ pub trait Action: Send + Sync + 'static {
         Ok(true)
     }
 
+    /// Whether anybody still waits for a result that is being fetched.
+    fn wanted(&self) -> bool {
+        true
+    }
+
     /// If its result is a part of what the user's command builds: where its files are.
     fn part(&self) -> Description {
         Description::default()
-    }
-    /// And what it depends on outside of the target folder, of all that is in its key.
-    fn outside(&self, _: &Self::Reads) -> Outside {
-        Outside::default()
     }
 
     /// The folders whose place does not count, unless a result depends on it.
@@ -96,10 +98,10 @@ pub trait Action: Send + Sync + 'static {
     }
 
     /// Everything known before a run. It leads to what the last run read.
-    fn selector(&self) -> Result<Blob>;
+    fn selector(&self) -> Result<Selector>;
     /// Results in the same group replace each other when the store gets too large.
     fn group(&self) -> Result<Blob> {
-        self.selector()
+        Ok(self.selector()?.key)
     }
     /// The command alone, whatever its inputs contain now.
     fn command(&self) -> Result<Blob> {
@@ -109,10 +111,10 @@ pub trait Action: Send + Sync + 'static {
     /// `after` is there for a run that has just ended.
     fn key(
         &self,
-        selector: &Blob,
+        selector: &Selector,
         reads: &Self::Reads,
         after: Option<&Self::After>,
-    ) -> Result<(Blob, Seen)>;
+    ) -> Result<Made>;
 
     /// What a run on another machine needs; an error if it cannot run there. None if this
     /// kind never does.
@@ -198,20 +200,20 @@ struct Way<A: Action> {
     reads: A::Reads,
     bound: Bound,
     key: Blob,
-    memory: Memory,
+    made: Made,
 }
 impl<A: Action> Way<A> {
     /// An error if a listed file is gone, for example.
-    fn new(action: &A, selector: &Blob, list: Vec<u8>) -> Result<Self> {
+    fn new(action: &A, selector: &Selector, list: Vec<u8>) -> Result<Self> {
         let (reads, bound) = listed_in(action, &list)?;
         let places = action.places();
-        let (key, seen) = action.key(selector, &reads, None)?;
+        let made = action.key(selector, &reads, None)?;
         Ok(Self {
             list,
             reads,
-            key: places.bind(&key, &bound)?,
+            key: places.bind(&made.memory.key, &bound)?,
             bound,
-            memory: Memory { key, seen },
+            made,
         })
     }
 }
@@ -304,7 +306,7 @@ pub fn run<A: Action>(
     });
     if upload.is_none() {
         action.unknown();
-        apart(services, &*action);
+        apart(services, &*action, status);
     }
     Ok(Done {
         status,
@@ -406,7 +408,7 @@ impl Copied {
 pub struct Ran<A: Action> {
     services: &'static Services,
     action: Arc<A>,
-    selector: Blob,
+    selector: Selector,
     before: A::Before,
     /// Everything it read, as it was when the run ended.
     read: Listing,
@@ -426,7 +428,7 @@ struct Decided<A: Action> {
     action: Arc<A>,
     selector: Blob,
     reads: A::Reads,
-    memory: Memory,
+    made: Made,
     bound: Bound,
     since: Time,
     run: Run,
@@ -460,7 +462,7 @@ impl<A: Action> Ran<A> {
             }
         };
         let (events, ended, part) = (&services.events, self.ended, self.part);
-        let decided = match self.decide(&mut alone) {
+        let mut decided = match self.decide(&mut alone) {
             Ok(decided) => decided,
             Err(e) => {
                 events.ran_unstored(action.request(), ended, &e);
@@ -471,8 +473,10 @@ impl<A: Action> Ran<A> {
                 return;
             }
         };
-        services.whole.depends(&*action, &decided.reads);
-        let why = decided.memory.keep(services, &*action);
+        services
+            .whole
+            .depends(&*action, decided.made.outside.take());
+        let why = decided.made.memory.keep(services, &*action);
         events.ran(action.request(), ended, &why);
         why.note(&mut times);
         let later = action.left_alone();
@@ -550,7 +554,8 @@ impl<A: Action> Ran<A> {
             let key = key?;
             action.unchanged(before, start, &reads, &self.after)?;
             files::unreplaced(&self.read)?;
-            ensure!(self::selector(action)? == *selector, "an input changed");
+            let now = self::selector(action)?.key;
+            ensure!(now == selector.key, "an input changed");
             anyhow::Ok((reads, key))
         })();
         if decided.is_err() {
@@ -568,13 +573,13 @@ impl<A: Action> Ran<A> {
                 action.teach(reads, stage)?;
             }
         }
-        let (reads, (key, seen)) = decided?;
+        let (reads, made) = decided?;
         let bound = bound.into_inner().unwrap();
         Ok(Decided {
             services: self.services,
-            selector: self.selector,
+            selector: self.selector.key,
             reads,
-            memory: Memory { key, seen },
+            made,
             bound,
             since: start,
             run: self.run,
@@ -634,7 +639,7 @@ impl<A: Action> Decided<A> {
         })?;
         let bound = bound.into_inner().unwrap();
         Ok(Ready {
-            key: places.bind(&self.memory.key, &bound)?,
+            key: places.bind(&self.made.memory.key, &bound)?,
             group: places.bind(&action.group()?, &bound)?,
             selector: self.selector,
             bound,
@@ -656,13 +661,14 @@ impl Ready {
 }
 /// Folders that cannot share a result do not share a list of inputs either: each would
 /// replace the other's.
-pub fn selector<A: Action>(action: &A) -> Result<Blob> {
-    action.places().bind(&action.selector()?, &action.belongs())
+pub fn selector<A: Action>(action: &A) -> Result<Selector> {
+    let selector = action.selector()?;
+    selector.bind(action.places(), &action.belongs())
 }
 pub fn lookup<A: Action>(
     services: &'static Services,
     owned: &Arc<A>,
-    selector: &Blob,
+    selector: &Selector,
     began: Instant,
 ) -> Option<(Streams, Upload<A>)> {
     let action = &**owned;
@@ -677,7 +683,7 @@ pub fn lookup<A: Action>(
             let stage = Stage::beside(action.out())?;
             let dir = stage.dir();
             let list = [A::LIST.into()];
-            let listed = within(LOOKUP, db.restore(selector, &list, |_| false, dir));
+            let listed = within(LOOKUP, db.restore(&selector.key, &list, |_| false, dir));
             // After the first question is on its way. A store that has them all costs no more.
             let known = within(LOOKUP, async { Ok(new.is_empty() || db.has(&new).await?) });
             let first = async {
@@ -692,7 +698,7 @@ pub fn lookup<A: Action>(
                     },
                 })
             };
-            let lists = lists(selector)?;
+            let lists = lists(&selector.key)?;
             // Without the list `latest`, if that is here already.
             let others = async |latest: Option<&Blob>| {
                 let others = async {
@@ -745,7 +751,7 @@ pub fn lookup<A: Action>(
                 reads,
                 bound,
                 key,
-                memory,
+                made,
             } = ways.swap_remove(n);
             let other = Blob::bytes(&list) != latest;
             let copy = (i > 0).then(|| -> Result<_> {
@@ -759,7 +765,7 @@ pub fn lookup<A: Action>(
                     services,
                     files: held.items(&stored(action, &held)?)?,
                     list: held.items(&[A::LIST.into()])?,
-                    selector: selector.clone(),
+                    selector: selector.key.clone(),
                     key: key.clone(),
                     group: places.bind(&action.group()?, &bound)?,
                     since: files::now()?,
@@ -800,11 +806,11 @@ pub fn lookup<A: Action>(
                 let part = services.whole.add(action, &names, there, &streams.0);
                 let mode = |m: &fs::Metadata| m.permissions().mode() & 0o7777;
                 let stored = all.into_iter().map(|(n, (m, b))| (n, (mode(m), b.clone())));
-                services.whole.depends(action, &reads);
+                services.whole.depends(action, made.outside);
                 let whole = services.whole.made(services, part, stored.collect());
                 let _ = whole.send(());
             }
-            Ok(Some((key, streams, other, memory)))
+            Ok(Some((key, streams, other, made.memory)))
         });
         match found {
             Ok(Some((key, streams, other, memory))) => {
@@ -822,6 +828,7 @@ pub fn lookup<A: Action>(
                 };
                 return Some((streams, Upload::Found(found)));
             }
+            _ if !action.wanted() => return None,
             Ok(None) => tell(services, action, "miss", why),
             Err(e) => failed(services, action, tier, &e),
         }
@@ -842,8 +849,23 @@ async fn restore<A: Action>(
         let fits = move || action.fits(&listed_in(&*action, &list)?.0);
         spawn_blocking(fits).await?
     };
-    db.unless_silent(db.restore_first(&keys, action.names(), also, fits, dir))
-        .await
+    let left = async {
+        while action.wanted() {
+            sleep(LOOK).await;
+        }
+    };
+    let found = db.restore_first(&keys, action.names(), also, fits, dir);
+    let found = db.unless_silent(async {
+        match A::SOON {
+            true => db.unless_slow(found).await,
+            false => found.await,
+        }
+    });
+    let found = match select(pin!(found), pin!(left)).await {
+        Either::Left((found, _)) => found,
+        Either::Right(_) => Ok(None),
+    };
+    found
 }
 /// What is stored for one run: its files, and the list that leads to them.
 struct Parcel<'a> {
@@ -1000,10 +1022,12 @@ fn described<A: Action>(action: &A, stage: &Stage) -> Result<BTreeMap<String, (u
     stored(action, stage)?.into_iter().map(one).collect()
 }
 /// The result of this command is not stored, so neither is that of the whole request.
-fn apart<A: Action>(services: &Services, action: &A) {
+fn apart<A: Action>(services: &Services, action: &A, status: ExitStatus) {
     if action.request().part {
-        let e = anyhow::anyhow!("the result of a command is not stored");
-        services.whole.give_up(&e);
+        services.whole.give_up(&match status.success() {
+            true => anyhow::anyhow!("the result of a command is not stored"),
+            false => anyhow::anyhow!("the build failed"),
+        });
     }
 }
 /// The names of all files that belong to the result.
@@ -1024,7 +1048,7 @@ fn tell<A: Action>(services: &Services, action: &A, what: &str, more: Value) {
 /// Nobody can find the result of this run later.
 fn not_stored<A: Action>(services: &Services, action: &A, mut event: Value, e: &anyhow::Error) {
     action.unknown();
-    apart(services, action);
+    apart(services, action, ExitStatus::default());
     if is_full(e) {
         let text = format!("some results were not stored: {e:#}");
         services.events.say_sometime(text);

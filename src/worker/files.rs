@@ -44,15 +44,6 @@ pub fn printed(request: &Request) -> Option<String> {
 /// What a macro may read without reporting it: the files of the package being
 /// compiled, and the files and variables its build script told Cargo to watch in `script`.
 pub fn macro_inputs(request: &Request, unit: &Unit, script: &str) -> Result<Around> {
-    let (roots, vars) = macro_roots(request, unit, script)?;
-    Ok((below(roots)?, vars))
-}
-/// The files and folders in which those are, and the variables.
-pub fn macro_roots(
-    request: &Request,
-    unit: &Unit,
-    script: &str,
-) -> Result<(Roots, BTreeSet<String>)> {
     let root = PathBuf::from(
         request
             .var("CARGO_MANIFEST_DIR")
@@ -68,7 +59,11 @@ pub fn macro_roots(
         }
     }
     let vars = declared(script, "rerun-if-env-changed").map(Into::into);
-    Ok((roots, vars.collect()))
+    Ok(Around {
+        files: below(roots.clone())?,
+        roots,
+        vars: vars.collect(),
+    })
 }
 /// Whether this user may write to it, and put something else in its place.
 pub fn writable(p: &Path) -> (bool, bool) {
@@ -79,8 +74,15 @@ pub fn writable(p: &Path) -> (bool, bool) {
     };
     (may(p), p.parent().is_some_and(may))
 }
-/// Files, and the names of variables.
-pub type Around = (Arc<BTreeSet<PathBuf>>, BTreeSet<String>);
+/// What is around the sources of a compile.
+#[derive(Clone)]
+pub struct Around {
+    pub files: Arc<BTreeSet<PathBuf>>,
+    /// The files and folders in which those are.
+    pub roots: Roots,
+    /// The names of variables.
+    pub vars: BTreeSet<String>,
+}
 /// And whether it is a package.
 pub type Roots = Vec<(PathBuf, bool)>;
 /// All of `roots`, for `walk`. Every compile of a package asks for them three times. So they are
@@ -192,7 +194,7 @@ pub type Listing = BTreeMap<PathBuf, Option<Identity>>;
 /// The files of a package as they are now, so that a deleted file, a renamed directory or a
 /// retargeted link shows although no remaining file is newer.
 pub fn listing(request: &Request, unit: &Unit, script: &str) -> Listing {
-    let files = macro_inputs(request, unit, script).map(|v| v.0);
+    let files = macro_inputs(request, unit, script).map(|v| v.files);
     identities(files.unwrap_or_default().iter().cloned())
 }
 /// What these names lead to now. None: nothing.

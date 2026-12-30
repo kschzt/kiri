@@ -10,6 +10,7 @@ mod kinds;
 pub mod limit;
 mod linker;
 mod native_tool;
+mod noted;
 mod outside;
 mod pieces;
 mod pipeline;
@@ -28,7 +29,10 @@ mod store;
 pub mod toolchain;
 mod why;
 use executor::{propagate, Request, Run};
-pub use kinds::{doctest, whole};
+pub use kinds::{
+    doctest,
+    whole::{self, Wanted},
+};
 use kinds::{launcher, recognise, Kind};
 use pipeline::Action;
 use services::Services;

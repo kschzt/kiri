@@ -5,8 +5,11 @@ use macos as system;
 use proc as system;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
     fs::File,
     io,
+    os::{fd::RawFd, unix::ffi::OsStrExt},
     path::{Path, PathBuf},
 };
 
@@ -35,9 +38,9 @@ impl Process {
     pub fn program(&self) -> Option<PathBuf> {
         system::program(self.pid)
     }
-    /// The arguments and variables it was started with. Another program that takes its place
-    /// keeps the number and the start.
-    pub fn given(&self) -> Option<Vec<u8>> {
+    /// What it was started with. Another program that takes its place keeps the number and the
+    /// start.
+    pub fn given(&self) -> Option<Given> {
         system::given(self.pid)
     }
     /// The files it has open. One that has ended has none.
@@ -63,9 +66,42 @@ impl Process {
     }
 }
 
+/// What a program gets when it starts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Given {
+    /// Without its own name.
+    pub args: Vec<OsString>,
+    pub env: BTreeMap<OsString, OsString>,
+}
+impl Given {
+    /// From all its texts, of which the first is its own name.
+    fn new<'a>(args: impl Iterator<Item = &'a [u8]>, env: impl Iterator<Item = &'a [u8]>) -> Self {
+        let text = |b: &[u8]| OsStr::from_bytes(b).to_owned();
+        let pair = |v: &[u8]| {
+            let at = v.iter().position(|b| *b == b'=')?;
+            Some((text(&v[..at]), text(&v[at + 1..])))
+        };
+        Self {
+            args: args.skip(1).map(text).collect(),
+            env: env.filter_map(pair).collect(),
+        }
+    }
+}
+
 /// The file that this process runs, on Linux also after it was replaced or removed.
 pub fn own_program() -> io::Result<PathBuf> {
     system::own_program()
+}
+/// Close all files but these.
+pub fn close_others(keep: &[RawFd]) {
+    let open: Vec<RawFd> = std::fs::read_dir("/dev/fd")
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    for fd in open.iter().filter(|fd| !keep.contains(fd)) {
+        unsafe { libc::close(*fd) };
+    }
 }
 /// Give `f` a short name of `folder`. A socket's name has room for about 100 bytes.
 pub fn briefly<T>(folder: &Path, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
@@ -74,6 +110,7 @@ pub fn briefly<T>(folder: &Path, f: impl FnOnce(&Path) -> io::Result<T>) -> io::
 
 #[cfg(not(target_os = "macos"))]
 mod proc {
+    use super::Given;
     use std::{
         fs::{self, File},
         io,
@@ -98,9 +135,13 @@ mod proc {
     pub fn program(pid: u32) -> Option<PathBuf> {
         fs::read_link(format!("/proc/{pid}/exe")).ok()
     }
-    pub fn given(pid: u32) -> Option<Vec<u8>> {
+    pub fn given(pid: u32) -> Option<Given> {
         let read = |what| fs::read(format!("/proc/{pid}/{what}")).ok();
-        Some([read("cmdline")?, read("environ")?].concat())
+        let (args, env) = (read("cmdline")?, read("environ")?);
+        // Each text ends with a zero.
+        let texts =
+            |all| <[u8]>::split(<[u8]>::strip_suffix(all, &[0]).unwrap_or(all), |b| *b == 0);
+        Some(Given::new(texts(&args), texts(&env)))
     }
     pub fn files(pid: u32) -> Vec<PathBuf> {
         let open = fs::read_dir(format!("/proc/{pid}/fd"));
@@ -123,6 +164,7 @@ mod proc {
 }
 #[cfg(target_os = "macos")]
 mod macos {
+    use super::Given;
     use std::{
         env,
         ffi::OsString,
@@ -168,7 +210,7 @@ mod macos {
         path.truncate(usize::try_from(got).ok().filter(|n| *n > 0)?);
         Some(OsString::from_vec(path).into())
     }
-    pub fn given(pid: u32) -> Option<Vec<u8>> {
+    pub fn given(pid: u32) -> Option<Given> {
         let ask = |what: &mut [i32], to: *mut libc::c_void, size: &mut usize| {
             let (at, n) = (what.as_mut_ptr(), what.len() as u32);
             let done = unsafe { libc::sysctl(at, n, to, size, ptr::null_mut(), 0) };
@@ -182,7 +224,16 @@ mod macos {
         let what = &mut [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
         ask(what, to, &mut size)?;
         all.truncate(size);
-        Some(all)
+        // How many arguments, the file and some zeros, then the arguments and the variables, each
+        // with a zero at its end. After the last one is an empty text.
+        let (count, rest) = all.split_first_chunk()?;
+        let count = usize::try_from(i32::from_ne_bytes(*count)).ok()?;
+        let end = rest.iter().position(|b| *b == 0)?;
+        let start = end + rest[end..].iter().position(|b| *b != 0)?;
+        let mut texts = rest[start..].split(|b| *b == 0);
+        let args: Vec<_> = texts.by_ref().take(count).collect();
+        let env = texts.take_while(|t| !t.is_empty());
+        Some(Given::new(args.into_iter(), env))
     }
     pub fn files(pid: u32) -> Vec<PathBuf> {
         let list = |to: *mut libc::proc_fdinfo, size: usize| unsafe {
@@ -238,10 +289,15 @@ mod tests {
         assert!(me.files().contains(&file.path().canonicalize().unwrap()));
         let known = Process::read(child.id()).unwrap();
         let given = known.given().unwrap();
-        let has = |word: &[u8]| given.windows(word.len()).any(|w| w == word);
-        assert!(has(b"sleep 60 & wait"));
-        // It does not tell the variables of its own programs, such as this shell.
-        assert!(has(b"PATH=") || cfg!(target_os = "macos"));
+        assert_eq!(given.args, ["-c", "sleep 60 & wait"]);
+        // macOS does not tell the variables of its own programs, such as this shell.
+        let given = me.given().unwrap();
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        assert_eq!(given.args, args);
+        assert_eq!(
+            given.env.get(OsStr::new("PATH")),
+            std::env::var_os("PATH").as_ref()
+        );
         let mut other = known.clone();
         other.started.push('1');
         other.signal(libc::SIGKILL);

@@ -22,8 +22,8 @@ use std::{
 
 /// The variables with which a command finds its tools, if they are not the user's. They follow from
 /// the user's own variables and Cargo's configuration.
-type Vars = BTreeMap<String, OsString>;
-/// Each names what a command of the build has in its own key.
+pub type Vars = BTreeMap<String, OsString>;
+/// Each names what a command of the build has in its own key, see `Noted`.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Outside {
     /// Contents, or that there is no such file.
@@ -43,34 +43,14 @@ pub struct Outside {
     pub linked: BTreeSet<PathBuf>,
     /// Where they looked by name.
     pub searched: BTreeSet<PathBuf>,
+    /// Where rustc found libraries, and which kind it looked for.
+    pub libraries: BTreeSet<(String, PathBuf)>,
     /// A build script ran with these, and could start any C tool.
     pub scripts: BTreeSet<Vars>,
     /// Something was compiled for this machine's processor.
     pub native: bool,
     /// What `programs` was. Machines with other ones have their own lists.
     pub made_with: Option<Blob>,
-}
-/// Where nothing counts: `target` was empty, so what is there follows from the rest. And Cargo never
-/// looks for changes in the packages that it downloaded.
-pub struct Within {
-    target: PathBuf,
-    immutable: Vec<PathBuf>,
-}
-impl Within {
-    pub fn new(request: &Request, target: &Path) -> Self {
-        let home = request.cargo_home();
-        let kinds = ["registry", "git"].iter();
-        Self {
-            target: target.into(),
-            immutable: kinds.flat_map(|k| Some(home.as_ref()?.join(k))).collect(),
-        }
-    }
-    pub fn covers(&self, p: &Path) -> bool {
-        p.starts_with(&self.target) || self.fixed(p)
-    }
-    pub fn fixed(&self, p: &Path) -> bool {
-        self.immutable.iter().any(|d| p.starts_with(d))
-    }
 }
 /// Of one command.
 pub fn vars(request: &Request) -> Vars {
@@ -106,11 +86,13 @@ impl Outside {
         self.linkers.extend(other.linkers);
         self.linked.extend(other.linked);
         self.searched.extend(other.searched);
+        self.libraries.extend(other.libraries);
         self.scripts.extend(other.scripts);
         self.native |= other.native;
     }
-    /// What is `within`, and the variables that the user's own command has as well.
-    pub fn leave_out(&mut self, within: &Within, request: &Request) {
+    /// What is in `target`, which was empty, so it follows from the rest. And the variables that
+    /// the user's own command has as well.
+    pub fn leave_out(&mut self, target: &Path, request: &Request) {
         let other = |mut vars: Vars| {
             vars.retain(|k, v| request.var(k) != Some(v));
             vars
@@ -123,12 +105,13 @@ impl Outside {
         self.linkers = all.map(|(o, s, d, vars)| (o, s, d, other(vars))).collect();
         let all = take(&mut self.scripts).into_iter();
         self.scripts = all.map(other).collect();
-        let counts = |p: &Path| !within.covers(p);
+        let counts = |p: &Path| !p.starts_with(target);
         self.files.retain(|p| counts(p));
         self.packages.retain(|(p, _)| counts(p));
         self.trees.retain(|(p, _)| counts(p));
         self.linked.retain(|p| counts(p));
         self.searched.retain(|p| counts(p));
+        self.libraries.retain(|(_, p)| counts(p));
     }
     /// What all this is now, for `request`, the command that the user gave, if its programs are
     /// those that it was made with. With `since`: an error if a file may have changed after that.
@@ -136,16 +119,16 @@ impl Outside {
         &self,
         digests: &Digests,
         request: &Request,
-        within: &Within,
+        target: &Path,
         since: Option<Time>,
     ) -> Result<Blob> {
         let vars = self.vars.iter();
         let vars: Vec<_> = vars.map(|k| (k, request.var(k).map(Text::from))).collect();
         // Cargo waits for this.
         let (files, trees, versions) = thread::scope(|s| {
-            let trees = s.spawn(|| self.trees(digests, within, since));
+            let trees = s.spawn(|| self.trees(digests, target, since));
             let versions = s.spawn(|| self.versions(digests, request));
-            let files = self.files(digests, within, since);
+            let files = self.files(digests, target, since);
             let done = "no panics";
             (
                 files,
@@ -154,7 +137,7 @@ impl Outside {
             )
         });
         let now = key(&(
-            "kiri/outside/3",
+            "kiri/outside/4",
             files?,
             trees?,
             vars,
@@ -182,13 +165,16 @@ impl Outside {
     fn files(
         &self,
         digests: &Digests,
-        within: &Within,
+        target: &Path,
         since: Option<Time>,
     ) -> Result<Vec<(PathBuf, File)>> {
         let mut names: BTreeSet<_> = self.files.union(&self.linked).cloned().collect();
         let inside = each(&self.packages, |root| files::below(vec![root.clone()]))?;
         let inside = inside.values().flat_map(|all| all.iter());
-        names.extend(inside.filter(|p| !within.covers(p)).cloned());
+        names.extend(inside.filter(|p| !p.starts_with(target)).cloned());
+        for (kind, dir) in &self.libraries {
+            names.extend(files::library_files(kind, dir)?.unwrap_or_default());
+        }
         let look = |p: &PathBuf| {
             // A link of the same name counts too: it can lead elsewhere since.
             if let Ok(m) = fs::symlink_metadata(p) {
@@ -219,7 +205,7 @@ impl Outside {
     fn trees(
         &self,
         digests: &Digests,
-        within: &Within,
+        target: &Path,
         since: Option<Time>,
     ) -> Result<Vec<Vec<Found>>> {
         let mut trees = vec![];
@@ -228,7 +214,7 @@ impl Outside {
                 package: *package,
                 read: true,
             };
-            let all = found(digests, root, walk, Some(&within.target))?;
+            let all = found(digests, root, walk, Some(target))?;
             for f in &all {
                 f.time.map_or(Ok(()), |t| old(&f.path, t, since))?;
             }

@@ -10,7 +10,7 @@ use super::{
     wire::{recv, send, Ask, Reply, Told, ENDPOINT},
 };
 use crate::{
-    process::{briefly, Process},
+    process::{briefly, close_others, Given, Process},
     worker::{
         doctest,
         events::{take_left, Events},
@@ -21,12 +21,13 @@ use crate::{
         services::{at, ci, folder, Services},
         state::ask_for_states,
         toolchain::compiler,
-        whole, Host, Streams,
+        whole, Host, Streams, Wanted,
     },
 };
 use std::{
     collections::BTreeSet,
     env,
+    ffi::OsStr,
     fs::{self, File},
     io,
     os::{
@@ -102,15 +103,13 @@ pub(super) fn reach() -> Option<UnixStream> {
 pub(super) fn named() -> Option<UnixStream> {
     connect(Path::new(&env::var_os(ENDPOINT)?)).ok()
 }
-/// What the user asks for, and a target folder that has nothing of it yet.
-pub(super) type Whole = (Request, PathBuf);
 /// The session for this `kiri` command, which runs `cargo` and has bound its socket.
 pub(super) fn start_for(
     cargo: u32,
     path: &Path,
     listener: &UnixListener,
     how: How,
-    whole: Option<Whole>,
+    whole: Option<Wanted>,
 ) -> io::Result<()> {
     let owner = Process::read(id()).ok_or(io::ErrorKind::NotFound)?;
     run(owner, path, Process::read(cargo), listener, how, whole)
@@ -147,7 +146,7 @@ fn run(
     cargo: Option<Process>,
     listener: &UnixListener,
     how: How,
-    whole: Option<Whole>,
+    whole: Option<Wanted>,
 ) -> io::Result<()> {
     match unsafe { libc::fork() } {
         -1 => {
@@ -281,16 +280,7 @@ fn detach(keep: RawFd) {
             unsafe { libc::dup2(null.as_raw_fd(), fd) };
         }
     }
-    let open: Vec<RawFd> = fs::read_dir("/dev/fd")
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
-        .collect();
-    for fd in open {
-        if fd > 2 && fd != keep {
-            unsafe { libc::close(fd) };
-        }
-    }
+    close_others(&[0, 1, 2, keep]);
 }
 
 #[derive(Default)]
@@ -330,7 +320,7 @@ fn listen(
     cargo: Option<Process>,
     path: &Path,
     how: How,
-    whole: Option<Whole>,
+    whole: Option<Wanted>,
 ) {
     let state = State {
         active: whole.is_some().into(),
@@ -347,9 +337,9 @@ fn listen(
     // Only `kiri` can wait at the end, and what is done by then need not be waited for.
     state.lock().unwrap().hurry = ci();
     thread::scope(|scope| {
-        if let Some((request, target)) = whole {
+        if let Some(whole) = whole {
             scope.spawn(move || {
-                restore(services, request, target, (state, changed));
+                restore(services, whole, (state, changed));
                 changed.notify_all();
             });
         }
@@ -390,6 +380,8 @@ fn listen(
             s = changed.wait_timeout(s, LOOK).unwrap().0;
         }
         let mut command = s.command.take();
+        // Before the user can do anything else with the folder.
+        services.whole.over();
         if let (None, Some(cargo)) = (&command, cargo) {
             // `kiri` was killed. Linux has ended its Cargo then, macOS has not.
             cargo.signal(libc::SIGKILL);
@@ -531,7 +523,13 @@ fn answer(
         let cargo = cargo_of(&request, owner);
         let mut s = state.lock().unwrap();
         // The first one is the user's: nothing is there yet that it could run.
-        request.part = cargo.is_some() && *s.cargo.get_or_insert_with(|| cargo.clone()) == cargo;
+        let first = || {
+            services
+                .whole
+                .started(cargo.as_ref().map(|c| c.had.clone()));
+            cargo.clone()
+        };
+        request.part = cargo.is_some() && *s.cargo.get_or_insert_with(first) == cargo;
     }
     let _compiling = queue::compiling();
     if !state.lock().unwrap().hurry {
@@ -572,8 +570,7 @@ fn answer(
 /// Restore everything that `request` builds into `target`, or begin to collect it.
 fn restore(
     services: &'static Services,
-    request: Request,
-    target: PathBuf,
+    whole: Wanted,
     (state, changed): (&Mutex<State>, &Condvar),
 ) {
     let ready = || {
@@ -581,7 +578,7 @@ fn restore(
         changed.notify_all();
     };
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let rest = whole::restore(services, request, target);
+        let rest = whole::restore(services, whole);
         if let Some(rest) = rest {
             let mut s = state.lock().unwrap();
             (s.served, s.restored) = (s.served + 1, s.restored + 1);
@@ -598,8 +595,14 @@ fn restored(state: &Mutex<State>, changed: &Condvar) {
     let s = state.lock().unwrap();
     drop(changed.wait_while(s, |s| s.restoring).unwrap());
 }
-/// A Cargo, and what it was started with.
-type Asks = (Process, Vec<u8>);
+/// A Cargo.
+#[derive(Clone, PartialEq)]
+struct Asks {
+    cargo: Process,
+    given: Given,
+    /// What the child of `kiri` was started with: this one, or that of Clippy above it.
+    had: Given,
+}
 /// The Cargo that wants this, if it can be that of the `kiri` command `owner`: its child, or that of
 /// Clippy, which Cargo becomes. With `cargo run` it becomes the user's program too, and what that
 /// starts has other variables than the user gave.
@@ -608,14 +611,22 @@ fn cargo_of(request: &Request, owner: &Process) -> Option<Asks> {
     let asks = request.id.split_once('-')?.0.parse().ok();
     let cargo = above(&asks.and_then(Process::read)?)?;
     let program = cargo.program()?;
-    let clippy = || {
-        let p = above(&cargo).filter(|p| p.parent == owner.pid)?;
-        Some(p.program()? == program.with_file_name("cargo-clippy"))
-    };
     let named = request.var("CARGO").and_then(|p| fs::canonicalize(p).ok());
-    let its = named? == program && (cargo.parent == owner.pid || clippy() == Some(true));
+    if named? != program {
+        return None;
+    }
     let given = cargo.given()?;
-    its.then_some((cargo, given))
+    let had = if cargo.parent == owner.pid {
+        given.clone()
+    } else {
+        let clippy = above(&cargo).filter(|p| p.parent == owner.pid)?;
+        let its = clippy.program()? == program.with_file_name("cargo-clippy");
+        let mut had = its.then(|| clippy.given())??;
+        // Cargo sets this for its subcommands.
+        had.env.remove(OsStr::new("CARGO"));
+        had
+    };
+    Some(Asks { cargo, given, had })
 }
 /// The process that Cargo started for one command.
 struct Asker<'a> {

@@ -35,12 +35,26 @@ pub fn started(request: &Request, tool: &OsStr, name: &str) -> Option<PathBuf> {
     if !request.split(LIBRARIES).contains(&dir.join("lib")) {
         return None;
     }
-    let file = executable(request, tool).ok()?;
-    if !proxy(&file, name) && !proxy(&homebrew(&fs::read_to_string(&file).ok()?)?, name) {
+    if !leads(request, tool, name) {
         return None;
     }
     let program = dir.join("bin").join(name);
     (own(&program)? == dir.canonicalize().ok()?).then_some(program)
+}
+/// Whether `tool` is the proxy for `name`.
+fn leads(request: &Request, tool: &OsStr, name: &str) -> bool {
+    let Ok(file) = executable(request, tool) else {
+        return false;
+    };
+    let script = || homebrew(&fs::read_to_string(&file).ok()?);
+    proxy(&file, name) || script().is_some_and(|p| proxy(&p, name))
+}
+/// Whether Cargo gets this variable from rustup, if it is started as in `request`. The value
+/// follows from the user's variables and the configuration.
+pub fn sets(request: &Request) -> impl Fn(&str) -> bool {
+    let cargo = leads(request, "cargo".as_ref(), "cargo");
+    let names = ["CARGO_HOME", "PATH", "RUST_RECURSION_COUNT", LIBRARIES];
+    move |k| cargo && (names.contains(&k) || k.starts_with("RUSTUP_"))
 }
 /// rustup is one program with many names, and goes by the one it is started with.
 fn proxy(file: &Path, name: &str) -> bool {

@@ -3,14 +3,20 @@ use super::{
     server::{named, reach, tell},
     turns::Shared,
 };
-use crate::worker::{
-    executor::{local, Cost, Request},
-    print, Streams,
+use crate::{
+    process::close_others,
+    worker::{
+        executor::{local, Cost, Request},
+        print, Streams,
+    },
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     io::{self, Read, Write},
-    os::unix::{net::UnixStream, process::ExitStatusExt},
+    os::{
+        fd::AsRawFd,
+        unix::{net::UnixStream, process::ExitStatusExt},
+    },
     path::PathBuf,
     process::ExitStatus,
 };
@@ -81,6 +87,8 @@ pub fn announce(request: &Request) {
     // This process has one thread.
     if let Some(mut session) = ask() {
         if unsafe { libc::fork() } == 0 {
+            // Whoever waits for another file of the caller's need not wait for this.
+            close_others(&[1, 2, session.as_raw_fd()]);
             // It ends when the session closes it, or is gone.
             let _ = session.read(&mut [0]);
             unsafe { libc::_exit(0) }

@@ -6,9 +6,8 @@ use crate::{
         digest::{each, key, Digests},
         executor::{Cost, Request, Run, Text},
         files::{
-            at, declared, generated, identities, library_files, listing, macro_inputs, macro_roots,
-            modified, newest, other_module, printed, unreplaced, wait_for_writers, Around, Listing,
-            Time,
+            at, declared, generated, identities, library_files, listing, macro_inputs, modified,
+            newest, other_module, printed, unreplaced, wait_for_writers, Around, Listing, Time,
         },
         held::Held,
         kinds::{
@@ -17,16 +16,16 @@ use crate::{
             whole::Description,
         },
         linker,
-        outside::{self, manifests, Outside},
+        noted::{self, given, Group, Known, Made, Noted, Selector},
         pipeline::Action,
         places::{Bound, Places},
-        processor::{self, native},
+        processor::native,
         remote::{Compile as There, Job},
         rustc::{parse, state_root, values, without_state_folder, Unit},
         services::Services,
         stage::Stage,
         state,
-        toolchain::{compiler, described, host, library_dirs, part_of},
+        toolchain::{host, library_dirs, part_of},
         why::Seen,
     },
     Blob,
@@ -57,13 +56,15 @@ pub struct Compile {
     sys: PathBuf,
     places: Places,
     /// What rustc is asked to do, whoever does it.
-    asked: Blob,
+    asked: Known<Blob>,
     /// The same with the tools, whatever the sources contain now.
-    command: Blob,
+    command: Known<Blob>,
     /// The compiler, and the linker if this links.
-    tools: Blob,
+    tools: Known<Blob>,
     /// The compiler alone.
-    compiler: Blob,
+    compiler: Known<Blob>,
+    /// What is behind all of these.
+    noted: Noted,
     link: Option<Link>,
     doctest: Option<doctest::Names>,
     /// How long it took to identify the tools, in milliseconds.
@@ -126,7 +127,8 @@ impl Compile {
         doctest: Option<doctest::Names>,
     ) -> Result<Self> {
         let (began, digests) = (Instant::now(), &services.digests);
-        let (sys, mut tools) = compiler(digests, given, &given.program)?;
+        let mut noted = Noted::new(given);
+        let (sys, mut tools) = noted.compiler(digests, given, &given.program)?;
         let places = Places::new(given, &unit.out, &sys);
         if given.wrapped() {
             ensure!(part_of(&sys, given)?, "a workspace wrapper");
@@ -137,11 +139,11 @@ impl Compile {
             {
                 package_lints(a.as_bytes())?;
             }
-            tools = key(&(tools, clippy(digests, given, &places)?))?;
+            tools = noted::key(&(tools, clippy(digests, given, &places, &mut noted)?))?;
         }
         if let Some(t) = &unit.target {
             // The key has the name, and the libraries of every installed target.
-            tools = key(&(tools, described(digests, given, &sys, t)?))?;
+            tools = noted::key(&(tools, noted.target(digests, given, &sys, t)?))?;
             // A linker for another system can work differently.
             let alike = !unit.links || *t == host(digests, given, &tools)?;
             ensure!(alike, "argument --target {t}");
@@ -150,11 +152,11 @@ impl Compile {
         let (mut request, mut link) = (Request::clone(given), None);
         request.watch = state_root(&given.args, &given.cwd);
         if unit.links {
-            let found = linker::programs(digests, given, &sys)?;
+            let (found, id) = noted.programs(digests, given, &sys)?;
             let list = tempfile::NamedTempFile::new_in(services.space.dir())?.into_temp_path();
             let report = linker::report(digests, given, &found.key, &list)?;
             request.args.push(report);
-            tools = key(&(tools, found.key))?;
+            tools = noted::key(&(tools, id))?;
             link = Some(Link {
                 programs: found.files,
                 dirs: found.libraries.iter().map(|d| given.cwd.join(d)).collect(),
@@ -165,14 +167,15 @@ impl Compile {
             // Without it only state is not stored.
             let _ = Own::write(root, &unit);
         }
-        let asked = asked(given, &unit, &places)?;
-        let command = key(&(&asked, &tools))?;
+        let asked = asked(given, &unit, &places, &mut noted)?;
+        let command = noted::key(&(&asked, &tools))?;
         Ok(Self {
             command: match &doctest {
-                Some(d) => key(&(command, &d.key))?,
+                Some(d) => noted::key(&(command, self::given(&d.key)))?,
                 None => command,
             },
             asked,
+            noted,
             places,
             services,
             given: given.clone(),
@@ -225,7 +228,7 @@ impl Compile {
         ensure!(!native(args), "asks for this machine's processor");
         let crates = crates(self)?;
         let covered = match crates.iter().any(|p| shared(p)) {
-            true => macro_inputs(&self.given, &self.unit, self.printed())?.0,
+            true => macro_inputs(&self.given, &self.unit, self.printed())?.files,
             false => Default::default(),
         };
         Ok(There {
@@ -314,53 +317,6 @@ impl Action for Compile {
             ..Description::default()
         }
     }
-    fn outside(&self, reads: &Inputs) -> Outside {
-        let mut all = Outside {
-            files: reads
-                .files
-                .union(&reads.macros)
-                .chain(&reads.absent)
-                .cloned()
-                .collect(),
-            linked: reads.linked.clone(),
-            vars: reads.env.clone(),
-            compilers: [(self.given.program.clone(), outside::vars(&self.given))].into(),
-            ..Outside::default()
-        };
-        if !reads.macros.is_empty() {
-            let around = macro_roots(&self.given, &self.unit, self.printed());
-            let (roots, vars) = around.unwrap_or_default();
-            all.packages.extend(roots);
-            all.vars.extend(vars);
-        }
-        if let Some(d) = self.given.var("CARGO_MANIFEST_DIR") {
-            all.files.extend(manifests(Path::new(d)));
-        }
-        if self.given.wrapped() {
-            all.files
-                .extend(clippy_files(&self.given).unwrap_or_default());
-        }
-        let (cwd, vars) = (&self.given.cwd, outside::vars(&self.given));
-        if let Some(t) = &self.unit.target {
-            all.targets
-                .insert((t.clone(), self.sys.clone(), cwd.clone(), vars.clone()));
-        }
-        if self.link.is_some() {
-            let options = linker::options(&self.given.args);
-            // Only an option can name something from this folder.
-            let cwd = if options.is_empty() {
-                Path::new("/")
-            } else {
-                cwd
-            };
-            all.linkers
-                .insert((options, self.sys.clone(), cwd.to_owned(), vars));
-        }
-        all.searched
-            .extend(self.unit.search.iter().map(|(_, d)| d.clone()));
-        all.native = native(self.given.args.iter().filter_map(|a| a.to_str()));
-        all
-    }
     fn event(&self, what: &str) -> Value {
         json!({"phase":format!("library_{what}"),"crate":self.unit.name,"identify_ms":self.identified})
     }
@@ -395,13 +351,19 @@ impl Action for Compile {
         }
         Ok(())
     }
-    fn selector(&self) -> Result<Blob> {
+    fn selector(&self) -> Result<Selector> {
+        let mut noted = self.noted.clone();
         if self.doctest.is_some() {
-            return key(&(SELECTOR, &self.command));
+            return Ok(Selector::new(
+                noted::key(&(SELECTOR, &self.command))?,
+                noted,
+            ));
         }
         // Branches differ in which files they have; each gets its own input list.
         let source = self.services.digests.of(&self.unit.source)?;
-        key(&(SELECTOR, &self.command, source))
+        let source = noted.files([&self.unit.source], source);
+        let key = noted::key(&(SELECTOR, &self.command, source))?;
+        Ok(Selector::new(key, noted))
     }
     fn group(&self) -> Result<Blob> {
         match &self.doctest {
@@ -410,14 +372,9 @@ impl Action for Compile {
         }
     }
     fn command(&self) -> Result<Blob> {
-        Ok(self.command.clone())
+        Ok((*self.command).clone())
     }
-    fn key(
-        &self,
-        selector: &Blob,
-        reads: &Inputs,
-        after: Option<&Libraries>,
-    ) -> Result<(Blob, Seen)> {
+    fn key(&self, selector: &Selector, reads: &Inputs, after: Option<&Libraries>) -> Result<Made> {
         match after {
             Some(after) => {
                 if self.request.watch.is_some() {
@@ -456,7 +413,7 @@ impl Action for Compile {
         let known = self.package.lock().unwrap().take();
         Ok(known.map_or_else(
             || self.package(),
-            |(files, _)| identities(files.iter().cloned()),
+            |known| identities(known.files.iter().cloned()),
         ))
     }
     /// rustc rewrites dep-info in place, so that one is copied.
@@ -613,18 +570,23 @@ fn last_change(p: &Path) -> Result<Time> {
 }
 
 const SELECTOR: &str = "kiri/compile/selector/2";
-fn asked(given: &Request, unit: &Unit, places: &Places) -> Result<Blob> {
+fn asked(
+    request: &Request,
+    unit: &Unit,
+    places: &Places,
+    noted: &mut Noted,
+) -> Result<Known<Blob>> {
     // Source-level env!() reads are listed in the depfile and bound by value; product()
     // adds those a proc macro commonly reads.
-    let vars = given.variables(read_by_rustc);
+    let vars = noted.group(request, Group::Compiler, |_| true);
     // Those of a doctest name the folder that is for it alone; see doctest::Names.
-    let args = if unit.alone { &[][..] } else { &given.args };
+    let args = if unit.alone { &[][..] } else { &request.args };
     // The width of the terminal only changes how messages are wrapped.
     let args = without_state_folder(args);
     let asked = |a: &&OsString| !a.as_bytes().starts_with(b"--diagnostic-width=");
     let args: Vec<_> = args.iter().filter(asked).map(Text::from).collect();
-    let key = places.key(&(args, &unit.cwd, vars))?;
-    processor::bind(key, given.args.iter().filter_map(|a| a.to_str()))
+    let key = noted::key_in(places, &(given(args), given(&unit.cwd), vars))?;
+    noted.processor(key, request.args.iter().filter_map(|a| a.to_str()))
 }
 /// Variables that rustc itself reads.
 pub fn read_by_rustc(name: &OsStr) -> bool {
@@ -633,23 +595,29 @@ pub fn read_by_rustc(name: &OsStr) -> bool {
         || name.ends_with(b"_DEPLOYMENT_TARGET")
 }
 /// What Clippy reads without reporting it.
-fn clippy(digests: &Digests, request: &Request, places: &Places) -> Result<Blob> {
+fn clippy(
+    digests: &Digests,
+    request: &Request,
+    places: &Places,
+    noted: &mut Noted,
+) -> Result<Known<Blob>> {
     // Whether the package is one that the build names. Only with this option Clippy asks,
     // and then it leaves out the others.
     let args = request.env.get(OsStr::new("CLIPPY_ARGS"));
     let asks = args.is_some_and(|a| memmem::find(a.as_bytes(), b"--no-deps").is_some());
-    let own = |k: &str| {
-        k.starts_with("CLIPPY_") || package_variable(k) || asks && k == "CARGO_PRIMARY_PACKAGE"
-    };
-    let vars = request.variables(|k| k.to_str().is_some_and(own));
+    let vars = request.variables(|k| {
+        let own = |k: &str| Group::Clippy.has(k) || Group::Package.has(k);
+        k.to_str()
+            .is_some_and(|k| own(k) || asks && k == "CARGO_PRIMARY_PACKAGE")
+    });
     // The first configuration file counts, so a new one matters too. A message about one
     // names it.
-    let files = clippy_files(request)?
-        .into_iter()
-        .filter(|p| p.exists())
-        .map(|p| Ok((digests.of(&p)?, p)))
+    let all = clippy_files(request)?;
+    let there = all.iter().filter(|p| p.exists());
+    let files = there
+        .map(|p| Ok((digests.of(p)?, p)))
         .collect::<Result<Vec<_>>>()?;
-    places.key(&(files, vars))
+    noted::key_in(places, &(noted.files(&all, files), given(vars)))
 }
 /// Where Clippy looks for its configuration: it goes up from the real folder.
 pub fn clippy_files(request: &Request) -> Result<Vec<PathBuf>> {
@@ -781,11 +749,12 @@ impl Libraries {
 }
 fn product(
     c: &Compile,
-    selector: &Blob,
+    selector: &Selector,
     inputs: &Inputs,
     libraries: &Libraries,
-) -> Result<(Blob, Seen)> {
+) -> Result<Made> {
     let (u, digests) = (&c.unit, &c.services.digests);
+    let (selector, mut noted) = Noted::after(selector);
     let own = c.doctest.is_some() || inputs.files.contains(&u.source);
     ensure!(own, "wrong input list");
     let externs = u.externs.iter().map(|(_, p)| p);
@@ -799,18 +768,21 @@ fn product(
             (p, (&known[p], other))
         })
         .collect();
+    let files = noted.files(&inputs.files, files);
     let mut names = inputs.env.clone();
-    let (mut around, mut extra) = (inputs.macros.clone(), BTreeMap::new());
+    let mut extra = given(BTreeMap::new());
+    let mut around = inputs.macros.clone();
     if !inputs.macros.is_empty() {
-        let (read, vars) = {
+        let package = {
             let mut package = c.package.lock().unwrap();
             if package.is_none() {
                 *package = Some(macro_inputs(&c.given, u, c.printed())?);
             }
             package.clone().unwrap()
         };
-        let made = assembles(c, inputs)?;
-        around.extend(read.iter().cloned().chain(made));
+        // Of these a script has printed the names, or made the files.
+        around.extend(package.files.iter().cloned());
+        around.extend(assembles(c, inputs)?);
         let look = |p: &PathBuf| {
             if libraries.held.contains_key(p) {
                 return Ok((Some(libraries.digest(digests, p)?), None));
@@ -821,29 +793,24 @@ fn product(
             let dir = now.filter(|m| m.is_dir()).map(|_| p.canonicalize());
             Ok((b.transpose()?, dir.transpose()?))
         };
-        extra = each(&around, look)?;
-        names.extend(vars);
-        names.extend(
-            c.given
-                .env
-                .keys()
-                .filter_map(|k| k.to_str())
-                .filter(|k| package_variable(k))
-                .map(Into::into),
-        );
+        let read = each(&around, look)?;
+        extra = noted.around(&inputs.macros, &package.roots, read);
+        names.extend(package.vars);
+        let own = c.given.env.keys().filter_map(|k| k.to_str());
+        names.extend(own.filter(|k| Group::Package.has(k)).map(Into::into));
     }
-    let var = |k| (k, c.given.var(k).map(Text::from));
-    let vars: Vec<_> = names.iter().map(var).collect();
+    let vars = noted.variables(&c.given, names);
     // An extern's metadata carries the hashes of everything below it.
     let externs: Vec<_> = u.externs.iter().map(|(n, p)| (n, p, &known[p])).collect();
+    let externs = noted.files(u.externs.iter().map(|(_, p)| p), externs);
     let mut seen = Seen::default();
-    for (p, (contents, other)) in &files {
+    for (p, (contents, other)) in files.iter() {
         seen.file(&c.given, p, contents);
         if let Some(p) = other_module(p).filter(|_| *other) {
             seen.file(&c.given, &p, &());
         }
     }
-    for (p, now) in &extra {
+    for (p, now) in extra.iter() {
         match now {
             (Some(contents), _) => seen.file(&c.given, p, contents),
             (None, Some(real)) => seen.file(&c.given, p, real),
@@ -855,7 +822,7 @@ fn product(
     let own = |p: &&PathBuf| u.externs.iter().all(|(_, e)| e != *p);
     let below = inputs.linked.iter().filter(own);
     below.for_each(|p| seen.file(&c.given, p, &known[p]));
-    let search = |seen: &mut Seen| -> Result<Vec<_>> {
+    let search = |seen: &mut Seen, noted: &mut Noted| -> Result<Vec<_>> {
         let mut all = vec![];
         for ((k, d), found) in u.search.iter().zip(&libraries.found) {
             let files = match found {
@@ -865,45 +832,42 @@ fn product(
             for (p, b) in files.iter().flatten().filter(|(p, _)| own(p)) {
                 seen.file(&c.given, p, b);
             }
-            all.push((k, d, files));
+            all.push(noted.libraries(k, d, (k, d, files)));
         }
         Ok(all)
     };
     if u.links || u.bundles {
         let linked: BTreeMap<_, _> = inputs.linked.iter().map(|p| (p, &known[p])).collect();
+        let linked = noted.linked(&inputs.linked, linked);
         let names = u.search.iter().zip(&libraries.names);
         let names = names.map(|((k, d), names)| {
             let names: Vec<_> = names.iter().map(Text::from).collect();
-            (k, d, names)
+            noted.searched(d, (k, d, names))
         });
         let names: Vec<_> = names.collect();
+        // They follow from the linkers and what these read.
         let candidates: BTreeMap<_, _> = libraries.candidates.iter().map(|p| (p, ())).collect();
-        let kind = "kiri/link/1";
+        let candidates = given(candidates);
         let appeared: Vec<_> = inputs.appeared().collect();
+        let appeared = noted.files(&inputs.absent, appeared);
         let linked = (linked, candidates, names, appeared);
-        let link = c
-            .places
-            .key(&(kind, selector, files, extra, vars, externs, linked))?;
+        let kind = "kiri/link/1";
+        let link = (kind, selector, files, extra, vars, externs, linked);
+        let link = noted::key_in(&c.places, &link)?;
         let key = match u.bundles {
             true => {
-                let found = search(&mut seen)?;
-                c.places.key(&("kiri/static-library/1", link, found))?
+                let found = search(&mut seen, &mut noted)?;
+                noted::key_in(&c.places, &("kiri/static-library/1", link, found))?
             }
             false => link,
         };
-        return Ok((key, seen));
+        return Ok(Made::new(key, seen, noted));
     }
-    let found = search(&mut seen)?;
-    let key = c.places.key(&(
-        "kiri/compile/1",
-        selector,
-        files,
-        extra,
-        vars,
-        externs,
-        found,
-    ))?;
-    Ok((key, seen))
+    let found = search(&mut seen, &mut noted)?;
+    let kind = "kiri/compile/1";
+    let all = (kind, selector, files, extra, vars, externs, found);
+    let key = noted::key_in(&c.places, &all)?;
+    Ok(Made::new(key, seen, noted))
 }
 /// The inputs of the compile that just finished, or an error if they may be incomplete.
 fn observed(c: &Compile, stage: &Stage, libraries: &Libraries) -> Result<Inputs> {

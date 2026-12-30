@@ -9,14 +9,14 @@ use crate::{
             archive::{pack, unpack},
             whole::Description,
         },
-        outside::{manifests, vars, Outside},
+        noted::{self, given, Group, Known, Made, Noted, Selector},
         pipeline::Action,
         places::Places,
         processor,
         remote::{self, Job},
         services::Services,
         stage::Stage,
-        toolchain::{c_tool, compiler, tools},
+        toolchain::c_tool,
         why::Seen,
     },
     Blob,
@@ -68,7 +68,8 @@ pub struct Script {
     immutable: Vec<PathBuf>,
     sys: PathBuf,
     /// The compiler's identity, the program and its arguments.
-    parts: (String, Blob, Vec<OsString>),
+    parts: (Known<String>, Known<Blob>, Vec<OsString>),
+    noted: Noted,
     names: [String; 1],
 }
 const ARCHIVE: &str = "script-run";
@@ -122,74 +123,52 @@ impl Action for Script {
             ..Description::default()
         }
     }
-    fn outside(&self, d: &Declared) -> Outside {
-        let cwd = &self.given.cwd;
-        let mut trees: BTreeSet<_> = d.files.iter().map(|p| (cwd.join(p), false)).collect();
-        if d.files.is_empty() && d.env.is_empty() {
-            trees.insert((cwd.clone(), true));
-        }
-        for (k, v) in &self.given.env {
-            // What another script found, such as an installed library.
-            if k.as_bytes().starts_with(b"DEP_") {
-                let found = paths(v).into_iter();
-                let found = found.filter(|p| !IMAGE.iter().any(|d| p.starts_with(d)));
-                trees.extend(found.map(|p| (p, false)));
-            }
-        }
-        let read = d.env.union(&d.asked).filter(|k| !unrelated(k)).cloned();
-        let rustc = self.given.var("RUSTC");
-        let values = self.given.env.values().filter_map(|v| v.to_str());
-        Outside {
-            files: manifests(cwd).collect(),
-            trees,
-            vars: read.collect(),
-            compilers: rustc
-                .map(|c| (c.into(), vars(&self.given)))
-                .into_iter()
-                .collect(),
-            scripts: [vars(&self.given)].into(),
-            native: processor::native(values),
-            ..Outside::default()
-        }
-    }
-    fn selector(&self) -> Result<Blob> {
-        let needed = |k: &OsStr| k.to_str().is_none_or(relevant);
-        let given = self.given.env.iter().filter(|(k, _)| needed(k));
+    fn selector(&self) -> Result<Selector> {
+        let mut noted = self.noted.clone();
+        let vars = noted.group(&self.given, Group::Script, |_| true);
         // Another script's metadata names files it made or found. Cargo runs this
         // script again whenever that one ran again, so look at those files.
-        let mut upstream = Vec::new();
-        for (_, v) in given
-            .clone()
-            .filter(|(k, _)| k.as_bytes().starts_with(b"DEP_"))
-        {
+        let (mut names, mut upstream) = (BTreeSet::new(), Vec::new());
+        let needed = self.given.env.iter();
+        for (_, v) in needed.filter(|(k, _)| k.as_bytes().starts_with(b"DEP_")) {
             for p in paths(v) {
                 if !IMAGE.iter().any(|d| p.starts_with(d)) && !self.fixed(&p) {
                     self.tree(&p, DECLARED, &mut upstream)?;
+                    names.insert((p, false));
                 }
             }
         }
         let (compiler, program, args) = &self.parts;
-        let key = self.places.key(&(
-            "kiri/script-run/selector/4",
-            compiler,
-            program,
-            args.iter().map(Text::from).collect::<Vec<_>>(),
-            &self.given.cwd,
-            self.given.variables(needed),
-            upstream,
-            tools(&self.services.digests, &self.given)?,
-        ))?;
-        processor::bind(key, given.filter_map(|(_, v)| v.to_str()))
+        let tools = noted.tools(&self.services.digests, &self.given)?;
+        let key = noted::key_in(
+            &self.places,
+            &(
+                "kiri/script-run/selector/4",
+                compiler,
+                program,
+                given(args.iter().map(Text::from).collect::<Vec<_>>()),
+                given(&self.given.cwd),
+                vars,
+                noted.trees(names, upstream),
+                tools,
+            ),
+        )?;
+        let needed = |k: &OsStr| k.to_str().is_none_or(relevant);
+        let values = self.given.env.iter().filter(|(k, _)| needed(k));
+        let key = noted.processor(key, values.filter_map(|(_, v)| v.to_str()))?;
+        Ok(Selector::new(key, noted))
     }
     /// What it is about: its own program can change too.
     fn command(&self) -> Result<Blob> {
         self.places.key(&("script", &self.given.cwd, &self.out))
     }
-    fn key(&self, selector: &Blob, d: &Declared, _: Option<&()>) -> Result<(Blob, Seen)> {
-        let mut found = Vec::new();
+    fn key(&self, selector: &Selector, d: &Declared, _: Option<&()>) -> Result<Made> {
+        let (selector, mut noted) = Noted::after(selector);
+        let (mut names, mut found) = (BTreeSet::new(), Vec::new());
         if d.files.is_empty() && d.env.is_empty() && !self.fixed(&self.given.cwd) {
             // Cargo then watches the package's own files.
             found = self.package(true)?;
+            names.insert((self.given.cwd.clone(), true));
         }
         for p in &d.files {
             let p = self.given.cwd.join(p);
@@ -200,32 +179,33 @@ impl Action for Script {
             // and some scripts declare one for exactly that reason.
             ensure!(p.exists(), "declared file is missing: {}", p.display());
             self.tree(&p, DECLARED, &mut found)?;
+            names.insert((p, false));
         }
-        let vars: Vec<_> = d
-            .env
-            .union(&d.asked)
-            .filter(|k| !matches!(k.as_str(), "NUM_JOBS" | "CARGO_MAKEFLAGS" | "RUSTC_WRAPPER"))
-            .map(|k| (k, self.given.var(k).map(Text::from)))
-            .collect();
+        let vars = d.env.union(&d.asked);
+        let vars = vars
+            .filter(|k| !matches!(k.as_str(), "NUM_JOBS" | "CARGO_MAKEFLAGS" | "RUSTC_WRAPPER"));
+        let vars = noted.variables(&self.given, vars.cloned().collect());
         let files: BTreeMap<_, _> = d.files.iter().map(|p| (p, ())).collect();
         let found: BTreeMap<_, _> = found.iter().map(|f| (&f.path, f)).collect();
         let mut seen = Seen::default();
         let (compiler, program, _) = &self.parts;
         seen.add("the compiler".into(), compiler);
         seen.add("the build script".into(), program);
-        let given = self.given.env.iter();
-        let given =
-            given.filter_map(|(k, v)| Some((k.to_str().filter(|k| relevant(k))?, Text::from(v))));
-        given.for_each(|(k, v)| seen.variable(k, &Some(v)));
+        for (k, v) in &self.given.env {
+            if let Some(k) = k.to_str().filter(|k| relevant(k)) {
+                seen.variable(k, &Some(Text::from(v)));
+            }
+        }
         vars.iter().for_each(|(k, v)| seen.variable(k, v));
         for (p, f) in &found {
             seen.file(&self.given, p, f);
         }
-        let parts = ("kiri/script-run/3", selector, files, found, &vars);
-        let key = self.places.key(&parts)?;
+        let found = noted.trees(names, found);
+        let parts = ("kiri/script-run/3", selector, given(files), found, &vars);
+        let key = noted::key_in(&self.places, &parts)?;
         let values = vars.iter().filter_map(|(k, _)| self.given.var(k)?.to_str());
-        let key = processor::bind(key, values)?;
-        Ok((key, seen))
+        let key = noted.processor(key, values)?;
+        Ok(Made::new(key, seen, noted))
     }
     fn job(&self) -> Option<Result<Job<'_>>> {
         let vars = self.given.env.iter();
@@ -349,7 +329,8 @@ impl Script {
         if let Some(l) = &listener {
             started.env.extend(l.variables(request.var("LD_PRELOAD")));
         }
-        let (sys, compiler) = compiler(digests, request, rustc)?;
+        let mut noted = Noted::new(request);
+        let (sys, compiler) = noted.compiler(digests, request, rustc)?;
         Ok(Self {
             services,
             places: Places::new(request, &out, &sys),
@@ -369,11 +350,13 @@ impl Script {
                 .flat_map(|h| [h.join("registry"), h.join("git")])
                 .collect(),
             parts: (
-                compiler.hash,
-                digests.of(Path::new(&request.program))?,
+                compiler.map(|c| c.hash),
+                // Another command of the build has made it.
+                self::given(digests.of(Path::new(&request.program))?),
                 request.args.clone(),
             ),
             names: [ARCHIVE.into()],
+            noted,
         })
     }
     fn fixed(&self, p: &Path) -> bool {

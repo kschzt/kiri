@@ -9,21 +9,22 @@
 use super::{
     archive::{pack_these, unpack_at},
     launcher,
-    script_run::relevant,
 };
 use crate::{
     cargo_config::Config,
+    process::{Given, Process},
     worker::{
-        digest::{self, each},
+        digest::each,
         executor::{Request, Run, Text},
         files::{self, identity, same, Identity, Listing, Time},
-        outside::{Outside, Within},
+        noted::{self, given, Group, Known, Made, Noted, Selector},
+        outside::{manifests, Outside},
         pipeline::{self, Action},
         places::Places,
         queue::Step,
+        rustup,
         services::Services,
         stage::{Item, Stage, TEMPORARY},
-        toolchain::finds_tools,
         why::Seen,
     },
     Blob,
@@ -33,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::{OsStr, OsString},
     fs::{self, File},
     os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Component, Path, PathBuf},
@@ -49,14 +51,24 @@ use tokio::sync::oneshot::{channel, Receiver, Sender};
 const TREE: &str = "tree";
 const RECORDS: &str = "records";
 
+/// What the user asks for, if nothing of it is there yet.
+pub struct Wanted {
+    /// The command that the user gave, as this machine's Cargo gets it.
+    pub request: Request,
+    /// And what `kiri` gave Cargo for that.
+    pub given: Given,
+    pub target: PathBuf,
+    /// This `kiri`. When it has ended nobody waits.
+    pub owner: Process,
+}
 pub struct Whole {
     services: &'static Services,
-    /// The command that the user gave, as this machine's Cargo gets it.
     request: Request,
+    given: Given,
     target: PathBuf,
+    owner: Process,
     /// Somewhere in it.
     out: PathBuf,
-    within: Within,
     places: Places,
     names: [String; 2],
     /// Before anything was read for the key.
@@ -117,7 +129,7 @@ impl Action for Whole {
     }
     /// Without what a changed file makes different. Cargo has most of it in its hashes, and
     /// would compile again if it differed. Here it keeps apart what does not fit together.
-    fn selector(&self) -> Result<Blob> {
+    fn selector(&self) -> Result<Selector> {
         let vars = self.request.variables(|k| k.to_str().is_none_or(chooses));
         let args: Vec<_> = self.request.args.iter().map(Text::from).collect();
         let configured = configuration(&self.request);
@@ -125,21 +137,27 @@ impl Action for Whole {
         let read = |p: &PathBuf| p.is_file().then(|| digests.of(p)).transpose();
         let configured = each(&configured, read)?.into_iter().collect::<Vec<_>>();
         let target = &self.target;
-        self.places
-            .key(&("kiri/whole/selector/1", args, target, vars, configured))
+        let all = (args, target, vars, configured);
+        let key = noted::key_in(&self.places, &("kiri/whole/selector/1", given(all)))?;
+        Ok(Selector::new(key, Noted::new(&self.request)))
     }
-    fn key(&self, selector: &Blob, reads: &Outside, _: Option<&()>) -> Result<(Blob, Seen)> {
+    fn key(&self, selector: &Selector, reads: &Outside, _: Option<&()>) -> Result<Made> {
         // An edit after this has a later time than what is restored.
         while files::now()? <= self.began {
             thread::sleep(Duration::from_millis(1));
         }
-        let now = reads.now(&self.services.digests, &self.request, &self.within, None)?;
-        Ok((made(selector, &now)?, Seen::default()))
+        let now = reads.now(&self.services.digests, &self.request, &self.target, None)?;
+        let (_, noted) = Noted::after(selector);
+        Ok(Made::new(made(&selector.key, now)?, Seen::default(), noted))
     }
     /// To read all programs takes longer than to find the result, and as long as to fetch it.
     fn fits(&self, reads: &Outside) -> Result<bool> {
         let now = reads.programs(&self.services.digests, &self.request)?;
         Ok(reads.made_with == Some(now))
+    }
+    /// Cargo and `kiri` still run.
+    fn wanted(&self) -> bool {
+        !self.services.whole.over.load(Relaxed) && self.owner.runs()
     }
     fn before(&self) -> Result<()> {
         Ok(())
@@ -177,6 +195,7 @@ impl Action for Whole {
             }
             Ok(())
         })?;
+        ensure!(self.wanted(), "nobody waits any more");
         for e in fs::read_dir(&new)? {
             let e = e?;
             fs::rename(e.path(), self.target.join(e.file_name()))
@@ -187,8 +206,8 @@ impl Action for Whole {
     }
 }
 /// The key of a build whose surroundings are `now`.
-fn made(selector: &Blob, now: &Blob) -> Result<Blob> {
-    digest::key(&("kiri/whole/1", selector, now))
+fn made(selector: &Blob, now: Blob) -> Result<Known<Blob>> {
+    noted::key(&("kiri/whole/1", given(selector), given(now)))
 }
 /// Variables that choose what Cargo builds, and those that tools read.
 fn chooses(k: &str) -> bool {
@@ -197,7 +216,7 @@ fn chooses(k: &str) -> bool {
         !other.iter().any(|p| c.starts_with(p))
     });
     let rust = k.starts_with("RUSTC") || k.starts_with("RUSTUP_") || k.ends_with("FLAGS");
-    cargo || rust || k == "CI" || relevant(k) || finds_tools(k)
+    cargo || rust || k == "CI" || Group::any(k)
 }
 /// The files that choose the toolchain and configure Cargo, whether they are there or not.
 fn configuration(request: &Request) -> BTreeSet<PathBuf> {
@@ -212,15 +231,22 @@ fn configuration(request: &Request) -> BTreeSet<PathBuf> {
     all
 }
 impl Whole {
-    fn new(services: &'static Services, request: Request, target: PathBuf) -> Result<Self> {
+    fn new(services: &'static Services, wanted: Wanted) -> Result<Self> {
+        let Wanted {
+            request,
+            given,
+            target,
+            owner,
+        } = wanted;
         let out = target.join("all");
         Ok(Self {
             services,
             began: files::now()?,
             places: Places::new(&request, &out, &target),
-            within: Within::new(&request, &target),
             request,
+            given,
             target,
+            owner,
             out,
             names: [TREE, RECORDS].map(Into::into),
             put: Mutex::default(),
@@ -310,6 +336,8 @@ pub struct Description {
 #[derive(Default)]
 pub struct Collected {
     wanted: AtomicBool,
+    /// Cargo has ended.
+    over: AtomicBool,
     state: Mutex<Option<State>>,
 }
 struct State {
@@ -317,6 +345,8 @@ struct State {
     selector: Blob,
     parts: Vec<Part>,
     outside: Outside,
+    /// What Cargo was started with in the end.
+    cargo: Option<Given>,
     /// Cargo's records, once it has ended.
     records: Option<Stage>,
     /// Then what the inputs were.
@@ -435,15 +465,39 @@ impl State {
         ensure!(!all.is_empty(), "nothing was built");
         Ok(all)
     }
+    /// An error if Cargo was not started with what the user's command says. A script can have
+    /// become it, such as another Cargo subcommand: nobody knows what that one read.
+    fn is_the_users(&self) -> Result<()> {
+        let whole = &self.whole;
+        let (had, given) = (
+            self.cargo.as_ref().context("nothing was built")?,
+            &whole.given,
+        );
+        // rustup keeps this one for itself.
+        let toolchain = |a: &&OsString| a.as_bytes().starts_with(b"+");
+        let args = &given.args[given.args.first().filter(toolchain).iter().count()..];
+        let same = had.args == given.args || had.args == args;
+        ensure!(same, "another program started Cargo, with other arguments");
+        let expected = rustup::sets(&whole.request);
+        let all = had.env.keys().chain(given.env.keys());
+        let all = all.filter_map(|k| k.to_str()).filter(|k| chooses(k));
+        for k in all.chain(self.outside.vars.iter().map(|k| &**k)) {
+            let value = |g: &Given| g.env.get(OsStr::new(k)).cloned();
+            let same = value(had) == value(given) || expected(k);
+            ensure!(same, "another program started Cargo, with another {k}");
+        }
+        Ok(())
+    }
     /// What the inputs are, which must be what they were before Cargo began.
     fn look(&mut self) -> Result<()> {
         let whole = &self.whole;
         let (digests, request) = (&whole.services.digests, &whole.request);
-        self.outside.leave_out(&whole.within, request);
+        self.is_the_users()?;
+        self.outside.leave_out(&whole.target, request);
         self.outside.made_with = Some(self.outside.programs(digests, request)?);
         let since = Some(whole.began);
-        let now = self.outside.now(digests, request, &whole.within, since)?;
-        let same = pipeline::selector(&**whole)? == self.selector;
+        let now = self.outside.now(digests, request, &whole.target, since)?;
+        let same = pipeline::selector(&**whole)?.key == self.selector;
         ensure!(same, "the configuration changed");
         self.now = Some(now);
         Ok(())
@@ -451,7 +505,7 @@ impl State {
     /// The answer is of how many results it is made.
     fn publish(self) -> Result<usize> {
         let (whole, digests) = (&*self.whole, &self.whole.services.digests);
-        let stage = self.records.context("Cargo did not end")?;
+        let stage = self.records.context("the records are not known")?;
         let now = self.now.context("the inputs are not known")?;
         let (mut tree, mut items) = (Tree::new(), BTreeMap::new());
         let count = self.parts.len();
@@ -481,9 +535,9 @@ impl State {
             }
         }
         fs::write(stage.join(TREE), serde_json::to_vec(&tree)?)?;
-        let key = made(&self.selector, &now)?;
+        let key = made(&self.selector, now)?;
         let items = items.into_values().collect();
-        let keys = (&self.selector, &key);
+        let keys = (&self.selector, &*key);
         pipeline::publish(
             whole.services,
             whole,
@@ -513,10 +567,21 @@ impl Collected {
             selector,
             parts: vec![],
             outside: Outside::default(),
+            cargo: None,
             records: None,
             now: None,
         });
         self.wanted.store(true, Relaxed);
+    }
+    /// Cargo has ended, so nothing is restored any more.
+    pub fn over(&self) {
+        self.over.store(true, Relaxed);
+    }
+    /// The user's Cargo wants its first command, and was started with this.
+    pub fn started(&self, cargo: Option<Given>) {
+        if let Some(s) = &mut *self.state.lock().unwrap() {
+            s.cargo = cargo;
+        }
     }
     /// A part of it is not stored, or something else came between.
     pub fn give_up(&self, why: &anyhow::Error) {
@@ -571,14 +636,15 @@ impl Collected {
         s.parts.push(part);
         Some(s.parts.len() - 1)
     }
-    /// What the result of a part depends on.
-    pub fn depends<A: Action>(&self, action: &A, reads: &A::Reads) {
-        if !action.request().part || !self.wanted() {
-            return;
-        }
-        let outside = action.outside(reads);
-        if let Some(s) = &mut *self.state.lock().unwrap() {
+    /// What the result of a part depends on: all names behind its key, and what Cargo itself read
+    /// to ask for it.
+    pub fn depends<A: Action>(&self, action: &A, outside: Option<Outside>) {
+        let package = action.request().var("CARGO_MANIFEST_DIR");
+        if let (Some(outside), Some(s)) = (outside, &mut *self.state.lock().unwrap()) {
             s.outside.add(outside);
+            s.outside
+                .files
+                .extend(package.into_iter().flat_map(|d| manifests(Path::new(d))));
         }
     }
     /// The mode and the contents of each file. Tell the answer when they are stored; without
@@ -647,20 +713,17 @@ impl Collected {
 /// Before Cargo starts, in a folder without results: put everything there that this command would
 /// build, or collect what it builds. If it is there: what is left to do, for which Cargo need not
 /// wait.
-pub fn restore(
-    services: &'static Services,
-    request: Request,
-    target: PathBuf,
-) -> Option<impl FnOnce()> {
+pub fn restore(services: &'static Services, wanted: Wanted) -> Option<impl FnOnce()> {
     if services.stores.none() {
         return None;
     }
     let began = Instant::now();
     let found = || -> Result<_> {
         // Cargo marks a target folder that it makes itself.
+        let target = wanted.target.clone();
         let new = !target.exists();
         fs::create_dir_all(&target)?;
-        let whole = Arc::new(Whole::new(services, request, target.clone())?);
+        let whole = Arc::new(Whole::new(services, wanted)?);
         let selector = pipeline::selector(&*whole)?;
         let found = pipeline::lookup(services, &whole, &selector, began);
         if found.is_none() && new {
@@ -674,7 +737,7 @@ pub fn restore(
             upload.publish();
         }),
         Ok((whole, selector, None)) => {
-            services.whole.begin(whole, selector);
+            services.whole.begin(whole, selector.key);
             None
         }
         Err(_) => None,
