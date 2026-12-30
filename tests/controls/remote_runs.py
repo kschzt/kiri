@@ -467,7 +467,9 @@ int main(int n, char **v) {
     assert 'plain' in crates(rows, 'state_stored'), reasons(rows)
     code, messages, plain, _ = ws.build(incremental=True, **flags)
     code, remote_messages, local, rows = ws.build(remote=False, incremental=True, **flags)
-    assert remote_messages == messages and local == plain, reasons(rows)
+    # The names of the objects in a library have a part that rustc chooses at random then.
+    plain, local = ({n: d for n, d in all.items() if n.startswith('lib') and n.endswith('.rmeta')} for all in (plain, local))
+    assert remote_messages == messages and local == plain and plain, (remote_messages, local, plain, reasons(rows))
     assert 'plain' in crates(rows, 'library_hit'), reasons(rows)
     _, rows, _ = edited(9, remote=False, **flags)
     assert 'plain' in crates(rows, 'state_loaded'), reasons(rows)

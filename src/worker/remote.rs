@@ -30,7 +30,7 @@ use crate::{
     execution::{
         client::{Client, Done},
         pool::Pool,
-        tree::Inputs,
+        tree::{Inputs, Moves},
     },
     remote::{check, Remote, Unreachable},
     Blob,
@@ -410,11 +410,11 @@ pub async fn ask(service: Arc<Remote>, pool: &Pool) -> Result<()> {
         foreign: false,
         state: None,
     };
-    let (inputs, folders) = inputs(&sent, &digests)?;
+    let (inputs, moves) = inputs(&sent, &digests)?;
     let vars = request.env.iter();
     let vars = vars.filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v.to_str()?.to_owned())));
     let vars = vars.filter(|(k, _)| ordinary(k)).collect();
-    let script = script(&sent, &folders, &vars, &request.cwd, &order)?;
+    let script = script(&sent, &moves, &vars, &request.cwd, &order)?;
     let done = client.run(&script, inputs, OUT, tmp.path()).await?;
     started(&client.pool, &done)
 }
@@ -448,7 +448,7 @@ fn loaded(digests: &Digests, request: &Request, programs: &[PathBuf]) -> Result<
     Ok(all)
 }
 /// The action's input tree: these files, and Kiri. `script` puts the folders where they belong.
-fn inputs(sent: &Sent, digests: &Digests) -> Result<(Inputs, Vec<String>)> {
+fn inputs(sent: &Sent, digests: &Digests) -> Result<(Inputs, Moves)> {
     let mut inputs = Inputs::default();
     for dir in &sent.folders {
         inputs.dir(dir)?;
@@ -456,39 +456,46 @@ fn inputs(sent: &Sent, digests: &Digests) -> Result<(Inputs, Vec<String>)> {
     for p in &sent.names {
         inputs.empty(p)?;
     }
+    for (at, to) in sent.links.iter().filter(|(_, to)| to.is_relative()) {
+        inputs.link(at, to)?;
+    }
     for (p, blob) in each(&sent.files, |p| digests.of(p))? {
         let mode = fs::metadata(p)?.permissions().mode();
         inputs.put(p, blob.clone(), mode & 0o111 != 0)?;
         inputs.local.insert(blob, p.into());
     }
-    let (mut inputs, folders) = inputs.gathered(".kiri");
+    let (mut inputs, moves) = inputs.gathered(".kiri");
     let kiri = env::current_exe()?;
     let digest = digests.of(&kiri)?;
     inputs.put(Path::new(KIRI), digest.clone(), true)?;
     inputs.local.insert(digest, kiri);
-    Ok((inputs, folders))
+    Ok((inputs, moves))
 }
 /// Everything is in files of the output, as not every service keeps the output of a
 /// command that fails.
 fn script(
     sent: &Sent,
-    folders: &[String],
+    moves: &Moves,
     vars: &BTreeMap<String, String>,
     cwd: &Path,
     order: &Order,
 ) -> Result<String> {
     let path = |p: &Path| p.to_str().map(quote).context("non-UTF-8 path");
     // Before anything else is made: what is there already would take a folder into itself.
-    let above = folders
+    let above = moves
+        .folders
         .iter()
         .map(|p| quote(&format!(".{}", &p[..p.rfind('/').unwrap_or(0)])));
     let above: BTreeSet<_> = above.collect();
-    let moves = folders.iter().enumerate();
-    let moves = moves.map(|(n, p)| format!(" &&\n    mv .kiri/{n} {}", quote(&format!(".{p}"))));
+    let moved = moves.folders.iter().enumerate();
+    let moved = moved.map(|(n, p)| format!(" &&\n    mv .kiri/{n} {}", quote(&format!(".{p}"))));
     let above = above.into_iter().collect::<Vec<_>>().join(" ");
-    let moves: String = moves.collect();
-    let mut enter = format!("place() {{\n    mkdir -p {above}{moves}\n}}\n{ENTER}");
-    for (at, to) in &sent.links {
+    let moved: String = moved.collect();
+    let mut enter = format!("place() {{\n    mkdir -p {above}{moved}\n}}\n{ENTER}");
+    for [at, to] in &moves.links {
+        enter += &format!("link {} {}\n", quote(to), quote(at));
+    }
+    for (at, to) in sent.links.iter().filter(|(_, to)| to.is_absolute()) {
         enter += &format!("link {} {}\n", path(to)?, path(at)?);
     }
     let vars = vars.iter().map(|(k, v)| quote(&format!("{k}={v}")));
@@ -865,7 +872,7 @@ impl<'a> Errand<'a> {
             }
             self.sent.look(&self.request.cwd)?;
             self.sent.look(order.out)?;
-            let (mut inputs, folders) = inputs(&self.sent, digests)?;
+            let (mut inputs, moves) = inputs(&self.sent, digests)?;
             if order.any {
                 self.ordered = self.sent.listed.clone();
                 self.tell(ORDER, script::order(&self.ordered))?;
@@ -887,7 +894,7 @@ impl<'a> Errand<'a> {
             self.facts = json!({"inputs":self.sent.files.len(),"input_bytes":size,
                 "rounds":rounds + 1,"lacked":self.lacked});
             order.hears = !self.unsent().is_empty();
-            let script = script(&self.sent, &folders, &self.vars, &self.request.cwd, order)?;
+            let script = script(&self.sent, &moves, &self.vars, &self.request.cwd, order)?;
             self.client.add("find", since.elapsed());
             let done = self.client.run(&script, inputs, OUT, self.tmp.path());
             let done = done.await?;
