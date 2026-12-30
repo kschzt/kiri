@@ -11,6 +11,7 @@ use super::{
     services::Services,
     space::{is_full, Full},
     stage::{Item, Stage},
+    state::Left,
     store::{Member, Restored, Store, Stored, Streams, Tier, LOOKUP},
     why::{Memory, Seen},
 };
@@ -147,6 +148,8 @@ pub trait Action: Send + Sync + 'static {
     /// keep what makes a later run quicker. `replace`: what is stored now made the command
     /// crash.
     fn keep(&self, _: &Cost, _replace: bool) {}
+    /// The same after a run on another machine, which `left` something there.
+    fn keep_there(&self, _: &Left) {}
     /// The server's result was used instead of a run: so was what `keep` stored there.
     fn renew(&self) {}
 
@@ -223,8 +226,6 @@ pub fn run<A: Action>(
         }
     }
     let ready = selector.and_then(|s| Ok((s, action.before()?, files::now()?)));
-    // Before a worker is asked: with it this machine is quicker.
-    let filled = action.prepare();
     let looked = ms(began);
     let began = Instant::now();
     // What cannot be stored runs here, where everything is as it is.
@@ -232,7 +233,7 @@ pub fn run<A: Action>(
     let (run, replace) = match run {
         Some(run) => (run, false),
         None => {
-            let (run, replace) = here(services, &*action, filled, &mut execute)?;
+            let (run, replace) = here(services, &*action, &mut execute)?;
             remote::ran_here(services, &*action, &run);
             (run, replace)
         }
@@ -285,9 +286,9 @@ pub fn run<A: Action>(
 fn here<A: Action>(
     services: &Services,
     action: &A,
-    filled: Option<PathBuf>,
     execute: &mut impl FnMut(&Request) -> io::Result<Run>,
 ) -> io::Result<(Run, bool)> {
+    let filled = action.prepare();
     let began = Instant::now();
     let run = execute(action.request())?;
     let Some(folder) = filled.filter(|_| crashed(run.status)) else {
@@ -405,15 +406,18 @@ struct Ready {
 impl<A: Action> Ran<A> {
     /// Decide at once whether it can be stored and under which key. The next edit, or a test
     /// that runs now, may change what that depends on.
-    fn publish(self) {
+    fn publish(mut self) {
+        let (cost, left) = (self.run.cost.clone(), self.run.left.take());
         let (services, action, replace) = (self.services, Arc::clone(&self.action), self.replace);
-        let (cost, mut times) = (self.run.cost.clone(), self.times.clone());
+        let mut times = self.times.clone();
         let (began, mut alone) = (Instant::now(), false);
         let kept = Arc::clone(&action);
         let keep = move || {
-            // A run on another machine left nothing here.
             if let Some(cost) = cost {
                 let keep = move |_| kept.keep(&cost, replace);
+                services.queue.add(Step::State, None, keep);
+            } else if let Some(left) = left {
+                let keep = move |_| kept.keep_there(&left);
                 services.queue.add(Step::State, None, keep);
             }
         };

@@ -445,22 +445,32 @@ int main(int n, char **v) {
     assert code == 0 and local_messages == messages, local_messages
     assert crates(rows, 'library_hit') >= checked, reasons(rows)
 
-    # With state from a store a compile is quicker here than on a worker without.
+    # A worker goes on from the state that this machine stored, and this machine from a worker's.
     # The state of a compile that takes only a moment is not stored, so this one takes seconds.
     slow = FILES['sleeps/src/lib.rs'].replace('9_000_000', '1_500_000')
-    ws.write('plain/src/part.rs', f'pub const X: i32 = 6; // {uuid.uuid4()}\n{slow}')
-    time.sleep(2.1)
-    code, messages, _, rows = ws.build(remote=False, incremental=True)
-    kept = crates(rows, 'state_stored')
-    assert code == 0 and 'plain' in kept, (messages, reasons(rows))
-    ws.write('plain/src/part.rs', f'pub const X: i32 = 7; // {uuid.uuid4()}\n{slow}')
-    time.sleep(2.1)
-    code, messages, _, rows = ws.build(remote=True, incremental=True)
-    assert code == 0 and output(ws).startswith('7 '), messages
-    loaded = crates(rows, 'state_loaded')
-    assert 'plain' in loaded and loaded <= crates(rows, 'library_remote_declined'), reasons(rows)
-    asked = loaded | crates(rows, 'state_not_loaded')
-    assert kept & crates(rows, 'library_miss') <= asked, (kept, asked, reasons(rows))
+    def edited(x, **more):
+        ws.write('plain/src/part.rs', f'pub const X: i32 = {x}; // {uuid.uuid4()}\n{slow}')
+        time.sleep(2.1)
+        code, messages, made, rows = ws.build(incremental=True, **more)
+        assert code == 0 and output(ws).startswith(f'{x} '), messages
+        return made, rows, [r for r in rows if r.get('crate') == 'plain' and r['phase'] == 'library_remote']
+    _, rows, _ = edited(6, remote=False)
+    assert 'plain' in crates(rows, 'state_stored'), reasons(rows)
+    _, rows, there = edited(7, remote=True)
+    assert [r['state']['changed_files'] for r in there] == [1], (there, reasons(rows))
+    warm = there[0]['command_ms']
+    assert not crates(rows, 'state_loaded'), reasons(rows)
+    # With another command there is no state yet.
+    flags = {'RUSTFLAGS': '--cfg another'}
+    _, rows, there = edited(8, remote=True, **flags)
+    assert [r['state'] for r in there] == [None] and 2 * warm < there[0]['command_ms'], (warm, there)
+    assert 'plain' in crates(rows, 'state_stored'), reasons(rows)
+    code, messages, plain, _ = ws.build(incremental=True, **flags)
+    code, remote_messages, local, rows = ws.build(remote=False, incremental=True, **flags)
+    assert remote_messages == messages and local == plain, reasons(rows)
+    assert 'plain' in crates(rows, 'library_hit'), reasons(rows)
+    _, rows, _ = edited(9, remote=False, **flags)
+    assert 'plain' in crates(rows, 'state_loaded'), reasons(rows)
 
     # Nobody waits twice for a service without workers, or for one that goes silent.
     def alone(what, at, **more):

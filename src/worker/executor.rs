@@ -3,6 +3,7 @@ use super::{
     kinds::{doctest, launcher},
     remote,
     rustc::operand,
+    state::Left,
     toolchain::executable,
 };
 use crate::process::Process;
@@ -204,6 +205,8 @@ pub struct Run {
     pub printed: bool,
     /// None: it ran on another machine.
     pub cost: Option<Cost>,
+    /// What it left there for a later one.
+    pub left: Option<Left>,
 }
 /// What a run took, and what it left for a later one.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -282,6 +285,7 @@ pub fn local(request: &Request, mut ready: impl FnMut(&[u8])) -> io::Result<Run>
             waited: Duration::ZERO,
             lock,
         }),
+        left: None,
         printed: true,
     })
 }

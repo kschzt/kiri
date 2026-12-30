@@ -593,6 +593,7 @@ impl Host for Asker<'_> {
                         stdout,
                         stderr,
                         cost,
+                        left: None,
                         printed: true,
                     });
                 }

@@ -14,7 +14,7 @@ use super::{
     queue::Step,
     services::Services,
     stage::Stage,
-    store::{Missing, Store, Streams, Tier, LOOKUP},
+    store::{Member, Missing, Store, Streams, Tier, LOOKUP},
 };
 use crate::{
     remote::{within, Unreachable},
@@ -38,7 +38,7 @@ use std::{
 };
 use tokio::time::timeout;
 
-const LIST: &str = "state.json";
+pub const LIST: &str = "state.json";
 const GONE: &str = "part of it is gone";
 const NOWHERE: &str = "no store has it";
 const THERE: &str = "already in the target";
@@ -85,21 +85,43 @@ impl Place {
         self.pieces.iter().map(|b| b.size).sum()
     }
 }
-/// Whether state is worth storing, of a compile that read `all` files and `took` so long, if
-/// the nearest one has so many `changed`, and a compile takes so long `without`.
+/// How many milliseconds a compile that read `all` files must have taken at least for its state
+/// to be worth storing, if the nearest one has so many `changed`, and a compile takes so long
+/// `without`. None: however long it took.
 /// Many are half the square root: 1 of 4, 5 of 100, 15 of 900. With a fixed part of the files,
 /// large crates would hardly ever store any. But one file that is used everywhere can cost as
 /// much, and the next compile from the old state would pay for it again. So it is also worth it
 /// if the old one left more than a third of the work. Some crates take that long after every
 /// edit, whatever the state, and only a compile that was much longer than the `quickest` tells.
-fn better(changed: usize, all: usize, took: u64, without: u64, quickest: Option<u64>) -> bool {
-    let much = 3 * took > without && quickest.is_none_or(|q| 2 * took > 3 * q);
-    changed > 0 && (4 * changed * changed >= all || much)
+fn least(changed: usize, all: usize, without: u64, quickest: Option<u64>) -> Option<u64> {
+    let much = (without / 3).max(quickest.map_or(0, |q| 3 * q / 2)) + 1;
+    let many = 4 * changed * changed >= all;
+    (changed > 0).then_some(if many { 0 } else { much })
 }
-/// The list and `n` pieces. A store keeps files with such names as they are.
+/// The list and `n` pieces.
 fn names(n: usize) -> Vec<String> {
-    let pieces = (0..n).map(|i| format!("{i}.zst"));
+    let pieces = (0..n).map(piece);
     [LIST.to_owned()].into_iter().chain(pieces).collect()
+}
+/// A store keeps files with such names as they are.
+pub fn piece(n: usize) -> String {
+    format!("{n}.zst")
+}
+/// Make rustc's `folder` with one finished session, whose archive is in these pieces. For
+/// `complete` see `load`.
+fn unpacked(
+    folder: &Path,
+    session: &str,
+    pieces: Vec<PathBuf>,
+    complete: impl Fn(&Path) -> Result<()>,
+) -> Result<()> {
+    let lock = lock(session).context("session")?;
+    let to = folder.join(session);
+    fs::create_dir_all(&to)?;
+    pieces::unpack(pieces, |r| archive::read(r, &to))?;
+    complete(&to)?;
+    File::create(folder.join(lock))?;
+    Ok(())
 }
 /// Those of finished compiles, and those that a compile is working on.
 fn sessions(folder: &Path) -> Vec<String> {
@@ -189,7 +211,6 @@ pub fn load(
     for (changed, tier, Slot { key, list, place }) in best {
         let filled = services.stores.block_on(async {
             let db = tier.open().await?;
-            let lock = lock(&place.session).context("session")?;
             ensure!(
                 plain(&place.folder) && plain(&place.session),
                 "damaged entry"
@@ -209,12 +230,8 @@ pub fn load(
             let (_, files) = files.ok().context(GONE)?;
             ensure!(files[0].1 == list, "replaced meanwhile");
             let made = dir.join(&place.folder);
-            fs::create_dir_all(made.join(&place.session))?;
-            let to = made.join(&place.session);
             let files = names[1..].iter().map(|n| dir.join(n)).collect();
-            pieces::unpack(files, |r| archive::read(r, &to))?;
-            complete(&to)?;
-            File::create(made.join(lock))?;
+            unpacked(&made, &place.session, files, complete)?;
             // Empty, if it is there. This fails if another compile was quicker.
             let folder = root.join(&place.folder);
             let _ = fs::remove_dir(&folder);
@@ -560,7 +577,7 @@ pub fn store(
         changed = near.map(|(n, _)| n);
         let better = |n, i: usize| {
             let without = there[i].as_ref().map_or(0, |p| p.ms);
-            better(n, read.len(), took, without, quickest)
+            least(n, read.len(), without, quickest).is_some_and(|l| took >= l)
         };
         let slot = match (crashed, near) {
             (Some(slot), _) => slot,
@@ -569,12 +586,7 @@ pub fn store(
                 let _ = services.stores.everywhere(used, |_, _| ());
                 return Ok(Err("a stored state is nearly as good"));
             }
-            // An empty one, or the oldest.
-            _ => {
-                let oldest = there.iter().zip(&keys);
-                let oldest = oldest.min_by_key(|(p, _)| p.as_ref().map(|p| p.time));
-                oldest.context("no slot")?.1
-            }
+            _ => free(&there, &keys)?,
         };
         let stage = Stage::new(&services.space)?;
         stage.take(size)?;
@@ -625,6 +637,195 @@ pub fn store(
     event["compile_cpu_ms"] = json!(cost.cpu.as_millis() as u64);
     event["compile_ms"] = json!(cost.elapsed.as_millis() as u64);
     note(services, request, command, event);
+}
+/// An empty slot, or the oldest.
+fn free<'k>(there: &[Option<Place>], keys: &'k [Blob]) -> Result<&'k Blob> {
+    let all = there.iter().zip(keys);
+    let oldest = all.min_by_key(|(p, _)| p.as_ref().map(|p| p.time));
+    Ok(oldest.context("no slot")?.1)
+}
+
+/// What a compile on a worker begins with, and when it leaves state of its own. The worker takes
+/// it from the store and puts it there, so none of it comes here.
+pub struct Plan {
+    /// The nearest one, and how many of its files are different.
+    from: Option<(usize, Place)>,
+    /// See `least`.
+    least: Option<u64>,
+    /// See `Place::ms`.
+    ms: u64,
+}
+/// What such a compile left.
+pub struct Left {
+    took: u64,
+    /// `Place` as the worker wrote it, and the pieces.
+    state: Option<(Vec<u8>, Vec<Blob>)>,
+}
+impl Plan {
+    /// None if state would save nothing, or there is no server.
+    pub fn new(services: &Services, command: &Blob) -> Option<Self> {
+        let known: Known = services
+            .digests
+            .recall(&known_there(command))
+            .unwrap_or_default();
+        if known.ms > 0 && quick(known.ms, 0) {
+            return None;
+        }
+        let tier = services.stores.server()?;
+        let nearest = services.stores.block_on(async {
+            let db = tier.open().await?;
+            within(LOOKUP, async {
+                let there = listed(services, &db, command).await;
+                let near = there.ok().and_then(|there| nearest(services, there));
+                let Some((changed, Slot { place, .. })) = near else {
+                    return Ok(None);
+                };
+                let whole = db.has(&place.pieces.iter().cloned().collect()).await?;
+                Ok(whole.then_some((changed, place)))
+            })
+            .await
+        });
+        let from = nearest
+            .inspect_err(|e| services.stores.failed(tier, e))
+            .ok()?;
+        Some(Self {
+            least: match &from {
+                Some((n, p)) => least(*n, p.read.len(), p.ms, known.quickest),
+                None => Some(0),
+            },
+            ms: from.as_ref().map_or(0, |(_, p)| p.ms).max(known.ms),
+            from,
+        })
+    }
+    pub fn pieces(&self) -> &[Blob] {
+        self.from.as_ref().map_or(&[], |(_, p)| &p.pieces)
+    }
+    /// What `fill` gets on the worker, after rustc's folder and before the pieces.
+    pub fn place(&self) -> Option<[&str; 2]> {
+        let (_, p) = self.from.as_ref()?;
+        (plain(&p.folder) && plain(&p.session)).then_some([&p.folder, &p.session])
+    }
+    /// What `pack` gets there, after rustc's folder. None: it need not try.
+    pub fn limits(&self) -> Option<[u64; 2]> {
+        Some([self.least?, self.ms])
+    }
+    pub fn event(&self) -> Value {
+        let from = self.from.as_ref();
+        json!(from.map(|(changed, p)| {
+            json!({"changed_files":changed,"files":p.read.len(),"bytes":p.size,"packed_bytes":p.packed(),"age_s":seconds().saturating_sub(p.time)})
+        }))
+    }
+}
+impl Left {
+    /// `file`: the contents of LIST, if the worker wrote it. `pieces`: those that `there` are.
+    pub fn new(
+        took: Duration,
+        list: Option<Vec<u8>>,
+        there: impl Fn(&str) -> Option<Blob>,
+    ) -> Self {
+        let pieces = || (0..).map_while(|n| there(&piece(n))).collect();
+        Self {
+            took: took.as_millis() as u64,
+            state: list.map(|list| (list, pieces())),
+        }
+    }
+}
+/// On the worker, before the compile: what `load` does here.
+pub fn fill(root: &Path, folder: &str, session: &str, pieces: Vec<PathBuf>) -> Result<()> {
+    let folder = root.join(folder);
+    unpacked(&folder, session, pieces, |_| Ok(())).inspect_err(|_| {
+        // rustc begins without.
+        let _ = fs::remove_dir_all(&folder);
+    })
+}
+/// On the worker, after a compile that `took` so many milliseconds: put its state into `to`, if
+/// it is worth it.
+pub fn pack(root: &Path, to: &Path, took: u64, [least, ms]: [u64; 2]) -> Result<()> {
+    let ms = ms.max(took);
+    for e in fs::read_dir(root)? {
+        // The compile is over, and nothing else has worked here.
+        let folder = e?.path();
+        let last = sessions(&folder).pop();
+        let Some(session) = last.filter(|s| !s.ends_with("-working")) else {
+            continue;
+        };
+        let from = folder.join(&session);
+        let size = arrived(&from);
+        if took < least || quick(ms, size) {
+            continue;
+        }
+        let place = Place {
+            folder: name(&folder)?,
+            session,
+            pieces: vec![],
+            size,
+            ms,
+            time: 0,
+            read: Files::new(),
+        };
+        let packed = pieces::pack(to, |w| archive::write(&from, w))?;
+        for (n, p) in packed.into_iter().enumerate() {
+            p.persist(to.join(piece(n)))?;
+        }
+        fs::write(to.join(LIST), serde_json::to_vec(&place)?)?;
+    }
+    Ok(())
+}
+/// After a compile on a worker that read these files.
+pub fn store_there(
+    services: &Services,
+    request: &Request,
+    command: &Blob,
+    read: &Result<Files>,
+    left: &Left,
+) {
+    let name = known_there(command);
+    let mut known: Known = services.digests.recall(&name).unwrap_or_default();
+    known.ms = known.ms.max(left.took);
+    known.quickest = Some(known.quickest.map_or(left.took, |q| q.min(left.took)));
+    services.digests.remember(&name, &known);
+    let Some((list, pieces)) = &left.state else {
+        return;
+    };
+    let began = Instant::now();
+    let sent = || -> Result<(u64, u64)> {
+        let read = read.as_ref().map_err(|e| anyhow!("{e:#}"))?;
+        let mut place: Place = serde_json::from_slice(list)?;
+        place.pieces.clone_from(pieces);
+        place.time = seconds();
+        place.read.clone_from(read);
+        let (keys, there) = (slots(command)?, stored(services, command)?);
+        let slot = free(&there, &keys)?;
+        let stage = Stage::new(&services.space)?;
+        fs::write(stage.join(LIST), serde_json::to_vec(&place)?)?;
+        let list = stage.items(&names(0))?;
+        let more = (0..).zip(pieces).map(|(n, b)| Member::stored(piece(n), b));
+        let more: Vec<_> = more.collect();
+        let tier = services.stores.server().context("no server answers")?;
+        let sent = services.stores.block_on(async {
+            let db = tier.open().await?;
+            let none = Streams::default();
+            db.unless_silent(db.publish_with(slot, &list, more, &none, stage.dir()))
+                .await
+        });
+        sent.inspect_err(|e| services.stores.failed(tier, e))?;
+        Ok((place.size, place.packed()))
+    };
+    let mut event = match sent() {
+        Ok((bytes, packed)) => {
+            json!({"phase":"state_stored","bytes":bytes,"packed_bytes":packed})
+        }
+        Err(e) => json!({"phase":"state_not_stored","reason":format!("{e:#}")}),
+    };
+    event["remote"] = json!(true);
+    event["files"] = json!(read.as_ref().ok().map(Files::len));
+    event["ms"] = json!(began.elapsed().as_millis() as u64);
+    event["compile_ms"] = json!(left.took);
+    note(services, request, command, event);
+}
+/// Workers are not as fast as this machine.
+fn known_there(command: &Blob) -> (&'static str, &Blob) {
+    ("state/known-there/1", command)
 }
 fn note(services: &Services, request: &Request, command: &Blob, mut event: Value) {
     event["key"] = short(command);
@@ -677,13 +878,12 @@ mod tests {
     }
     #[test]
     fn state_is_stored_when_the_nearest_is_far_or_left_much_to_do() {
-        let least = |all| (0..).find(|n| better(*n, all, 0, 9, None)).unwrap();
-        assert_eq!([1, 4, 5, 16, 100, 900].map(least), [1, 1, 2, 2, 5, 15]);
-        let much = |took, quickest| better(1, 900, took, 100, quickest);
-        assert!(much(34, None) && !much(33, None));
-        assert!(much(61, Some(40)) && !much(60, Some(40)));
+        let many = |all| (0..).find(|n| least(*n, all, 9, None) == Some(0)).unwrap();
+        assert_eq!([1, 4, 5, 16, 100, 900].map(many), [1, 1, 2, 2, 5, 15]);
+        assert_eq!(least(1, 900, 100, None), Some(34));
+        assert_eq!(least(1, 900, 100, Some(40)), Some(61));
         // The next compile would start from the same sources with either.
-        assert!(!better(0, 900, 100, 100, None));
+        assert_eq!(least(0, 900, 100, None), None);
     }
     #[test]
     fn the_state_with_the_fewest_changed_files_is_nearest() {

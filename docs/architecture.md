@@ -109,7 +109,7 @@ With `CI` set the queue never waits. The machine may be gone after the build, so
 
 Making keys and filling a local store only get the processor and disk time that nobody else wants (on Linux). The exchange with a shared store has normal priority: its time limits must measure the store, not a delay of Kiri's own.
 
-Three steps of an action concern speed only. `prepare` runs just before the command and may fill a folder with what makes it quicker, and then the command runs on this machine. `keep` runs only after a run on this machine, when the result was stored, or could not be although the run is understood, and saves that for others. `renew` runs when a server's result was used instead, and tells the server that what `keep` stored there is still wanted. A compile uses them for rustc's incremental state: `prepare` loads the state made from the most similar sources, and `keep` stores one only if the next compile would gain enough from it ([the rules](cache.md#incremental-builds)). None may change the result: if the command crashes over what `prepare` brought, it runs again without.
+Three steps of an action concern speed only. `prepare` runs just before the command on this machine and may fill a folder with what makes it quicker. `keep` runs only when the result was stored, or could not be although the run is understood, and saves that for others. `renew` runs when a server's result was used instead, and tells the server that what `keep` stored there is still wanted. A compile uses them for rustc's incremental state: `prepare` loads the state made from the most similar sources, and `keep` stores one only if the next compile would gain enough from it ([the rules](cache.md#incremental-builds)). A worker does both itself: it gets the digests of the state, and what it stores the client only enters under the same key, so no state passes through the client. None may change the result: if the command crashes over what `prepare` brought, it runs again without.
 
 **An action** is a command whose result can be stored. `trait Action` lists what is particular to its kind:
 
@@ -134,7 +134,7 @@ Cargo starts rustdoc itself too, and rustdoc starts the compiler of its own tool
 | `digest.rs` | the memory of file digests, and `key`, which makes the hash of a key's parts |
 | `why.rs` | the last inputs of each command in a folder, only to say why it ran |
 | `places.rs` | the folders that differ between checkouts: their symbols in keys, and which results depend on them |
-| `state.rs` | rustc's incremental state: choosing the nearest one and filling an empty folder before a compile, storing it after one |
+| `state.rs` | rustc's incremental state: choosing the nearest one and filling an empty folder before a compile, storing it after one, here and on a worker |
 | `pieces.rs` | packing state in pieces of 32 MB, several at a time |
 | `events.rs` | the metrics file, and one `kiri:` line per session |
 | `queue.rs` | the results that are not stored yet, and whether anyone compiles |
