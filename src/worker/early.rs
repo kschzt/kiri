@@ -15,7 +15,7 @@ use crate::{
     Blob,
 };
 use anyhow::{ensure, Result};
-use futures_util::future::{pending, select, try_join, Either, FutureExt};
+use futures_util::future::{pending, select, try_join, Either};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -30,9 +30,13 @@ use std::{
         Arc, Mutex, OnceLock,
     },
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
-use tokio::{sync::watch, task::JoinSet, time::timeout};
+use tokio::{
+    sync::watch,
+    task::JoinSet,
+    time::{sleep, timeout},
+};
 
 /// How many transfers a server gets at once, while the line has room for them.
 const AT_ONCE: usize = 24;
@@ -111,6 +115,8 @@ pub struct Early {
     used: Mutex<Used>,
     found: OnceLock<Found>,
     news: watch::Sender<News>,
+    /// A transfer took longer than `SOON`.
+    slow: watch::Sender<bool>,
 }
 /// What the commands have found out about the hint.
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
@@ -169,6 +175,7 @@ impl Early {
             used: Mutex::default(),
             found: OnceLock::new(),
             news: watch::Sender::new(News::None),
+            slow: watch::Sender::new(false),
         })
     }
     /// Fetch what the nearest store that has a hint names in it.
@@ -246,24 +253,27 @@ impl Early {
     /// likely. Those that have begun go on: somebody may wait for them. When a command has given
     /// up waiting, only those go on that somebody waits for now.
     async fn fetch_units(&'static self, db: &Arc<Store>, found: &'static Found) -> Result<()> {
-        let (mut going, mut most, mut slow) = (JoinSet::new(), 2, false);
-        let mut news = self.news.subscribe();
+        let (mut going, mut most) = (JoinSet::new(), 2);
         let mut next = 0..found.units.len();
         loop {
             while going.len() < most {
                 let Some(n) = next.next() else { break };
                 let db = Arc::clone(db);
                 going.spawn(async move {
-                    let began = Instant::now();
-                    let there = self.get(&db, found, n).await;
                     let parts = found.units[n].size.div_ceil(MAX_BATCH).max(1);
-                    (there, began.elapsed() < SOON * parts as u32)
+                    let late = pin!(sleep(SOON * parts as u32));
+                    match select(pin!(self.get(&db, found, n)), late).await {
+                        Either::Left((there, _)) => (there, true),
+                        Either::Right((_, there)) => {
+                            self.slow.send_replace(true);
+                            (there.await, false)
+                        }
+                    }
                 });
             }
-            let enough = if slow { News::Missed } else { News::Skipped };
             let useless = match next.is_empty() {
                 true => Either::Left(pending()),
-                false => Either::Right(news.wait_for(|n| *n >= enough).map(drop)),
+                false => Either::Right(self.useless(News::Missed)),
             };
             let done = match select(pin!(going.join_next()), pin!(useless)).await {
                 Either::Left((done, _)) => done.transpose()?,
@@ -275,9 +285,16 @@ impl Early {
             match done {
                 None | Some((ControlFlow::Break(()), _)) => return Ok(()),
                 Some((_, true)) => most = AT_ONCE.min(most + 1),
-                Some((_, false)) => (most, slow) = (1.max(most / 2), true),
+                Some((_, false)) => most = 1.max(most / 2),
             }
         }
+    }
+    /// Until the line is slow and there is such news. On a quick one each command that finds
+    /// nothing here would lose more on its way to the store.
+    async fn useless(&self, enough: News) {
+        let (mut slow, mut news) = (self.slow.subscribe(), self.news.subscribe());
+        let _ = slow.wait_for(|slow| *slow).await;
+        let _ = news.wait_for(|n| *n >= enough).await;
     }
     /// Break: the store has an error.
     async fn get(&self, db: &Store, found: &Found, n: usize) -> ControlFlow<()> {
@@ -288,9 +305,8 @@ impl Early {
             let wanted = unit.contents.iter().filter(|b| left[b] > 0);
             wanted.map(|b| (b.clone(), self.at(b))).collect()
         };
-        let mut news = self.news.subscribe();
         let useless = async {
-            let _ = news.wait_for(|n| *n == News::Skipped).await;
+            self.useless(News::Skipped).await;
             unit.step.closed().await;
         };
         let there = match select(pin!(db.fetch_early(&wanted)), pin!(useless)).await {
