@@ -4,7 +4,7 @@ use crate::{
         asked::{names, Listener},
         digest::each,
         executor::{Request, Run, Text},
-        files::{at, identities, modified, newest, Listing, Time},
+        files::{at, identities, is_in, modified, newest, Listing, Time},
         kinds::archive::{pack, unpack},
         pipeline::Action,
         places::Places,
@@ -119,7 +119,7 @@ impl Action for Script {
             .filter(|(k, _)| k.as_bytes().starts_with(b"DEP_"))
         {
             for p in paths(v) {
-                if !IMAGE.iter().any(|d| p.starts_with(d)) && !self.fixed(&p) {
+                if !IMAGE.iter().any(|d| is_in(&p, d.as_ref())) && !self.fixed(&p) {
                     self.tree(&p, DECLARED, &mut upstream)?;
                 }
             }
@@ -149,7 +149,7 @@ impl Action for Script {
         }
         for p in &d.files {
             let p = self.given.cwd.join(p);
-            if self.fixed(&p) || p.starts_with(&self.out) {
+            if self.fixed(&p) || is_in(&p, &self.out) {
                 continue;
             }
             // Cargo runs a script every time when a file it declares is missing,
@@ -239,6 +239,13 @@ impl Action for Script {
             bail!("it names its own file outside OUT_DIR: {}", p.display());
         }
         let mut read = declared(&run.stdout);
+        let made = read.files.iter().map(|p| self.given.cwd.join(p));
+        let made: Vec<_> = made.filter(|p| is_in(p, &self.out)).collect();
+        let (out, mut outside) = (self.out.canonicalize()?, BTreeSet::new());
+        for p in made {
+            leads(&p, &out, &mut outside)?;
+        }
+        read.files.extend(outside);
         if self.listener.is_some() {
             read.asked = names(&stage.source(ASKED)?)?;
             read.asked
@@ -257,7 +264,7 @@ impl Action for Script {
         ensure!(gone.is_none(), "a file of the package went away");
         for p in &list.files {
             let p = self.given.cwd.join(p);
-            if !p.starts_with(&self.out) && p.exists() {
+            if !is_in(&p, &self.out) && p.exists() {
                 let walk = Walk {
                     read: false,
                     ..DECLARED
@@ -333,7 +340,7 @@ impl Script {
         })
     }
     fn fixed(&self, p: &Path) -> bool {
-        self.immutable.iter().any(|d| p.starts_with(d))
+        self.immutable.iter().any(|d| is_in(p, d))
     }
     fn package(&self, read: bool) -> Result<Vec<Found>> {
         let (mut found, walk) = (
@@ -504,6 +511,23 @@ fn declared(stdout: &[u8]) -> Declared {
         }
     }
     d
+}
+/// What links in `p` lead to that is not in `out`, where a script made them. Cargo looks at the
+/// files behind them, and a replay only brings back the links.
+fn leads(p: &Path, out: &Path, outside: &mut BTreeSet<PathBuf>) -> Result<()> {
+    let Ok(m) = fs::symlink_metadata(p) else {
+        return Ok(());
+    };
+    if m.is_dir() {
+        for e in at(p, fs::read_dir(p))? {
+            leads(&e?.path(), out, outside)?;
+        }
+    } else if let Ok(real) = p.canonicalize() {
+        if !real.starts_with(out) {
+            outside.insert(real);
+        }
+    }
+    Ok(())
 }
 fn separates(c: char) -> bool {
     c.is_whitespace() || matches!(c, ';' | ':' | ',' | '"' | '\'')

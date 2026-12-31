@@ -11,7 +11,7 @@ use std::{
     ffi::{CString, OsStr},
     fs, io,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Arc, LazyLock, Mutex},
 };
 
@@ -177,6 +177,21 @@ pub type Listing = BTreeMap<PathBuf, Option<Identity>>;
 pub fn listing(request: &Request, unit: &Unit, script: &str) -> Listing {
     let files = macro_inputs(request, unit, script).map(|v| v.0);
     identities(files.unwrap_or_default().iter().cloned())
+}
+/// Whether `p` is in `dir`, by its name: one like `dir/../other` is not. Links are not followed.
+pub fn is_in(p: &Path, dir: &Path) -> bool {
+    let up = |c: &Component| *c == Component::ParentDir;
+    if !p.components().any(|c| up(&c)) {
+        return p.starts_with(dir);
+    }
+    let mut plain = PathBuf::new();
+    for c in p.components() {
+        match up(&c) {
+            true => drop(plain.pop()),
+            false => plain.push(c),
+        }
+    }
+    plain.starts_with(dir)
 }
 /// What these names lead to now. None: nothing.
 pub fn identities(names: impl IntoIterator<Item = PathBuf>) -> Listing {
