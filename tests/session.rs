@@ -1118,7 +1118,10 @@ impl Machines {
     }
     fn command(&self, target: &str) -> Command {
         let mut c = kiri(&self.b.app);
-        c.arg("build").env("CI", "true");
+        // Cargo compiles in another way with CI.
+        c.arg("build")
+            .env("CI", "true")
+            .env("CARGO_INCREMENTAL", "0");
         c.env("KIRI_STORE_URL", &self.url);
         c.env("SSL_CERT_FILE", &self.trusted)
             .env_remove("SSL_CERT_DIR");
@@ -1321,6 +1324,29 @@ fn a_store_that_hangs_during_the_hint_costs_seconds() {
         "{said:?}"
     );
     assert!(m.made() == made);
+}
+#[test]
+fn what_is_here_is_not_fetched_from_the_server_again() {
+    let m = Machines::new();
+    m.build();
+    let build = || {
+        let _ = fs::remove_file(&m.b.log);
+        let _ = fs::remove_dir_all(m.b.app.with_file_name("target"));
+        // Without CI there is a local store too.
+        let out = m.command("target").env_remove("CI").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        eventually("a session does not end", || m.b.count("session") == 1);
+        let session = events(&m.b.log).pop().unwrap();
+        assert!(session["early_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(m.b.count("library_hit"), 3);
+    };
+    let _ = fs::remove_dir_all(m.b.app.with_file_name("cache-target"));
+    build();
+    // From now on the server has no contents for anybody.
+    m.shelf.lock().unwrap().until = Some(0);
+    let calls = m.shelf.lock().unwrap().calls;
+    build();
+    assert_eq!(m.shelf.lock().unwrap().calls, calls);
 }
 #[test]
 fn only_a_new_target_folder_has_a_hint() {

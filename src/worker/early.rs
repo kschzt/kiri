@@ -357,7 +357,9 @@ impl Early {
             entries: used.entries.into_iter().collect(),
             contents: contents.collect(),
         };
-        let same = self.found.get().is_some_and(|f| f.hint.same(&hint));
+        let same = self.found.get().filter(|f| f.hint.same(&hint));
+        // What came from a server is in the local store by now, so that needs the hint too.
+        let has = |db: &Store| same.is_some_and(|f| db.is_server() || !f.server);
         let text = zstd::encode_all(&*serde_json::to_vec(&hint)?, 3)?;
         let path = self.dir.join("hint");
         fs::write(&path, &text)?;
@@ -368,7 +370,7 @@ impl Early {
             path,
         };
         let send = async |db: &Store| {
-            if !same {
+            if !has(db) {
                 db.publish(
                     &self.key,
                     std::slice::from_ref(&item),
@@ -380,10 +382,10 @@ impl Early {
             }
             db.used(&self.key)
         };
-        if same || !hint.entries.is_empty() {
-            services.stores.everywhere(send, |_, _| ())?;
+        if hint.entries.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        services.stores.everywhere(send, |_, _| ())
     }
 }
 impl Found {
