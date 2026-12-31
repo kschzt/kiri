@@ -1451,8 +1451,16 @@ fn a_command_does_not_wait_for_what_it_makes_sooner() {
     assert!(m.made() != made);
     m.shelf.lock().unwrap().pause = Duration::ZERO;
     large(1);
+    // This build ran nothing, and its hint is a new one. It still says how long all of it takes.
+    let before = m.hint();
     assert_eq!(m.build().0, 3);
     assert!(m.made() == made);
+    let took = |h: &Hint| h.1["took"].as_array().unwrap().len();
+    let after = m.hint();
+    assert!(after != before);
+    assert_eq!((took(&before), took(&after)), (3, 3));
+    m.shelf.lock().unwrap().pause = Duration::from_millis(60);
+    assert_eq!((m.build().0, m.b.count("library_skipped")), (2, 1));
 }
 #[test]
 fn what_is_here_is_not_fetched_from_the_server_again() {
