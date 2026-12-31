@@ -139,6 +139,8 @@ impl Compile<'_> {
         // A macro can start any program.
         let shared_library = |p: &PathBuf| p.extension() == Some(OsStr::new(DLL_EXTENSION));
         let any = self.crates.iter().any(shared_library);
+        let linkers = linkers.iter().filter_map(|p| p.canonicalize().ok());
+        let foreign = any || { linkers }.any(|p| !errand.is_installed(&p));
         if any {
             errand.as_here(request.var("OUT_DIR").map(Path::new))?;
         }
@@ -157,6 +159,7 @@ impl Compile<'_> {
             after: &self.after(),
             hears: true,
             any,
+            foreign,
         };
         let (done, _) = errand.run(&mut order).await?;
         let began = Instant::now();

@@ -372,6 +372,7 @@ pub async fn ask(service: Arc<Remote>, pool: &Pool) -> Result<()> {
         after: "",
         hears: true,
         any: false,
+        foreign: false,
     };
     let (inputs, folders) = inputs(&sent, &digests)?;
     let vars = request.env.iter();
@@ -485,6 +486,8 @@ fn script(
         if !folders.iter().any(|p| p == "'/'") {
             enter += &format!("{what} {}\n", folders.join(" "));
         }
+    }
+    if order.foreign {
         // After the folders, which would hide it.
         enter += &format!("\"$unshare\" --root=\"$ROOT\" {KIRI} {HOLD} {HELD} || exit 1\n");
     }
@@ -634,6 +637,9 @@ struct Order<'a> {
     /// Whether it can start anything. Then files have their own modes and times, and it finds the
     /// system closed, as far as this user may not write to it here.
     any: bool,
+    /// Whether it starts a program that is no part of the system or the toolchain, as it does if it
+    /// can start anything. That may write to what it was only meant to read.
+    foreign: bool,
 }
 /// What `watch` told about a run.
 #[derive(Default)]
@@ -813,7 +819,9 @@ impl<'a> Errand<'a> {
                 self.ordered = self.sent.listed.clone();
                 self.tell(ORDER, script::order(&self.ordered))?;
                 self.tell(FILES, self.modes()?)?;
-                self.tell(HELD, self.held())?;
+            }
+            if order.foreign {
+                self.tell(HELD, self.held(order.any))?;
             }
             for (at, from) in &self.extra {
                 let digest = digests.of(from)?;
@@ -1016,9 +1024,14 @@ impl<'a> Errand<'a> {
         }
         Ok(list)
     }
-    /// For `hold`: the rest.
-    fn held(&self) -> Vec<u8> {
-        let all = self.sent.files.iter().filter(|p| self.stays(p));
+    /// For `hold`: the rest. That is all if the command cannot start `any` program, because then
+    /// `own` does nothing.
+    fn held(&self, any: bool) -> Vec<u8> {
+        let all = match any {
+            true => self.sent.files.iter().filter(|p| self.stays(p)).collect(),
+            false => Vec::from_iter(self.sent.files.iter().chain(&self.sent.names)),
+        };
+        let all = all.into_iter();
         let all = all.map(|p| p.as_os_str().as_bytes());
         all.collect::<Vec<_>>().join(&0)
     }
@@ -1028,11 +1041,17 @@ impl<'a> Errand<'a> {
     fn stays(&self, p: &Path) -> bool {
         self.is_system(p) || self.libraries.contains(p)
     }
-    /// Whether it belongs to what is installed here for all.
+    /// Whether it belongs to what is installed here for all, and not only this command knows of it.
     fn is_system(&self, p: &Path) -> bool {
+        self.is_installed(p) && !self.own.iter().any(|d| p.starts_with(d))
+    }
+    /// Whether it is a part of the system or of the toolchain.
+    fn is_installed(&self, p: &Path) -> bool {
         let system = ["/usr", "/lib", "/lib64", "/opt", "/etc"].map(Path::new);
-        let system = system.iter().chain([&self.sys]).any(|d| p.starts_with(d));
-        system && !self.own.iter().any(|d| p.starts_with(d))
+        system
+            .into_iter()
+            .chain([self.sys])
+            .any(|d| p.starts_with(d))
     }
     /// The contents of these files of the output.
     async fn read<'n>(
