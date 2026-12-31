@@ -26,7 +26,7 @@ use std::{
     fs, io,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Instant,
 };
 
@@ -66,6 +66,8 @@ pub struct Script {
     /// The compiler's identity, the program and its arguments.
     parts: (String, Blob, Vec<OsString>),
     names: [String; 1],
+    /// The package as the lookup saw it. A listing before the run would only find the same.
+    looked: Mutex<Option<Vec<Found>>>,
 }
 const ARCHIVE: &str = "script-run";
 /// The variables it asked for. Only on the way to `Declared`.
@@ -141,11 +143,15 @@ impl Action for Script {
     fn command(&self) -> Result<Blob> {
         self.places.key(&("script", &self.given.cwd, &self.out))
     }
-    fn key(&self, selector: &Blob, d: &Declared, _: Option<&()>) -> Result<(Blob, Seen)> {
+    fn key(&self, selector: &Blob, d: &Declared, after: Option<&()>) -> Result<(Blob, Seen)> {
         let mut found = Vec::new();
         if d.files.is_empty() && d.env.is_empty() && !self.fixed(&self.given.cwd) {
             // Cargo then watches the package's own files.
-            found = self.package(true)?;
+            found = match after {
+                Some(()) => self.package(true)?,
+                // Every list of the same lookup.
+                None => self.looked()?,
+            };
         }
         for p in &d.files {
             let p = self.given.cwd.join(p);
@@ -216,7 +222,8 @@ impl Action for Script {
         // Files of an earlier run would be stored under the present inputs.
         let empty = at(&self.out, fs::read_dir(&self.out))?.next().is_none();
         ensure!(empty, "OUT_DIR was not empty");
-        self.package(!self.fixed(&self.given.cwd))
+        let looked = self.looked.lock().unwrap().take();
+        looked.map_or_else(|| self.package(!self.fixed(&self.given.cwd)), Ok)
     }
     fn collect(&self, _: Time, run: &Run, stage: &mut Stage) -> Result<(Listing, ())> {
         if let Some(l) = &self.listener {
@@ -337,10 +344,18 @@ impl Script {
                 request.args.clone(),
             ),
             names: [ARCHIVE.into()],
+            looked: Mutex::default(),
         })
     }
     fn fixed(&self, p: &Path) -> bool {
         self.immutable.iter().any(|d| is_in(p, d))
+    }
+    fn looked(&self) -> Result<Vec<Found>> {
+        let mut looked = self.looked.lock().unwrap();
+        if looked.is_none() {
+            *looked = Some(self.package(true)?);
+        }
+        Ok(looked.clone().unwrap_or_default())
     }
     fn package(&self, read: bool) -> Result<Vec<Found>> {
         let (mut found, walk) = (
@@ -472,7 +487,7 @@ impl Script {
             })
     }
 }
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Found {
     path: PathBuf,
     mode: u32,
