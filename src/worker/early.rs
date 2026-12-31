@@ -17,6 +17,7 @@ use crate::{
 use anyhow::{ensure, Result};
 use futures_util::future::{pending, select, try_join, Either, FutureExt};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -131,7 +132,14 @@ impl Early {
         for tier in services.stores.tiers() {
             match self.fetch_from(services, tier) {
                 Ok(true) => return,
-                Err(e) if e.is::<Unreachable>() => services.problem(tier, &e),
+                Err(e) if e.is::<Unreachable>() => {
+                    services.problem(tier, &e);
+                    // No command may ask this store now, and find it out.
+                    let reason = format!("{e:#}");
+                    let event =
+                        json!({"phase":"library_store_error","tier":tier.name,"reason":reason});
+                    services.events.note_session(event);
+                }
                 _ => (),
             }
         }

@@ -1721,7 +1721,8 @@ def control(label, make, names, shared):
     # Stores that are absent, silent, or damaged.
     q = c.run(dict(KIRI_STORE_URL=f'reapi+unix://{c.root}/absent'))
     assert notices(q) == 1, q.stderr
-    assert not c.phase('library_hit') and c.phase('library_store_error')
+    # A command found that out, or the session before any asked.
+    assert not c.phase('library_hit') and any(e['phase'] == 'library_store_error' for e in c.events)
     assert c.phase('library_published'), 'not kept in the local store'
     silent = socket.socket(socket.AF_UNIX)
     silent.bind(str(c.root / 'silent'))

@@ -1323,6 +1323,7 @@ fn a_store_that_hangs_during_the_hint_costs_seconds() {
         said.iter().any(|s| s.contains("shared store problem")),
         "{said:?}"
     );
+    assert!(m.b.count("library_store_error") > 0);
     assert!(m.made() == made);
 }
 #[test]
