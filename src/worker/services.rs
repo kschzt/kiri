@@ -1,12 +1,13 @@
 //! What outlives one command.
 use super::{
     digest::{Digests, Made},
+    early::Early,
     events::Events,
     limit,
     queue::Queue,
-    space::Space,
+    space::{is_full, Space},
     state,
-    store::Stores,
+    store::{Stores, Tier},
 };
 use crate::Blob;
 use std::{
@@ -15,7 +16,7 @@ use std::{
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 type Sources = Vec<(PathBuf, bool)>;
@@ -33,6 +34,8 @@ pub struct Services {
     /// The sources of the libraries that workers got, and whether each defines a macro. By the
     /// dep-info and the folder that its paths start from.
     pub sources: Mutex<BTreeMap<(PathBuf, PathBuf), Sources>>,
+    /// If Cargo's target folder is new, so that everything is asked for.
+    pub early: OnceLock<Early>,
 }
 impl Services {
     /// As the environment of this process asks for them.
@@ -51,7 +54,16 @@ impl Services {
             made: Default::default(),
             needed: Mutex::default(),
             sources: Mutex::default(),
+            early: OnceLock::new(),
         })
+    }
+    /// A store has an error, and the build goes on without it.
+    pub fn problem(&self, tier: &Arc<Tier>, e: &anyhow::Error) {
+        self.stores.failed(tier, e);
+        if !is_full(e) {
+            let text = format!("{} store problem, compiling instead: {e:#}", tier.name);
+            self.events.say(text);
+        }
     }
 }
 /// Whether this machine may be gone when the build has ended.

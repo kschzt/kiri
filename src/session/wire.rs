@@ -27,9 +27,9 @@ pub enum Ask {
     /// Cargo starts rustdoc for doctests. The answer is what to start so that Kiri sees their
     /// compiles, or None.
     Rustdoc(Request),
-    /// The build has ended. The answer is what to tell the user and how many results are not
+    /// The build has ended, and whether it succeeded. The answer is what to tell the user and how many results are not
     /// stored yet, or why there was no session, and when they are, what else to tell.
-    End,
+    End(bool),
     /// This machine may be gone soon. Store everything now, and then answer what else to tell.
     /// None at once: the build has not ended.
     Finish,

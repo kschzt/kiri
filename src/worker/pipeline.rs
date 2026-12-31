@@ -2,6 +2,7 @@
 //! See docs/architecture.md.
 use super::{
     digest::{self, each},
+    early::Early,
     executor::{announces, crashed, is_artifact, when_idle, Cost, Request, Run},
     files::{self, Listing, Time},
     places::{Bound, Places},
@@ -10,7 +11,7 @@ use super::{
     services::Services,
     space::{is_full, Full},
     stage::{Item, Stage},
-    store::{Member, Restored, Store, Streams, Tier, LOOKUP},
+    store::{Member, Restored, Store, Stored, Streams, Tier, LOOKUP},
     why::{Memory, Seen},
 };
 use crate::{remote::within, Blob};
@@ -620,6 +621,7 @@ fn lookup<A: Action>(
     // After an edit the crates above it are compiled one after another. Each would find out
     // slowly, from all its inputs, that nobody can have its result.
     let new = LazyLock::new(|| action.new_inputs().unwrap_or_default());
+    let early = services.early.get();
     for (i, tier) in tiers.iter().enumerate() {
         let mut why = json!({"tier":tier.name});
         let found = services.stores.block_on(async {
@@ -632,7 +634,7 @@ fn lookup<A: Action>(
             let stage = Stage::beside(action.out())?;
             let dir = stage.dir();
             let list = [A::LIST.into()];
-            let listed = within(LOOKUP, db.restore(selector, &list, |_| false, dir));
+            let listed = within(LOOKUP, db.restore(selector, &list, |_| false, dir, early));
             // After the first question is on its way. A store that has them all costs no more.
             let known = within(LOOKUP, async { Ok(new.is_empty() || db.has(&new).await?) });
             let (listed, known) = match select(pin!(listed), pin!(known)).await {
@@ -655,13 +657,21 @@ fn lookup<A: Action>(
             let first = fs::read(dir.join(A::LIST))?;
             let latest = Blob::bytes(&first);
             let mut ways = Vec::from_iter(Way::new(action, selector, first).ok());
-            let mut hit = restore(&db, action, &ways, dir).await?;
+            let mut hit = restore(&db, action, &ways, dir, early).await?;
             let other = hit.is_none();
             if other {
                 // Asked only now, so that what is found at once costs nothing more.
                 let lists = lists(selector)?;
                 let others = within(LOOKUP, async {
-                    let mut others = db.members(&lists, dir).await?;
+                    // The first one can be that of the last build, and not the latest.
+                    let latest_now = async {
+                        match db.was_known(selector, early)? {
+                            true => db.members(selector, dir).await,
+                            false => Ok(vec![]),
+                        }
+                    };
+                    let (others, now) = join(db.members(&lists, dir), latest_now).await;
+                    let mut others = [now?, others?].concat();
                     others.retain(|l| l.contents != latest);
                     Ok(db.contents(&others, dir).await)
                 });
@@ -670,7 +680,7 @@ fn lookup<A: Action>(
                 let way = |l: &Vec<u8>| Way::new(action, selector, l.clone()).ok();
                 let made = each(0..others.len(), |n| Ok(way(&others[n])))?;
                 ways = made.into_values().flatten().collect();
-                hit = restore(&db, action, &ways, dir).await?;
+                hit = restore(&db, action, &ways, dir, early).await?;
                 if hit.is_some() {
                     let _ = db.used(&lists);
                 }
@@ -759,10 +769,11 @@ async fn restore<A: Action>(
     action: &A,
     ways: &[Way<A>],
     dir: &Path,
+    early: Option<&Early>,
 ) -> Result<Option<(usize, Restored)>> {
     let keys: Vec<_> = ways.iter().map(|w| w.key.clone()).collect();
     let also = |n: &str| action.may_add(n);
-    db.unless_silent(db.restore_first(&keys, action.names(), also, dir))
+    db.unless_silent(db.restore_first(&keys, action.names(), also, dir, early))
         .await
 }
 /// What is stored for one run: its files, and the list that leads to them.
@@ -797,6 +808,7 @@ impl<'a> Parcel<'a> {
     /// its keys.
     async fn publish(&self, services: &Services, db: &Store) -> Result<()> {
         let (selector, key, group) = self.keys;
+        let stored = |new: Stored| services.early.get().iter().for_each(|e| e.stored(&new));
         db.file(group, key, selector, 0)?;
         let (digests, newest) = (&services.digests, ("list/1", selector));
         let seen = digests.recall::<Time>(&newest);
@@ -804,7 +816,8 @@ impl<'a> Parcel<'a> {
         let whole = db.whole(std::slice::from_ref(key), self.dir);
         let (there, more) = join(whole, self.more_lists(db)).await;
         if !there.is_ok_and(|w| w == [true]) {
-            db.publish(key, &self.files, self.streams, self.dir).await?;
+            let result = db.publish(key, &self.files, self.streams, self.dir);
+            stored(result.await?);
         }
         let _turn = digests.turn(&format!("list-{}", &selector.hash[..2]));
         let last = digests.recall::<Time>(&newest);
@@ -813,7 +826,8 @@ impl<'a> Parcel<'a> {
             if let Some(more) = self.more_lists(db).await? {
                 let (lists, none) = (lists(selector)?, Streams::default());
                 db.file(&self::lists(group)?, &lists, selector, 0)?;
-                db.publish_with(&lists, &self.list, more, &none, self.dir)
+                let _ = db
+                    .publish_with(&lists, &self.list, more, &none, self.dir)
                     .await?;
             }
         }
@@ -824,8 +838,8 @@ impl<'a> Parcel<'a> {
         if last.is_some_and(|t| t > self.since && t <= now) {
             return Ok(());
         }
-        db.publish(selector, &self.list, &Streams::default(), self.dir)
-            .await?;
+        let none = Streams::default();
+        stored(db.publish(selector, &self.list, &none, self.dir).await?);
         digests.remember(&newest, &self.since);
         Ok(())
     }
@@ -884,15 +898,10 @@ fn not_stored<A: Action>(services: &Services, action: &A, mut event: Value, e: &
     tell(services, action, "local", event);
 }
 fn failed<A: Action>(services: &Services, action: &A, tier: &Arc<Tier>, e: &anyhow::Error) {
-    services.stores.failed(tier, e);
-    let (tier, reason) = (tier.name, format!("{e:#}"));
-    if !is_full(e) {
-        let text = format!("{tier} store problem, compiling instead: {reason}");
-        services.events.say(text);
-    }
+    services.problem(tier, e);
     let mut event = action.event("");
     event["phase"] = json!("library_store_error");
-    event["tier"] = json!(tier);
-    event["reason"] = json!(reason);
+    event["tier"] = json!(tier.name);
+    event["reason"] = json!(format!("{e:#}"));
     services.events.note(action.request(), event);
 }

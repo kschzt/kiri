@@ -2,7 +2,7 @@
 #![cfg(unix)]
 use cargo_kiri::Blob;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{BufRead, BufReader, Read, Write},
     os::{
@@ -929,6 +929,10 @@ struct Shelf {
     results: BTreeMap<String, proto::ActionResult>,
     objects: BTreeMap<String, Vec<u8>>,
     calls: usize,
+    /// The entries that somebody asked for.
+    asked: BTreeSet<String>,
+    /// So many more answers with contents, and then none.
+    until: Option<usize>,
 }
 /// None: it is not there.
 struct Answer<F>(F);
@@ -964,6 +968,15 @@ fn store_over_tls([certificate, key]: &[PathBuf; 2]) -> (Runtime, String, Arc<Mu
         let hash = |d: Option<proto::Digest>| d.unwrap().hash;
         let has = || shelf.lock().unwrap();
         has().calls += 1;
+        let hangs = q.uri().path().ends_with("/BatchReadBlobs") && {
+            let left = &mut has().until;
+            let hangs = *left == Some(0);
+            *left = left.map(|n| n.saturating_sub(1));
+            hangs
+        };
+        if hangs {
+            std::future::pending::<()>().await;
+        }
         macro_rules! reply {
             ($f:expr) => {
                 Grpc::new(ProstCodec::default()).unary(Answer($f), q).await
@@ -972,7 +985,11 @@ fn store_over_tls([certificate, key]: &[PathBuf; 2]) -> (Runtime, String, Arc<Mu
         let method = q.uri().path().rsplit('/').next().unwrap().to_owned();
         let answer = match &*method {
             "GetActionResult" => {
-                reply!(|q: proto::Get| { has().results.get(&hash(q.action)).cloned() })
+                reply!(|q: proto::Get| {
+                    let entry = hash(q.action);
+                    has().asked.insert(entry.clone());
+                    has().results.get(&entry).cloned()
+                })
             }
             "UpdateActionResult" => reply!(|q: proto::Update| {
                 let result = q.result.unwrap();
@@ -993,12 +1010,18 @@ fn store_over_tls([certificate, key]: &[PathBuf; 2]) -> (Runtime, String, Arc<Mu
                 Some(proto::BatchUpdateResponse { items })
             }),
             "BatchReadBlobs" => reply!(|q: proto::Many| {
-                let get = |d: proto::Digest| proto::ReadItem {
-                    data: has().objects[&d.hash].clone(),
-                    digest: Some(d),
-                    ..Default::default()
+                let get = |d: proto::Digest| {
+                    let data = has().objects.get(&d.hash)?.clone();
+                    let digest = Some(d);
+                    let status = None;
+                    Some(proto::ReadItem {
+                        data,
+                        digest,
+                        status,
+                        ..Default::default()
+                    })
                 };
-                let items = q.digests.into_iter().map(get).collect();
+                let items = q.digests.into_iter().map(get).collect::<Option<_>>()?;
                 Some(proto::BatchReadResponse { items })
             }),
             _ => Status::unimplemented(method).into_http(),
@@ -1054,6 +1077,320 @@ fn a_store_over_tls_needs_a_certificate_that_is_trusted() {
     assert_eq!(build("second", &good[0]), (vec![], 0));
     assert!(!shelf.lock().unwrap().results.is_empty());
     assert_eq!(build("third", &good[0]), (vec![], 1));
+}
+/// Builds in CI of a package with two more, each on a machine of its own.
+struct Machines {
+    b: Beside,
+    shelf: Arc<Mutex<Shelf>>,
+    url: String,
+    trusted: PathBuf,
+    _rt: Runtime,
+}
+/// The entry of the hint, and what it says.
+type Hint = (String, serde_json::Value);
+impl Machines {
+    fn new() -> Self {
+        let b = Beside::new("[dependencies]\nupper={path='upper'}\n");
+        for (name, more) in [("upper", "leaf={path='../leaf'}"), ("leaf", "")] {
+            let toml = b.app.join(name).join("Cargo.toml");
+            package(&b.app.join(name), name, &format!("[dependencies]\n{more}"));
+            let text = fs::read_to_string(&toml).unwrap();
+            write(&toml, &text.replace("[workspace]\n", ""));
+        }
+        write(&b.app.join("src/lib.rs"), "pub use upper::VALUE;");
+        write(&b.app.join("upper/src/lib.rs"), "pub use leaf::VALUE;");
+        let good = certificate(b.app.parent().unwrap(), "good");
+        let (_rt, url, shelf) = store_over_tls(&good);
+        let [trusted, _] = good;
+        let new = Self {
+            b,
+            shelf,
+            url,
+            trusted,
+            _rt,
+        };
+        new.value(1);
+        new
+    }
+    fn value(&self, n: u32) {
+        let text = format!("pub const VALUE: u32 = {n};");
+        write(&self.b.app.join("leaf/src/lib.rs"), &text);
+    }
+    fn command(&self, target: &str) -> Command {
+        let mut c = kiri(&self.b.app);
+        c.arg("build").env("CI", "true");
+        c.env("KIRI_STORE_URL", &self.url);
+        c.env("SSL_CERT_FILE", &self.trusted)
+            .env_remove("SSL_CERT_DIR");
+        c.env("KIRI_NATIVE_METRICS", &self.b.log);
+        let beside = |n: &str| self.b.app.with_file_name(n);
+        c.env("CARGO_TARGET_DIR", beside(target));
+        c.env("XDG_CACHE_HOME", beside(&format!("cache-{target}")));
+        c
+    }
+    /// With an empty target folder. How many commands were restored, how many bytes were here
+    /// before that, and what `kiri` said.
+    fn build(&self) -> (usize, u64, Vec<String>) {
+        let _ = fs::remove_file(&self.b.log);
+        for n in ["target", "cache-target"] {
+            let _ = fs::remove_dir_all(self.b.app.with_file_name(n));
+        }
+        self.kept()
+    }
+    fn kept(&self) -> (usize, u64, Vec<String>) {
+        let before = self.b.count("session");
+        let out = self.command("target").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        eventually("a session does not end", || {
+            self.b.count("session") > before
+        });
+        self.nothing_is_left("target");
+        let session = events(&self.b.log).pop().unwrap();
+        let early = session["early_bytes"].as_u64().unwrap();
+        let mut said = told(&out.stderr);
+        said.retain(|s| !s.contains(" to the store"));
+        (self.b.count("library_hit"), early, said)
+    }
+    /// What was fetched early goes with its session.
+    fn nothing_is_left(&self, target: &str) {
+        let cache = self.b.app.with_file_name(format!("cache-{target}"));
+        let waiting = cache.join("kiri/waiting");
+        eventually("something is left", || {
+            fs::read_dir(&waiting).map_or(0, Iterator::count) == 0
+        });
+    }
+    /// The library that was built last.
+    fn made(&self) -> Vec<u8> {
+        let target = self.b.app.with_file_name("target");
+        fs::read(target.join("debug/libapp.rlib")).unwrap()
+    }
+    fn hints(&self) -> Vec<Hint> {
+        let shelf = self.shelf.lock().unwrap();
+        let read = |hash: &str| Some(shelf.objects.get(hash)?.clone());
+        let hint = |(entry, result): (&String, &proto::ActionResult)| {
+            let record = read(&result.files.first()?.digest.as_ref()?.hash)?;
+            let record: serde_json::Value = serde_json::from_slice(&record).ok()?;
+            let file = record["files"].get(0)?;
+            let text = read(file["contents"]["hash"].as_str()?)?;
+            let text = (file["name"] == "hint").then(|| zstd::decode_all(&*text).unwrap())?;
+            Some((entry.clone(), serde_json::from_slice(&text).unwrap()))
+        };
+        shelf.results.iter().filter_map(hint).collect()
+    }
+    fn hint(&self) -> Hint {
+        let mut all = self.hints();
+        assert_eq!(all.len(), 1);
+        all.pop().unwrap()
+    }
+    /// Put `text` in place of what the hint says.
+    fn replace(&self, entry: &str, text: Vec<u8>) {
+        let mut shelf = self.shelf.lock().unwrap();
+        let digest = |b: &Blob| proto::Digest {
+            hash: b.hash.clone(),
+            size: b.size as i64,
+        };
+        let at = |shelf: &Shelf| {
+            let record = shelf.results[entry].files[0].digest.clone();
+            record.unwrap().hash
+        };
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&shelf.objects[&at(&shelf)]).unwrap();
+        let new = Blob::bytes(&text);
+        record["files"][0]["contents"] = serde_json::to_value(&new).unwrap();
+        shelf.objects.insert(new.hash, text);
+        let record = serde_json::to_vec(&record).unwrap();
+        let new = Blob::bytes(&record);
+        let result = shelf.results.get_mut(entry).unwrap();
+        result.files[0].digest = Some(digest(&new));
+        shelf.objects.insert(new.hash, record);
+    }
+    fn say(&self, (entry, hint): &Hint) {
+        let text = serde_json::to_vec(hint).unwrap();
+        self.replace(entry, zstd::encode_all(&*text, 3).unwrap());
+    }
+}
+#[test]
+fn a_hint_brings_results_early_and_decides_nothing() {
+    let m = Machines::new();
+    assert_eq!(m.build(), (0, 0, vec![]));
+    let (one, first) = (m.made(), m.hint());
+    m.shelf.lock().unwrap().asked.clear();
+    let (hits, early, said) = m.build();
+    assert!(
+        hits == 3 && early > 0 && said.is_empty(),
+        "{early} {said:?}"
+    );
+    assert_eq!(m.made(), one);
+    // The same as before is not stored again.
+    assert_eq!(m.hint(), first);
+    // A server that is full must see what was used.
+    let shelf = m.shelf.lock().unwrap();
+    let not_asked = |e: &&String| !shelf.asked.contains(*e);
+    assert_eq!(shelf.results.keys().find(not_asked), None);
+    assert!(shelf.results.len() >= 7);
+    drop(shelf);
+
+    // The hint of another source, in both directions. The first list of each command is that of
+    // the hint, and it leads to nothing.
+    m.value(2);
+    assert_eq!(m.build().0, 0);
+    let (two, second) = (m.made(), m.hint());
+    assert!(two != one && second != first);
+    m.value(1);
+    let (hits, early, said) = m.build();
+    assert!(
+        hits == 3 && early > 0 && said.is_empty(),
+        "{early} {said:?}"
+    );
+    assert_eq!(m.made(), one);
+    m.value(2);
+    m.say(&first);
+    assert_eq!(m.build().0, 3);
+    assert_eq!(m.made(), two);
+}
+#[test]
+fn a_wrong_hint_costs_only_time() {
+    let m = Machines::new();
+    m.build();
+    let (made, (entry, right)) = (m.made(), m.hint());
+    let changed = |change: &dyn Fn(&mut serde_json::Value)| {
+        let mut hint = right.clone();
+        change(&mut hint);
+        (entry.clone(), hint)
+    };
+    let gone = serde_json::to_value(Blob::bytes(b"gone")).unwrap();
+    // It names something that the store has dropped, for a command or for none.
+    let dropped = changed(&|h| {
+        let entries = h["entries"].as_array_mut().unwrap();
+        entries.iter_mut().for_each(|e| e[1] = gone.clone());
+    });
+    let more = changed(&|h| {
+        let contents = h["contents"].as_array_mut().unwrap();
+        contents.insert(0, serde_json::json!([gone, 1]));
+    });
+    // Every command is led to what belongs to another one.
+    let mixed = changed(&|h| {
+        let entries = h["entries"].as_array_mut().unwrap();
+        let mut all: Vec<_> = entries.iter().map(|e| e[1].clone()).collect();
+        all.rotate_left(1);
+        entries.iter_mut().zip(all).for_each(|(e, o)| e[1] = o);
+    });
+    // It would write elsewhere.
+    let path = changed(&|h| h["contents"][0][0]["hash"] = "../../../out".into());
+    let huge = changed(&|h| h["contents"][0][0]["size"] = (1u64 << 40).into());
+    for (what, hint) in [
+        ("dropped", dropped),
+        ("more", more),
+        ("mixed", mixed),
+        ("path", path),
+        ("huge", huge),
+    ] {
+        m.say(&hint);
+        let (hits, _, said) = m.build();
+        assert!(hits == 3 && said.is_empty(), "{what}: {hits} {said:?}");
+        assert!(m.made() == made, "{what}");
+        // The next build has a right one.
+        assert_eq!(m.hint().1["entries"], right["entries"], "{what}");
+    }
+    for text in [&b"nothing"[..], &[]] {
+        m.replace(&entry, text.into());
+        let (hits, _, said) = m.build();
+        assert!(hits == 3 && said.is_empty(), "{hits} {said:?}");
+        assert!(m.made() == made);
+    }
+    // What a command needs is gone too, so that one is compiled.
+    let library = Blob::bytes(&made).hash;
+    m.shelf.lock().unwrap().objects.remove(&library).unwrap();
+    let (hits, _, said) = m.build();
+    assert!(hits == 2 && said.is_empty(), "{hits} {said:?}");
+    assert!(m.made() == made);
+}
+#[test]
+fn a_store_that_hangs_during_the_hint_costs_seconds() {
+    let m = Machines::new();
+    m.build();
+    let made = m.made();
+    // The hint takes two answers.
+    m.shelf.lock().unwrap().until = Some(2);
+    let start = Instant::now();
+    let (_, _, said) = m.build();
+    let limit = Duration::from_secs(20);
+    assert!(start.elapsed() < limit, "{:?}", start.elapsed());
+    assert!(
+        said.iter().any(|s| s.contains("shared store problem")),
+        "{said:?}"
+    );
+    assert!(m.made() == made);
+}
+#[test]
+fn only_a_new_target_folder_has_a_hint() {
+    let m = Machines::new();
+    m.build();
+    let before = m.hint();
+    m.value(2);
+    m.shelf.lock().unwrap().asked.clear();
+    assert_eq!(m.kept().1, 0);
+    assert!(!m.shelf.lock().unwrap().asked.contains(&before.0));
+    assert_eq!(m.hint(), before);
+}
+#[test]
+fn a_build_that_fails_or_ends_early_leaves_the_hint_as_it_is() {
+    let m = Machines::new();
+    m.build();
+    let before = m.hint();
+    write(&m.b.app.join("src/lib.rs"), "nothing");
+    let (target, cache) = ("other", "cache-other");
+    let mut c = m.command(target);
+    c.env("CARGO_TARGET_DIR", m.b.app.with_file_name("target"));
+    fs::remove_dir_all(m.b.app.with_file_name("target")).unwrap();
+    assert!(!c.output().unwrap().status.success());
+    m.nothing_is_left(target);
+    assert_eq!(m.hint(), before);
+    write(&m.b.app.join("src/lib.rs"), "pub use upper::VALUE;");
+
+    // From a terminal it goes to all of them, while the contents are on their way.
+    for n in ["target", cache] {
+        fs::remove_dir_all(m.b.app.with_file_name(n)).unwrap();
+    }
+    m.shelf.lock().unwrap().until = Some(2);
+    let mut c = m.command(target);
+    c.env("CARGO_TARGET_DIR", m.b.app.with_file_name("target"));
+    CommandExt::process_group(c.stderr(Stdio::null()), 0);
+    let (mut child, session) = with_session(&mut c, &m.b.app);
+    eventually("nothing is fetched", || {
+        m.shelf.lock().unwrap().until == Some(0)
+    });
+    kill(&[-(child.id() as i32)], libc::SIGINT);
+    assert!(!child.wait().unwrap().success());
+    eventually("the session goes on", || !alive(&session.to_string()));
+    m.nothing_is_left(target);
+    m.shelf.lock().unwrap().until = None;
+    assert_eq!(m.hint(), before);
+}
+#[test]
+fn builds_at_the_same_time_each_have_a_hint() {
+    let m = Machines::new();
+    let both = |hits: usize| {
+        let _ = fs::remove_file(&m.b.log);
+        let all = ["one", "two"].map(|t| {
+            for n in [t.to_owned(), format!("cache-{t}")] {
+                let _ = fs::remove_dir_all(m.b.app.with_file_name(n));
+            }
+            m.command(t).stderr(Stdio::null()).spawn().unwrap()
+        });
+        for mut c in all {
+            assert!(c.wait().unwrap().success());
+        }
+        eventually("a session does not end", || m.b.count("session") == 2);
+        assert!(m.b.count("library_hit") >= hits);
+        ["one", "two"].iter().for_each(|t| m.nothing_is_left(t));
+    };
+    both(0);
+    assert_eq!(m.hints().len(), 2);
+    both(6);
+    let early = |e: serde_json::Value| Some(e["early_bytes"].as_u64()? > 0);
+    let early: Vec<_> = events(&m.b.log).into_iter().filter_map(early).collect();
+    assert_eq!(early, [true, true]);
 }
 /// It has compiled everything, and the test runs.
 #[test]

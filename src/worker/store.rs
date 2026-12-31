@@ -1,5 +1,6 @@
 //! The local and the shared store: which there are, and one entry in either.
 use super::{
+    early::Early,
     executor::when_idle,
     limit::{self, Filed},
     remote,
@@ -16,6 +17,7 @@ use anyhow::{anyhow, ensure, Result};
 use futures_util::{future::join_all, stream, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     env,
     ffi::OsStr,
@@ -309,6 +311,12 @@ pub enum Missing {
     /// An entry is there, but not everything it leads to.
     Part,
 }
+/// What a publication has put into a store.
+pub struct Stored {
+    pub entry: Blob,
+    pub record: Blob,
+    pub contents: Vec<Blob>,
+}
 /// Entries lead from a key to the digest of a `Record`; objects are named by digest.
 pub enum Store {
     Directory(PathBuf),
@@ -325,6 +333,9 @@ impl Store {
             fs::create_dir_all(dir.join(n))?;
         }
         Ok(Self::Directory(dir))
+    }
+    pub fn is_server(&self) -> bool {
+        matches!(self, Self::Remote(_))
     }
     async fn runs(&self) -> Result<bool> {
         match self {
@@ -349,9 +360,27 @@ impl Store {
             Self::Remote(r) => r.lookup(entry).await,
         }
     }
+    /// So that the store sees that somebody uses them.
+    pub async fn ask_for(&self, entries: &[Blob]) {
+        let asked = stream::iter(entries).map(|e| self.lookup(e));
+        asked.buffer_unordered(MOST).for_each(async |_| ()).await;
+    }
     /// Put each object at its path and check its contents. False if one is gone: a store
     /// may drop objects that an entry still names.
     async fn fetch(&self, objects: &BTreeMap<Blob, PathBuf>) -> Result<bool> {
+        self.fetch_with(objects, async |r, objects| r.fetch(objects).await)
+            .await
+    }
+    /// The same for what nobody waits for yet.
+    pub async fn fetch_early(&self, objects: &BTreeMap<Blob, PathBuf>) -> Result<bool> {
+        self.fetch_with(objects, async |r, objects| r.fetch_early(objects).await)
+            .await
+    }
+    async fn fetch_with(
+        &self,
+        objects: &BTreeMap<Blob, PathBuf>,
+        remote: impl AsyncFn(&Remote, &BTreeMap<Blob, PathBuf>) -> Result<()>,
+    ) -> Result<bool> {
         let done = match self {
             Self::Directory(d) => objects.iter().try_for_each(|(b, to)| {
                 b.validate()?;
@@ -368,7 +397,7 @@ impl Store {
                 }
                 made.and_then(|_| Err(anyhow!("corrupt object")))
             }),
-            Self::Remote(r) => r.fetch(objects).await,
+            Self::Remote(r) => remote(r, objects).await,
         };
         let gone = |e: &anyhow::Error| {
             let file = e.downcast_ref::<io::Error>();
@@ -399,16 +428,36 @@ impl Store {
             Self::Remote(_) => Ok(self.gone(objects).await?.is_empty()),
         }
     }
+    /// Fetch what is not here already.
+    async fn fetch_rest(
+        &self,
+        objects: &BTreeMap<Blob, PathBuf>,
+        early: Option<&Early>,
+    ) -> Result<bool> {
+        let rest = match early {
+            Some(e) => e.take(self, objects).await,
+            None => Cow::Borrowed(objects),
+        };
+        Ok(rest.is_empty() || self.fetch(&rest).await?)
+    }
     /// The contents of those that are there, by way of files in a folder in `dir`.
-    async fn read(&self, objects: &BTreeSet<Blob>, dir: &Path) -> Result<BTreeMap<Blob, Vec<u8>>> {
+    async fn read(
+        &self,
+        objects: &BTreeSet<Blob>,
+        dir: &Path,
+        early: Option<&Early>,
+    ) -> Result<BTreeMap<Blob, Vec<u8>>> {
         if objects.is_empty() {
             return Ok(BTreeMap::new());
         }
         let dir = tempfile::tempdir_in(dir)?;
         let at = |b: &Blob| (b.clone(), dir.path().join(name(b)));
         let mut there: BTreeMap<_, _> = objects.iter().map(at).collect();
-        if !self.fetch(&there).await? {
+        if !self.fetch_rest(&there, early).await? {
             let gone = self.gone(objects).await?;
+            for f in there.values() {
+                let _ = fs::remove_file(f);
+            }
             there.retain(|b, _| !gone.contains(b));
             if gone.is_empty() || !self.fetch(&there).await? {
                 there.clear();
@@ -422,8 +471,17 @@ impl Store {
         let entries: Vec<_> = keys.iter().map(entry).collect::<Result<_>>()?;
         let asked = stream::iter(&entries).map(|e| self.lookup(e));
         let found: Vec<_> = asked.buffered(MOST).try_collect().await?;
+        self.read_records(&entries, &found, dir, None).await
+    }
+    async fn read_records(
+        &self,
+        entries: &[Blob],
+        found: &[Option<Blob>],
+        dir: &Path,
+        early: Option<&Early>,
+    ) -> Result<Vec<Result<Record, Missing>>> {
         let manifests = found.iter().flatten().cloned().collect();
-        let read = self.read(&manifests, dir).await?;
+        let read = self.read(&manifests, dir, early).await?;
         let record = |(entry, manifest): (&Blob, &Option<Blob>)| {
             let Some(manifest) = manifest else {
                 return Ok(Err(Missing::All));
@@ -435,7 +493,49 @@ impl Store {
             ensure!(r.action == *entry, "not the expected entry");
             Ok(Ok(r))
         };
-        entries.iter().zip(&found).map(record).collect()
+        entries.iter().zip(found).map(record).collect()
+    }
+    /// Whether `restore` takes the last build's record of `key` first.
+    pub fn was_known(&self, key: &Blob, early: Option<&Early>) -> Result<bool> {
+        let entry = entry(key)?;
+        Ok(early.is_some_and(|e| e.record(self, &entry).is_some()))
+    }
+    /// What is stored under `key`, put in place by `put`, which gives None if some of it is gone.
+    /// The last build's record comes first, if there is one: it is here already.
+    async fn first_whole<T>(
+        &self,
+        key: &Blob,
+        dir: &Path,
+        early: Option<&Early>,
+        put: impl AsyncFn(Record) -> Result<Option<T>>,
+    ) -> Result<Result<T, Missing>> {
+        let entry = entry(key)?;
+        let known = early.and_then(|e| e.record(self, &entry));
+        if let Some(known) = &known {
+            let found = [Some(known.clone())];
+            let read = self.read_records(std::slice::from_ref(&entry), &found, dir, early);
+            if let Some(Ok(r)) = read.await.ok().and_then(|mut r| r.pop()) {
+                if let Ok(Some(done)) = put(r).await {
+                    early.iter().for_each(|e| {
+                        e.led(&entry, known);
+                        e.used([known]);
+                    });
+                    return Ok(Ok(done));
+                }
+            }
+        }
+        let found = [self.lookup(&entry).await?];
+        let read = self.read_records(std::slice::from_ref(&entry), &found, dir, early);
+        let record = match read.await?.pop().unwrap_or(Err(Missing::All)) {
+            Ok(r) => r,
+            Err(missing) => return Ok(Err(missing)),
+        };
+        let done = put(record).await?;
+        if let (Some(e), Some(record), true) = (early, &found[0], done.is_some()) {
+            e.led(&entry, record);
+            e.used([record]);
+        }
+        Ok(done.ok_or(Missing::Part))
     }
     /// Stores something and reads it back: a server can keep entries, contents and the list
     /// of what it has in different places, and each of them can hang. One that refuses has
@@ -469,7 +569,7 @@ impl Store {
         let records = self.records(keys, dir).await?;
         let first = |r: &Record| Some(r.files.first()?.contents.clone());
         let all = records.iter().flatten().filter_map(first).collect();
-        let read = self.read(&all, dir).await?;
+        let read = self.read(&all, dir, None).await?;
         let text = |r: Result<Record, _>| {
             let text = first(&r?).and_then(|b| read.get(&b));
             text.cloned().ok_or(Missing::Part)
@@ -485,12 +585,12 @@ impl Store {
     /// The contents of each of `files`, unless they are gone or damaged.
     pub async fn contents(&self, files: &[Member], dir: &Path) -> Vec<Vec<u8>> {
         let all: BTreeSet<_> = files.iter().map(|f| f.contents.clone()).collect();
-        let mut read = match self.read(&all, dir).await {
+        let mut read = match self.read(&all, dir, None).await {
             Ok(read) => read,
             // One that is damaged spoils only itself.
             Err(_) => {
                 let alone = all.iter().map(|b| BTreeSet::from([b.clone()]));
-                let alone = alone.map(async |b| self.read(&b, dir).await);
+                let alone = alone.map(async |b| self.read(&b, dir, None).await);
                 let read = join_all(alone).await.into_iter().flatten();
                 read.flatten().collect()
             }
@@ -506,14 +606,19 @@ impl Store {
         names: &[String],
         also: impl Fn(&str) -> bool,
         dir: &Path,
+        early: Option<&Early>,
     ) -> Result<Option<(usize, Restored)>> {
+        if let [key] = keys {
+            let found = self.restore(key, names, also, dir, early).await?;
+            return Ok(found.ok().map(|r| (0, r)));
+        }
         let asked = keys.iter().map(std::slice::from_ref);
         let found = join_all(asked.map(|k| self.records(k, dir))).await;
         let mut failed = None;
         for (i, found) in found.into_iter().enumerate() {
             let put = async {
                 match found?.pop() {
-                    Some(Ok(r)) => self.put(r, names, &also, dir).await,
+                    Some(Ok(r)) => self.put(r, names, &also, dir, early).await,
                     _ => Ok(None),
                 }
             };
@@ -534,14 +639,10 @@ impl Store {
         names: &[String],
         also: impl Fn(&str) -> bool,
         dir: &Path,
+        early: Option<&Early>,
     ) -> Result<Result<Restored, Missing>> {
-        let found = self.records(std::slice::from_ref(key), dir).await?.pop();
-        let r = match found.unwrap_or(Err(Missing::All)) {
-            Ok(r) => r,
-            Err(missing) => return Ok(Err(missing)),
-        };
-        let put = self.put(r, names, also, dir).await?;
-        Ok(put.ok_or(Missing::Part))
+        let put = async |r| self.put(r, names, &also, dir, early).await;
+        self.first_whole(key, dir, early, put).await
     }
     /// None if some of it is gone.
     async fn put(
@@ -550,6 +651,7 @@ impl Store {
         names: &[String],
         also: impl Fn(&str) -> bool,
         dir: &Path,
+        early: Option<&Early>,
     ) -> Result<Option<Restored>> {
         let other = tempfile::tempdir_in(dir)?;
         let at = |b: &Blob| other.path().join(name(b));
@@ -568,13 +670,16 @@ impl Store {
         for b in [&r.stdout, &r.stderr] {
             objects.entry(b.clone()).or_insert(at(b));
         }
-        let there = self.fetch(&objects).await;
+        let there = self.fetch_rest(&objects, early).await;
         if !matches!(there, Ok(true)) {
             // Something else may be put there next.
             for to in objects.values() {
                 let _ = fs::remove_file(to);
             }
             return there.map(|_| None);
+        }
+        if let Some(e) = early {
+            e.used(objects.keys());
         }
         for f in &r.files {
             // Separate files, also where the contents agree.
@@ -596,7 +701,7 @@ impl Store {
         items: &[Item],
         streams: &Streams,
         dir: &Path,
-    ) -> Result<()> {
+    ) -> Result<Stored> {
         self.publish_with(key, items, vec![], streams, dir).await
     }
     /// The same with `more` files, which were stored before.
@@ -607,7 +712,7 @@ impl Store {
         more: Vec<Member>,
         streams: &Streams,
         dir: &Path,
-    ) -> Result<()> {
+    ) -> Result<Stored> {
         let entry = entry(key)?;
         let copies = tempfile::tempdir_in(dir)?;
         let mut objects = BTreeMap::new();
@@ -629,13 +734,19 @@ impl Store {
             files,
         };
         let manifest = add(&sorted(&record)?)?;
+        let stored = Stored {
+            entry: entry.clone(),
+            record: manifest.clone(),
+            contents: objects.keys().cloned().collect(),
+        };
         match self {
             Self::Directory(d) => when_idle(|| keep(d, &entry, &manifest, &objects)),
             Self::Remote(r) => {
                 r.publish_files(&entry, &manifest, objects, copies.path())
                     .await
             }
-        }
+        }?;
+        Ok(stored)
     }
 }
 /// Every use in a session has the same time, so `limit` can tell what one build used.
@@ -912,13 +1023,16 @@ mod tests {
         };
         let items: Vec<_> = names.iter().zip(&good).map(item).collect::<Result<_>>()?;
         let (key, none) = (Blob::bytes(b"key"), Streams::default());
-        let send = async |db: &Store| db.publish(&key, &items, &none, dir.path()).await;
+        let send = async |db: &Store| {
+            db.publish(&key, &items, &none, dir.path()).await?;
+            Ok(())
+        };
         let send = || stores.everywhere(send, |_, e| panic!("{e:#}"));
         let get = || -> Result<Vec<Vec<u8>>> {
             let to = tempfile::tempdir()?;
             let _ = stores.block_on(async {
                 let db = stores.tiers()[0].open().await?;
-                db.restore(&key, &names, |_| true, to.path()).await
+                db.restore(&key, &names, |_| true, to.path(), None).await
             })?;
             let read = |n| Ok(fs::read(to.path().join(n))?);
             names.iter().map(read).collect()
@@ -958,7 +1072,10 @@ mod tests {
             };
             let (key, none) = (Blob::bytes(&[copied.into()]), Streams::default());
             let items = [item];
-            let send = async |db: &Store| db.publish(&key, &items, &none, dir.path()).await;
+            let send = async |db: &Store| {
+                db.publish(&key, &items, &none, dir.path()).await?;
+                Ok(())
+            };
             stores.everywhere(send, |_, e| panic!("{e:#}"))?;
             let kept = object(&store, &Blob::bytes(&packed));
             let same = fs::metadata(&kept)?.ino() == made.as_file().metadata()?.ino();

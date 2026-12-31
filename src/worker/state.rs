@@ -202,7 +202,7 @@ pub fn load(
             let stage = Stage::beside(&root.join("x"))?;
             let dir = stage.dir();
             let names = names(place.pieces.len());
-            let files = db.restore(&key, &names, |_| false, dir);
+            let files = db.restore(&key, &names, |_| false, dir, None);
             let without = Duration::from_millis(place.ms);
             let files = worthwhile(files, dir, place.packed(), without);
             let files = db.unless_silent(files).await?;
@@ -671,6 +671,7 @@ mod tests {
             made: Default::default(),
             needed: Default::default(),
             sources: Default::default(),
+            early: Default::default(),
             space: Space::new(dir).unwrap(),
         }
     }
