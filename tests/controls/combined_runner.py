@@ -820,9 +820,11 @@ def check_controls(shared):
         step('lint in RUSTFLAGS', lambda: flags('rustflags=["-Wunused-results"]\n'))
         flags('')
         lints('dead_code="deny"\n')
+        # Otherwise what Cargo has begun when the first one fails is a matter of time.
+        all = [*args, '--keep-going']
         for _ in range(2):
-            same(c, 'denied lint', misses={'uses'}, args=args)
-            assert c.run({}, 101, args=args).returncode == 101
+            same(c, 'denied lint', misses={'uses'}, args=all)
+            assert c.run({}, 101, args=all).returncode == 101
         lints('')
         write(ws / f'app/tests/{c.cmd}.txt', '')
         # The tests and the binary of that package are compiled again, its library is not.
