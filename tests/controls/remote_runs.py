@@ -10,6 +10,8 @@ worker takes one action at a time and has the property kind=single, FOREIGN one 
 cannot start programs of this machine. `kiri` must be beside WORKER. SDK_BIN holds the real rustc
 and cargo of one toolchain. The service needs none, and no C toolchain either.
 """
+import hashlib
+import json
 import os
 import shutil
 import socket
@@ -293,6 +295,74 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
         code, messages, local, rows = ws.build(remote=False, split=split)
         assert code == 0 and local == split_remote, (messages, reasons(rows))
         assert 'plain' in crates(rows, 'library_hit'), reasons(rows)
+
+    def project(name, crates):
+        """A workspace beside the other one: its folder, and how to build and run its program."""
+        ws.write(f'../{name}/Cargo.toml', f'[workspace]\nresolver = "2"\nmembers = {json.dumps([*crates])}\n')
+        for crate, deps in crates.items():
+            deps = ''.join(f'{d} = {{ path = "../{d}" }}\n' for d in deps)
+            ws.write(f'../{name}/{crate}/Cargo.toml', f'[package]\nname = "{crate}"\nversion = "0.1.0"\nedition = "2021"\n'
+                     f'[dependencies]\n{deps}' + ('[lib]\nproc-macro = true\n' if crate == 'mac' else ''))
+
+        def build(remote=None, **more):
+            time.sleep(2.1)
+            code, messages, _, rows = ws.build(remote=remote, only=('--manifest-path', f'../{name}/Cargo.toml'),
+                                               CARGO_TARGET_DIR=str(ws.root / 'target'), **more)
+            assert code == 0, (name, messages, reasons(rows))
+            return subprocess.run([ws.root / 'target/debug/user'], capture_output=True, text=True, check=True).stdout, rows
+        return ws.top / name, build
+
+    # A worker may share its files with later actions. A macro tries to change some, but only there, and the
+    # next one still reads what is here. Of a source it also sees the mode and the time, and so does a
+    # build script of a compiler that is no part of the system.
+    at, build = project('shares', {'mac': (), 'dep': (), 'user': ('dep', 'mac')})
+    ws.write('../shares/mac/src/lib.rs', """use std::{env, fs, io::Write, os::unix::fs::{MetadataExt, PermissionsExt}, path::Path};
+#[proc_macro]
+pub fn seen(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let own = env::var("CARGO_MANIFEST_DIR").unwrap();
+    let asked = fs::read_to_string(Path::new(&own).join("asked")).unwrap();
+    let (what, p) = asked.split_once(' ').unwrap();
+    // Then the worker has its name, and nothing in it.
+    let beside = if p.ends_with("version") { fs::read_dir(Path::new(p).parent().unwrap()).unwrap().count() } else { 0 };
+    let library = env::args().find_map(|a| a.strip_prefix("dep=").map(str::to_owned)).unwrap();
+    let p = if p == "library" { library } else { p.to_owned() };
+    if what == "change" && Path::new("/.kiri").exists() {
+        let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o644));
+        let _ = fs::OpenOptions::new().append(true).open(&p).and_then(|mut f| f.write_all(b" "));
+    }
+    let m = fs::metadata(&p).unwrap();
+    let more = if p.ends_with(".rs") { format!("{:o} {}", m.mode(), m.mtime()) } else { String::new() };
+    format!("{:?}", format!("{} {beside} {more}", fs::read(&p).unwrap().len())).parse().unwrap()
+}
+""")
+    ws.write('../shares/dep/src/lib.rs', f'#[macro_export]\nmacro_rules! one {{ () => {{ 1 }} }} // {uuid.uuid4()}\n')
+    ws.write('../shares/user/build.rs', 'use std::{env, fs, os::unix::fs::MetadataExt, process::Command};\nfn main() {\n'
+             '    let cc = env::var("CC").unwrap();\n    assert!(Command::new(&cc).status().unwrap().success());\n'
+             '    let m = fs::metadata(&cc).unwrap();\n    println!("cargo::rerun-if-env-changed=CC");\n'
+             f'    println!("cargo::rustc-env=CC_SEEN={{:o}} {{}}", m.mode(), m.mtime()); // {uuid.uuid4()}\n}}\n'
+             f'#[used]\nstatic NEW: [u8; 36] = *b"{uuid.uuid4()}";\n')
+    cc = at / 'cc'
+    shutil.copyfile('/bin/true', cc)
+    cc.chmod(0o751)
+    source = at / 'dep/src/lib.rs'
+    for p in cc, source:
+        os.utime(p, (10**9, 10**9))
+    toolchain = sdk.parent / 'lib/rustlib'
+    for p in source, toolchain / 'components', toolchain / 'rust-installer-version', 'library':
+        for what in 'change', 'look':
+            ws.write('../shares/user/asked', f'{what} {p}')
+            ws.write('../shares/user/src/main.rs', f'// {uuid.uuid4()}\nfn main() {{\n'
+                     '    println!("{} {} {}", dep::one!(), mac::seen!(), env!("CC_SEEN"));\n}\n')
+            said, _ = build(CC=str(cc))
+            # As from another machine: this one does not soon try again what did not work.
+            got, rows = build(remote=True, CC=str(cc), XDG_CACHE_HOME=str(ws.top / uuid.uuid4().hex))
+            assert got == said, (what, p, got, said, reasons(rows))
+            assert ('user' in crates(rows, 'library_remote')) == (what == 'look'), (what, p, reasons(rows))
+            # What the service keeps under a digest still has it.
+            here = (ws.root / 'target').rglob('libdep-*.r*') if p == 'library' else [p]
+            for digest in {hashlib.sha256(f.read_bytes()).hexdigest() for f in here} if kept_in else ():
+                kept = [f for f in Path(kept_in[0]).rglob(f'*{digest}*') if f.is_file()]
+                assert kept and all(hashlib.sha256(f.read_bytes()).hexdigest() == digest for f in kept), (what, p, kept)
 
     # A linker that is a script may read a variable that stays here. Nothing that links is even tried.
     script = ws.top / 'linker'

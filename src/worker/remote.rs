@@ -74,10 +74,13 @@ const WATCH: &str = "--watch";
 const SPLIT: &str = "--split";
 /// The argument that starts it to give files the modes and times that they have on the client.
 const OWN: &str = "--own";
+/// The argument that starts it to let nobody change the others.
+const HOLD: &str = "--hold";
 pub fn is_on_worker() -> bool {
+    let mine = [WATCH, SPLIT, OWN, HOLD];
     env::args_os()
         .nth(1)
-        .is_some_and(|a| a == WATCH || a == SPLIT || a == OWN)
+        .is_some_and(|a| mine.iter().any(|m| a == *m))
 }
 /// What this program was started for on a worker.
 pub fn on_worker() -> io::Result<i32> {
@@ -85,6 +88,10 @@ pub fn on_worker() -> io::Result<i32> {
     #[cfg(target_os = "linux")]
     if args[0] == WATCH {
         return watch::run(&args[1..]);
+    }
+    #[cfg(target_os = "linux")]
+    if args[0] == HOLD {
+        return hold(&fs::read(&args[1])?).map(|()| 0);
     }
     if args[0] == OWN {
         return own(&fs::read(&args[1])?).map(|()| 0);
@@ -135,6 +142,52 @@ fn own(list: &[u8]) -> io::Result<()> {
     }
     Ok(())
 }
+/// A service may share a file with other actions, and the user that has it here can change its mode
+/// and then the file, for all of them. So each of these, and of those for Kiri itself, becomes one
+/// that nobody can change. Not their folders: what a compile makes there is moved, which is quick
+/// only without mounts.
+#[cfg(target_os = "linux")]
+fn hold(list: &[u8]) -> io::Result<()> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut all: Vec<_> = list.split(|b| *b == 0).map(<[u8]>::to_vec).collect();
+    let mut folders = vec![PathBuf::from("/.kiri")];
+    while let Some(dir) = folders.pop() {
+        for entry in fs::read_dir(dir)? {
+            let (entry, out) = (entry?, Path::new("/").join(OUT));
+            match entry.file_type()? {
+                t if t.is_dir() && entry.path() != out => folders.push(entry.path()),
+                t if t.is_file() => all.push(entry.path().into_os_string().into_vec()),
+                _ => {}
+            }
+        }
+    }
+    for path in all.into_iter().filter(|p| !p.is_empty()) {
+        let path = CString::new(path)?;
+        let mount = |flags| {
+            let (at, none) = (path.as_ptr(), std::ptr::null());
+            // Safety: the path ends with a zero, and nothing else is read with these flags.
+            match unsafe { libc::mount(at, at, none, flags, none.cast()) } {
+                0 => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            }
+        };
+        mount(libc::MS_BIND)?;
+        // Safety: it is only numbers, and written by the call.
+        let mut at: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(path.as_ptr(), &mut at) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // What the worker's own mount forbids has to stay forbidden. These have the same numbers.
+        let kept = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_NOATIME;
+        let kept = (kept | libc::MS_NODIRATIME) & at.f_flag;
+        let times = match at.f_flag & libc::ST_RELATIME {
+            0 => 0,
+            _ => libc::MS_RELATIME,
+        };
+        mount(libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | kept | times)?;
+    }
+    Ok(())
+}
 /// The file that `watch` writes. One for all, because a service stores each file for itself. It
 /// has these parts, each with its name first and an empty name at its end: how the command ended,
 /// and how many microseconds it took under `watch`;
@@ -165,6 +218,8 @@ const UNHEARD: &str = "unheard";
 const ALL: &str = "all";
 /// The list for `own`.
 const FILES: &str = "/.kiri/files";
+/// The list for `hold`.
+const HELD: &str = "/.kiri/held";
 /// The names in folders in their order here, for `watch`.
 const ORDER: &str = "/.kiri/order";
 /// What `uname` says here, for `watch`.
@@ -430,6 +485,8 @@ fn script(
         if !folders.iter().any(|p| p == "'/'") {
             enter += &format!("{what} {}\n", folders.join(" "));
         }
+        // After the folders, which would hide it.
+        enter += &format!("\"$unshare\" --root=\"$ROOT\" {KIRI} {HOLD} {HELD} || exit 1\n");
     }
     let trap = match order.hears {
         true => format!("{}=1", asked::WANTED),
@@ -756,6 +813,7 @@ impl<'a> Errand<'a> {
                 self.ordered = self.sent.listed.clone();
                 self.tell(ORDER, script::order(&self.ordered))?;
                 self.tell(FILES, self.modes()?)?;
+                self.tell(HELD, self.held())?;
             }
             for (at, from) in &self.extra {
                 let digest = digests.of(from)?;
@@ -935,21 +993,40 @@ impl<'a> Errand<'a> {
         self.extra.insert(at.into(), from);
         Ok(())
     }
-    /// For `own`: how all is here that was sent and is no part of the system. Without the
-    /// libraries for rustc, which asks for neither: each would be copied there.
+    /// For `own`: how all is here that was sent, but for what stays the service's. Files of which
+    /// only the name was sent can be too many for `hold`, wherever they are.
     fn modes(&self) -> Result<Vec<u8>> {
         let mut list = vec![];
-        let all = self.sent.all().into_iter().filter(|p| !self.is_system(p));
+        let empty = |p: &Path| self.sent.names.contains(p);
+        let all = self.sent.all().into_iter();
+        let all = all.filter(|p| empty(p) || !self.stays(p));
         // Each before the folder that it is in.
-        let known = |p: &&Path| self.sent.names.contains(*p) || self.libraries.contains(*p);
-        for p in all.rev().filter(|p| !known(p)) {
-            let m = fs::symlink_metadata(p)?;
-            let (mode, (s, ns)) = (m.permissions().mode() & 0o7777, modified(&m));
+        for p in all.rev() {
+            // Whoever asks for one of these runs again with all of it.
+            let (mode, (s, ns)) = match empty(p) {
+                true => (0o644, (0, 0)),
+                false => {
+                    let m = fs::symlink_metadata(p)?;
+                    (m.permissions().mode() & 0o7777, modified(&m))
+                }
+            };
             list.extend(format!("{mode:o} {s} {ns} ").bytes());
             list.extend(p.as_os_str().as_bytes());
             list.push(0);
         }
         Ok(list)
+    }
+    /// For `hold`: the rest.
+    fn held(&self) -> Vec<u8> {
+        let all = self.sent.files.iter().filter(|p| self.stays(p));
+        let all = all.map(|p| p.as_os_str().as_bytes());
+        all.collect::<Vec<_>>().join(&0)
+    }
+    /// Whether a command that can start anything gets it as the service has it, with a mode and a
+    /// time of the worker: parts of the system, and libraries for rustc, which asks for neither.
+    /// Each would be copied there.
+    fn stays(&self, p: &Path) -> bool {
+        self.is_system(p) || self.libraries.contains(p)
     }
     /// Whether it belongs to what is installed here for all.
     fn is_system(&self, p: &Path) -> bool {
