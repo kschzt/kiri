@@ -681,7 +681,7 @@ int main(int n, char **v) {
 
     # `kiri` keeps more workers at work than this machine has processors.
     for folder in kept_in:
-        only = ws.renewed(MANY)[2:]
+        only = ws.renewed(['before', *MANY])[2:]
         for name in MANY:
             ws.write(f'{name}/src/lib.rs', f'{slow}// {uuid.uuid4()}\n')
         time.sleep(2.1)
@@ -703,6 +703,13 @@ int main(int n, char **v) {
         assert code == 0 and set(MANY) <= crates(rows, 'library_remote'), (messages, reasons(rows))
         assert most >= 3, f'{most} at once for one processor'
         waits.append(f'{most} at once for one processor')
+        # What workers made is in the hint for the next build, on another machine too.
+        code, messages, _, rows = ws.build(remote=True, only=only, kiri=worker.with_name('kiri'), XDG_CACHE_HOME=str(ws.top / 'other'))
+        assert code == 0 and crates(rows, 'library_hit') >= set(MANY), (messages, reasons(rows))
+        ran = crates(rows, 'library_remote') | crates(rows, 'library_published')
+        assert not ran, (ran, reasons(rows))
+        early = [r['early_bytes'] for r in rows if r['phase'] == 'session']
+        assert len(early) == 1 and early[0] > 0, early
 
     # The service chooses workers by the property, the key does not have it.
     several = ['before', *MANY]
