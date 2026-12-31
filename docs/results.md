@@ -500,7 +500,37 @@ After these edits the hint had read 564 of 1,975 MB for nothing in nativelink, a
 | 5 MB/s, same source | 48.9 s (47.1–50.6) | **42.5 s** (40.9–46.0) |
 | 5 MB/s, edit | 37.7 s (37.4–43.2) | 38.2 s (33.7–47.4) |
 
-**Here any cache is too slow.** Plain Cargo builds ripgrep on that machine in 4.3 s, less than its files take on the line. At 10 MB/s the hint loses 2 to 3 s. Without it every build gave up the store on the way, because an answer took more than 3 s, and compiled the rest, which was quicker than the line. With the hint three of the six builds kept the store to the end. At 5 MB/s all builds gave it up.
+**Here any cache was too slow.** Plain Cargo builds ripgrep on that machine in 4.3 s, less than its files take on the line. At 10 MB/s the hint lost 2 to 3 s. Without it every build gave up the store on the way, because an answer took more than 3 s, and compiled the rest, which was quicker than the line. With the hint three of the six builds kept the store to the end. At 5 MB/s all builds gave it up. [The next section](#a-slow-line-to-the-store) has what changed since.
+
+## A slow line to the store
+
+31 December 2026. A command no longer waits for a result that it [makes sooner](architecture.md#the-hint). Before is [`db8bfdd6`](https://github.com/kschzt/kiri/commit/db8bfdd6), with the hint and without this. ripgrep in a new target folder with `CI` set, 265 MB uncompressed from a NativeLink server 20 ms away. x86-64, 24 threads, a machine that others used too. Five rounds, the versions in turn, median with the fastest and the slowest.
+
+| | Before | Now | Plain Cargo |
+|---|---:|---:|---:|
+| 5 MB/s, same source | 45.0 s (33.1–47.1) | **7.5 s** (6.2–10.6) | 5.7 s (4.5–6.7) |
+| 5 MB/s, edit | 36.1 s (29.4–43.5) | **8.1 s** (7.3–10.4) | 4.8 s (4.3–7.4) |
+| 10 MB/s, same source | 27.6 s (26.8–27.8) | **6.6 s** (6.0–7.3) | 4.3 s (4.3–4.6) |
+| 10 MB/s, edit | 22.9 s (19.0–24.2) | **6.7 s** (6.4–9.8) | 4.4 s (4.3–7.6) |
+| 40 MB/s, same source | 6.9 s (6.9–6.9) | 6.8 s (5.7–7.3) | 4.6 s (4.3–4.8) |
+| 40 MB/s, edit | 8.4 s (8.3–8.5) | 7.5 s (6.5–7.9) | 4.6 s (4.3–4.8) |
+
+**Kiri still loses here,** by 2 to 3 s in each row. A build begins to fetch before it can know the speed of the line, and every command still asks the store first.
+
+**The time of a compile comes from an earlier build,** which can have run on another machine. The same with all those times wrong, three rounds:
+
+| | Right | Three times too long | A third |
+|---|---:|---:|---:|
+| 10 MB/s, same source | 6.1 s (5.9–6.8) | 13.3 s (11.1–13.4) | 6.0 s (5.9–6.3) |
+| 10 MB/s, edit | 6.8 s (6.6–13.4) | 13.1 s (12.6–13.3) | 6.4 s (6.4–6.7) |
+| 40 MB/s, same source | 6.3 s (5.9–7.2) | 6.6 s (6.5–7.3) | 6.4 s (6.4–6.5) |
+| 40 MB/s, edit | 7.0 s (6.8–7.5) | 7.4 s (6.8–7.5) | 6.9 s (6.4–6.9) |
+
+Times that are too short cost nothing here, because ripgrep leaves most of the 24 threads idle. A project that keeps them busy would lose by it.
+
+**Without a known time nothing changes:** the build waits for the whole line. That is so if every result came from another request, for example from another folder, or from a version of Kiri without this. A guess from the times that are known would not do: with those of a project's own crates per byte, 47 % of the dependencies' times in ripgrep and 16 % in atuin come out within a factor of two.
+
+**A result that is made here instead costs hardly any other.** A third of the stored results was taken away, and all that needs them still found its own: all 3,158 in ripgrep, b3sum and atuin without incremental compilation, and all but 5 of 3,158 with it. Those 5 are programs, linked from a library of the workspace that came out with other bytes.
 
 ## Compressed transfer
 
