@@ -1,6 +1,7 @@
 //! One session for each build, from start to finish, with the installed program.
 #![cfg(unix)]
 use cargo_kiri::Blob;
+use futures_util::{StreamExt as _, TryStreamExt as _};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -933,6 +934,52 @@ struct Shelf {
     asked: BTreeSet<String>,
     /// So many more answers with contents, and then none.
     until: Option<usize>,
+    /// How long each 64 KiB of something large take.
+    pause: Duration,
+}
+/// Contents that are too large for one answer.
+struct Large(Arc<Mutex<Shelf>>);
+fn named(resource: &str) -> String {
+    let hash = |part: &&str| part.len() == 64;
+    resource.split('/').find(hash).unwrap().into()
+}
+type Later<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
+impl tonic::server::ServerStreamingService<proto::Read> for Large {
+    type Response = proto::Chunk;
+    type ResponseStream =
+        std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<proto::Chunk, Status>> + Send>>;
+    type Future = std::future::Ready<Result<tonic::Response<Self::ResponseStream>, Status>>;
+    fn call(&mut self, q: tonic::Request<proto::Read>) -> Self::Future {
+        let shelf = self.0.lock().unwrap();
+        let Some(data) = shelf.objects.get(&named(&q.into_inner().resource)) else {
+            return std::future::ready(Err(Status::not_found("")));
+        };
+        let parts: Vec<_> = data.chunks(1 << 16).map(<[u8]>::to_vec).collect();
+        let pause = shelf.pause;
+        let parts = futures_util::stream::iter(parts).then(move |data| async move {
+            tokio::time::sleep(pause).await;
+            Ok(proto::Chunk { data })
+        });
+        std::future::ready(Ok(tonic::Response::new(Box::pin(parts))))
+    }
+}
+impl tonic::server::ClientStreamingService<proto::Write> for Large {
+    type Response = proto::Written;
+    type Future = Later<Result<tonic::Response<proto::Written>, Status>>;
+    fn call(&mut self, q: tonic::Request<tonic::Streaming<proto::Write>>) -> Self::Future {
+        let shelf = Arc::clone(&self.0);
+        Box::pin(async move {
+            let parts: Vec<_> = q.into_inner().try_collect().await?;
+            let data = parts
+                .iter()
+                .flat_map(|p| p.data.clone())
+                .collect::<Vec<_>>();
+            let committed = data.len() as i64;
+            let name = named(&parts[0].resource);
+            shelf.lock().unwrap().objects.insert(name, data);
+            Ok(tonic::Response::new(proto::Written { committed }))
+        })
+    }
 }
 /// None: it is not there.
 struct Answer<F>(F);
@@ -1024,6 +1071,18 @@ fn store_over_tls([certificate, key]: &[PathBuf; 2]) -> (Runtime, String, Arc<Mu
                 let items = q.digests.into_iter().map(get).collect::<Option<_>>()?;
                 Some(proto::BatchReadResponse { items })
             }),
+            "Read" => {
+                let large = Large(Arc::clone(&shelf));
+                Grpc::new(ProstCodec::default())
+                    .server_streaming(large, q)
+                    .await
+            }
+            "Write" => {
+                let large = Large(Arc::clone(&shelf));
+                Grpc::new(ProstCodec::default())
+                    .client_streaming(large, q)
+                    .await
+            }
             _ => Status::unimplemented(method).into_http(),
         };
         Ok::<_, std::convert::Infallible>(answer)
@@ -1324,6 +1383,75 @@ fn a_store_that_hangs_during_the_hint_costs_seconds() {
         "{said:?}"
     );
     assert!(m.b.count("library_store_error") > 0);
+    assert!(m.made() == made);
+}
+/// The store has everything. On a slow line one library would come later than it is compiled.
+#[test]
+fn a_command_does_not_wait_for_what_it_makes_sooner() {
+    let m = Machines::new();
+    let large = |n: u32| {
+        write(&m.b.app.join("leaf/src/bytes"), &"kiri".repeat(3 << 20));
+        let bytes = "pub static BYTES: &[u8] = include_bytes!(\"bytes\");";
+        let text = format!("{bytes} pub const VALUE: u32 = {n};");
+        write(&m.b.app.join("leaf/src/lib.rs"), &text);
+    };
+    large(1);
+    assert_eq!(m.build(), (0, 0, vec![]));
+    let (made, hint) = (m.made(), m.hint());
+    let stored = || {
+        let shelf = m.shelf.lock().unwrap();
+        let objects: Vec<_> = shelf.objects.keys().cloned().collect();
+        (objects, shelf.results.len())
+    };
+    let before = stored();
+    // About 1 MB a second.
+    m.shelf.lock().unwrap().pause = Duration::from_millis(60);
+    let start = Instant::now();
+    let (hits, _, said) = m.build();
+    assert!(
+        start.elapsed() < Duration::from_secs(9),
+        "{:?}",
+        start.elapsed()
+    );
+    // Those above it find their results.
+    assert!(hits == 2 && said.is_empty(), "{hits} {said:?}");
+    let skipped = |e: &serde_json::Value| e["phase"] == "library_skipped";
+    let skipped: Vec<_> = events(&m.b.log).into_iter().filter(skipped).collect();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["crate"], "leaf");
+    assert!(skipped[0]["reason"].as_str().unwrap().contains("longer"));
+    for other in ["library_miss", "library_store_error", "library_local"] {
+        assert_eq!(m.b.count(other), 0, "{other}");
+    }
+    assert!(m.made() == made);
+    // Nothing is stored again, and the next build is told of all that is there.
+    assert_eq!(stored(), before);
+    assert_eq!(m.hint().1["entries"], hint.1["entries"]);
+
+    // With workers it does not cost what it took here.
+    let _ = fs::remove_file(&m.b.log);
+    for n in ["target", "cache-target"] {
+        let _ = fs::remove_dir_all(m.b.app.with_file_name(n));
+    }
+    let out = m
+        .command("target")
+        .env("KIRI_REMOTE", "on")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    eventually("a session does not end", || m.b.count("session") == 1);
+    assert_eq!(
+        (m.b.count("library_hit"), m.b.count("library_skipped")),
+        (3, 0)
+    );
+
+    // What has changed is a miss as always.
+    large(2);
+    assert_eq!(m.build().0, 0);
+    assert!(m.made() != made);
+    m.shelf.lock().unwrap().pause = Duration::ZERO;
+    large(1);
+    assert_eq!(m.build().0, 3);
     assert!(m.made() == made);
 }
 #[test]

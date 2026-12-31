@@ -2,7 +2,11 @@
 //! the names of a project's files are nobody else's.
 use super::SWITCH;
 use crate::{
-    worker::{executor::Run, pipeline::Action, services::Services},
+    worker::{
+        executor::{Request, Run},
+        pipeline::Action,
+        services::Services,
+    },
     Blob,
 };
 use anyhow::{bail, Result};
@@ -74,10 +78,12 @@ impl Past {
         self.lost += lost;
     }
 }
+pub fn is_on(request: &Request) -> bool {
+    request.var(SWITCH).is_some_and(|v| v == "on")
+}
 /// It has run here, although workers are wanted.
 pub fn ran_here<A: Action>(services: &Services, action: &A, run: &Run) {
-    let on = action.request().var(SWITCH).is_some_and(|v| v == "on");
-    let Some(cost) = run.cost.as_ref().filter(|_| on) else {
+    let Some(cost) = run.cost.as_ref().filter(|_| is_on(action.request())) else {
         return;
     };
     let mut past = Past::of(services, action);

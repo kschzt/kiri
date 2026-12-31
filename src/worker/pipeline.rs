@@ -2,7 +2,7 @@
 //! See docs/architecture.md.
 use super::{
     digest::{self, each},
-    early::Early,
+    early::Asks,
     executor::{announces, crashed, is_artifact, when_idle, Cost, Request, Run},
     files::{self, Listing, Time},
     places::{Bound, Places},
@@ -15,7 +15,7 @@ use super::{
     store::{Member, Restored, Store, Stored, Streams, Tier},
     why::{Memory, Seen},
 };
-use crate::Blob;
+use crate::{remote::pace::Slower, Blob};
 use anyhow::{ensure, Result};
 use futures_util::future::{join, select, Either};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -235,6 +235,10 @@ pub fn run<A: Action>(
         None => {
             let (run, replace) = here(services, &*action, &mut execute)?;
             remote::ran_here(services, &*action, &run);
+            let early = services.early.get().filter(|_| run.status.success());
+            if let (Some(e), Ok(command), Some(c)) = (early, action.command(), &run.cost) {
+                e.took(&command, c.elapsed.as_millis() as u64);
+            }
             (run, replace)
         }
     };
@@ -458,6 +462,10 @@ impl<A: Action> Ran<A> {
             };
             times["key"] = json!(ready.key.hash);
             times["bound"] = json!(ready.bound);
+            let early = services.early.get();
+            if early.is_some_and(|e| e.is_skipped(&ready.key)) {
+                times["skipped"] = json!(true);
+            }
             let stage = ready.stage.clone();
             services.queue.add(Step::Store, Some(stage), move |room| {
                 let began = Instant::now();
@@ -625,7 +633,12 @@ fn lookup<A: Action>(
     // After an edit the crates above it are compiled one after another. Each would find out
     // slowly, from all its inputs, that nobody can have its result.
     let new = LazyLock::new(|| action.new_inputs().unwrap_or_default());
+    // With workers a compile does not cost what it took here.
+    let may_skip = !remote::is_on(action.request());
     let early = services.early.get();
+    let command = action.command().ok();
+    let early = early.and_then(|e| Some(e.asks(command.as_ref()?, may_skip)));
+    let without = || early.and_then(|e| e.without());
     for (i, tier) in tiers.iter().enumerate() {
         let mut why = json!({"tier":tier.name});
         let found = services.stores.block_on(async {
@@ -638,9 +651,10 @@ fn lookup<A: Action>(
             let stage = Stage::beside(action.out())?;
             let dir = stage.dir();
             let list = [A::LIST.into()];
-            let listed = db.answer(db.restore(selector, &list, |_| false, dir, early));
+            let listed = db.answer(db.restore(selector, &list, |_| false, dir, early), &without);
             // After the first question is on its way. A store that has them all costs no more.
-            let known = db.answer(async { Ok(new.is_empty() || db.has(&new).await?) });
+            let known = async { Ok(new.is_empty() || db.has(&new).await?) };
+            let known = db.answer(known, &without);
             let (listed, known) = match select(pin!(listed), pin!(known)).await {
                 Either::Left((listed, known)) => match listed? {
                     Ok(_) => (true, known.await?),
@@ -666,7 +680,7 @@ fn lookup<A: Action>(
             if other {
                 // Asked only now, so that what is found at once costs nothing more.
                 let lists = lists(selector)?;
-                let others = db.answer(async {
+                let others = async {
                     // The first one can be that of the last build, and not the latest.
                     let latest_now = async {
                         match db.was_known(selector, early)? {
@@ -678,8 +692,8 @@ fn lookup<A: Action>(
                     let mut others = [now?, others?].concat();
                     others.retain(|l| l.contents != latest);
                     Ok(db.contents(&others, dir).await)
-                });
-                let others = others.await?;
+                };
+                let others = db.answer(others, &without).await?;
                 // Most of them name a file that is not in this branch.
                 let way = |l: &Vec<u8>| Way::new(action, selector, l.clone()).ok();
                 let made = each(0..others.len(), |n| Ok(way(&others[n])))?;
@@ -762,10 +776,16 @@ fn lookup<A: Action>(
                 return Some((streams, Upload::Found(found)));
             }
             Ok(None) => tell(services, action, "miss", why),
+            Err(e) if e.is::<Slower>() => {
+                why["reason"] = json!(format!("{e:#}"));
+                why["run_ms"] = json!(without().map(|w| w.as_millis() as u64));
+                tell(services, action, "skipped", why);
+            }
             Err(e) => failed(services, action, tier, &e),
         }
     }
     if let Some(e) = early {
+        // On a slow line the hint begins nothing more.
         e.miss();
     }
     None
@@ -776,7 +796,7 @@ async fn restore<A: Action>(
     action: &A,
     ways: &[Way<A>],
     dir: &Path,
-    early: Option<&Early>,
+    early: Option<Asks<'_>>,
 ) -> Result<Option<(usize, Restored)>> {
     let keys: Vec<_> = ways.iter().map(|w| w.key.clone()).collect();
     let also = |n: &str| action.may_add(n);
@@ -815,7 +835,11 @@ impl<'a> Parcel<'a> {
     /// its keys.
     async fn publish(&self, services: &Services, db: &Store) -> Result<()> {
         let (selector, key, group) = self.keys;
-        let stored = |new: Stored| services.early.get().iter().for_each(|e| e.stored(&new));
+        let early = services.early.get();
+        if db.is_server() && early.is_some_and(|e| e.is_skipped(key)) {
+            return Ok(());
+        }
+        let stored = |new: Stored| early.iter().for_each(|e| e.stored(&new));
         db.file(group, key, selector, 0)?;
         let (digests, newest) = (&services.digests, ("list/1", selector));
         let seen = digests.recall::<Time>(&newest);
