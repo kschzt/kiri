@@ -161,9 +161,11 @@ impl Request {
         c.args(&self.args[..self.wrapped() as usize]);
         c
     }
-    /// The directories in a variable such as PATH.
+    /// The directories in a variable such as PATH. A relative one is there for the command, and
+    /// the session runs in another folder.
     pub fn split(&self, name: &str) -> Vec<PathBuf> {
-        env::split_paths(self.var(name).unwrap_or_default()).collect()
+        let dirs = env::split_paths(self.var(name).unwrap_or_default());
+        dirs.map(|d| self.cwd.join(d)).collect()
     }
     pub fn cargo_home(&self) -> Option<PathBuf> {
         let named = self.var("CARGO_HOME").map(PathBuf::from);

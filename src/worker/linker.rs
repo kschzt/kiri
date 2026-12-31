@@ -173,6 +173,8 @@ pub fn programs(digests: &Digests, request: &Request, sys: &Path) -> Result<Prog
     // The linker does not report these.
     files.extend(more);
     for d in dirs {
+        // One after `-B` can be relative too.
+        let d = request.cwd.join(d);
         files.extend(names.iter().map(|n| d.join(n)));
     }
     // The toolchain brings its own linker, the default on some targets.
