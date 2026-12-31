@@ -8,7 +8,7 @@ The first release. Type `kiri` where you would type `cargo`, and what was compil
 
 - **Any Cargo command:** `kiri build`, `kiri test`, `kiri clippy` and the others take Cargo's own arguments and give Cargo's own output and exit status. `cargo kiri build` is the same.
 - **What is restored:** libraries, proc macros, programs, test programs, doctests, `cargo check`, Clippy with its warnings, and the runs of build scripts, so bundled C code is not compiled again. Tests always run.
-- **After an edit** in an empty target folder, rustc goes on from the [incremental state](docs/cache.md#incremental-builds) of the most similar sources that a store has.
+- **After an edit** in an empty target folder, rustc goes on from the [incremental state](docs/cache.md#incremental-builds) of the most similar sources that a store has, on this machine and on a remote worker. The state goes between the worker and the store, not through your machine.
 - **A local store without any setting,** at most 10 GB, in your cache folder.
 - **A shared store** with `KIRI_STORE_URL`: any service with the Remote Execution API, or a folder.
 - **Remote workers** with `KIRI_REMOTE=on`, on Linux, for compiles, links, Clippy and build scripts. Results have the same keys as local ones, so everyone shares them.
