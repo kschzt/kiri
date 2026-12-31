@@ -1471,6 +1471,44 @@ fn a_command_does_not_wait_for_what_it_makes_sooner() {
     m.shelf.lock().unwrap().pause = Duration::from_millis(60);
     assert_eq!((m.build().0, m.b.count("library_skipped")), (2, 1));
 }
+/// That one result comes too late does not make the line slow: the others still come early.
+#[test]
+fn the_hint_goes_on_after_one_result_was_not_worth_the_wait() {
+    let m = Machines::new();
+    for name in ["leaf", "upper"] {
+        let source = m.b.app.join(name).join("src");
+        write(&source.join("bytes"), &name.repeat((12 << 20) / name.len()));
+        let mut text = fs::read_to_string(source.join("lib.rs")).unwrap();
+        text += " pub static BYTES: &[u8] = include_bytes!(\"bytes\");";
+        write(&source.join("lib.rs"), &text);
+    }
+    m.build();
+    let (entry, mut hint) = m.hint();
+    let took = hint["took"].as_array_mut().unwrap();
+    assert_eq!(took.len(), 3);
+    // Some 10 MB a second for each transfer: every one is here long before it counts as slow.
+    m.shelf.lock().unwrap().pause = Duration::from_millis(5);
+    // Which of the times is the leaf's is not in the hint, so try each.
+    let mut skipped = 0;
+    for n in 0..3 {
+        let took = hint["took"].as_array_mut().unwrap();
+        for (i, t) in took.iter_mut().enumerate() {
+            t[1] = if i == n { 1 } else { 3_600_000 }.into();
+        }
+        m.say(&(entry.clone(), hint.clone()));
+        let (hits, early, said) = m.build();
+        assert!(said.is_empty(), "{said:?}");
+        let all = events(&m.b.log);
+        let leaf = |e: &serde_json::Value| e["phase"] == "library_skipped" && e["crate"] == "leaf";
+        if !all.iter().any(leaf) {
+            continue;
+        }
+        skipped += 1;
+        assert_eq!((hits, m.b.count("library_skipped")), (2, 1));
+        assert!(early > 10 << 20, "{early}");
+    }
+    assert_eq!(skipped, 1);
+}
 #[test]
 fn what_is_here_is_not_fetched_from_the_server_again() {
     let m = Machines::new();
