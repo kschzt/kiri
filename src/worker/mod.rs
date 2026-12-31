@@ -2,6 +2,7 @@
 mod asked;
 mod depinfo;
 mod digest;
+pub mod early;
 pub mod events;
 pub mod executor;
 mod files;
@@ -199,6 +200,7 @@ mod tests {
             space: space::Space::new(dir).unwrap(),
             needed: Default::default(),
             sources: Default::default(),
+            early: Default::default(),
         }));
         services.queue.start();
         services.queue.pace(queue::Pace::Full);

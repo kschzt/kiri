@@ -1,6 +1,9 @@
 //! The session that a Cargo run has, and which commands are for it.
 use super::{jobs, server, signals, wire::ENDPOINT};
-use crate::worker::doctest;
+use crate::{
+    worker::{doctest, early},
+    Blob,
+};
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -23,8 +26,10 @@ pub(super) struct Attached {
     how: How,
 }
 /// What the session has to know of its command.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(super) struct How {
+    /// See `early::request`. None if another program than `kiri` started Cargo.
+    pub request: Option<Blob>,
     /// Whether to tell why each command ran.
     pub explain: bool,
     /// Whether Cargo starts more commands at once than it would by itself.
@@ -39,6 +44,9 @@ impl Attached {
             socket: None,
             started: None,
             how: How {
+                request: env::current_dir()
+                    .ok()
+                    .and_then(|d| early::request(args, &d).ok()),
                 explain: verbose(args),
                 more_jobs: false,
             },
@@ -66,14 +74,14 @@ impl Attached {
     pub(super) fn start(&mut self, cargo: u32) {
         // Closed here in any case: nobody may wait for a session that does not come.
         if let (Some(path), Some(socket)) = (&self.path, self.socket.take()) {
-            if let Err(e) = server::start_for(cargo, path, &socket, self.how) {
+            if let Err(e) = server::start_for(cargo, path, &socket, self.how.clone()) {
                 self.started = Some(Err(e.to_string()));
             }
         }
     }
-    pub(super) fn finish(mut self) {
+    pub(super) fn finish(mut self, succeeded: bool) {
         if let Some(started) = self.started.take() {
-            server::finish(self.path.as_deref(), started);
+            server::finish(self.path.as_deref(), started, succeeded);
         }
     }
 }

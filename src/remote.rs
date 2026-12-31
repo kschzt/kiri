@@ -36,8 +36,8 @@ use tonic::{
 };
 use tower::Service;
 
-const MAX_BATCH: u64 = 3 << 20;
-const SMALL: u64 = 512 << 10;
+pub(crate) const MAX_BATCH: u64 = 3 << 20;
+pub(crate) const SMALL: u64 = 512 << 10;
 // Tonic limits the protobuf body, not the five-byte gRPC message prefix.
 const BODY_LIMIT: usize = (16 << 20) - 5;
 pub(crate) const WINDOW: usize = 8;
@@ -853,28 +853,39 @@ impl Remote {
         stream::iter(batches(files.keys().cloned()))
             .map(|chunk| async move {
                 let _slot = self.fetches.acquire().await?;
-                self.read_objects.fetch_add(chunk.len() as u64, Relaxed);
-                if chunk[0].size > SMALL {
-                    let key = &chunk[0];
-                    return tokio::time::timeout(TIMEOUT, self.download(key, &files[key]))
-                        .await
-                        .context(CLIENT_DEADLINE)?;
-                }
-                let response: p::BatchReadResponse =
-                    self.unary(BATCH_GET, self.many(&chunk)).await?;
-                for (b, data) in checked_batch(chunk, response)? {
-                    let dest = &files[&b];
-                    let (mut file, path) = staging(dest)?;
-                    file.write_all(&data).await?;
-                    file.flush().await?;
-                    path.persist_noclobber(dest)?;
-                    self.downloaded.fetch_add(b.size, Relaxed);
-                }
-                Ok(())
+                self.fetch_chunk(chunk, files).await
             })
             .buffer_unordered(WINDOW)
             .try_collect::<Vec<_>>()
             .await?;
+        Ok(())
+    }
+    /// What nobody waits for yet. It takes no turn from what a build waits for, and what is
+    /// published does not give way to it.
+    pub async fn fetch_early(&self, files: &BTreeMap<Blob, PathBuf>) -> Result<()> {
+        for chunk in batches(files.keys().cloned()) {
+            self.fetch_chunk(chunk, files).await?;
+        }
+        Ok(())
+    }
+    /// One large object, or some small ones.
+    async fn fetch_chunk(&self, chunk: Vec<Blob>, files: &BTreeMap<Blob, PathBuf>) -> Result<()> {
+        self.read_objects.fetch_add(chunk.len() as u64, Relaxed);
+        if chunk[0].size > SMALL {
+            let key = &chunk[0];
+            return tokio::time::timeout(TIMEOUT, self.download(key, &files[key]))
+                .await
+                .context(CLIENT_DEADLINE)?;
+        }
+        let response: p::BatchReadResponse = self.unary(BATCH_GET, self.many(&chunk)).await?;
+        for (b, data) in checked_batch(chunk, response)? {
+            let dest = &files[&b];
+            let (mut file, path) = staging(dest)?;
+            file.write_all(&data).await?;
+            file.flush().await?;
+            path.persist_noclobber(dest)?;
+            self.downloaded.fetch_add(b.size, Relaxed);
+        }
         Ok(())
     }
     async fn download(&self, b: &Blob, dest: &Path) -> Result<()> {

@@ -12,7 +12,7 @@ use super::{
 use crate::{
     process::{briefly, Process},
     worker::{
-        doctest,
+        doctest, early,
         events::{take_left, Events},
         executor::{when_idle, Request, Run},
         limit,
@@ -23,6 +23,7 @@ use crate::{
         toolchain::compiler,
         Host, Streams,
     },
+    Blob,
 };
 use std::{
     collections::BTreeSet,
@@ -190,10 +191,10 @@ fn later() -> bool {
 /// Cargo has ended, so tell its session. A machine that runs CI may be gone in a moment, so
 /// wait there until the store has everything, also from earlier builds. Elsewhere, and if the
 /// user waits later, the sessions go on alone.
-pub(super) fn finish(path: Option<&Path>, started: Result<UnixStream, String>) {
+pub(super) fn finish(path: Option<&Path>, started: Result<UnixStream, String>, succeeded: bool) {
     let end = |mut session: UnixStream| -> Result<(), String> {
         // One that could not start is gone, and has told why.
-        let _ = send(&mut session, &Ask::End);
+        let _ = send(&mut session, &Ask::End(succeeded));
         let first = recv::<First>(&mut session);
         let (said, left, asking) = first.map_err(|_| "the session ended early")??;
         said.iter().for_each(|s| tell(s));
@@ -298,6 +299,7 @@ struct State {
     /// Of those that are active, whose command has ended.
     ending: usize,
     ended: bool,
+    succeeded: bool,
     /// The `kiri` command, once its Cargo has ended.
     command: Option<UnixStream>,
     /// Somebody waits until everything is stored.
@@ -322,6 +324,7 @@ fn listen(
 ) {
     let (state, changed) = (&Mutex::new(State::default()), &Condvar::new());
     let (command, queue) = (cargo.is_some(), &services.queue);
+    let request = how.request.as_ref();
     let turns = remote::wanted()
         .then(|| Turns::new(how.more_jobs))
         .and_then(Result::ok);
@@ -334,7 +337,7 @@ fn listen(
             for conn in listener.incoming() {
                 let Ok(conn) = conn else { continue };
                 scope.spawn(move || {
-                    answer(services, conn, state, command, owner, turns);
+                    answer(services, conn, state, command, owner, turns, request);
                     changed.notify_all();
                 });
             }
@@ -403,9 +406,17 @@ fn listen(
                 break;
             }
         }
+        let early = services.early.get();
+        let (early_bytes, unused) = early.map(|e| e.count()).unwrap_or_default();
+        if let (Some(early), true) = (early, s.succeeded) {
+            drop(s);
+            // Without it the next build asks for each of its results.
+            let _ = early.store(services);
+            s = state.lock().unwrap();
+        }
         if s.served > 0 {
             let (used, whole) = services.used.count();
-            let event = serde_json::json!({"phase":"session","pid":id(),"served":s.served,"restored":s.restored,"states_asked":used,"states_whole":whole});
+            let event = serde_json::json!({"phase":"session","pid":id(),"served":s.served,"restored":s.restored,"states_asked":used,"states_whole":whole,"early_bytes":early_bytes,"early_unused":unused});
             services.events.note_session(event);
         }
         let last = services.events.take_last();
@@ -426,8 +437,10 @@ fn listen(
         let served = s.served;
         drop(s);
         // Otherwise everything was fresh.
-        if served > 0 {
+        if served > 0 || services.early.get().is_some() {
             services.space.end();
+        }
+        if served > 0 {
             when_idle(limit::keep);
         }
         // The listener still waits. Whoever connects now finds no session.
@@ -442,11 +455,17 @@ fn answer(
     command: bool,
     owner: &Process,
     turns: Option<&Turns>,
+    asked: Option<&Blob>,
 ) {
     let request = match recv(&mut conn) {
         Ok(Ask::Do(request)) => request,
         Ok(Ask::Compiler(request)) => {
             if !services.stores.none() {
+                // Cargo asks this if its target folder is new, and in one that is kept it
+                // hardly asks for anything.
+                if let Some(asked) = asked {
+                    early::begin(services, asked);
+                }
                 let _ = compiler(&services.digests, &request, &request.program);
             }
             return;
@@ -462,10 +481,11 @@ fn answer(
             let _ = send(&mut conn, &ours);
             return;
         }
-        Ok(Ask::End) => {
+        Ok(Ask::End(succeeded)) => {
             let mut s = state.lock().unwrap();
             if !s.ended {
                 (s.ended, s.command) = (true, Some(conn));
+                s.succeeded = succeeded;
             }
             return;
         }
