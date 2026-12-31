@@ -419,18 +419,20 @@ impl Script {
         let time = (!walk.package).then(|| modified(&m));
         add(m.mode(), time);
         let mut names: Vec<_> = at(p, fs::read_dir(p))?
-            .map(|e| e.map(|e| e.path()))
+            // A link can lead to a folder.
+            .map(|e| e.and_then(|e| Ok((e.path(), !e.file_type()?.is_file()))))
             .collect::<io::Result<_>>()?;
         names.sort();
         above.push(id);
-        for q in names {
+        for (q, folder) in names {
             // Cargo's own output directory, and what is not part of the package. In a folder that
             // the script named Cargo looks at everything, also at what is marked as a cache.
-            let marked = q.join("CACHEDIR.TAG").exists();
+            let has = |name| folder && q.join(name).exists();
+            let marked = has("CACHEDIR.TAG");
             let own = || q.canonicalize().ok() == self.target();
-            let output = marked && (walk.package || own()) || Some(&*q) == self.profile();
-            let foreign = walk.package
-                && (q.file_name() == Some(OsStr::new(".git")) || q.join("Cargo.toml").exists());
+            let output = marked && (walk.package || own()) || folder && Some(&*q) == self.profile();
+            let foreign =
+                walk.package && (q.file_name() == Some(OsStr::new(".git")) || has("Cargo.toml"));
             if !output && !foreign {
                 self.walk(&q, walk, above, found)?;
             }
