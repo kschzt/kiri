@@ -1,5 +1,5 @@
 //! A compile on a worker.
-use super::{messages, needed, quote, tried, Errand, Order, Past};
+use super::{messages, needed, quote, tried, umask, Errand, Order, Past};
 use crate::{
     execution::client::Client,
     worker::{
@@ -198,15 +198,17 @@ impl Compile<'_> {
         if let Some(link) = self.link {
             fs::copy(made.path().join(LINKED), &link.list)?;
         }
+        let mask = umask()?;
         for n in outputs {
             let p = made.path().join(n);
             let as_there = split.get(n).map_or(n, |p| &p[0]);
+            // A service only keeps whether it can be executed.
             let mode = if done.executable(as_there)? {
-                0o755
+                0o777
             } else {
-                0o644
+                0o666
             };
-            fs::set_permissions(&p, fs::Permissions::from_mode(mode))?;
+            fs::set_permissions(&p, fs::Permissions::from_mode(mode & !mask))?;
             wait_for_writers(&p);
             fs::rename(p, u.out.join(n))?;
         }
