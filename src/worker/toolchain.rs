@@ -29,7 +29,8 @@ pub fn find(tool: &OsStr, cwd: &Path, path: Option<&OsStr>) -> Result<PathBuf> {
         return Ok(cwd.join(tool));
     }
     env::split_paths(path.unwrap_or_default())
-        .map(|d| d.join(tool))
+        // An entry can be relative, and an empty one is the folder itself.
+        .map(|d| cwd.join(d).join(tool))
         .find(|p| {
             p.metadata()
                 .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
@@ -497,6 +498,24 @@ mod tests {
         assert_eq!(one, ask(&plain, "own")?);
         fs::write(at.join("own.json"), "another")?;
         assert_ne!(one, ask(&named, "own")?);
+        Ok(())
+    }
+    #[test]
+    fn a_tool_is_looked_for_from_the_folder_of_the_command() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (cwd, tool) = (dir.path(), OsStr::new("a-tool-of-this-test"));
+        for d in ["", "bin", "other"] {
+            fs::create_dir_all(cwd.join(d))?;
+            let p = cwd.join(d).join(tool);
+            fs::write(&p, "")?;
+            fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+        }
+        let find = |path: &str| find(tool, cwd, Some(path.as_ref()));
+        assert_eq!(find("/nowhere:bin:other")?, cwd.join("bin").join(tool));
+        assert_eq!(find("/nowhere::bin")?, cwd.join(tool));
+        let whole = cwd.join("other");
+        assert_eq!(find(whole.to_str().unwrap())?, whole.join(tool));
+        assert!(find("/nowhere").is_err());
         Ok(())
     }
     /// Compiles do not all look at its files first, and still their results may not count as
