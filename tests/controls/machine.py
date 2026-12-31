@@ -16,6 +16,11 @@ TEMPORARY = '/private/tmp' if MAC else None
 CRS = 'crs' if MAC else 'crsD'
 # An assembler block with constant data, and what C calls a symbol.
 RODATA, C = ('__DATA,__const', '_') if MAC else ('.rodata', '')
+# Takes a moment to compile, but nothing with state. Many more steps, and rustc would warn.
+SLOW = '#[allow(long_running_const_eval)] pub const %s: u64 = {let (mut x, mut i) = (%s, 0u64); while i < 300_000 {x = x ^ (x << 1) ^ i; i += 1;} x};\n'
+# Kiri may not see the state of a compile without this. It is a small part of slow work, so on
+# any machine the state still saves most of the compile.
+QUICK = SLOW.replace('300_000', '100_000')
 
 
 def empty_own_store(home, only=''):

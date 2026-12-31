@@ -114,6 +114,8 @@ pub struct Unit {
     pub shows_folders: bool,
     /// Debug info goes to files of its own; see debug_file().
     pub split: bool,
+    /// They stay as the compiler wrote them, one for each unit of code.
+    unpacked: bool,
 }
 impl Unit {
     /// What the names of files begin with that rustc writes for single units of code.
@@ -140,6 +142,11 @@ impl Unit {
         let part = part.and_then(|p| p.strip_suffix(self.debug.apart));
         let whole = name.strip_suffix(self.debug.whole).map(str::to_owned);
         part.is_some_and(|p| !p.contains('/')) || whole.is_some_and(|n| self.slots.contains(&n))
+    }
+    /// Whether a .dwo file for each unit of code stays beside the outputs, which name them.
+    pub fn leaves_dwo(&self) -> bool {
+        let code = |n: &String| !n.ends_with(".d") && !n.ends_with(".rmeta");
+        self.unpacked && self.debug.apart == ".dwo" && self.slots.iter().any(code)
     }
     /// Where dependencies are. Newer Cargo lists only indirect ones for searching.
     pub fn library_dirs(&self) -> impl Iterator<Item = &Path> {
@@ -475,6 +482,10 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Result<Unit> {
     ensure!(linked <= 1, "links more than one file");
     let given = source.context("no source file")?;
     let debug = Debug::of(target.as_deref());
+    let options = codegen(raw);
+    let mut last = options.iter().rev();
+    let split = last.find_map(|(_, _, o)| o.strip_prefix("split-debuginfo="));
+    let split = split.unwrap_or(debug.usual);
     Ok(Unit {
         debug,
         source: cwd.join(&given),
@@ -491,12 +502,8 @@ pub fn parse(raw: &[OsString], cwd: &Path) -> Result<Unit> {
         incremental: codegen(raw)
             .iter()
             .find_map(|(_, _, o)| Some(cwd.join(o.strip_prefix("incremental=")?))),
-        split: codegen(raw)
-            .iter()
-            .rev()
-            .find_map(|(_, _, o)| o.strip_prefix("split-debuginfo="))
-            .unwrap_or(debug.usual)
-            != "off",
+        split: split != "off",
+        unpacked: split == "unpacked",
         externs: ops.externs,
         dependency: ops.dependency.into_iter().map(|p| cwd.join(p)).collect(),
         search: ops
