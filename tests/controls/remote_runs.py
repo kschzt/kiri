@@ -34,13 +34,15 @@ idle, kept_in, single, foreign = (sys.argv[n:n + 1] for n in range(5, 9))
 
 
 class Relay(socketserver.ThreadingTCPServer):
-    """Stands in front of a service and stops passing anything on while an action runs."""
+    """Stands in front of a service and stops passing anything on while an action runs. With `most` it
+    breaks each connection after so many bytes from the service, which take three seconds, and calls `then`."""
     daemon_threads = allow_reuse_address = True
 
-    def __init__(self, behind):
+    def __init__(self, behind, most=None, then=None):
         super().__init__(('127.0.0.1', 0), None)
         self.behind, self.url = behind, f'grpc://127.0.0.1:{self.server_address[1]}'
         self.silent, self.last, self.passed = False, time.monotonic(), 0
+        self.most, self.then, self.broken = most, then, 0
         threading.Thread(target=self.serve_forever, daemon=True).start()
         threading.Thread(target=self.watch, daemon=True).start()
 
@@ -48,7 +50,7 @@ class Relay(socketserver.ThreadingTCPServer):
         # Only a long action, or the end of the build, leaves the line quiet.
         while not self.silent:
             time.sleep(0.1)
-            self.silent = self.passed > 100_000 and time.monotonic() - self.last > 4
+            self.silent = not self.most and self.passed > 100_000 and time.monotonic() - self.last > 4
 
     def finish_request(self, client, _):
         kind, _, at = self.behind.partition('://')
@@ -58,14 +60,24 @@ class Relay(socketserver.ThreadingTCPServer):
         else:
             host, port = at.rsplit(':', 1)
             server = socket.create_connection((host, int(port)))
-        back = threading.Thread(target=self.copy, args=(server, client), daemon=True)
+        back = threading.Thread(target=self.copy, args=(server, client, self.most), daemon=True)
         back.start()
         self.copy(client, server)
         back.join()
 
-    def copy(self, source, to):
+    def copy(self, source, to, most=None):
+        came = 0
         try:
             while data := source.recv(1 << 16):
+                came += len(data)
+                if most and came > most:
+                    self.then()
+                    self.broken += 1
+                    for s in (source, to):
+                        s.shutdown(socket.SHUT_RDWR)
+                    return
+                if most:
+                    time.sleep(3 * len(data) / most)
                 while self.silent:
                     time.sleep(1)
                 self.last, self.passed = time.monotonic(), self.passed + len(data)
@@ -420,6 +432,26 @@ int main(int n, char **v) {
             digest = hashlib.sha256(f.read_bytes()).hexdigest()
             kept = [k for folder in kept_in for k in Path(folder).rglob(f'*{digest}*') if k.is_file()]
             assert bool(kept) == bool(kept_in) and all(hashlib.sha256(k.read_bytes()).hexdigest() == digest for k in kept), (flags, f, kept)
+    # A library gets lost on the way home. The compile runs again, on this machine, and what comes out has another
+    # crate hash: a macro gives something new each time, or the source was edited. Nobody may have seen
+    # the metadata of the first one.
+    at, build = project('anew', {'mac': (), 'low': ('mac',), 'mid': ('low',), 'user': ('low', 'mid')})
+    ws.write('../anew/mac/src/lib.rs', '#[proc_macro]\npub fn now(_: proc_macro::TokenStream) -> proc_macro::TokenStream {\n'
+             '    let t = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();\n    format!("{t}u128").parse().unwrap()\n}\n')
+    ws.write('../anew/mid/src/lib.rs', 'pub fn id() -> u128 { low::ID }\n')
+    ws.write('../anew/user/src/main.rs', 'fn main() { println!("{}", low::id() == mid::id()); }\n')
+    (at / 'large').write_bytes(os.urandom(40 << 20))
+
+    def low(value):
+        # In the library only. The metadata would have what `include_bytes` reads.
+        ws.write('../anew/low/src/lib.rs', f'// {uuid.uuid4()}\npub const ID: u128 = {value};\n'
+                 f'std::arch::global_asm!(".pushsection .rodata", ".incbin \\"{at}/large\\"", ".popsection");\n'
+                 'pub fn id() -> u128 { ID }\n')
+    for value, edit in ('mac::now!()', lambda: None), ('1', lambda: low('2')):
+        low(value)
+        with Relay(url, most=8 << 20, then=edit) as relay:
+            said, rows = build(remote=True, url=relay.url)
+        assert said == 'true\n' and relay.broken and 'low' in crates(rows, 'library_remote_declined'), (value, said, reasons(rows))
 
     # A linker that is a script may read a variable that stays here. Nothing that links is even tried.
     script = ws.top / 'linker'
