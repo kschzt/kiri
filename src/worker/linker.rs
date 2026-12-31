@@ -83,11 +83,30 @@ fn unquoted(text: &str) -> Vec<String> {
     all.retain(|a| !a.is_empty());
     all
 }
+/// What decides whether a variable counts, see `system::seen`.
+const STRIP: &str = "strip=";
+/// Whether one of these options can name a file from the folder of the command.
+pub fn names_files(options: &[OsString]) -> bool {
+    codegen(options)
+        .iter()
+        .any(|(_, _, o)| !o.starts_with(STRIP))
+}
+/// The variables in the key of `programs`, and what they are.
+pub fn variables<'a>(
+    request: &'a Request,
+    driver: &Path,
+) -> Vec<(&'static str, Option<&'a OsStr>)> {
+    let value = |k: &&'static str| {
+        let value = request.var(k);
+        (*k, value.filter(|_| system::seen(k, request, driver)))
+    };
+    system::VARIABLES.iter().map(value).collect()
+}
 /// All options in `raw` that `programs` looks at.
 pub fn options(raw: &[OsString]) -> Vec<OsString> {
     let all = codegen(raw).into_iter().map(|(_, _, o)| o);
     let ours = all.filter(|o| {
-        ["linker=", "link-arg=", "link-args="]
+        ["linker=", "link-arg=", "link-args=", STRIP]
             .iter()
             .any(|k| o.starts_with(k))
     });
@@ -172,11 +191,8 @@ pub fn programs(digests: &Digests, request: &Request, sys: &Path) -> Result<Prog
         libraries.push(d);
     }
     dirs.extend(request.split("PATH"));
-    let vars: Vec<_> = system::VARIABLES
-        .iter()
-        .map(|k| request.var(k).filter(|_| system::seen(k, request, &driver)))
-        .map(|v| v.map(Text::from))
-        .collect();
+    let vars = variables(request, &driver).into_iter();
+    let vars: Vec<_> = vars.map(|(_, v)| v.map(Text::from)).collect();
     let mut files = vec![driver];
     let (words, more) = words(request);
     files.extend(system::unlisted(request, &words));

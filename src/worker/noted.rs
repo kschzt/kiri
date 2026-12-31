@@ -209,11 +209,19 @@ impl Noted {
             l.then.insert(found.key.clone());
             let options = linker::options(&request.args);
             // An option can name something from this folder.
-            let cwd = match options.is_empty() {
-                true => outside::from(request, None, vars),
-                false => Some(request.cwd.clone()),
+            let cwd = match linker::names_files(&options) {
+                true => Some(request.cwd.clone()),
+                false => outside::from(request, None, vars),
             };
-            l.linkers.insert((options, sys.into(), cwd, vars.clone()));
+            let mut vars = vars.clone();
+            let driver = found.files.first();
+            let read = driver.map(|d| linker::variables(request, d));
+            let read = read.unwrap_or_default();
+            vars.extend(
+                read.into_iter()
+                    .filter_map(|(k, v)| Some((k.into(), v?.into()))),
+            );
+            l.linkers.insert((options, sys.into(), cwd, vars));
         });
         Ok((found, key))
     }
