@@ -25,7 +25,7 @@ Each line of the file is one event as JSON. New lines are added at the end, so d
 | `library_crash` | The compiler crashed over a stored compiler state. It ran again without. |
 | `state_loaded`, `state_not_loaded` | A crate had to be compiled, and Kiri knew of no state for it in the target folder: whether a store had [compiler state](cache.md#incremental-builds). |
 | `state_stored`, `state_not_stored` | Whether its new state was stored. |
-| `session` | One line at the end: `served` commands, of which `restored`. |
+| `session` | One line at the end: `served` commands, of which `restored`. `early_bytes` is what the [hint](architecture.md#the-hint) had fetched, and `early_unused` the part of it that no command asked for. |
 
 To list the reasons, the most frequent first:
 
