@@ -32,7 +32,16 @@ fn write(p: &Path, text: &str) {
     fs::write(p, text).unwrap();
 }
 fn script(p: &Path, text: &str) {
-    write(p, text);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    // Another process writes it. What another thread starts while this one has the file open holds
+    // it for a moment too, and Linux does not start a program that is open for writing.
+    let mut c = Command::new("sh");
+    c.args(["-c", "cat > \"$0\""]).arg(p).stdin(Stdio::piped());
+    let mut c = c.spawn().unwrap();
+    let mut to = c.stdin.take().unwrap();
+    std::io::Write::write_all(&mut to, text.as_bytes()).unwrap();
+    drop(to);
+    assert!(c.wait().unwrap().success());
     fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
 }
 fn package(dir: &Path, name: &str, more: &str) {
@@ -1237,9 +1246,11 @@ fn with_session(c: &mut Command, app: &Path) -> (Child, i32) {
         ),
     );
     let path = format!("{}:{path}", bin.display());
-    let child = c.env("PATH", path).spawn().unwrap();
+    let mut child = c.env("PATH", path).spawn().unwrap();
     let mut session = None;
     eventually("no session", || {
+        let ended = child.try_wait().unwrap();
+        assert!(ended.is_none(), "`kiri` ended at once: {ended:?}");
         session = child_of(&child, false);
         session.is_some()
     });
