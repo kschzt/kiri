@@ -717,7 +717,9 @@ def same(c, what, hits=(), misses=(), args=None):
     want = c.run(rc=None, args=args)
     stock = c.libraries()
     got = c.run({}, rc=None, args=args)
-    assert (got.returncode, c.libraries()) == (want.returncode, stock), 'wrong restore: ' + what
+    mine = c.libraries()
+    other = {p: (stock.get(p), mine.get(p)) for p in stock.keys() | mine.keys() if stock.get(p) != mine.get(p)}
+    assert (got.returncode, other) == (want.returncode, {}), ('wrong restore: ' + what, got.returncode, want.returncode, other)
     # Cargo counts a message for one unit and its duplicate for the other, by who ends first.
     a, b = ([s for s in text(q) if not re.search(r'generated \d+ (warning|error)|\(\d+ duplicate', s)] for q in (got, want))
     assert a == b, (what, got.stderr, want.stderr)
