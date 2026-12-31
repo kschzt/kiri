@@ -90,7 +90,7 @@ impl Compile<'_> {
         errand.past = past;
         // The linker's own parts can be in the user's folder too.
         let own = trees.iter().chain(&listed).chain(linkers).chain([&u.cwd]);
-        errand.belongs(own.cloned().collect());
+        errand.belongs(own.cloned().collect(), self.crates.iter().cloned());
         // Whoever can read the store has these already, in the output of the script.
         errand.variables(&self.made, |_| false)?;
         for t in trees

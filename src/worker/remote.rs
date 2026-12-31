@@ -825,12 +825,13 @@ impl<'a> Errand<'a> {
         }
         Ok(errand)
     }
-    /// The folders of this command. Before anything is sent.
-    fn belongs(&mut self, folders: Vec<PathBuf>) {
+    /// The folders of this command, and the files that it names itself: with a umask of 077 only
+    /// this user can read what was built here. Before anything is sent.
+    fn belongs(&mut self, folders: Vec<PathBuf>, files: impl IntoIterator<Item = PathBuf>) {
         // Sources that Cargo has fetched go to the service whenever they are compiled.
         let fetched = settings::fetched(self.request);
         let own = folders.iter().cloned().chain(fetched);
-        let own = own.chain([self.sys.to_owned()]);
+        let own = own.chain([self.sys.to_owned()]).chain(files);
         self.sent = Sent::new(own, settings::private(self.request));
         self.own = folders;
     }

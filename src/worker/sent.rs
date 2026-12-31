@@ -26,8 +26,9 @@ pub struct Sent {
     pub names: BTreeSet<PathBuf>,
     /// Directories of which the worker has all the names.
     pub listed: BTreeSet<PathBuf>,
-    /// Files below these belong to the build, also those that only the user can read.
-    own: Vec<PathBuf>,
+    /// These files, and those below these folders, belong to the build, also if only the
+    /// user can read them.
+    own: BTreeSet<PathBuf>,
     /// Files with a secret of the user's, which stay here also if they belong to the build.
     private: BTreeSet<PathBuf>,
     real: BTreeMap<PathBuf, PathBuf>,
@@ -44,7 +45,7 @@ fn closed(p: &Path) -> bool {
     fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o077 == 0)
 }
 impl Sent {
-    /// `own`: the folders of the build. `private`: the real places of what never goes.
+    /// `own`: the folders and files of the build. `private`: the real places of what never goes.
     pub fn new(own: impl IntoIterator<Item = PathBuf>, private: BTreeSet<PathBuf>) -> Self {
         let mut paths = Self::default();
         let own = own.into_iter().map(|p| paths.real(&p)).collect();
@@ -104,7 +105,7 @@ impl Sent {
         Ok(())
     }
     fn is_own(&self, at: &Path) -> bool {
-        self.own.iter().any(|d| at.starts_with(d))
+        at.ancestors().any(|p| self.own.contains(p))
     }
     /// Everything below `root` that a command might open, hidden files too.
     pub fn tree(&mut self, root: &Path) -> Result<()> {
@@ -352,6 +353,7 @@ mod tests {
         for (p, closed) in [
             ("package/key", "package/key"),
             ("token", "token"),
+            ("built", "built"),
             ("closed/in/x", "closed"),
         ] {
             fs::create_dir_all(top.join(p).parent().unwrap()).unwrap();
@@ -364,7 +366,10 @@ mod tests {
         symlink("../token", top.join("package/link")).unwrap();
         fs::write(top.join("package/known"), "x").unwrap();
         let known = top.join("package/known");
-        let mut sent = Sent::new([top.join("package")], [known.clone()].into());
+        let mut sent = Sent::new(
+            [top.join("package"), top.join("built")],
+            [known.clone()].into(),
+        );
         sent.tree(&top.join("package")).unwrap();
         assert_eq!(sent.files, [top.join("package/key")].into());
         assert_eq!(sent.names, [known, top.join("token")].into());
@@ -374,5 +379,8 @@ mod tests {
         sent.give(&hidden);
         sent.give(&top.join("token"));
         assert!(sent.whole(&hidden) && !sent.whole(&top.join("token")));
+        // A file that the command names itself.
+        sent.give(&top.join("built"));
+        assert!(sent.whole(&top.join("built")));
     }
 }

@@ -537,6 +537,57 @@ fn main() {
         finally:
             os.umask(before)
 
+    # What a command names itself goes to the worker, also if only this user can read it: libraries, a macro and
+    # the program of a script, whether they were made there or here.
+    at, build = project('masked', {'low': (), 'mid': ('low',), 'mac': (), 'user': ('low', 'mid', 'mac')})
+    for crate, more in ('mid', ''), ('user', '[build-dependencies]\nlow = { path = "../low" }\n'):
+        ws.write(f'../masked/{crate}/Cargo.toml', (at / crate / 'Cargo.toml').read_text().replace('name = "mid"', 'name = "mid"\nlinks = "mid"') + more)
+    def fresh(name, text):
+        ws.write(f'../masked/{name}', f'{text}\n#[used]\nstatic NEW: [u8; 36] = *b"{uuid.uuid4()}";\n')
+    def user():
+        fresh('user/src/lib.rs', 'include!(concat!(env!("OUT_DIR"), "/made.rs"));\npub fn all() -> u32 { low::one() + mid::two() + mac::three!() + MADE }')
+        fresh('user/src/main.rs', 'fn main() { println!("{}", user::all() + mac::three!()); }')
+    def everything():
+        fresh('low/src/lib.rs', 'pub fn one() -> u32 { 1 }')
+        fresh('mid/src/lib.rs', 'pub fn two() -> u32 { low::one() + 1 }')
+        ws.write('../masked/mac/src/lib.rs', '#[proc_macro]\npub fn three(_: proc_macro::TokenStream) -> proc_macro::TokenStream { "3".parse().unwrap() }\n'
+                 f'// {uuid.uuid4()}\n')
+        fresh('mid/build.rs', """fn main() {
+    let at = std::env::var("OUT_DIR").unwrap() + "/given";
+    std::fs::write(&at, "4").unwrap();
+    println!("cargo::rerun-if-changed=build.rs\\ncargo::metadata=given={at}");
+}""")
+        fresh('user/build.rs', """fn main() {
+    println!("cargo::rerun-if-changed=build.rs\\ncargo::rerun-if-env-changed=APP_MODE");
+    let given = std::fs::read_to_string(std::env::var("DEP_MID_GIVEN").unwrap()).unwrap();
+    let made = std::env::var("OUT_DIR").unwrap() + "/made.rs";
+    std::fs::write(made, format!("const MADE: u32 = {given} * {};", low::one())).unwrap();
+}""")
+        user()
+    def here(rows):
+        return [r for r in rows if r['phase'].endswith(('_declined', '_local'))]
+    for mask in 0o077, 0o002:
+        before = os.umask(mask)
+        try:
+            everything()
+            said, rows = build(True, incremental=True)
+            assert said == '13\n' and not here(rows), (oct(mask), said, here(rows))
+            assert crates(rows, 'library_remote') >= {'low', 'mid', 'mac', 'user', 'build_script_build'}, reasons(rows)
+            assert {r.get('package') for r in rows if r['phase'] == 'script_remote'} == {'mid', 'user'}, rows
+            user()
+            said, rows = build(True, incremental=True)
+            assert said == '13\n' and not here(rows) and crates(rows, 'library_remote') == {'user'}, (oct(mask), said, here(rows))
+            everything()
+            build(False)
+            user()
+            for made in (ws.root / 'target/debug/build').rglob('made.rs'):
+                made.unlink()
+            said, rows = build(True, APP_MODE=oct(mask))
+            assert said == '13\n' and not here(rows) and crates(rows, 'library_remote') == {'user'}, (oct(mask), said, here(rows))
+            assert {r.get('package') for r in rows if r['phase'] == 'script_remote'} == {'user'}, rows
+        finally:
+            os.umask(before)
+
     # A library gets lost on the way home. The compile runs again, on this machine, and what comes out has another
     # crate hash: a macro gives something new each time, or the source was edited. Nobody may have seen
     # the metadata of the first one.
