@@ -8,10 +8,10 @@ use super::{
     services::Services,
     space::Taken,
     stage::Item,
-    store::{Store, Stored, Tier, LOOKUP},
+    store::{Store, Stored, Tier},
 };
 use crate::{
-    remote::{within, Unreachable, MAX_BATCH, MOST, SMALL},
+    remote::{Unreachable, MAX_BATCH, MOST, SMALL},
     Blob,
 };
 use anyhow::{ensure, Result};
@@ -154,7 +154,7 @@ impl Early {
         let (db, text) = stores.block_on(async {
             let db = tier.open().await?;
             let text = db.texts(std::slice::from_ref(&self.key), &self.dir);
-            let text = within(LOOKUP, text).await?.pop();
+            let text = db.answer(text).await?.pop();
             Ok((db, text))
         })?;
         let Some(Ok(text)) = text else {

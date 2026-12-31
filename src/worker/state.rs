@@ -14,10 +14,10 @@ use super::{
     queue::Step,
     services::Services,
     stage::Stage,
-    store::{Member, Missing, Store, Streams, Tier, LOOKUP},
+    store::{Member, Missing, Store, Streams, Tier},
 };
 use crate::{
-    remote::{within, Unreachable},
+    remote::Unreachable,
     worker::digest::{each, key},
     Blob,
 };
@@ -197,7 +197,7 @@ pub fn load(
     for tier in services.stores.tiers() {
         let listed = services.stores.block_on(async {
             let db = tier.open().await?;
-            within(LOOKUP, listed(services, &db, command)).await
+            db.answer(listed(services, &db, command)).await
         });
         match listed {
             Ok(there) => best.extend(nearest(services, there).map(|(n, slot)| (n, tier, slot))),
@@ -429,7 +429,7 @@ fn stored(services: &Services, command: &Blob) -> Result<Vec<Option<Place>>> {
     let places = |tier: &Arc<Tier>| {
         let there = services.stores.block_on(async {
             let db = tier.open().await?;
-            within(LOOKUP, async {
+            db.answer(async {
                 let whole = async |s: Option<Slot>| {
                     let s = s?;
                     let there = db.whole(std::slice::from_ref(&s.key), services.space.dir());
@@ -521,7 +521,7 @@ fn renew(services: &Services, commands: &[Blob]) -> usize {
         let found = services.stores.block_on(async {
             let db = tier.open().await?;
             let slots = some.iter().map(slots).collect::<Result<Vec<_>>>()?.concat();
-            within(LOOKUP, db.whole(&slots, services.space.dir())).await
+            db.answer(db.whole(&slots, services.space.dir())).await
         });
         let found = found
             .inspect_err(|e| services.stores.failed(tier, e))
@@ -680,7 +680,7 @@ impl Plan {
         let tier = services.stores.server()?;
         let nearest = services.stores.block_on(async {
             let db = tier.open().await?;
-            within(LOOKUP, async {
+            db.answer(async {
                 let there = listed(services, &db, command).await;
                 let near = there.ok().and_then(|there| nearest(services, there));
                 let Some((changed, slot)) = near else {
