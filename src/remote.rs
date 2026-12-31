@@ -550,7 +550,7 @@ impl Remote {
             let waits = now() - began;
             ensure!(
                 waits < SILENT || without().is_none_or(|w| waits < w),
-                Slower
+                Slower { rest: None }
             );
         }
     }
