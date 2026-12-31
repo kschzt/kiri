@@ -411,11 +411,46 @@ Build scripts run on workers too since then. The same project from empty, with a
 - **The client has almost nothing left to do.** That is what this is for.
 - **A script that needs a C compiler is started more than once the first time,** until Kiri knows which files it needs: `aws-lc-sys` four times, most others once.
 
-## A shared store far away
+## With and without the hint
 
-31 December 2026, development builds of the [hint](architecture.md#the-hint), compared with version [`48e400d9`](https://github.com/kschzt/kiri/commit/48e400d9) without it. With `CI` set, so there is only the shared store, a NativeLink server on the same machine. A proxy adds the delay. Each build begins with an empty target folder. Medians of three rounds.
+31 December 2026. The [hint](architecture.md#the-hint) fetches what the last build used before its commands ask. Main at [`b08d46bb`](https://github.com/kschzt/kiri/commit/b08d46bb), which has no hint, against the hint on top of that commit (`506902c9`, before it was rebased and merged). Both lack a [later change](https://github.com/kschzt/kiri/commit/13a7f002) that makes restoring quicker on ext4. An x86-64 machine with 24 threads, with nothing else measured at the same time; the versions took turns. Medians, with the fastest and the slowest round.
 
-**The same source again.** nativelink, a build of 2 GB. The hint fetches up to 24 things at once; the other rows show why.
+**A new target folder, a shared store.** With `CI` set, so there is only that store, a NativeLink server on the same machine. A proxy adds the delay. The edit adds a function to a library of nativelink that others use, and to ripgrep's program. nativelink 3 rounds, ripgrep 5.
+
+| | Without the hint | With it |
+|---|---:|---:|
+| nativelink, same source, near | 2.38 s (2.37–2.39) | **1.92 s** (1.90–1.94) |
+| nativelink, same source, 20 ms away | 10.22 s (10.22–10.26) | **2.33 s** (2.28–2.36) |
+| nativelink, edit, near | 8.35 s (8.34–8.47) | 8.29 s (8.28–8.34) |
+| nativelink, edit, 20 ms away | 18.33 s (18.23–23.42) | **12.77 s** (12.66–12.78) |
+| ripgrep, same source, near | 0.42 s (0.41–0.43) | **0.32 s** (0.32–0.33) |
+| ripgrep, same source, 20 ms away | 2.22 s (2.19–2.25) | **0.60 s** (0.56–0.67) |
+| ripgrep, edit, near | 0.79 s (0.78–0.82) | 0.76 s (0.74–0.77) |
+| ripgrep, edit, 20 ms away | 2.71 s (2.68–2.75) | **1.38 s** (1.36–1.41) |
+
+**A new target folder, the local store.** The edit is deep: 10 commands of nativelink and 6 of ripgrep run again. nativelink 5 rounds, ripgrep 9.
+
+| | Without the hint | With it |
+|---|---:|---:|
+| nativelink, same source | 2.00 s (1.98–2.02) | **1.37 s** (1.35–1.38) |
+| nativelink, edit | 8.29 s (8.28–8.31) | 8.25 s (8.19–8.35) |
+| ripgrep, same source | 0.30 s (0.28–0.31) | **0.17 s** (0.16–0.19) |
+| ripgrep, edit | 1.11 s (1.07–1.13) | 1.07 s (1.06–1.11) |
+
+After these edits the hint had read 564 of 1,975 MB for nothing in nativelink, and 62 of 275 MB in ripgrep. From a server the line carries that too.
+
+**The target folder kept.** The hint does nothing there. The difference is the median of those within a round, with the middle half of them. nativelink 7 rounds, ripgrep 21.
+
+| | Without the hint | With it | Difference |
+|---|---:|---:|---:|
+| nativelink, nothing changed | 0.197 s (0.191–0.203) | 0.191 s (0.187–0.206) | −6 ms (−9 to 0) |
+| nativelink, leaf edit | 1.404 s (1.386–1.434) | 1.416 s (1.399–1.424) | +13 ms (−16 to +24) |
+| nativelink, deep edit | 6.433 s (6.404–6.462) | 6.434 s (6.417–6.616) | +3 ms (−2 to +25) |
+| ripgrep, nothing changed | 0.027 s (0.025–0.039) | 0.033 s (0.025–0.040) | +1 ms (−5 to +9) |
+| ripgrep, leaf edit | 0.371 s (0.359–0.387) | 0.369 s (0.354–0.390) | −3 ms (−10 to +2) |
+| ripgrep, deep edit | 0.594 s (0.581–0.623) | 0.588 s (0.563–0.623) | −6 ms (−17 to +1) |
+
+**How much at once.** nativelink from the shared store, the same source again, an earlier version of the hint against [`48e400d9`](https://github.com/kschzt/kiri/commit/48e400d9), three rounds. So it is up to 24 for every project.
 
 | | Next to the store | 20 ms away |
 |---|---:|---:|
@@ -425,7 +460,7 @@ Build scripts run on workers too since then. The same project from empty, with a
 | **Up to 24** | 1.92 s (1.91–1.93) | **2.36 s** (2.24–2.38) |
 | Up to 48 | 1.95 s (1.93–1.96) | 2.39 s (2.37–2.40) |
 
-**On a slow line,** ripgrep, 265 MB uncompressed, 20 ms away, on another machine with 24 threads that others used too. The edit is in the program, so all libraries are restored.
+**On a slow line,** ripgrep, 265 MB uncompressed, 20 ms away, three rounds against the same version without it, on another machine with 24 threads that others used too. The edit is in the program, so all libraries are restored.
 
 | | Without the hint | With it |
 |---|---:|---:|
