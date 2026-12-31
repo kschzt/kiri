@@ -411,6 +411,33 @@ Build scripts run on workers too since then. The same project from empty, with a
 - **The client has almost nothing left to do.** That is what this is for.
 - **A script that needs a C compiler is started more than once the first time,** until Kiri knows which files it needs: `aws-lc-sys` four times, most others once.
 
+## A shared store far away
+
+31 December 2026, development builds of the [hint](architecture.md#the-hint), compared with version [`48e400d9`](https://github.com/kschzt/kiri/commit/48e400d9) without it. With `CI` set, so there is only the shared store, a NativeLink server on the same machine. A proxy adds the delay. Each build begins with an empty target folder. Medians of three rounds.
+
+**The same source again.** nativelink, a build of 2 GB. The hint fetches up to 24 things at once; the other rows show why.
+
+| | Next to the store | 20 ms away |
+|---|---:|---:|
+| Without the hint | 2.42 s (2.41–2.43) | 10.18 s (10.14–10.24) |
+| Up to 6 at once | 1.89 s (1.86–1.90) | 3.28 s (3.25–3.30) |
+| Up to 12 | **1.87 s** (1.87–1.88) | 2.50 s (2.46–2.50) |
+| **Up to 24** | 1.92 s (1.91–1.93) | **2.36 s** (2.24–2.38) |
+| Up to 48 | 1.95 s (1.93–1.96) | 2.39 s (2.37–2.40) |
+
+**On a slow line,** ripgrep, 265 MB uncompressed, 20 ms away, on another machine with 24 threads that others used too. The edit is in the program, so all libraries are restored.
+
+| | Without the hint | With it |
+|---|---:|---:|
+| 40 MB/s, same source | 9.2 s (9.2–9.8) | **6.9 s** (6.9–7.0) |
+| 40 MB/s, edit | 9.3 s (9.2–9.3) | 9.2 s (8.3–9.5) |
+| 10 MB/s, same source | **23.7 s** (20.5–24.1) | 26.9 s (26.8–27.7) |
+| 10 MB/s, edit | **22.1 s** (20.8–22.6) | 24.1 s (19.7–24.2) |
+| 5 MB/s, same source | 48.9 s (47.1–50.6) | **42.5 s** (40.9–46.0) |
+| 5 MB/s, edit | 37.7 s (37.4–43.2) | 38.2 s (33.7–47.4) |
+
+**Here any cache is too slow.** Plain Cargo builds ripgrep on that machine in 4.3 s, less than its files take on the line. At 10 MB/s the hint loses 2 to 3 s. Without it every build gave up the store on the way, because an answer took more than 3 s, and compiled the rest, which was quicker than the line. With the hint three of the six builds kept the store to the end. At 5 MB/s all builds gave it up.
+
 ## Compressed transfer
 
 A shared store can send objects over 512 KiB compressed, if the [server offers it](cache.md). Restoring Kiri's own debug build then takes 164 MB instead of 626 MB. NativeLink 1.9.5 on the same ARM64 machine; a small proxy limits the connection, without added delay. Other tests ran on that machine at the same time, so a few tenths of a second mean little. Restored twice.
