@@ -526,6 +526,30 @@ int main(int n, char **v) {
         *local, rows = alike(remote=False)
         assert local == plain and 'plain' in crates(rows, 'library_hit'), (x, reasons(rows))
 
+    # A compiler that is replaced during the build gets no state of the old one there, and leaves none.
+    own = ws.top / 'toolchain'
+    for d in ('bin', 'lib'):
+        shutil.copytree(sdk.parent / d, own / d, symlinks=True)
+    part = own / 'lib/part'
+    part.write_text('one')
+    ws.write('../replaces/Cargo.toml', '[package]\nname = "replaces"\nversion = "0.1.0"\nedition = "2021"\n[workspace]\n')
+    ws.write('../replaces/build.rs', 'fn main() {\n    println!("cargo::rerun-if-changed=replace");\n'
+             f'    if std::path::Path::new("replace").exists() {{ std::fs::write({json.dumps(str(part))}, "two").unwrap(); }}\n}}\n')
+    ws.write('../replaces/Cargo.lock', 'version = 3\n\n[[package]]\nname = "replaces"\nversion = "0.1.0"\n')
+    for x, replace in enumerate((False, False, True)):
+        ws.write('../replaces/src/lib.rs', f'pub const X: i32 = {x}; // {uuid.uuid4()}\n{slow}')
+        if replace:
+            ws.write('../replaces/replace', '')
+        time.sleep(2.1)
+        code, messages, _, rows = ws.build(remote=True, incremental=True, only=('--manifest-path', '../replaces/Cargo.toml'),
+                                           RUSTC=str(own / 'bin/rustc'), CARGO_TARGET_DIR=str(ws.root / 'target'))
+        assert code == 0, messages
+        there = [bool(r['state']) for r in rows if r.get('crate') == 'replaces' and r['phase'] == 'library_remote']
+        assert there == [x == 1], (x, there, reasons(rows))
+        assert ('replaces' in crates(rows, 'state_stored')) == (not replace), (x, rows)
+        assert (('replaces', 'the compiler changed') in reasons(rows)) == replace, reasons(rows)
+    shutil.rmtree(own)
+
     # Nobody waits twice for a service without workers, or for one that goes silent.
     def alone(what, at, **more):
         for name in ('traces/src/lib.rs', 'relays/src/lib.rs', 'sleeps/src/lib.rs'):
