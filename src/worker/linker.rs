@@ -6,7 +6,7 @@
 use super::{
     digest::{key, Digests},
     executor::{Request, Text},
-    files::at,
+    files::{at, is_in},
     rustc::{codegen, Unit},
     toolchain::executable,
 };
@@ -260,7 +260,7 @@ pub fn consumed(
     let mut found = BTreeSet::new();
     for p in read {
         let p = u.cwd.join(p);
-        if p.starts_with(sys) || p.starts_with(&real) || own(&p) {
+        if is_in(&p, sys) || is_in(&p, &real) || own(&p) {
             continue;
         }
         found.extend(system::beside(&p));
@@ -275,7 +275,7 @@ pub fn consumed(
         // Anything else that is gone was rustc's own temporary object.
     }
     let absent = absent.into_iter().map(|p| u.cwd.join(p));
-    let absent = absent.filter(|p| !p.starts_with(sys) && !p.starts_with(&real));
+    let absent = absent.filter(|p| !is_in(p, sys) && !is_in(p, &real));
     Ok((found, absent.collect()))
 }
 /// Every file that has the name of a linked one and is in `dirs`, where the linker looks. It took

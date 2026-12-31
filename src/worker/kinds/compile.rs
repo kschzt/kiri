@@ -6,8 +6,8 @@ use crate::{
         digest::{each, key, Digests},
         executor::{Cost, Request, Run, Text},
         files::{
-            at, declared, generated, identities, library_files, listing, macro_inputs, modified,
-            newest, printed, unreplaced, wait_for_writers, Around, Listing, Time,
+            at, declared, generated, identities, is_in, library_files, listing, macro_inputs,
+            modified, newest, printed, unreplaced, wait_for_writers, Around, Listing, Time,
         },
         held::Held,
         kinds::archive::{pack, unpack},
@@ -499,8 +499,7 @@ impl Action for Compile {
             .flatten()
             .collect();
         let same = |p: &PathBuf| {
-            out.iter().any(|d| p.starts_with(d))
-                || fs::metadata(p).is_ok_and(|m| newest(&m) < start)
+            out.iter().any(|d| is_in(p, d)) || fs::metadata(p).is_ok_and(|m| newest(&m) < start)
         };
         self.request.watch.is_some()
             && reads.files.iter().all(same)

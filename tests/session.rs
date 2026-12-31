@@ -2083,6 +2083,60 @@ fn a_tool_in_the_folder_of_the_package_counts() {
     assert_eq!(build("two"), ("two".into(), false));
     assert_eq!(build("one"), ("one".into(), true));
 }
+/// A script can name a source by a way through its OUT_DIR, which a replay brings back.
+#[test]
+fn a_source_that_a_path_through_out_dir_leads_to_counts() {
+    // How it names the file, after it may have made a link to it.
+    let ways = [
+        ("", "out.join(up)"),
+        (
+            "symlink(&value, out.join(\"link\")).unwrap();",
+            "out.join(\"link\")",
+        ),
+        ("symlink(&value, out.join(\"link\")).unwrap();", "out"),
+    ];
+    for (link, named) in ways {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().canonicalize().unwrap().join("app");
+        package(&app, "app", "");
+        let text = r#"#![allow(unused)]
+            use std::{env::var, fs, os::unix::fs::symlink, path::{Path, PathBuf}};
+            fn main() {
+                let (dir, out) = (var("CARGO_MANIFEST_DIR").unwrap(), var("OUT_DIR").unwrap());
+                let (dir, out) = (Path::new(&dir), Path::new(&out));
+                let mut up: PathBuf = out.strip_prefix(dir).unwrap().iter().map(|_| "..").collect();
+                up.push("value.in");
+                let value = dir.join("value.in");
+                LINK
+                println!("cargo::rerun-if-changed={}", NAMED.display());
+                println!("cargo::rustc-env=SAID={}", fs::read_to_string(value).unwrap());
+            }"#;
+        let text = text.replace("LINK", link).replace("NAMED", named);
+        write(&app.join("build.rs"), &text);
+        write(
+            &app.join("src/main.rs"),
+            "fn main() { print!(env!(\"SAID\")) }",
+        );
+        let log = app.join("events");
+        let build = |value: &str| {
+            write(&app.join("value.in"), value);
+            let _ = fs::remove_dir_all(app.join("target"));
+            let _ = fs::remove_file(&log);
+            let mut c = kiri(&app);
+            c.args(["run", "-q"]).env("CI", "true");
+            // Not in the package, where a run may not write.
+            c.env("XDG_CACHE_HOME", tmp.path().join("cache"));
+            let out = c.env("KIRI_NATIVE_METRICS", &log).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let hit = events(&log).iter().any(|e| e["phase"] == "script_hit");
+            (String::from_utf8(out.stdout).unwrap(), hit)
+        };
+        assert_eq!(build("1"), ("1".into(), false), "{named}");
+        assert_eq!(build("1"), ("1".into(), true), "{named}");
+        assert_eq!(build("2"), ("2".into(), false), "{named}");
+        assert_eq!(build("1"), ("1".into(), true), "{named}");
+    }
+}
 /// The same for a linker: the compiler driver looks for one in PATH and after `-B`.
 #[test]
 fn a_linker_in_the_folder_of_the_package_counts() {
