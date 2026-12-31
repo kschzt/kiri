@@ -612,6 +612,8 @@ def debug_info(way):
     # Edits on machines that are new each time. Each goes on from the state that the one before
     # left, and code that was reused names a file of the compile that made it, however long ago.
     # The constants make state worth storing.
+    # An earlier compile that stood still on a busy machine left some too.
+    shutil.rmtree(c.root / 'store')
     source.write_text('pub mod a; pub mod b; pub mod c; pub fn word()->i32 {42}\n' + ''.join(SLOW % (f'LONG{i}', i) for i in range(8)))
     for on in (False, True):
         for n in 'abc':
