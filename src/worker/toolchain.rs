@@ -402,7 +402,11 @@ pub fn tools(digests: &Digests, request: &Request) -> Result<BTreeMap<PathBuf, B
         };
         if k.contains("PKG_CONFIG") && (k.contains("PATH") || k.contains("LIBDIR")) {
             for d in env::split_paths(v) {
-                for e in fs::read_dir(d).into_iter().flatten().flatten() {
+                for e in fs::read_dir(request.cwd.join(d))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                {
                     files.insert(e.path());
                 }
             }
@@ -417,7 +421,9 @@ pub fn tools(digests: &Digests, request: &Request) -> Result<BTreeMap<PathBuf, B
             found.insert(d.into(), Blob::of(&homebrew(Path::new(d)))?);
         }
     }
+    // A relative one is a folder of the package.
     let dirs = request.split("PATH");
+    let dirs: Vec<_> = dirs.iter().map(|d| request.cwd.join(d)).collect();
     for n in names {
         // A name with a slash ignores the directory it is joined to.
         files.extend(dirs.iter().map(|d| d.join(&n)).find(|p| p.is_file()));
