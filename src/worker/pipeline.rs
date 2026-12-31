@@ -779,6 +779,11 @@ fn lookup<A: Action>(
             Err(e) if e.is::<Slower>() => {
                 why["reason"] = json!(format!("{e:#}"));
                 why["run_ms"] = json!(without().map(|w| w.as_millis() as u64));
+                let slower = e.downcast_ref::<Slower>().and_then(|s| s.rest);
+                if let Some((left, rest)) = slower {
+                    why["left_bytes"] = json!(left);
+                    why["rest_ms"] = json!(rest.as_millis() as u64);
+                }
                 tell(services, action, "skipped", why);
             }
             Err(e) => failed(services, action, tier, &e),

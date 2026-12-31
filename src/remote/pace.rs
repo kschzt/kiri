@@ -18,7 +18,10 @@ const SPAN: Duration = Duration::from_secs(1);
 
 /// To compile takes less time than to wait. It is no fault of the store.
 #[derive(Debug)]
-pub struct Slower;
+pub struct Slower {
+    /// What the line still had to bring, and how long that would have taken. None for a question.
+    pub rest: Option<(u64, Duration)>,
+}
 impl fmt::Display for Slower {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("to fetch it would take longer than to make it")
@@ -91,11 +94,16 @@ impl Pace {
         line.coming.insert(n, (b.clone(), b.size));
         Coming(Arc::clone(self), n)
     }
-    fn is_worth(&self, mine: &BTreeMap<Blob, u64>, without: Duration) -> bool {
+    fn check(&self, mine: &BTreeMap<Blob, u64>, without: Duration) -> Result<(), Slower> {
         let mut line = self.0.lock().unwrap();
         line.pass();
-        let quicker = |speed| is_quicker(line.left(mine), speed, without);
-        line.speed().is_none_or(quicker)
+        let (left, speed) = (line.left(mine), line.speed());
+        if speed.is_none_or(|s| is_quicker(left, s, without)) {
+            return Ok(());
+        }
+        let rest = Duration::try_from_secs_f64(left as f64 / speed.unwrap_or_default());
+        let rest = Some((left, rest.unwrap_or(Duration::MAX)));
+        Err(Slower { rest })
     }
 }
 impl Coming {
@@ -129,8 +137,8 @@ impl Remote {
     ) -> Result<T> {
         let mut f = pin!(f);
         loop {
-            if without().is_some_and(|w| !self.pace.is_worth(&mine(), w)) {
-                return Err(Slower.into());
+            if let Some(without) = without() {
+                self.pace.check(&mine(), without)?;
             }
             if let Ok(done) = timeout(LOOK, &mut f).await {
                 return done;
@@ -142,6 +150,11 @@ impl Remote {
 #[cfg(test)]
 mod tests {
     use super::*;
+    impl Pace {
+        fn is_worth(&self, mine: &BTreeMap<Blob, u64>, without: Duration) -> bool {
+            self.check(mine, without).is_ok()
+        }
+    }
     const MB: u64 = 1 << 20;
     fn blob(name: &str, size: u64) -> Blob {
         let hash = Blob::bytes(name.as_bytes()).hash;

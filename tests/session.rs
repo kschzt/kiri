@@ -1453,7 +1453,12 @@ fn a_command_does_not_wait_for_what_it_makes_sooner() {
     large(1);
     // This build ran nothing, and its hint is a new one. It still says how long all of it takes.
     let before = m.hint();
-    assert_eq!(m.build().0, 3);
+    let hits = m.build().0;
+    let seen: Vec<_> = events(&m.b.log)
+        .into_iter()
+        .filter(|e| e["phase"] != "session")
+        .collect();
+    assert_eq!(hits, 3, "{seen:#?}");
     assert!(m.made() == made);
     let took = |h: &Hint| h.1["took"].as_array().unwrap().len();
     let after = m.hint();
