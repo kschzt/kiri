@@ -185,7 +185,17 @@ Your daily build. Every build keeps its folder, and Cargo compiles the same crat
 
 The times are medians with the fastest and the slowest round. The differences are medians of the differences within a round, with the range that holds the true median with 95 % probability.
 
-**Here Kiri is slower.** An edit costs 7 to 120 ms more: 6 % in ripgrep, where a build is shortest, about 2 % in ruff and under 1 % in helix. bevy's rounds differ too much to tell. The first ruff series was run again, because something else had loaded the machine: single builds took up to 15 s. It gave +83 ms for Kiri and +154 ms for the version before.
+**Here Kiri is slower.** An edit costs 7 to 120 ms more: 6 % in ripgrep, where a build is shortest, about 2 % in ruff and up to 2 % in helix. bevy's rounds differ too much to tell. The first ruff series was run again, because something else had loaded the machine: single builds took up to 15 s. It gave +83 ms for Kiri and +154 ms for the version before.
+
+The deep edits ran once more on 31 December, after these changes were put on top of a newer version, [`d2d24189`](https://github.com/kschzt/kiri/commit/d2d24189), which is "before" here:
+
+| Project, deep edit | Rounds | Kiri minus Cargo | Version before minus Cargo | Cargo minus Cargo |
+|---|---:|---:|---:|---:|
+| ripgrep | 15 | +24 ms (+8 to +31) | +31 ms (+23 to +44) | +2 ms (−15 to +6) |
+| helix | 11 | +68 ms (+23 to +76) | +83 ms (+61 to +102) | −8 ms (−13 to +5) |
+| ruff | 9 | +116 ms (+81 to +153) | +204 ms (+117 to +238) | −20 ms (−31 to +17) |
+
+So helix is less certain than one table suggests: 24 ms in one series and 68 ms in the other.
 
 In the deep edit of ruff 15 commands wait for each other. Two things cost time there:
 
