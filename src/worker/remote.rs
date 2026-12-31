@@ -133,7 +133,7 @@ fn pack(args: &[OsString], to: &Path) -> Result<()> {
     let limits: Vec<u64> = limits.collect();
     let limits = limits.try_into().ok().context("no limits")?;
     let told = Told::new(&fs::read(to.join(SEEN))?)?;
-    ensure!(!told.failed, "it failed");
+    ensure!(told.code == 0, "it failed");
     state::pack(Path::new(root), to, told.took.as_millis() as u64, limits)
 }
 /// `list` has a mode, a time and a path for each, folders after what is in them. A service gives
@@ -546,7 +546,7 @@ fn script(
         &format!("{WATCH} /{OUT} {archive} {expanded} {words}"),
     );
     let mut around = [String::new(), String::new()];
-    if let Some((root, plan)) = order.state {
+    if let Some((root, plan)) = &order.state {
         let root = path(root)?;
         if let Some(names) = plan.place() {
             let names = names.map(quote).join(" ");
@@ -697,12 +697,19 @@ struct Order<'a> {
     /// can start anything. That may write to what it was only meant to read.
     foreign: bool,
     /// The folder for rustc's state, and what to do with it.
-    state: Option<(&'a Path, &'a state::Plan)>,
+    state: Option<(&'a Path, state::Plan)>,
+}
+impl Order<'_> {
+    /// Let it begin without state. False: it did.
+    fn afresh(&mut self) -> bool {
+        self.state.as_mut().is_some_and(|(_, plan)| plan.afresh())
+    }
 }
 /// What `watch` told about a run.
 #[derive(Default)]
 struct Told {
-    failed: bool,
+    /// Of the command. A signal is more than 128.
+    code: i32,
     took: Duration,
     looked: Vec<OsString>,
     gone: BTreeSet<OsString>,
@@ -737,7 +744,7 @@ impl Told {
             Ok(number.to_string_lossy().parse()?)
         };
         Ok(Self {
-            failed: number(part(CODE)?)? != 0,
+            code: number(part(CODE)?)? as i32,
             took: Duration::from_micros(number(part(TOOK)?)?),
             looked: part(LOOKED)?,
             gone: part(GONE)?.into_iter().collect(),
@@ -905,6 +912,10 @@ impl<'a> Errand<'a> {
             self.client.add("fetch", since.elapsed());
             since = Instant::now();
             self.client.add("command", told.took);
+            // After errors in the source rustc ends with 1. What came from the store can make it crash.
+            if told.code > 1 && order.afresh() {
+                continue;
+            }
             self.judged = true;
             let mut new = self.lacks(&told.looked)?;
             let any = order.any;
@@ -916,7 +927,7 @@ impl<'a> Errand<'a> {
             // It fails with a source that its message quotes too. Any other file of a dependency
             // it can only include itself.
             let quoted = |p: &Path| self.left.contains(p) && p.extension() == Some("rs".as_ref());
-            let vain = told.failed && new.iter().all(|p| quoted(Path::new(p)));
+            let vain = told.code != 0 && new.iter().all(|p| quoted(Path::new(p)));
             if !new.is_empty() && !vain {
                 // The loader stops at the first library that it misses, and each would cost a run.
                 let libraries = self.loaded_by(&new);
@@ -948,7 +959,7 @@ impl<'a> Errand<'a> {
             }
             // It may be the lack of something, which a program can report in any words.
             let error = String::from_utf8_lossy(&done.stderr);
-            ensure!(!told.failed, "it failed there: {}", error.trim());
+            ensure!(told.code == 0, "it failed there: {}", error.trim());
             if !self.others(&told).is_empty() {
                 script::loads_nothing_more(self.request)?;
             }

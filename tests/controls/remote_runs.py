@@ -86,6 +86,31 @@ def received(folder, words):
     return found
 
 
+def damage(folder, how):
+    """Change each state that the service and its worker keep. A service finds it by its old digest."""
+    for f in filter(Path.is_file, Path(folder, 'with').rglob('*')):
+        data = f.read_bytes()
+        if not data.startswith(b'\x28\xb5\x2f\xfd'):
+            continue
+        data = subprocess.run(['zstd', '-dcq'], input=data, stdout=subprocess.PIPE, check=True).stdout
+        names, _, data = data.partition(b'\n')
+        if b'dep-graph.bin"' in names:
+            mode = f.stat().st_mode
+            f.chmod(0o600)
+            f.write_bytes(how(names, data))
+            f.chmod(mode)
+
+
+def garbled(names, data):
+    """An archive that is whole, with a graph in which rustc loses its way."""
+    at = 0
+    for name, _, size, _ in (e['File'] for e in json.loads(names) if 'File' in e):
+        if name.endswith('dep-graph.bin'):
+            data = data[:at + size // 4] + b'\xff' * (size // 2) + data[at + size // 4 + size // 2:]
+        at += size
+    return subprocess.run(['zstd', '-1cq'], input=names + b'\n' + data, stdout=subprocess.PIPE, check=True).stdout
+
+
 with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
     ws = Workspace(Path(top).resolve(), worker, sdk, url, instance)
     expected = LIBRARIES | LINKS
@@ -463,16 +488,43 @@ int main(int n, char **v) {
     # With another command there is no state yet.
     flags = {'RUSTFLAGS': '--cfg another'}
     _, rows, there = edited(8, remote=True, **flags)
-    assert [r['state'] for r in there] == [None] and 2 * warm < there[0]['command_ms'], (warm, there)
+    cold = there[0]['command_ms']
+    assert [r['state'] for r in there] == [None] and 2 * warm < cold, (warm, there)
     assert 'plain' in crates(rows, 'state_stored'), reasons(rows)
     code, messages, plain, _ = ws.build(incremental=True, **flags)
     code, remote_messages, local, rows = ws.build(remote=False, incremental=True, **flags)
     # The names of the objects in a library have a part that rustc chooses at random then.
-    plain, local = ({n: d for n, d in all.items() if n.startswith('lib') and n.endswith('.rmeta')} for all in (plain, local))
+    def metadata(made):
+        return {n: d for n, d in made.items() if n.startswith('lib') and n.endswith('.rmeta')}
+    plain, local = metadata(plain), metadata(local)
     assert remote_messages == messages and local == plain and plain, (remote_messages, local, plain, reasons(rows))
     assert 'plain' in crates(rows, 'library_hit'), reasons(rows)
     _, rows, _ = edited(9, remote=False, **flags)
     assert 'plain' in crates(rows, 'state_loaded'), reasons(rows)
+
+    # State saves time and decides nothing: with good, damaged and misleading state a worker makes what
+    # plain Cargo makes, and the state that it leaves is good again.
+    def alike(**more):
+        code, messages, made, rows = ws.build(incremental=True, only=('-p', 'plain'), **more)
+        assert code == 0, messages
+        return messages, metadata(made), rows
+    ways = [None]
+    ways += [w for _ in kept_in for w in (lambda *_: b'damaged', None, garbled, None)]
+    ws.write('plain/src/part.rs', f'pub const X: i32 = 10; // {uuid.uuid4()}\n{slow}')
+    time.sleep(2.1)
+    alike(remote=True)
+    for x, how in enumerate(ways, 11):
+        if how:
+            damage(kept_in[0], how)
+        ws.write('plain/src/part.rs', f'pub const X: i32 = {x}; // {uuid.uuid4()}\n{slow}fn unused() {{}}\n')
+        time.sleep(2.1)
+        *plain, _ = alike()
+        *remote, rows = alike(remote=True)
+        assert remote == plain, (x, remote, plain)
+        there = [r for r in rows if r['phase'] == 'library_remote']
+        assert len(there) == 1 and (2 * there[0]['command_ms'] < cold) == (not how), (x, cold, there, reasons(rows))
+        *local, rows = alike(remote=False)
+        assert local == plain and 'plain' in crates(rows, 'library_hit'), (x, reasons(rows))
 
     # Nobody waits twice for a service without workers, or for one that goes silent.
     def alone(what, at, **more):

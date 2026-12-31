@@ -53,7 +53,7 @@ const KEPT: u64 = 16;
 /// How often a load looks at how fast it is.
 const LOOK: Duration = Duration::from_millis(10);
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Place {
     /// rustc's folder for this crate, inside the one Cargo named.
@@ -647,6 +647,7 @@ fn free<'k>(there: &[Option<Place>], keys: &'k [Blob]) -> Result<&'k Blob> {
 
 /// What a compile on a worker begins with, and when it leaves state of its own. The worker takes
 /// it from the store and puts it there, so none of it comes here.
+#[derive(Clone)]
 pub struct Plan {
     /// The nearest one, and how many of its files are different.
     from: Option<(usize, Place)>,
@@ -696,6 +697,11 @@ impl Plan {
             ms: from.as_ref().map_or(0, |(_, p)| p.ms).max(known.ms),
             from,
         })
+    }
+    /// Begin without, and keep what that leaves. False: it did so already.
+    pub fn afresh(&mut self) -> bool {
+        self.least = Some(0);
+        self.from.take().is_some()
     }
     pub fn pieces(&self) -> &[Blob] {
         self.from.as_ref().map_or(&[], |(_, p)| &p.pieces)
