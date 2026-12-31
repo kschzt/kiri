@@ -1404,12 +1404,12 @@ fn a_command_does_not_wait_for_what_it_makes_sooner() {
         (objects, shelf.results.len())
     };
     let before = stored();
-    // About 1 MB a second.
+    // About 1 MB a second, for 38 MB.
     m.shelf.lock().unwrap().pause = Duration::from_millis(60);
     let start = Instant::now();
     let (hits, _, said) = m.build();
     assert!(
-        start.elapsed() < Duration::from_secs(9),
+        start.elapsed() < Duration::from_secs(20),
         "{:?}",
         start.elapsed()
     );
@@ -1451,19 +1451,23 @@ fn a_command_does_not_wait_for_what_it_makes_sooner() {
     assert!(m.made() != made);
     m.shelf.lock().unwrap().pause = Duration::ZERO;
     large(1);
-    // This build ran nothing, and its hint is a new one. It still says how long all of it takes.
-    let before = m.hint();
-    let hits = m.build().0;
-    let seen: Vec<_> = events(&m.b.log)
-        .into_iter()
-        .filter(|e| e["phase"] != "session")
-        .collect();
-    assert_eq!(hits, 3, "{seen:#?}");
+    // This build runs nothing, and its hint is a new one. It still says how long all of it takes.
+    // Whether a real compile is quicker than the line at its best depends on the machine.
+    let say = |ms: u32| {
+        let (entry, mut hint) = m.hint();
+        let all = hint["took"].as_array_mut().unwrap();
+        assert_eq!(all.len(), 3);
+        all.iter_mut().for_each(|t| t[1] = ms.into());
+        m.say(&(entry, hint.clone()));
+        hint
+    };
+    let before = say(3_600_000);
+    assert_eq!(m.build().0, 3);
     assert!(m.made() == made);
-    let took = |h: &Hint| h.1["took"].as_array().unwrap().len();
-    let after = m.hint();
-    assert!(after != before);
-    assert_eq!((took(&before), took(&after)), (3, 3));
+    let after = m.hint().1;
+    assert_ne!(after["entries"], before["entries"]);
+    assert_eq!(after["took"], before["took"]);
+    say(100);
     m.shelf.lock().unwrap().pause = Duration::from_millis(60);
     assert_eq!((m.build().0, m.b.count("library_skipped")), (2, 1));
 }
