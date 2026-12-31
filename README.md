@@ -86,7 +86,7 @@ Linux on x86-64 and ARM64, and macOS on Apple Silicon, with Rust 1.94 or later. 
 
 - **What still compiles every time:** [very little](docs/results.md#what-still-compiles-locally) in the public projects that we tried.
 - **First build:** up to 0.2 s longer for a small project (4 %), and 0 to 2 % for three larger ones.
-- **An edit with your target folder kept:** plain Cargo is hard to beat. Kiri took 7 to 53 ms longer after a small edit and 24 to 120 ms longer after one deep in the project, 6 % at most.
+- **An edit with your target folder kept:** plain Cargo is hard to beat. Kiri took 7 to 53 ms longer after a small edit and 24 to 120 ms longer after one deep in the project, 6 % at most. In bevy, the largest of the four, they varied too much to tell.
 - **Another folder:** your own crates, build scripts, and crates that use a macro are made again there.
 - **Your own store** holds 10 GB. A shared one is as large as you make it.
 - **A store that hangs** costs a build 3 seconds once, or 30 while something is being sent.
