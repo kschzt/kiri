@@ -523,8 +523,9 @@ fn script(
         if order.hears {
             enter += "link /.kiri/preload /etc/ld.so.preload\n";
         }
-        enter += &format!("umask {}\n", umask()?);
     }
+    // What it makes comes home with its modes in an archive, as OUT_DIR and rustc's state do.
+    enter += &format!("umask {:o}\n", umask()?);
     // What a compile makes is moved from its folder, which is quick only without mounts. So only
     // others are closed, for what a macro starts.
     if order.any {
@@ -622,10 +623,10 @@ fn closed(sent: &Sent, tops: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
     first.into_iter().filter(|d| d.is_dir()).collect()
 }
 /// The mode bits that new files do not get. A program can only ask for them by changing them.
-fn umask() -> Result<String> {
+fn umask() -> Result<u32> {
     let status = fs::read_to_string("/proc/self/status")?;
     let mask = status.lines().find_map(|l| l.strip_prefix("Umask:"));
-    Ok(mask.context("no umask")?.trim().to_owned())
+    Ok(u32::from_str_radix(mask.context("no umask")?.trim(), 8)?)
 }
 
 /// Each run finds what the one before could not get to. One that lacks something mostly ends

@@ -491,6 +491,52 @@ int main(int n, char **v) {
         assert said == f'{sum(parts.values())}\n' and len(there) == 1 and bool(there[0]) == (i > 0), (i, said, there, reasons(rows))
         assert named and all(n.exists() for n in named), (i, [n.name for n in named if not n.exists()])
 
+    # What comes from a worker has the modes that it gets here, also once it is restored, and so have the
+    # files of a build script and of rustc's state.
+    at, build = project('modes', {'user': ()})
+    ws.write('../modes/user/build.rs', """use std::{env, fs, os::unix::fs::PermissionsExt, path::PathBuf};
+fn main() {
+    println!("cargo::rerun-if-changed=build.rs");
+    let made = PathBuf::from(env::var("OUT_DIR").unwrap()).join("folder");
+    fs::create_dir(&made).unwrap();
+    fs::write(made.join("as-usual"), "").unwrap();
+    fs::write(made.join("chosen"), "").unwrap();
+    fs::set_permissions(made.join("chosen"), fs::Permissions::from_mode(0o751)).unwrap();
+}
+""")
+    def modes():
+        """Of all that rustc and the script made, by the name without its random parts."""
+        found = {}
+        for f in (ws.root / 'target/debug').rglob('*'):
+            name = f.name.split('.')[0].split('-')[0]
+            state = 'incremental' in f.parts
+            if not f.is_symlink() and f.is_file() and '.fingerprint' not in f.parts and (state or f.suffix not in ('.lock', '.program')):
+                found.setdefault('state' if state else name + f.suffix, set()).add(f'{f.stat().st_mode & 0o7777:o}')
+        found['folder'] = {f'{f.stat().st_mode & 0o7777:o}' for f in (ws.root / 'target/debug/build').rglob('folder')}
+        return found
+    for mask in 0o077, 0o002:
+        def new(x):
+            ws.write('../modes/user/src/main.rs', f'fn main() {{ println!("{{}} {x}", user::LONG0 > 0); }} // {uuid.uuid4()}\n')
+            ws.write('../modes/user/src/lib.rs', f'pub const NEW: &str = "{uuid.uuid4()}";\n' + ''.join(SLOW % (f'LONG{i}', i) for i in range(8)))
+        ws.write('../modes/user/build.rs', (at / 'user/build.rs').read_text() + f'#[used]\nstatic NEW{mask}: [u8; 36] = *b"{uuid.uuid4()}";\n')
+        before = os.umask(mask)
+        try:
+            new(1)
+            build(incremental=True, split='unpacked')
+            plain = modes()
+            assert f'{0o666 & ~mask:o}' in plain['state'] and plain['user'] == {f'{0o777 & ~mask:o}'} and len(plain['folder']) == 1, plain
+            for remote in True, False:
+                _, rows = build(remote, incremental=True, split='unpacked', XDG_CACHE_HOME=str(ws.top / uuid.uuid4().hex))
+                there = modes()
+                assert {k: v for k, v in there.items() if k != 'state'} == {k: v for k, v in plain.items() if k != 'state'}, (oct(mask), remote, there, plain, reasons(rows))
+                assert crates(rows, 'library_remote' if remote else 'library_hit') >= {'user'}, reasons(rows)
+                assert remote or 'user' in {r.get('package') for r in rows if r['phase'] == 'script_hit'}, rows
+            new(2)
+            _, rows = build(False, incremental=True, split='unpacked', XDG_CACHE_HOME=str(ws.top / uuid.uuid4().hex))
+            assert 'user' in crates(rows, 'state_loaded') and modes()['state'] == plain['state'], (modes(), reasons(rows))
+        finally:
+            os.umask(before)
+
     # A library gets lost on the way home. The compile runs again, on this machine, and what comes out has another
     # crate hash: a macro gives something new each time, or the source was edited. Nobody may have seen
     # the metadata of the first one.
