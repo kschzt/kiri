@@ -1,6 +1,6 @@
 # The worker
 
-`kiri build` needs none of this page: it sets the worker up by itself. Use the worker directly when something else starts Cargo, such as a CI system you can't change. The first compile then starts the same session that `kiri build` has, and it ends with Cargo. Two things only `kiri` can do: look up the whole request before Cargo starts, and wait for the last uploads. When Cargo ends, nothing of Kiri is left that could make your job wait, so on a machine that disappears at once, the last results may not be stored. Use `kiri` there if you can.
+`kiri build` needs none of this page: it sets the worker up by itself. Use the worker directly when something else starts Cargo, such as a CI system you can't change. The first compile then starts the same session that `kiri build` has, and it ends with Cargo. Two things only `kiri` can do: fetch what the last build used before Cargo asks for it, and wait for the last uploads. When Cargo ends, nothing of Kiri is left that could make your job wait, so on a machine that disappears at once, the last results may not be stored. Use `kiri` there if you can.
 
 This page is also the reference for what is restored, what the keys cover and what they can't see. If your workspace uses `libgit2-sys`, you can separately [prebuild libgit2](static-libgit2.md); that is optional.
 
