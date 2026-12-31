@@ -2083,6 +2083,36 @@ fn a_tool_in_the_folder_of_the_package_counts() {
     assert_eq!(build("two"), ("two".into(), false));
     assert_eq!(build("one"), ("one".into(), true));
 }
+/// The same for a linker: the compiler driver looks for one in PATH and after `-B`.
+#[test]
+fn a_linker_in_the_folder_of_the_package_counts() {
+    for flags in ["", "-Clink-arg=-Btools"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().canonicalize().unwrap().join("app");
+        package(&app, "app", "");
+        write(&app.join("src/main.rs"), "fn main() {}");
+        let path = std::env::var_os("PATH").unwrap();
+        let more = flags.is_empty().then(|| "tools".into());
+        let path = more.into_iter().chain(std::env::split_paths(&path));
+        let path = std::env::join_paths(path).unwrap();
+        let log = app.join("events");
+        let hit = |comment: &str| {
+            // By its full path: rustc puts folders in front of PATH, and `ld` would be this one.
+            let text = format!("#!/bin/sh\n# {comment}\nexec /usr/bin/ld \"$@\"\n");
+            script(&app.join("tools/ld"), &text);
+            let _ = fs::remove_dir_all(app.join("target"));
+            let _ = fs::remove_file(&log);
+            let mut c = kiri(&app);
+            c.arg("build").env("PATH", &path).env("CI", "true");
+            c.env("RUSTFLAGS", flags).env("KIRI_NATIVE_METRICS", &log);
+            let out = c.output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            events(&log).iter().any(|e| e["phase"] == "library_hit")
+        };
+        let hits = ["one", "one", "two", "one"].map(hit);
+        assert_eq!(hits, [false, true, false, true], "{flags}");
+    }
+}
 /// A project with state whose compiler can be another one after its build script has run.
 struct Replaced {
     _tmp: tempfile::TempDir,
