@@ -25,7 +25,10 @@ use std::{
     ops::ControlFlow,
     path::{Path, PathBuf},
     pin::pin,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc, Mutex, OnceLock,
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -99,6 +102,8 @@ struct Found {
     of: BTreeMap<Blob, usize>,
     /// How often somebody will still ask for it.
     left: Mutex<BTreeMap<Blob, usize>>,
+    /// How many bytes came.
+    came: AtomicU64,
     _room: Taken,
 }
 /// Contents that come together.
@@ -237,13 +242,18 @@ impl Early {
     async fn get(&self, db: &Store, found: &Found, n: usize) -> ControlFlow<()> {
         let unit = &found.units[n];
         unit.step.send_replace(Step::Comes);
-        let wanted = {
+        let wanted: BTreeMap<_, _> = {
             let left = found.left.lock().unwrap();
             let wanted = unit.contents.iter().filter(|b| left[b] > 0);
             wanted.map(|b| (b.clone(), self.at(b))).collect()
         };
         let there = db.fetch_early(&wanted).await;
         let here = matches!(there, Ok(true));
+        if here {
+            found
+                .came
+                .fetch_add(wanted.keys().map(|b| b.size).sum(), Relaxed);
+        }
         unit.step
             .send_replace(if here { Step::Here } else { Step::Not });
         match there {
@@ -340,21 +350,18 @@ impl Early {
         self.led(&new.entry, &new.record);
         self.used(&new.contents);
     }
-    /// For the event of the session: how many bytes were here before anybody asked, and how many of
-    /// them nobody asked for.
+    /// For the event of the session: how many bytes were fetched before anybody asked, and how
+    /// many of them nobody asked for.
     pub fn count(&self) -> (u64, u64) {
         let Some(found) = self.found.get() else {
             return (0, 0);
         };
         let left = found.left.lock().unwrap();
-        let (mut all, mut unasked) = (0, 0);
-        for (b, times) in &found.hint.contents {
-            if *found.units[found.of[b]].step.borrow() == Step::Here {
-                all += b.size;
-                unasked += if left[b] == *times { b.size } else { 0 };
-            }
-        }
-        (all, unasked)
+        let here = |b| *found.units[found.of[b]].step.borrow() == Step::Here;
+        let unasked = found.hint.contents.iter();
+        let unasked = unasked.filter(|(b, times)| left[b] == *times && here(b));
+        let unasked = unasked.map(|(b, _)| b.size).sum();
+        (found.came.load(Relaxed), unasked)
     }
     /// The build has succeeded, and everything is stored: store the hint for the next one.
     pub fn store(&self, services: &Services) -> Result<()> {
@@ -431,6 +438,7 @@ impl Found {
             of: of.collect(),
             records: hint.entries.iter().cloned().collect(),
             left: Mutex::new(hint.contents.iter().cloned().collect()),
+            came: AtomicU64::new(0),
             units,
             hint,
             _room: room,
