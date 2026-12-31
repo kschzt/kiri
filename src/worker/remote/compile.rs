@@ -162,7 +162,7 @@ impl Compile<'_> {
             hears: true,
             any,
             foreign,
-            state: u.incremental.as_deref().zip(self.state.as_ref()),
+            state: u.incremental.as_deref().zip(self.state.clone()),
         };
         let (done, told) = errand.run(&mut order).await?;
         let began = Instant::now();
@@ -214,7 +214,7 @@ impl Compile<'_> {
             Left::new(told.took, list, |n| done.output(n).ok())
         });
         client.add("fetch", began.elapsed());
-        errand.facts["state"] = json!(self.state.as_ref().map(Plan::event));
+        errand.facts["state"] = json!(order.state.as_ref().map(|(_, plan)| plan.event()));
         let run = Run {
             left,
             ..done.finished()
