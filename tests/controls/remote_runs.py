@@ -101,6 +101,14 @@ def received(folder, words):
     return found
 
 
+def misleading(names, data):
+    """An archive that is whole, with other code in an object that rustc reuses."""
+    return subprocess.run(['zstd', '-1cq'], input=names + b'\n' + data.replace(STILL, STILL[::-1]), stdout=subprocess.PIPE, check=True).stdout
+
+
+STILL = b'says the same after each edit'
+
+
 class Killer(threading.Thread):
     """Kills the first process of a worker on this machine that starts `program` with these arguments."""
     def __init__(self, program, *args):
@@ -129,7 +137,9 @@ class Killer(threading.Thread):
 
 
 def damage(folder, how):
-    """Change each state that the service and its worker keep. A service finds it by its old digest."""
+    """Change each state that the service and its worker keep. A service finds it by its old digest. Tells how many
+    had code with STILL."""
+    found = 0
     for f in filter(Path.is_file, Path(folder, 'with').rglob('*')):
         data = f.read_bytes()
         if not data.startswith(b'\x28\xb5\x2f\xfd'):
@@ -137,10 +147,12 @@ def damage(folder, how):
         data = subprocess.run(['zstd', '-dcq'], input=data, stdout=subprocess.PIPE, check=True).stdout
         names, _, data = data.partition(b'\n')
         if b'dep-graph.bin"' in names:
+            found += STILL in data
             mode = f.stat().st_mode
             f.chmod(0o600)
             f.write_bytes(how(names, data))
             f.chmod(mode)
+    return found
 
 
 def garbled(names, data):
@@ -587,19 +599,22 @@ int main(int n, char **v) {
         code, messages, made, rows = ws.build(incremental=True, only=('-p', 'plain'), **more)
         assert code == 0, messages
         return messages, metadata(made), rows
+    ws.write('plain/src/lib.rs', FILES['plain/src/lib.rs'] + f'pub mod still {{ pub fn says() -> &\'static str {{ "{STILL.decode()}" }} }}\n')
     ways = [None]
-    ways += [w for _ in kept_in for w in (lambda *_: b'damaged', None, garbled, None)]
+    ways += [w for _ in kept_in for w in (lambda *_: b'damaged', None, garbled, None, misleading, None)]
     ws.write('plain/src/part.rs', f'pub const X: i32 = 10; // {uuid.uuid4()}\n{slow}')
     time.sleep(2.1)
     alike(remote=True)
     for x, how in enumerate(ways, 11):
         if how:
-            damage(kept_in[0], how)
+            assert damage(kept_in[0], how)
         ws.write('plain/src/part.rs', f'pub const X: i32 = {x}; // {uuid.uuid4()}\n{slow}fn unused() {{}}\n')
         time.sleep(2.1)
         *plain, _ = alike()
         *remote, rows = alike(remote=True)
         assert remote == plain, (x, remote, plain)
+        code = b''.join(f.read_bytes() for f in (ws.root / 'target').rglob('libplain-*.rlib'))
+        assert STILL in code and STILL[::-1] not in code, (x, how)
         there = [r for r in rows if r['phase'] == 'library_remote']
         assert len(there) == 1 and (2 * there[0]['command_ms'] < cold) == (not how), (x, cold, there, reasons(rows))
         *local, rows = alike(remote=False)

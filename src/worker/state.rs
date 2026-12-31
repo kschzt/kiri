@@ -741,12 +741,19 @@ pub fn fill(
     root: &Path,
     folder: &str,
     session: &str,
-    pieces: Vec<PathBuf>,
+    pieces: impl Iterator<Item = (PathBuf, Blob)>,
     complete: impl Fn(&Path) -> Result<()>,
 ) -> Result<()> {
     // If it fails or is killed, rustc finds nothing and begins without. Beside `root`, where `pack`
     // does not look.
     let part = root.with_extension("part");
+    let pieces = Vec::from_iter(pieces);
+    // Nobody else does this there, and rustc believes what it finds.
+    each(&pieces, |(p, digest)| {
+        ensure!(Blob::read(File::open(p)?)? == *digest, "damaged entry");
+        Ok(())
+    })?;
+    let pieces = pieces.into_iter().map(|(p, _)| p).collect();
     unpacked(&part, session, pieces, complete)?;
     fs::create_dir_all(root)?;
     Ok(fs::rename(part, root.join(folder))?)
@@ -972,7 +979,8 @@ mod tests {
         let place: Place = serde_json::from_slice(&fs::read(out.join(LIST)).unwrap()).unwrap();
         assert_eq!((&*place.folder, &*place.session), ("a-1", session));
         assert_eq!((place.ms, place.size), (5000, 1));
-        let pieces = || vec![out.join(piece(0))];
+        let packed = Blob::read(File::open(out.join(piece(0))).unwrap()).unwrap();
+        let pieces = || [(out.join(piece(0)), packed.clone())].into_iter();
         fill(&to, &place.folder, &place.session, pieces(), |_| Ok(())).unwrap();
         assert!(to.join("a-1/s-abc-def.lock").exists());
         let there = fs::read(to.join("a-1").join(session).join("dep-graph.bin"));

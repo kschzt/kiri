@@ -113,22 +113,24 @@ pub fn on_worker() -> io::Result<i32> {
     done.map_err(io::Error::other)?;
     Ok(0)
 }
-/// `args` are rustc's folder, those of the state in it, how many pieces there are, and what
+/// `args` are rustc's folder, those of the state in it, the digests of its pieces, and what
 /// `place_debug_files` needs, if it is needed.
 fn fill(args: &[OsString]) -> Result<()> {
     let [root, names @ ..] = args else {
         bail!("no folder")
     };
     let names: Vec<_> = names.iter().filter_map(|a| a.to_str()).collect();
-    let [folder, session, n, ref debug @ ..] = names[..] else {
+    let [folder, session, pieces, ref debug @ ..] = names[..] else {
         bail!("no state")
     };
-    let pieces = (0..n.parse()?).map(|n| Path::new(STATE).join(state::piece(n)));
+    let pieces: Vec<Blob> = serde_json::from_str(pieces)?;
+    let at = |n| Path::new(STATE).join(state::piece(n));
+    let pieces = pieces.into_iter().enumerate().map(|(n, b)| (at(n), b));
     let complete = |session: &Path| match debug {
         [out, stem] => place_debug_files(session, Path::new(out), stem),
         _ => Ok(()),
     };
-    state::fill(Path::new(root), folder, session, pieces.collect(), complete)
+    state::fill(Path::new(root), folder, session, pieces, complete)
 }
 /// `args` are rustc's folder and `Plan::limits`.
 fn pack(args: &[OsString], to: &Path) -> Result<()> {
@@ -557,7 +559,8 @@ fn script(
         let root = path(root)?;
         if let Some(names) = plan.place() {
             let names = names.map(quote).join(" ");
-            let mut fill = format!("{FILL} {root} {names} {}", plan.pieces().len());
+            let pieces = quote(&serde_json::to_string(plan.pieces())?);
+            let mut fill = format!("{FILL} {root} {names} {pieces}");
             if let Some(stem) = order.dwo {
                 fill += &format!(" {} {}", path(order.out)?, quote(stem));
             }
