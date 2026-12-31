@@ -142,9 +142,18 @@ What it costs to fill the store. Three rounds.
 | bevy | 80.1 s (70.9–82.5) | 79.0 s (73.5–82.9) | 82.1 s (79.7–92.5) |
 
 - **ripgrep and helix take 0.2 to 0.5 s longer,** 6 % and 2 %. In ripgrep we looked closer, in seven rounds: of 0.22 s more, 0.12 s went away when Kiri already knew the toolchain. It reads the compiler and its libraries once on each machine and remembers them. The other 0.1 s comes with every first build. "Digests known" in the table means that Kiri still remembered everything from the same build before.
-- **ruff and bevy say nothing about a cost of a few percent.** Plain Cargo alone varied by 21 % and 16 % between its fastest and slowest round.
+- **ruff and bevy say nothing in this table.** Plain Cargo alone varied by 21 % and 16 % between its fastest and slowest round: whoever built first after a pause had the cooler processor. So they were measured again, see below.
 - **Kiri goes on after the build** to compress and store: 0.4 s in ripgrep, 1.5 to 2 s in helix and ruff, 8 to 17 s in bevy. The next build can start meanwhile.
 - **The store** then holds 0.1 GB, 0.8 GB, 0.9 GB and 3.5 GB.
+
+On 30 December 2026 ruff and bevy ran again with version [`2e72d2b8`](https://github.com/kschzt/kiri/commit/2e72d2b8), with 40 seconds of rest before each build and the order turned around every round. Six rounds, digests not known. The differences are medians within a round, with the range that holds the true median with 95 % probability.
+
+| Project | Plain Cargo | Kiri | Kiri minus Cargo | Cargo minus Cargo |
+|---|---:|---:|---:|---:|
+| ruff | 45.2 s (44.4–45.7) | 45.2 s (44.9–45.6) | +0.04 s (−0.6 to +0.7) | −0.06 s (−0.7 to +0.4) |
+| bevy | 70.9 s (70.1–71.5) | 71.9 s (71.6–72.5) | +1.0 s (+0.4 to +1.8) | +0.2 s (−0.5 to +1.4) |
+
+ripgrep and helix were measured with it too, without the rest: +0.16 s (+0.14 to +0.22) in seven rounds and +0.5 s (0 to +0.6) in five.
 
 ### Same source, empty target folder
 
@@ -161,22 +170,38 @@ In bevy that is almost 10 GB of files, which have to be unpacked and written to 
 
 ### An edit, target folder kept
 
-Your daily build. Both sides keep their folder, and Cargo compiles the same crates on both. The deep edits in ripgrep, helix and ruff were measured later the same day, on the same machine, with version [`5c178fb`](https://github.com/kschzt/kiri/commit/5c178fb), which starts the compiler sooner. The other rows are from the version above.
+Your daily build. Every build keeps its folder, and Cargo compiles the same crates in each. Measured on 30 December 2026 on the same machine with version [`2e72d2b8`](https://github.com/kschzt/kiri/commit/2e72d2b8), and in the same rounds with the one before these changes, [`1d8003d7`](https://github.com/kschzt/kiri/commit/1d8003d7). The order changed at random. Plain Cargo ran twice in each round: the last column is what this method finds between two things that are the same.
 
-| Project and edit | Rounds | Plain Cargo | Kiri | Kiri minus Cargo, median of the rounds |
-|---|---:|---:|---:|---:|
-| ripgrep, leaf | 15 | 0.32 s (0.31–0.38) | 0.34 s (0.33–0.35) | +18 ms (−37 ms to +37 ms) |
-| ripgrep, deep | 5 | 0.51 s (0.50–0.52) | 0.54 s (0.53–0.55) | +30 ms (+25 ms to +32 ms) |
-| helix, leaf | 9 | 1.90 s (1.85–1.93) | 1.90 s (1.88–1.94) | −6 ms (−50 ms to +89 ms) |
-| helix, deep | 5 | 3.99 s (3.98–4.06) | 4.13 s (4.06–4.17) | +0.12 s (+79 ms to +0.15 s) |
-| ruff, leaf | 5 | 4.60 s (4.55–4.68) | 4.73 s (4.72–4.77) | +0.13 s (+44 ms to +0.20 s) |
-| ruff, deep | 5 | 6.20 s (6.17–6.23) | 6.40 s (6.36–6.43) | +0.19 s (+0.14 s to +0.21 s) |
-| bevy, leaf | 5 | 2.79 s (2.73–2.83) | 2.85 s (2.80–2.94) | +52 ms (+25 ms to +0.12 s) |
-| bevy, deep | 5 | 18.0 s (16.1–19.3) | 17.2 s (14.4–17.7) | −1.43 s (−2.68 s to +1.51 s) |
+| Project and edit | Rounds | Plain Cargo | Kiri | Kiri minus Cargo | Version before minus Cargo | Cargo minus Cargo |
+|---|---:|---:|---:|---:|---:|---:|
+| ripgrep, leaf | 21 | 0.311 s (0.298–0.321) | 0.331 s (0.322–0.343) | +20 ms (+17 to +28) | +19 ms (+18 to +28) | +2 ms (−2 to +5) |
+| ripgrep, deep | 21 | 0.515 s (0.504–0.558) | 0.540 s (0.521–0.552) | +24 ms (+20 to +28) | +27 ms (+18 to +30) | −3 ms (−9 to +1) |
+| helix, leaf | 13 | 1.883 s (1.857–1.905) | 1.888 s (1.869–1.904) | +7 ms (+1 to +18) | +13 ms (+3 to +22) | −2 ms (−17 to +5) |
+| helix, deep | 13 | 4.017 s (3.996–4.070) | 4.043 s (4.013–4.112) | +24 ms (+13 to +48) | +59 ms (+38 to +76) | −16 ms (−26 to −1) |
+| ruff, leaf | 11 | 4.594 s (4.557–4.615) | 4.642 s (4.615–4.668) | +53 ms (+25 to +62) | +80 ms (+64 to +109) | −14 ms (−26 to +5) |
+| ruff, deep | 13 | 6.205 s (6.155–6.842) | 6.308 s (6.237–12.133) | +120 ms (+86 to +143) | +157 ms (+144 to +200) | +12 ms (−23 to +63) |
+| bevy, leaf | 9 | 2.845 s (2.817–3.264) | 2.856 s (2.824–2.938) | +35 ms (−56 to +77) | +33 ms (−28 to +43) | −14 ms (−54 to +30) |
+| bevy, deep | 7 | 15.0 s (13.9–22.4) | 15.8 s (13.9–17.8) | +1.4 s (−2.2 to +1.9) | +0.4 s (−2.4 to +2.2) | −0.3 s (−2.5 to +2.4) |
 
-**Here Kiri is slower.** A leaf edit costs 0 to 0.13 s more. A deep edit costs 3 to 6 % more in three of the four projects, where 6 (ripgrep), 15 (helix) and 33 commands (ruff) run again. bevy's rounds differ too much to tell.
+The times are medians with the fastest and the slowest round. The differences are medians of the differences within a round, with the range that holds the true median with 95 % probability.
 
-Most of that time passes before the compiler starts, in crates that wait for each other. In ruff 15 commands do. Kiri takes about 0.1 s for them: to recognise the command, list the package's files, ask the store about new libraries and start the compiler. Another 0.03 s goes into starting Kiri's own process 15 times. The version before took 0.34 s longer than plain Cargo in ruff and 0.31 s in helix, measured in the same rounds. There Kiri also read every input to look for a result that nobody could have.
+**Here Kiri is slower.** An edit costs 7 to 120 ms more: 6 % in ripgrep, where a build is shortest, about 2 % in ruff and under 1 % in helix. bevy's rounds differ too much to tell. The first ruff series was run again, because something else had loaded the machine: single builds took up to 15 s. It gave +83 ms for Kiri and +154 ms for the version before.
+
+In the deep edit of ruff 15 commands wait for each other. Two things cost time there:
+
+- **What passes before the compiler starts and before Cargo hears of its end,** about 4 ms for each command and more for a large package: to start the wrapper, recognise the command, list the package's files, ask the store about new libraries, and hold the results.
+- **What Kiri does beside the compilers.** rustc itself takes up to 1 % longer meanwhile. A trial that only started the compilers through a session, and stored nothing, could not be told from plain Cargo.
+
+The version before decided about each result with up to eight threads. One thread does the same work, and the compilers beside it lose less.
+
+### Nothing changed
+
+| Project | Rounds | Plain Cargo | Kiri | Kiri minus Cargo | Cargo minus Cargo |
+|---|---:|---:|---:|---:|---:|
+| ripgrep | 15 | 35 ms (28–47) | 35 ms (28–46) | +1 ms (−4 to +5) | −3 ms (−8 to +3) |
+| helix | 15 | 82 ms (80–99) | 89 ms (83–97) | +4 ms (+1 to +9) | +3 ms (0 to +6) |
+| ruff | 15 | 133 ms (129–152) | 140 ms (134–153) | +7 ms (+5 to +11) | +3 ms (−1 to +4) |
+| bevy | 11 | 206 ms (199–436) | 212 ms (206–220) | +6 ms (−8 to +14) | −3 ms (−15 to 0) |
 
 ### An edit, empty target folder
 
