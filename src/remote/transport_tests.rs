@@ -309,7 +309,7 @@ async fn an_answer_may_be_late_while_something_moves() -> Result<()> {
         let recipe = Blob::bytes(b"recipe");
         let began = tokio::time::Instant::now();
         let answer = tokio::select! {
-            answer = remote.answer(remote.lookup(&recipe)) => answer,
+            answer = remote.answer(remote.lookup(&recipe), || None) => answer,
             () = line => unreachable!(),
         };
         let took = began.elapsed();
@@ -322,6 +322,35 @@ async fn an_answer_may_be_late_while_something_moves() -> Result<()> {
         }
         // What is being sent may still be confirmed.
         assert_eq!(remote.hangs.load(Relaxed), !moves && !sends);
+    }
+    Ok(())
+}
+
+/// A server can answer others and not this one.
+#[tokio::test(start_paused = true)]
+async fn a_question_takes_no_longer_than_the_command_unless_that_is_short() -> Result<()> {
+    for (without, limit) in [(SILENT / 30, SILENT), (SILENT * 2, SILENT * 2)] {
+        let peer = Peer {
+            late: BTreeMap::from([(GET, SILENT * 50)]),
+            ..Peer::default()
+        };
+        let (remote, _) = client(peer, true);
+        let line = async {
+            loop {
+                tokio::time::sleep(LOOK).await;
+                remote.moved.fetch_add(1, Relaxed);
+            }
+        };
+        let recipe = Blob::bytes(b"recipe");
+        let began = tokio::time::Instant::now();
+        let answer = tokio::select! {
+            answer = remote.answer(remote.lookup(&recipe), || Some(without)) => answer,
+            () = line => unreachable!(),
+        };
+        assert!(answer.unwrap_err().is::<Slower>());
+        let took = began.elapsed();
+        assert!(took >= limit && took < limit + LOOK * 3, "{took:?}");
+        assert!(!remote.hangs.load(Relaxed));
     }
     Ok(())
 }

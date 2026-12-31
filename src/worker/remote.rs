@@ -38,8 +38,8 @@ use crate::{
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 pub use compile::Compile;
-pub use past::ran_here;
 use past::Past;
+pub use past::{is_on, ran_here};
 pub use script::Script;
 use serde_json::{json, Value};
 use std::{

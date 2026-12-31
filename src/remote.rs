@@ -36,6 +36,9 @@ use tonic::{
 };
 use tower::Service;
 
+pub mod pace;
+use pace::{Coming, Pace, Slower};
+
 pub(crate) const MAX_BATCH: u64 = 3 << 20;
 pub(crate) const SMALL: u64 = 512 << 10;
 // Tonic limits the protobuf body, not the five-byte gRPC message prefix.
@@ -114,6 +117,7 @@ pub struct Remote {
     downloaded: AtomicU64,
     /// Bytes on the line, in both directions.
     moved: Arc<AtomicU64>,
+    pace: Arc<Pace>,
     /// Somebody gave up waiting for it.
     hangs: AtomicBool,
 }
@@ -470,6 +474,7 @@ impl Remote {
             uploaded: 0.into(),
             downloaded: 0.into(),
             moved: Default::default(),
+            pace: Default::default(),
             hangs: false.into(),
         }
     }
@@ -505,20 +510,27 @@ impl Remote {
     /// does not hang while something is packed, or gives way to what others fetch. Whoever finds
     /// out first does so for all who wait: their calls end with something on the line.
     pub async fn unless_silent<T>(&self, f: impl Future<Output = Result<T>>) -> Result<T> {
-        self.while_moving(f, CONFIRM).await
+        self.while_moving(f, CONFIRM, || None).await
     }
     /// The same for a question. A command waits for the answer, also while something is sent.
-    /// But an answer can come late because contents fill the line, so it has no limit in all.
-    pub async fn answer<T>(&self, f: impl Future<Output = Result<T>>) -> Result<T> {
-        self.while_moving(f, SILENT).await
+    /// But an answer can come late because contents fill the line. Then it has no limit in all,
+    /// except for a command that takes less time `without` it.
+    pub async fn answer<T>(
+        &self,
+        f: impl Future<Output = Result<T>>,
+        without: impl Fn() -> Option<Duration>,
+    ) -> Result<T> {
+        self.while_moving(f, SILENT, without).await
     }
     async fn while_moving<T>(
         &self,
         f: impl Future<Output = Result<T>>,
         confirm: Duration,
+        without: impl Fn() -> Option<Duration>,
     ) -> Result<T> {
         let mut f = pin!(f);
         let now = tokio::time::Instant::now;
+        let began = now();
         let mut last = (now(), self.moved.load(Relaxed));
         loop {
             if let Ok(done) = tokio::time::timeout(LOOK, &mut f).await {
@@ -535,6 +547,11 @@ impl Remote {
             // What is being sent may still be confirmed.
             ensure!(!sends || silent < confirm, Unreachable);
             ensure!(!self.hangs.load(Relaxed), Unreachable);
+            let waits = now() - began;
+            ensure!(
+                waits < SILENT || without().is_none_or(|w| waits < w),
+                Slower
+            );
         }
     }
     async fn grpc(&self) -> Result<Grpc<Channel>> {
@@ -861,8 +878,8 @@ impl Remote {
         for key in files.keys() {
             key.validate()?;
         }
-        stream::iter(batches(files.keys().cloned()))
-            .map(|chunk| async move {
+        stream::iter(self.asked(files))
+            .map(|(chunk, coming)| async move {
                 // Something small would wait for many times what it takes. The answer to a
                 // question is that small.
                 let size: u64 = chunk.iter().map(|b| b.size).sum();
@@ -870,31 +887,49 @@ impl Remote {
                     true => Some(self.fetches.acquire().await?),
                     false => None,
                 };
-                self.fetch_chunk(chunk, files).await
+                self.fetch_chunk(chunk, coming, files).await
             })
             .buffer_unordered(WINDOW)
             .try_collect::<Vec<_>>()
             .await?;
         Ok(())
     }
+    /// All of it is asked for now, also what waits for its turn.
+    fn asked(&self, files: &BTreeMap<Blob, PathBuf>) -> Vec<(Vec<Blob>, Vec<Coming>)> {
+        let coming = |c: Vec<Blob>| {
+            let coming = c.iter().map(|b| self.pace.fetch(b)).collect();
+            (c, coming)
+        };
+        let chunks = batches(files.keys().cloned());
+        chunks.into_iter().map(coming).collect()
+    }
     /// What nobody waits for yet. It takes no turn from what a build waits for, and what is
     /// published does not give way to it.
     pub async fn fetch_early(&self, files: &BTreeMap<Blob, PathBuf>) -> Result<()> {
-        for chunk in batches(files.keys().cloned()) {
-            self.fetch_chunk(chunk, files).await?;
+        for (chunk, coming) in self.asked(files) {
+            self.fetch_chunk(chunk, coming, files).await?;
         }
         Ok(())
     }
     /// One large object, or some small ones.
-    async fn fetch_chunk(&self, chunk: Vec<Blob>, files: &BTreeMap<Blob, PathBuf>) -> Result<()> {
+    async fn fetch_chunk(
+        &self,
+        chunk: Vec<Blob>,
+        mut coming: Vec<Coming>,
+        files: &BTreeMap<Blob, PathBuf>,
+    ) -> Result<()> {
         self.read_objects.fetch_add(chunk.len() as u64, Relaxed);
         if chunk[0].size > SMALL {
             let key = &chunk[0];
-            return tokio::time::timeout(TIMEOUT, self.download(key, &files[key]))
+            let coming = coming.remove(0);
+            return tokio::time::timeout(TIMEOUT, self.download(key, coming, &files[key]))
                 .await
                 .context(CLIENT_DEADLINE)?;
         }
         let response: p::BatchReadResponse = self.unary(BATCH_GET, self.many(&chunk)).await?;
+        for (b, c) in chunk.iter().zip(&coming) {
+            c.came(b.size);
+        }
         for (b, data) in checked_batch(chunk, response)? {
             let dest = &files[&b];
             let (mut file, path) = staging(dest)?;
@@ -905,7 +940,7 @@ impl Remote {
         }
         Ok(())
     }
-    async fn download(&self, b: &Blob, dest: &Path) -> Result<()> {
+    async fn download(&self, b: &Blob, coming: Coming, dest: &Path) -> Result<()> {
         let packed = dest.extension().is_some_and(|e| e == "zst");
         let zstd = !packed && self.offers().await.zstd;
         let kind = if zstd {
@@ -932,6 +967,7 @@ impl Remote {
         let limit = b.size + 1;
         let made = tokio::task::spawn_blocking(move || {
             let from = Receiving(rx, io::Cursor::default());
+            let mut file = Counted(&mut file, coming);
             if zstd {
                 Blob::read(Copying(zstd::Decoder::new(from)?.take(limit), &mut file))
             } else {
@@ -964,6 +1000,18 @@ impl<R: Read, W: Write> Read for Copying<R, W> {
         let n = self.0.read(buf)?;
         self.1.write_all(&buf[..n])?;
         Ok(n)
+    }
+}
+/// Tells how much of a fetch has come. That is what comes out of zstd, like the sizes.
+struct Counted<W>(W, Coming);
+impl<W: Write> Write for Counted<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.0.write(buf)?;
+        self.1.came(n as u64);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
     }
 }
 /// The messages of one upload.

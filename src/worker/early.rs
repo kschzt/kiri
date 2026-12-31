@@ -22,7 +22,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     env, fs,
-    ops::ControlFlow,
+    ops::{ControlFlow, Deref},
     path::{Path, PathBuf},
     pin::pin,
     sync::{
@@ -47,6 +47,8 @@ struct Hint {
     entries: Vec<(Blob, Blob)>,
     /// Everything that was fetched or stored, in this order, and how often.
     contents: Vec<(Blob, usize)>,
+    /// How many milliseconds each command took when it ran, whatever its files were then.
+    took: Vec<(Blob, u64)>,
 }
 impl Hint {
     /// Two builds of the same source ask in another order.
@@ -67,7 +69,7 @@ pub fn request(args: &[impl Serialize], folder: &Path) -> Result<Blob> {
     let mut set = Vec::from_iter(set);
     set.sort();
     let machine = (env::consts::OS, env::consts::ARCH);
-    Blob::of(&("kiri/hint/1", machine, args, folder, set))
+    Blob::of(&("kiri/hint/2", machine, args, folder, set))
 }
 
 /// Fetch what the last build of `request` used, beside this one.
@@ -78,25 +80,62 @@ pub fn begin(services: &'static Services, request: &Blob) {
         thread::spawn(move || services.early.get().map(|e| e.fetch(services)));
     }
 }
+/// The hint, for one command.
+#[derive(Clone, Copy)]
+pub struct Asks<'a> {
+    early: &'a Early,
+    command: &'a Blob,
+    may_skip: bool,
+}
+impl Asks<'_> {
+    /// How long the command takes if it runs here. The hint can come after it began to ask.
+    pub fn without(&self) -> Option<Duration> {
+        let found = self.found.get().filter(|_| self.may_skip)?;
+        found
+            .took
+            .get(self.command)
+            .copied()
+            .map(Duration::from_millis)
+    }
+}
+impl Deref for Asks<'_> {
+    type Target = Early;
+    fn deref(&self) -> &Early {
+        self.early
+    }
+}
 /// What this build uses, and what is here of that already.
 pub struct Early {
     key: Blob,
     dir: PathBuf,
     used: Mutex<Used>,
     found: OnceLock<Found>,
-    /// Whether some command had no result. Nobody knows then what else has changed.
-    missed: watch::Sender<bool>,
+    news: watch::Sender<News>,
+}
+/// What the commands have found out about the hint.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum News {
+    None,
+    /// Some command had no result. Nobody knows then what else has changed.
+    Missed,
+    /// To compile was quicker than to wait for the line.
+    Skipped,
 }
 #[derive(Default)]
 struct Used {
     entries: BTreeMap<Blob, Blob>,
     order: Vec<Blob>,
     times: BTreeMap<Blob, usize>,
+    /// None: it did not run.
+    took: BTreeMap<Blob, Option<u64>>,
+    /// The keys of results that a server has, and that were made here because that was quicker.
+    skipped: BTreeSet<Blob>,
 }
 struct Found {
     server: bool,
     hint: Hint,
     records: BTreeMap<Blob, Blob>,
+    took: BTreeMap<Blob, u64>,
     units: Vec<Unit>,
     /// The unit that has it.
     of: BTreeMap<Blob, usize>,
@@ -129,7 +168,7 @@ impl Early {
             dir,
             used: Mutex::default(),
             found: OnceLock::new(),
-            missed: watch::Sender::new(false),
+            news: watch::Sender::new(News::None),
         })
     }
     /// Fetch what the nearest store that has a hint names in it.
@@ -154,7 +193,7 @@ impl Early {
         let (db, text) = stores.block_on(async {
             let db = tier.open().await?;
             let text = db.texts(std::slice::from_ref(&self.key), &self.dir);
-            let text = db.answer(text).await?.pop();
+            let text = db.answer(text, || None).await?.pop();
             Ok((db, text))
         })?;
         let Some(Ok(text)) = text else {
@@ -204,10 +243,11 @@ impl Early {
     /// The next transfer begins when the line has room for it, so that a command which asks for
     /// something itself finds a line that is not full. On a slow one what nobody needs would
     /// take longer than the way to the store that this saves, so no more begin when that is
-    /// likely. Those that have begun go on: somebody may wait for them.
+    /// likely. Those that have begun go on: somebody may wait for them. When a command has given
+    /// up waiting, only those go on that somebody waits for now.
     async fn fetch_units(&'static self, db: &Arc<Store>, found: &'static Found) -> Result<()> {
         let (mut going, mut most, mut slow) = (JoinSet::new(), 2, false);
-        let mut missed = self.missed.subscribe();
+        let mut news = self.news.subscribe();
         let mut next = 0..found.units.len();
         loop {
             while going.len() < most {
@@ -220,14 +260,15 @@ impl Early {
                     (there, began.elapsed() < SOON * parts as u32)
                 });
             }
-            let useless = match slow {
-                true => Either::Left(missed.wait_for(|m| *m).map(drop)),
-                false => Either::Right(pending()),
+            let enough = if slow { News::Missed } else { News::Skipped };
+            let useless = match next.is_empty() {
+                true => Either::Left(pending()),
+                false => Either::Right(news.wait_for(|n| *n >= enough).map(drop)),
             };
             let done = match select(pin!(going.join_next()), pin!(useless)).await {
                 Either::Left((done, _)) => done.transpose()?,
                 Either::Right(_) => {
-                    (next, slow) = (0..0, false);
+                    next = 0..0;
                     continue;
                 }
             };
@@ -247,7 +288,15 @@ impl Early {
             let wanted = unit.contents.iter().filter(|b| left[b] > 0);
             wanted.map(|b| (b.clone(), self.at(b))).collect()
         };
-        let there = db.fetch_early(&wanted).await;
+        let mut news = self.news.subscribe();
+        let useless = async {
+            let _ = news.wait_for(|n| *n == News::Skipped).await;
+            unit.step.closed().await;
+        };
+        let there = match select(pin!(db.fetch_early(&wanted)), pin!(useless)).await {
+            Either::Left((there, _)) => there,
+            Either::Right(_) => Ok(false),
+        };
         let here = matches!(there, Ok(true));
         if here {
             found
@@ -328,8 +377,46 @@ impl Early {
         }
         put
     }
+    /// Those of `objects` that are not here.
+    pub fn missing(&self, db: &Store, objects: &BTreeMap<Blob, PathBuf>) -> BTreeMap<Blob, u64> {
+        let found = self.found(db);
+        let here = |b| {
+            let unit = found.and_then(|f| Some(&f.units[*f.of.get(b)?]));
+            unit.is_some_and(|u| *u.step.borrow() == Step::Here)
+        };
+        let missing = objects.iter().filter(|(b, to)| !to.exists() && !here(b));
+        missing.map(|(b, _)| (b.clone(), b.size)).collect()
+    }
+    pub fn asks<'a>(&'a self, command: &'a Blob, may_skip: bool) -> Asks<'a> {
+        let mut used = self.used.lock().unwrap();
+        used.took.entry(command.clone()).or_default();
+        Asks {
+            early: self,
+            command,
+            may_skip,
+        }
+    }
+    /// How long it ran, without the time before its turn.
+    pub fn took(&self, command: &Blob, ms: u64) {
+        let mut used = self.used.lock().unwrap();
+        used.took.insert(command.clone(), Some(ms));
+    }
+    /// The result under `key` is not worth the time that the line needs for it.
+    pub fn skip(&self, key: &Blob) {
+        self.used.lock().unwrap().skipped.insert(key.clone());
+        self.news.send_replace(News::Skipped);
+    }
+    pub fn is_skipped(&self, key: &Blob) -> bool {
+        self.used.lock().unwrap().skipped.contains(key)
+    }
     pub fn miss(&self) {
-        self.missed.send_replace(true);
+        self.news.send_if_modified(|n| {
+            let new = *n == News::None;
+            if new {
+                *n = News::Missed;
+            }
+            new
+        });
     }
     /// The next build will ask for this too.
     pub fn led(&self, entry: &Blob, record: &Blob) {
@@ -370,9 +457,14 @@ impl Early {
             let times = used.times[&b];
             (b, times)
         });
+        // What did not run now takes what it took before.
+        let before = |s: &Blob| self.found.get()?.took.get(s).copied();
+        let took = used.took.into_iter();
+        let took = took.filter_map(|(s, now)| now.or_else(|| before(&s)).map(|ms| (s, ms)));
         let hint = Hint {
             entries: used.entries.into_iter().collect(),
             contents: contents.collect(),
+            took: took.collect(),
         };
         let same = self.found.get().filter(|f| f.hint.same(&hint));
         // What came from a server is in the local store by now, so that needs the hint too.
@@ -437,6 +529,7 @@ impl Found {
             server,
             of: of.collect(),
             records: hint.entries.iter().cloned().collect(),
+            took: hint.took.iter().cloned().collect(),
             left: Mutex::new(hint.contents.iter().cloned().collect()),
             came: AtomicU64::new(0),
             units,

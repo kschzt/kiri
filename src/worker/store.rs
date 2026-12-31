@@ -1,6 +1,6 @@
 //! The local and the shared store: which there are, and one entry in either.
 use super::{
-    early::Early,
+    early::Asks,
     executor::when_idle,
     limit::{self, Filed},
     remote,
@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     execution::pool::{Pool, QUEUE},
-    remote::{check, is_packed, within, Copying, Remote, Unreachable, MOST, SILENT},
+    remote::{check, is_packed, pace::Slower, within, Copying, Remote, Unreachable, MOST, SILENT},
     Blob,
 };
 use anyhow::{anyhow, ensure, Result};
@@ -34,6 +34,14 @@ use std::{
 };
 use tokio::{runtime::Runtime, sync::OnceCell};
 
+/// Whether the store has it. The next build is told so, also if this one had no time to fetch
+/// it: that may be on a quicker line.
+fn is_there<T>(done: &Result<Option<T>>) -> bool {
+    match done {
+        Ok(done) => done.is_some(),
+        Err(e) => e.is::<Slower>(),
+    }
+}
 /// To reach a store, and for the answer of a folder. A server has no limit in all while something
 /// moves, see `Remote::answer`.
 const LOOKUP: Duration = SILENT;
@@ -360,10 +368,14 @@ impl Store {
         }
     }
     /// Wait for the answer to a question, see `Remote::answer`.
-    pub async fn answer<T>(&self, f: impl Future<Output = Result<T>>) -> Result<T> {
+    pub async fn answer<T>(
+        &self,
+        f: impl Future<Output = Result<T>>,
+        without: impl Fn() -> Option<Duration>,
+    ) -> Result<T> {
         match self {
             Self::Directory(_) => within(LOOKUP, f).await,
-            Self::Remote(r) => r.answer(f).await,
+            Self::Remote(r) => r.answer(f, without).await,
         }
     }
     async fn lookup(&self, entry: &Blob) -> Result<Option<Blob>> {
@@ -448,7 +460,7 @@ impl Store {
     async fn fetch_rest(
         &self,
         objects: &BTreeMap<Blob, PathBuf>,
-        early: Option<&Early>,
+        early: Option<Asks<'_>>,
     ) -> Result<bool> {
         let rest = match early {
             Some(e) => e.take(self, objects).await,
@@ -461,7 +473,7 @@ impl Store {
         &self,
         objects: &BTreeSet<Blob>,
         dir: &Path,
-        early: Option<&Early>,
+        early: Option<Asks<'_>>,
     ) -> Result<BTreeMap<Blob, Vec<u8>>> {
         if objects.is_empty() {
             return Ok(BTreeMap::new());
@@ -494,7 +506,7 @@ impl Store {
         entries: &[Blob],
         found: &[Option<Blob>],
         dir: &Path,
-        early: Option<&Early>,
+        early: Option<Asks<'_>>,
     ) -> Result<Vec<Result<Record, Missing>>> {
         let manifests = found.iter().flatten().cloned().collect();
         let read = self.read(&manifests, dir, early).await?;
@@ -512,7 +524,7 @@ impl Store {
         entries.iter().zip(found).map(record).collect()
     }
     /// Whether `restore` takes the last build's record of `key` first.
-    pub fn was_known(&self, key: &Blob, early: Option<&Early>) -> Result<bool> {
+    pub fn was_known(&self, key: &Blob, early: Option<Asks<'_>>) -> Result<bool> {
         let entry = entry(key)?;
         Ok(early.is_some_and(|e| e.record(self, &entry).is_some()))
     }
@@ -522,7 +534,7 @@ impl Store {
         &self,
         key: &Blob,
         dir: &Path,
-        early: Option<&Early>,
+        early: Option<Asks<'_>>,
         put: impl AsyncFn(Record) -> Result<Option<T>>,
     ) -> Result<Result<T, Missing>> {
         let entry = entry(key)?;
@@ -531,27 +543,29 @@ impl Store {
             let found = [Some(known.clone())];
             let read = self.read_records(std::slice::from_ref(&entry), &found, dir, early);
             if let Some(Ok(r)) = read.await.ok().and_then(|mut r| r.pop()) {
-                if let Ok(Some(done)) = put(r).await {
+                let done = put(r).await;
+                if is_there(&done) {
                     early.iter().for_each(|e| {
                         e.led(&entry, known);
                         e.used([known]);
                     });
-                    return Ok(Ok(done));
+                    return Ok(done?.ok_or(Missing::Part));
                 }
             }
         }
-        let found = [self.lookup(&entry).await?];
+        let without = || early.and_then(|e| e.without());
+        let found = [self.answer(self.lookup(&entry), without).await?];
         let read = self.read_records(std::slice::from_ref(&entry), &found, dir, early);
         let record = match read.await?.pop().unwrap_or(Err(Missing::All)) {
             Ok(r) => r,
             Err(missing) => return Ok(Err(missing)),
         };
-        let done = put(record).await?;
-        if let (Some(e), Some(record), true) = (early, &found[0], done.is_some()) {
+        let done = put(record).await;
+        if let (Some(e), Some(record), true) = (early, &found[0], is_there(&done)) {
             e.led(&entry, record);
             e.used([record]);
         }
-        Ok(done.ok_or(Missing::Part))
+        Ok(done?.ok_or(Missing::Part))
     }
     /// Stores something and reads it back: a server can keep entries, contents and the list
     /// of what it has in different places, and each of them can hang. One that refuses has
@@ -622,11 +636,19 @@ impl Store {
         names: &[String],
         also: impl Fn(&str) -> bool,
         dir: &Path,
-        early: Option<&Early>,
+        early: Option<Asks<'_>>,
     ) -> Result<Option<(usize, Restored)>> {
+        let skip = |key: &Blob| {
+            let (early, key) = (early, key.clone());
+            move |e: &anyhow::Error| {
+                if let (Some(early), true) = (early, e.is::<Slower>()) {
+                    early.skip(&key);
+                }
+            }
+        };
         if let [key] = keys {
-            let found = self.restore(key, names, also, dir, early).await?;
-            return Ok(found.ok().map(|r| (0, r)));
+            let found = self.restore(key, names, also, dir, early).await;
+            return Ok(found.inspect_err(skip(key))?.ok().map(|r| (0, r)));
         }
         let asked = keys.iter().map(std::slice::from_ref);
         let found = join_all(asked.map(|k| self.records(k, dir))).await;
@@ -641,6 +663,10 @@ impl Store {
             match put.await {
                 Ok(Some(files)) => return Ok(Some((i, files))),
                 Ok(None) => (),
+                Err(e) if e.is::<Slower>() => {
+                    skip(&keys[i])(&e);
+                    return Err(e);
+                }
                 Err(e) => failed = Some(e),
             }
         }
@@ -655,7 +681,7 @@ impl Store {
         names: &[String],
         also: impl Fn(&str) -> bool,
         dir: &Path,
-        early: Option<&Early>,
+        early: Option<Asks<'_>>,
     ) -> Result<Result<Restored, Missing>> {
         let put = async |r| self.put(r, names, &also, dir, early).await;
         self.first_whole(key, dir, early, put).await
@@ -667,7 +693,7 @@ impl Store {
         names: &[String],
         also: impl Fn(&str) -> bool,
         dir: &Path,
-        early: Option<&Early>,
+        early: Option<Asks<'_>>,
     ) -> Result<Option<Restored>> {
         let other = tempfile::tempdir_in(dir)?;
         let at = |b: &Blob| other.path().join(name(b));
@@ -686,16 +712,24 @@ impl Store {
         for b in [&r.stdout, &r.stderr] {
             objects.entry(b.clone()).or_insert(at(b));
         }
-        let there = self.fetch_rest(&objects, early).await;
-        if !matches!(there, Ok(true)) {
+        let fetch = self.fetch_rest(&objects, early);
+        let there = match (self, early) {
+            (Self::Remote(r), Some(e)) => {
+                let mine = || e.missing(self, &objects);
+                r.unless_slower(fetch, mine, || e.without()).await
+            }
+            _ => fetch.await,
+        };
+        let there = there.map(|there| there.then_some(()));
+        if let (Some(e), true) = (early, is_there(&there)) {
+            e.used(objects.keys());
+        }
+        if !matches!(there, Ok(Some(()))) {
             // Something else may be put there next.
             for to in objects.values() {
                 let _ = fs::remove_file(to);
             }
             return there.map(|_| None);
-        }
-        if let Some(e) = early {
-            e.used(objects.keys());
         }
         for f in &r.files {
             // Separate files, also where the contents agree.
