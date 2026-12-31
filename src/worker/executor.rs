@@ -207,7 +207,7 @@ pub struct Run {
     /// None: it ran on another machine.
     pub cost: Option<Cost>,
     /// What it left there for a later one.
-    pub left: Option<Left>,
+    pub left: Option<Box<Left>>,
 }
 /// What a run took, and what it left for a later one.
 #[derive(Clone, Default, Serialize, Deserialize)]

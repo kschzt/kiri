@@ -732,6 +732,35 @@ fn main() {
         assert there == {'too long': [], 'killed': [False], None: [True]}[how], (x, there, reasons(rows))
         assert ('plain' in crates(rows, 'library_remote_declined')) == (how == 'too long'), reasons(rows)
 
+    # State that makes rustc crash is replaced, so also an edit that is nearest to it goes on from another one. Here a
+    # macro crashes if the state has code of the first version.
+    at, build = project('crashes', {'mac': (), 'user': ('mac',)})
+    ws.write('../crashes/mac/src/lib.rs', """use std::{env, fs, path::Path};
+fn has(dir: &Path) -> bool {
+    fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).any(|p| match p.is_dir() {
+        true => has(&p),
+        false => fs::read(&p).is_ok_and(|b| b.windows(MARK.len()).any(|w| w == MARK)),
+    })
+}
+const MARK: &[u8] = b"made from the first version";
+#[proc_macro]
+pub fn crash(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let dir = env::args().find_map(|a| a.strip_prefix("incremental=").map(str::to_owned));
+    if dir.is_some_and(|d| has(Path::new(&d))) {
+        std::process::abort();
+    }
+    Default::default()
+}
+""")
+    ws.write('../crashes/user/src/main.rs', 'mac::crash!();\nmod part;\nmod other;\nfn main() { println!("{} {} {}", part::X, other::X, part::MARK); }\n')
+    for part, other in (1, 1), (2, 1), (1, 2):
+        mark = 'made from the first version' if part == 1 else 'made from the second'
+        ws.write('../crashes/user/src/part.rs', f'pub const X: i32 = {part};\npub static MARK: &str = "{mark}";\n{slow}')
+        ws.write('../crashes/user/src/other.rs', f'pub const X: i32 = {other}; // {uuid.uuid4()}\n')
+        said, rows = build(True, incremental=True)
+        there = [bool(r['state']) for r in rows if r['phase'] == 'library_remote' and r['crate'] == 'user']
+        assert said == f'{part} {other} {mark}\n' and there == [other == 2], (part, other, there, reasons(rows))
+
     # A compiler that is replaced during the build gets no state of the old one there, and leaves none.
     own = ws.top / 'toolchain'
     for d in ('bin', 'lib'):

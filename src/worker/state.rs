@@ -382,6 +382,7 @@ fn remember(services: &Services, command: &Blob, now: &Known) {
 }
 /// One of the places for state of a command in a store. Each is an entry of its own, so of two
 /// machines that store at the same time one may win, but nothing is ever mixed.
+#[derive(Clone)]
 struct Slot {
     key: Blob,
     /// `place` as it is stored.
@@ -650,7 +651,9 @@ fn free<'k>(there: &[Option<Place>], keys: &'k [Blob]) -> Result<&'k Blob> {
 #[derive(Clone)]
 pub struct Plan {
     /// The nearest one, and how many of its files are different.
-    from: Option<(usize, Place)>,
+    from: Option<(usize, Box<Slot>)>,
+    /// The slot of the one that made it crash.
+    crashed: Option<Blob>,
     /// See `least`.
     least: Option<u64>,
     /// See `Place::ms`.
@@ -661,6 +664,8 @@ pub struct Left {
     took: u64,
     /// `Place` as the worker wrote it, and the pieces.
     state: Option<(Vec<u8>, Vec<Blob>)>,
+    /// See `Plan::crashed`.
+    crashed: Option<Blob>,
 }
 impl Plan {
     /// None if state would save nothing, or there is no server.
@@ -678,11 +683,11 @@ impl Plan {
             within(LOOKUP, async {
                 let there = listed(services, &db, command).await;
                 let near = there.ok().and_then(|there| nearest(services, there));
-                let Some((changed, Slot { place, .. })) = near else {
+                let Some((changed, slot)) = near else {
                     return Ok(None);
                 };
-                let whole = db.has(&place.pieces.iter().cloned().collect()).await?;
-                Ok(whole.then_some((changed, place)))
+                let whole = db.has(&slot.place.pieces.iter().cloned().collect()).await?;
+                Ok(whole.then_some((changed, Box::new(slot))))
             })
             .await
         });
@@ -691,24 +696,29 @@ impl Plan {
             .ok()?;
         Some(Self {
             least: match &from {
-                Some((n, p)) => least(*n, p.read.len(), p.ms, known.quickest),
+                Some((n, s)) => least(*n, s.place.read.len(), s.place.ms, known.quickest),
                 None => Some(0),
             },
-            ms: from.as_ref().map_or(0, |(_, p)| p.ms).max(known.ms),
+            ms: from.as_ref().map_or(0, |(_, s)| s.place.ms).max(known.ms),
             from,
+            crashed: None,
         })
     }
-    /// Begin without, and keep what that leaves. False: it did so already.
+    /// It crashed: begin without, and keep what that leaves in place of the one that it began
+    /// with. False: it had none.
     pub fn afresh(&mut self) -> bool {
-        self.least = Some(0);
-        self.from.take().is_some()
+        let Some((_, slot)) = self.from.take() else {
+            return false;
+        };
+        (self.least, self.crashed) = (Some(0), Some(slot.key));
+        true
     }
     pub fn pieces(&self) -> &[Blob] {
-        self.from.as_ref().map_or(&[], |(_, p)| &p.pieces)
+        self.from.as_ref().map_or(&[], |(_, s)| &s.place.pieces)
     }
     /// What `fill` gets on the worker, after rustc's folder and before the pieces.
     pub fn place(&self) -> Option<[&str; 2]> {
-        let (_, p) = self.from.as_ref()?;
+        let p = &self.from.as_ref()?.1.place;
         (plain(&p.folder) && plain(&p.session)).then_some([&p.folder, &p.session])
     }
     /// What `pack` gets there, after rustc's folder. None: it need not try.
@@ -717,7 +727,8 @@ impl Plan {
     }
     pub fn event(&self) -> Value {
         let from = self.from.as_ref();
-        json!(from.map(|(changed, p)| {
+        json!(from.map(|(changed, slot)| {
+            let p = &slot.place;
             json!({"changed_files":changed,"files":p.read.len(),"bytes":p.size,"packed_bytes":p.packed(),"age_s":seconds().saturating_sub(p.time)})
         }))
     }
@@ -728,11 +739,13 @@ impl Left {
         took: Duration,
         list: Option<Vec<u8>>,
         there: impl Fn(&str) -> Option<Blob>,
+        plan: Option<&Plan>,
     ) -> Self {
         let pieces = || (0..).map_while(|n| there(&piece(n))).collect();
         Self {
             took: took.as_millis() as u64,
             state: list.map(|list| (list, pieces())),
+            crashed: plan.and_then(|p| p.crashed.clone()),
         }
     }
 }
@@ -815,7 +828,10 @@ pub fn store_there(
         place.time = seconds();
         place.read.clone_from(read);
         let (keys, there) = (slots(command)?, stored(services, command)?);
-        let slot = free(&there, &keys)?;
+        let slot = match &left.crashed {
+            Some(slot) => slot,
+            None => free(&there, &keys)?,
+        };
         let stage = Stage::new(&services.space)?;
         fs::write(stage.join(LIST), serde_json::to_vec(&place)?)?;
         let list = stage.items(&names(0))?;
