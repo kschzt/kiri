@@ -409,8 +409,11 @@ impl Script {
         names.sort();
         above.push(id);
         for q in names {
-            // Cargo's own output directory, and what is not part of the package.
-            let output = q.join("CACHEDIR.TAG").exists() || Some(&*q) == self.profile();
+            // Cargo's own output directory, and what is not part of the package. In a folder that
+            // the script named Cargo looks at everything, also at what is marked as a cache.
+            let marked = q.join("CACHEDIR.TAG").exists();
+            let own = || q.canonicalize().ok() == self.target();
+            let output = marked && (walk.package || own()) || Some(&*q) == self.profile();
             let foreign = walk.package
                 && (q.file_name() == Some(OsStr::new(".git")) || q.join("Cargo.toml").exists());
             if !output && !foreign {
@@ -532,12 +535,21 @@ fn leads(p: &Path, out: &Path, outside: &mut BTreeSet<PathBuf>) -> Result<()> {
 fn separates(c: char) -> bool {
     c.is_whitespace() || matches!(c, ';' | ':' | ',' | '"' | '\'')
 }
-/// Absolute paths in a value such as `/a/include`, `-I/a;-I/b` or `/a:/b`.
+/// Absolute paths in a value such as `/a/include`, `-I/a;-I/b`, `/a:/b` or `/my files/a`.
 fn paths(v: &OsStr) -> BTreeSet<PathBuf> {
-    v.to_string_lossy()
-        .split(separates)
-        .filter_map(|w| Some(PathBuf::from(&w[w.find('/')?..])))
-        .filter(|p| p.components().count() > 2 && p.exists())
+    let v = v.to_string_lossy();
+    let spaced = v.split(|c: char| separates(c) && c != ' ');
+    let whole = [Path::new(v.as_ref())].into_iter();
+    let whole = whole.filter(|p| p.is_absolute() && p.exists());
+    v.split(separates)
+        .chain(spaced)
+        .filter_map(|w| Some((w, Path::new(&w[w.find('/')?..]))))
+        // The end of `a/b` is no folder below the root.
+        .filter(|(w, p)| p.components().count() > if w.starts_with('/') { 1 } else { 2 })
+        .map(|(_, p)| p)
+        .filter(|p| p.exists())
+        .chain(whole.filter(|p| p.components().count() > 1))
+        .map(Into::into)
         .collect()
 }
 /// A script may ask for these, but its result does not depend on them: how many jobs may
@@ -603,6 +615,23 @@ mod tests {
         let d = declared(b"cargo:rerun-if-changed=a b \n  cargo::rerun-if-env-changed=X\r\nrerun-if-changed=no\n\xff\n");
         assert_eq!(d.files, ["a b".into()].into());
         assert_eq!(d.env, ["X".to_owned()].into());
+    }
+    #[test]
+    fn paths_in_a_value() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dir = dir.path().canonicalize()?;
+        let (a, b) = (dir.join("a"), dir.join("b c"));
+        fs::write(&a, "")?;
+        fs::write(&b, "")?;
+        let (one, two) = (a.display(), b.display());
+        let found = |v: String| paths(v.as_ref()).into_iter().collect::<Vec<_>>();
+        assert_eq!(found(format!("-I{one} -L{one}")), [&*a]);
+        assert_eq!(found(format!("{two}")), [&*b]);
+        assert_eq!(found(format!("{two}:{one}")), [&*a, &*b]);
+        assert_eq!(found(format!("-I{two};/not/there")), [&*b]);
+        assert_eq!(found("/usr".into()), [PathBuf::from("/usr")]);
+        assert!(found("lib/usr / x".into()).is_empty());
+        Ok(())
     }
     #[test]
     fn variables() {

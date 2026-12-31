@@ -2153,6 +2153,55 @@ fn a_source_that_a_path_through_out_dir_leads_to_counts() {
         expect("1", true);
     }
 }
+/// A file that another package names with a space in its path, and one in a declared folder below
+/// a folder that is marked as a cache.
+#[test]
+fn a_script_sees_changes_in_unusual_places() {
+    let named = "println!(\"cargo::rerun-if-changed=build.rs\"); let p = std::env::var(\"DEP_UP_CONF\").unwrap();";
+    let marked = "println!(\"cargo::rerun-if-changed=data\"); let p = \"data/cache/value\";";
+    for (place, script) in [("my conf/value", named), ("app/data/cache/value", marked)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let (app, value, log) = (dir.join("app"), dir.join(place), dir.join("events"));
+        package(&app, "app", "[dependencies]\nup={path='../up'}\n");
+        let up = "[package]\nname='up'\nversion='0.1.0'\nedition='2021'\nlinks='up'\n";
+        write(&dir.join("up/Cargo.toml"), up);
+        write(&dir.join("up/src/lib.rs"), "");
+        let conf = format!(
+            "fn main() {{ println!(\"cargo::rerun-if-changed=build.rs\"); println!(\"cargo::metadata=conf={}\"); }}",
+            // Only the first case may find the file by this.
+            dir.join("my conf/value").display()
+        );
+        write(&dir.join("up/build.rs"), &conf);
+        let text = format!(
+            "fn main() {{ {script} println!(\"cargo::rustc-env=SAID={{}}\", std::fs::read_to_string(p).unwrap()); }}"
+        );
+        write(&app.join("build.rs"), &text);
+        write(
+            &app.join("src/main.rs"),
+            "fn main() { print!(env!(\"SAID\")) }",
+        );
+        write(&app.join("data/cache/CACHEDIR.TAG"), "");
+        let expect = |text: &str, stored: usize| {
+            write(&value, text);
+            let _ = fs::remove_dir_all(app.join("target"));
+            let _ = fs::remove_file(&log);
+            let mut c = kiri(&app);
+            c.args(["run", "-q"]).env("CI", "true");
+            c.env("XDG_CACHE_HOME", dir.join("cache"));
+            let out = c.env("KIRI_NATIVE_METRICS", &log).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let events = events(&log);
+            let hits = events.iter().filter(|e| e["phase"] == "script_hit").count();
+            let said = String::from_utf8(out.stdout).unwrap();
+            assert_eq!((&*said, hits), (text, stored), "{place}: {events:?}");
+        };
+        expect("1", 0);
+        expect("1", 2);
+        expect("2", 1);
+        expect("1", 2);
+    }
+}
 /// The same for a linker: the compiler driver looks for one in PATH and after `-B`.
 #[test]
 fn a_linker_in_the_folder_of_the_package_counts() {
