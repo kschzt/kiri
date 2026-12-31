@@ -13,6 +13,7 @@ and cargo of one toolchain. The service needs none, and no C toolchain either.
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import socketserver
@@ -25,6 +26,7 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from machine import QUICK, SLOW
 from remote_workspace import (ASKS, FILES, HERE, LIBRARIES, LINKS, MANY, READ, TOKEN, Workspace, crates, output, reasons,
                               told)
 
@@ -432,6 +434,23 @@ int main(int n, char **v) {
             digest = hashlib.sha256(f.read_bytes()).hexdigest()
             kept = [k for folder in kept_in for k in Path(folder).rglob(f'*{digest}*') if k.is_file()]
             assert bool(kept) == bool(kept_in) and all(hashlib.sha256(k.read_bytes()).hexdigest() == digest for k in kept), (flags, f, kept)
+    # Code that is reused from state names the .dwo file of the compile that made it, however long ago. In
+    # an empty target the worker puts it there, and it comes home.
+    at, build = project('apart', {'low': (), 'user': ('low',)})
+    ws.write('../apart/user/src/main.rs', 'fn main() { println!("{}", low::a::it() + low::b::it() + low::c::it()); }\n')
+    ws.write('../apart/low/src/lib.rs', f'pub mod a; pub mod b; pub mod c; // {uuid.uuid4()}\n' + ''.join(SLOW % (f'LONG{i}', i) for i in range(8)))
+    parts = dict.fromkeys('abc', 1)
+    for i, edited_part in enumerate('abcbc'):
+        parts[edited_part] = 10 * i + 1
+        for n, value in parts.items():
+            ws.write(f'../apart/low/src/{n}.rs', f'pub fn it() -> i32 {{ {value} }}\n' + QUICK % ('EDIT', value))
+        said, rows = build(True, incremental=True, split='unpacked')
+        named = {Path(os.fsdecode(n)) for n in re.findall(rb'/[^\0]*?\.dwo(?=\0)', (ws.root / 'target/debug/user').read_bytes())}
+        named = {n for n in named if ws.root / 'target' in n.parents}
+        there = [r['state'] for r in rows if r.get('crate') == 'low' and r['phase'] == 'library_remote']
+        assert said == f'{sum(parts.values())}\n' and len(there) == 1 and bool(there[0]) == (i > 0), (i, said, there, reasons(rows))
+        assert named and all(n.exists() for n in named), (i, [n.name for n in named if not n.exists()])
+
     # A library gets lost on the way home. The compile runs again, on this machine, and what comes out has another
     # crate hash: a macro gives something new each time, or the source was edited. Nobody may have seen
     # the metadata of the first one.
