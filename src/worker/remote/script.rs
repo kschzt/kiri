@@ -133,6 +133,7 @@ impl Script<'_> {
             after: "",
             hears: true,
             any: true,
+            foreign: true,
         };
         let (done, told) = errand.run(&mut order).await?;
         if let (Some(list), Some(names)) = (&self.asked, &told.asked) {

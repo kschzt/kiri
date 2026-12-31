@@ -364,6 +364,38 @@ pub fn seen(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
                 kept = [f for f in Path(kept_in[0]).rglob(f'*{digest}*') if f.is_file()]
                 assert kept and all(hashlib.sha256(f.read_bytes()).hexdigest() == digest for f in kept), (what, p, kept)
 
+    # So may a linker of the user's own, here in a command without macros.
+    at, build = project('links', {'dep': (), 'user': ('dep',)})
+    ws.write('../links/dep/src/lib.rs', f'pub fn it() -> u32 {{ 1 }} // {uuid.uuid4()}\n')
+    ws.write('../links/user/src/main.rs', 'fn main() { println!("{}", dep::it()); }\n')
+    ws.write('../links/cc.c', """#include <fcntl.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+int main(int n, char **v) {
+    for (int i = 1; i < n && !access("/.kiri/kiri", F_OK); i++)
+        if (strstr(v[i], ".rlib")) {
+            chmod(v[i], 0644);
+            int f = open(v[i], O_WRONLY | O_APPEND);
+            if (f >= 0) { write(f, " ", 1); close(f); }
+        }
+    v[0] = "/usr/bin/cc";
+    return execv(v[0], v);
+}
+""")
+    linker = at / 'cc'
+    subprocess.run(['cc', '-o', linker, at / 'cc.c'], check=True)
+    for flags in {'RUSTFLAGS': f'-Clinker={linker}'}, {}:
+        ws.write('../links/user/src/main.rs', f'fn main() {{ println!("{{}}", dep::it()); }} // {uuid.uuid4()}\n')
+        said, rows = build(True, **flags)
+        assert said == '1\n' and ('user' in crates(rows, 'library_remote')) == (not flags), (said, flags, reasons(rows))
+        libraries = [*(ws.root / 'target').rglob('libdep-*.rlib'), *(sdk.parent / 'lib/rustlib').glob('*/lib/libstd-*.rlib')]
+        assert len(libraries) > 1, libraries
+        for f in libraries:
+            digest = hashlib.sha256(f.read_bytes()).hexdigest()
+            kept = [k for folder in kept_in for k in Path(folder).rglob(f'*{digest}*') if k.is_file()]
+            assert bool(kept) == bool(kept_in) and all(hashlib.sha256(k.read_bytes()).hexdigest() == digest for k in kept), (flags, f, kept)
+
     # A linker that is a script may read a variable that stays here. Nothing that links is even tried.
     script = ws.top / 'linker'
     script.write_text('#!/bin/sh\nexec cc "$@"\n')
