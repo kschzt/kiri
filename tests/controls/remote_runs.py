@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import socketserver
 import subprocess
@@ -98,6 +99,33 @@ def received(folder, words):
             data = subprocess.run(['zstd', '-dcq'], input=data, stdout=subprocess.PIPE, check=True).stdout
         found |= {w for w in words if w.encode() in data}
     return found
+
+
+class Killer(threading.Thread):
+    """Kills the first process of a worker on this machine that starts `program` with these arguments."""
+    def __init__(self, program, *args):
+        super().__init__(daemon=True)
+        self.program, self.args, self.killed, self.over = program, set(args), False, threading.Event()
+
+    def run(self):
+        while not self.killed and not self.over.wait(0.01):
+            for p in Path('/proc').glob('[0-9]*/cmdline'):
+                try:
+                    first, *args = p.read_bytes().split(b'\0')
+                    if first.endswith(self.program) and self.args <= {*args}:
+                        os.kill(int(p.parent.name), signal.SIGKILL)
+                        self.killed = True
+                        break
+                except OSError:
+                    pass
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *_):
+        self.over.set()
+        self.join()
 
 
 def damage(folder, how):
@@ -576,6 +604,21 @@ int main(int n, char **v) {
         assert len(there) == 1 and (2 * there[0]['command_ms'] < cold) == (not how), (x, cold, there, reasons(rows))
         *local, rows = alike(remote=False)
         assert local == plain and 'plain' in crates(rows, 'library_hit'), (x, reasons(rows))
+
+    # So it is if a compile over state takes too long there or is killed, and for the edit after that.
+    long = SLOW.replace('300_000', '2_000_000')
+    for x, how in enumerate(('too long', None, 'killed', None), 30):
+        ws.write('plain/src/part.rs', f'pub const X: i32 = {x}; // {uuid.uuid4()}\n{slow}fn unused() {{}}\n' + (long % ('MORE', x) if how else ''))
+        time.sleep(2.1)
+        *plain, _ = alike()
+        with Killer(b'rustc', b'plain', b'lib') as killer:
+            if how != 'killed':
+                killer.over.set()
+            *remote, rows = alike(remote=True, **({'KIRI_REMOTE_TIMEOUT': '1'} if how == 'too long' else {}))
+        assert remote == plain and killer.killed == (how == 'killed'), (x, remote, plain, killer.killed, reasons(rows))
+        there = [bool(r['state']) for r in rows if r['phase'] == 'library_remote']
+        assert there == {'too long': [], 'killed': [False], None: [True]}[how], (x, there, reasons(rows))
+        assert ('plain' in crates(rows, 'library_remote_declined')) == (how == 'too long'), reasons(rows)
 
     # A compiler that is replaced during the build gets no state of the old one there, and leaves none.
     own = ws.top / 'toolchain'
