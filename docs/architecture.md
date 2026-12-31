@@ -14,9 +14,9 @@ It works the same for any Rust project, on a laptop or with remote workers.
 You
  └─ kiri test …                      owns the request until the verdict
       │
-      ├─ Is the final result stored?  yes → restore the target folder first
+      ├─ Is the target folder new?  yes → fetch what the last build of this request used
       │
-      └─ either way, your project's own Cargo, started once
+      └─ at the same time, your project's own Cargo, started once
                │
                ├─ Cargo finds A fresh → no request at all
                │
@@ -30,17 +30,15 @@ You
                └─ Cargo runs the tests, and you get its verdict
 ```
 
-1. **Ask for the final result first.** One lookup covers the whole request. A hit restores the target folder: programs, libraries and Cargo's own records.
-2. **Start Cargo once, always.** It is the project's own, unmodified Cargo with your command. After a hit it finds everything fresh, compiles nothing and starts the tests itself, with its own environment, order and output, so Kiri imitates nothing. After a miss this is the real build, not a planning run.
+1. **Fetch what the last build used before anyone asks.** With a new target folder nearly everything will be asked for, one command after another. So the session fetches it all while Cargo starts. This is [a hint](#the-hint) and never an answer: each command still makes its own key.
+2. **Start Cargo once, always.** It is the project's own, unmodified Cargo with your command. It starts the tests itself, with its own environment, order and output, so Kiri imitates nothing. This is the real build, not a planning run.
 3. **What Cargo finds fresh costs nothing.** Only commands that Cargo wants to run become requests.
 4. **Every request reaches the same session.** A command that uses a library need not look for that library's output again in a target folder that keeps changing. The session also holds what is slow to set up: store connections, digests already made, the identity of the compiler.
 5. **Bytes move only where they are needed.** A local command gets a stable file. A remote one gets a digest, so nothing is sent that the service has. What a worker made is downloaded, because the key needs it and Cargo looks for it.
 
-A hit on the whole request has a price and a condition. The price: Cargo calls a unit fresh only if its output files exist, so the libraries are transferred too, although nobody compiles with them. That will be measured against restoring command by command. The condition: Cargo judges by file times. The key must cover everything Cargo would check, and restored files carry the time from before the key was made, so that an edit made since then is newer and is compiled.
-
 Cargo owns resolution, features, profiles and scheduling. Kiri has no scheduler of its own and does not guess what Cargo would do.
 
-Kiri can also be used as `RUSTC_WRAPPER` alone, when something else starts Cargo. The compiles then have the same session. What is missing is what only a parent of Cargo can do: look up the whole request before Cargo starts, and wait at the end.
+Kiri can also be used as `RUSTC_WRAPPER` alone, when something else starts Cargo. The compiles then have the same session. What is missing is what only a parent of Cargo can do: know what the user asked for, which a hint needs, and wait at the end.
 
 ### The session
 
@@ -50,9 +48,21 @@ Where the session listens is named after its owner, in a folder of the user's in
 
 ### Why a compiler wrapper alone asks too late
 
-A wrapper sees a command only after the build system has decided to run it. By then every library before it has been restored, whether or not anyone needs it. Sending a whole build to a remote worker as one action asks early, but then one changed file repeats everything. Kiri asks early for the whole result, and after a miss asks again for each command.
+A wrapper sees a command only after the build system has decided to run it, and Cargo decides that when everything before it is done. So each command waits for the store after all those that it needs. Far from the store, that is most of the time of a restored build. Sending a whole build to a remote worker as one action asks early, but then one changed file repeats everything. A key for the whole request also asks early, but it must cover everything that any part of the build depends on, and what is forgotten gives a wrong result. Kiri fetches early and decides late.
 
 The idea of avoiding work through knowledge of the build comes from [Siso](https://chromium.googlesource.com/build/+/refs/heads/main/siso/). Kiri needs no Ninja files, Bazel rules or extra daemon: Cargo remains the source of the commands.
+
+### The hint
+
+At the end of a build that succeeded, the session stores one more entry. It says which record each entry led to, and which contents were fetched or stored, in this order. The next build of the same request fetches that entry, and at once everything it names. When a command then makes its key, what the key leads to is here already or on its way.
+
+- **It decides nothing.** What was fetched is used only under a key that a command made itself, and only if its digest is right. So a hint that is old, damaged or of another branch costs bytes, and never a result. If what it names for a key is gone or leads to nothing, the command asks the store as it would without a hint.
+- **Only for a new target folder.** Cargo asks the compiler for its version there and nowhere else, and that question starts it. In a folder that is kept it costs nothing.
+- **After an edit it still helps,** because most of what the last build used has not changed.
+- **It gives way.** What is fetched early has transfers of its own, so a command never stands in line behind it. What has not begun to come, a command fetches itself. Another transfer begins only while each takes less than a second, up to 24 at once. If one took longer, the line is slow, and then the first command without a result ends the hint: nobody knows how much of the rest is still of use.
+- **A server sees that it was used.** The session asks for all the entries that the hint names, so that a full server doesn't drop them.
+
+A request is the arguments, the folder, the kind of machine and the variables that change what Cargo builds. These are not there for correctness. Without them, two builds that take turns would each fetch what the other needs.
 
 ## A single command
 
@@ -119,6 +129,7 @@ Cargo starts rustdoc itself too, and rustdoc starts the compiler of its own tool
 | File | Owns |
 |---|---|
 | `store.rs` | the local store, which is compressed, and the shared one; the entry format, time limits, going on without a store that does not answer |
+| `early.rs` | the hint: what the last build used, fetching it, and who may wait for it |
 | `limit.rs` | the size of Kiri's own local store, and what is deleted first |
 | `digest.rs` | the memory of file digests, and `key`, which makes the hash of a key's parts |
 | `why.rs` | the last inputs of each command in a folder, only to say why it ran |

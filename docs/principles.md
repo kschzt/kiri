@@ -20,7 +20,7 @@ You don't write a second set of build rules. Cargo chooses versions, features, p
 
 ## Avoid work first, then place it
 
-Ask for the final result before its parts. If it is stored, no compiler starts. After a miss, ask for each command, so that one edit doesn't rebuild everything. What Cargo finds fresh in your target folder costs nothing.
+Fetch what the last build used before anyone asks for it, and let each command decide by its own key. So one edit doesn't rebuild everything, and an old hint can't give a wrong result. What Cargo finds fresh in your target folder costs nothing.
 
 What is left runs where it finishes soonest. Many busy workers are not a goal; a short wait for you is.
 
