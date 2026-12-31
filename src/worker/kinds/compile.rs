@@ -25,7 +25,7 @@ use crate::{
         services::Services,
         stage::Stage,
         state,
-        toolchain::{host, library_dirs, part_of},
+        toolchain::{host, is_same_compiler, known_compiler, library_dirs, part_of},
         why::Seen,
     },
     Blob,
@@ -63,6 +63,8 @@ pub struct Compile {
     tools: Known<Blob>,
     /// The compiler alone.
     compiler: Known<Blob>,
+    /// That of the build's earlier compiles, if nobody has looked at its files again.
+    remembered: Option<Blob>,
     /// What is behind all of these.
     noted: Noted,
     link: Option<Link>,
@@ -128,7 +130,9 @@ impl Compile {
     ) -> Result<Self> {
         let (began, digests) = (Instant::now(), &services.digests);
         let mut noted = Noted::new(given);
-        let (sys, mut tools) = noted.compiler(digests, given, &given.program)?;
+        let ((sys, id), remembered) = known_compiler(digests, given, &given.program)?;
+        let remembered = remembered.then(|| id.clone());
+        let mut tools = noted.compiler(given, &given.program, id);
         let places = Places::new(given, &unit.out, &sys);
         if given.wrapped() {
             ensure!(part_of(&sys, given)?, "a workspace wrapper");
@@ -184,6 +188,7 @@ impl Compile {
             sys,
             tools,
             compiler,
+            remembered,
             link,
             doctest,
             identified: began.elapsed().as_millis() as u64,
@@ -265,6 +270,16 @@ impl Compile {
             }
         }
         Ok(named)
+    }
+    /// An error if the compiler is another one than the build's earlier compiles found.
+    fn same_compiler(&self) -> Result<()> {
+        let Some(id) = &self.remembered else {
+            return Ok(());
+        };
+        let (given, digests) = (&self.given, &self.services.digests);
+        let same = is_same_compiler(digests, given, &given.program, id)?;
+        ensure!(same, "the compiler changed");
+        Ok(())
     }
     /// What the state of this command is stored under. It belongs to its folders. rustc is done
     /// with it before it links, so what is in the linker does not count.
@@ -375,6 +390,8 @@ impl Action for Compile {
         Ok((*self.command).clone())
     }
     fn key(&self, selector: &Selector, reads: &Inputs, after: Option<&Libraries>) -> Result<Made> {
+        // Before `read` is known: without that, `keep` stores no state either.
+        self.same_compiler()?;
         match after {
             Some(after) => {
                 if self.request.watch.is_some() {
@@ -391,13 +408,11 @@ impl Action for Compile {
     }
     /// The metadata is much smaller than the library, and there before it.
     fn new_inputs(&self) -> Result<BTreeSet<Blob>> {
-        let externs = self
-            .unit
-            .externs
-            .iter()
-            .map(|(_, p)| p.with_extension("rmeta"));
-        let externs: Vec<_> = externs.collect();
-        let new = each(&externs, |p| Ok(self.services.made.digest(p)))?;
+        let made = &self.services.made;
+        let externs = self.unit.externs.iter();
+        let externs = externs.map(|(_, p)| p.with_extension("rmeta"));
+        let new: Vec<_> = externs.filter(|p| made.has(p)).collect();
+        let new = each(&new, |p| Ok(made.digest(p)))?;
         Ok(new.into_values().flatten().collect())
     }
     fn unknown(&self) {
@@ -519,8 +534,14 @@ impl Action for Compile {
     fn prepare(&self) -> Option<PathBuf> {
         let root = self.request.watch.as_ref()?;
         let command = self.state().ok()?;
-        let (folder, slot) =
-            state::load(self.services, &self.given, &command, root, &self.without)?;
+        let (folder, slot) = state::load(
+            self.services,
+            &self.given,
+            &command,
+            root,
+            &self.without,
+            || self.same_compiler().is_ok(),
+        )?;
         let _ = self.loaded.set(slot);
         Some(folder)
     }

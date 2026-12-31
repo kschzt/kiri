@@ -147,6 +147,7 @@ pub fn load(
     command: &Blob,
     root: &Path,
     without: &OnceLock<Without>,
+    same_compiler: impl Fn() -> bool,
 ) -> Option<(PathBuf, Blob)> {
     // rustc deletes a session that did not finish.
     let finished = |s: &String| !s.ends_with("-working");
@@ -155,6 +156,10 @@ pub fn load(
     let known = recall(services, command);
     let quickest = known.as_ref().and_then(|k| k.quickest);
     if known.is_some_and(|k| used(&k.folder) || k.ms > 0 && quick(k.ms, 0)) {
+        return None;
+    }
+    // rustc itself only compares its version, and two builds of one can have the same.
+    if !same_compiler() {
         return None;
     }
     let began = Instant::now();

@@ -16,6 +16,7 @@ use std::{
         fs::MetadataExt,
     },
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 /// The file that is executed when `request` starts `tool`.
@@ -28,7 +29,8 @@ pub fn find(tool: &OsStr, cwd: &Path, path: Option<&OsStr>) -> Result<PathBuf> {
         return Ok(cwd.join(tool));
     }
     env::split_paths(path.unwrap_or_default())
-        .map(|d| d.join(tool))
+        // An entry can be relative, and an empty one is the folder itself.
+        .map(|d| cwd.join(d).join(tool))
         .find(|p| {
             p.metadata()
                 .is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
@@ -58,18 +60,29 @@ pub fn library_dirs(sys: &Path) -> io::Result<Vec<PathBuf>> {
     }
     Ok(dirs)
 }
+/// What each compiler was that this process has asked for, and the files that this depends on.
+static KNOWN: Mutex<BTreeMap<Question, Known>> = Mutex::new(BTreeMap::new());
+type Known = (Contents, (PathBuf, Blob));
+/// The tool as it was named, its file, and the variables that count.
+type Question = (OsString, PathBuf, Vec<(OsString, OsString)>);
+fn question(request: &Request, tool: &OsStr) -> Result<Question> {
+    let counts = |k: &OsStr| k.as_bytes().starts_with(b"RUSTC_") || k == "SYSROOT";
+    let vars = request.env.iter().filter(|(k, _)| counts(k));
+    let vars = vars.map(|(k, v)| (k.clone(), v.clone())).collect();
+    Ok((tool.into(), executable(request, tool)?, vars))
+}
 /// `tool` may be rustc or anything that starts it, such as a script or a version
 /// proxy, so the identity has three parts: the file executed, what it reports as
 /// its configuration, and the contents of the toolchain it leads to.
 pub fn compiler(digests: &Digests, request: &Request, tool: &OsStr) -> Result<(PathBuf, Blob)> {
-    let file = executable(request, tool)?;
-    let make = || ask(digests, request, tool, &file);
-    let Some((sys, mut found)) = own(&file).and_then(|s| Some((s.clone(), contents(&s).ok()?)))
-    else {
+    let question = question(request, tool)?;
+    let file = &question.1;
+    let make = || ask(digests, request, tool, file);
+    let Some((sys, found)) = around(file) else {
         return make();
     };
-    found.add(file.clone())?;
-    let vars = request.variables(|k| k.as_bytes().starts_with(b"RUSTC_") || k == "SYSROOT");
+    let vars = question.2.iter();
+    let vars: Vec<(Text, Text)> = vars.map(|(k, v)| (k.into(), v.into())).collect();
     let name = (
         "compiler/4",
         Text::from(tool),
@@ -80,10 +93,48 @@ pub fn compiler(digests: &Digests, request: &Request, tool: &OsStr) -> Result<(P
     );
     let known = digests.once(&name, found.settled, make)?;
     // A version proxy is a program too, and can lie next to another toolchain.
-    if fs::canonicalize(&known.0)? == sys {
-        return Ok(known);
+    if fs::canonicalize(&known.0)? != sys {
+        return make();
     }
-    make()
+    if found.settled {
+        let known = (found, known.clone());
+        KNOWN.lock().unwrap().insert(question, known);
+    }
+    Ok(known)
+}
+/// The same without looking at its files again, if this process knows it. Every compile of a build
+/// has the same one, and waits for the answer. True: ask `is_same_compiler` before it counts.
+pub fn known_compiler(
+    digests: &Digests,
+    request: &Request,
+    tool: &OsStr,
+) -> Result<((PathBuf, Blob), bool)> {
+    let question = question(request, tool)?;
+    let known = KNOWN.lock().unwrap().get(&question).map(|k| k.1.clone());
+    match known {
+        Some(known) => Ok((known, true)),
+        None => Ok((compiler(digests, request, tool)?, false)),
+    }
+}
+/// Whether `tool` is still the compiler `id`.
+pub fn is_same_compiler(
+    digests: &Digests,
+    request: &Request,
+    tool: &OsStr,
+    id: &Blob,
+) -> Result<bool> {
+    let question = question(request, tool)?;
+    let now = around(&question.1).map(|(_, now)| now);
+    {
+        let mut known = KNOWN.lock().unwrap();
+        let then = known.get(&question).filter(|(_, (_, then))| then == id);
+        if then.is_some_and(|(then, _)| now.as_ref() == Some(then)) {
+            return Ok(true);
+        }
+        known.remove(&question);
+    }
+    // A link to one of its files moves a time too, and changes nothing.
+    Ok(compiler(digests, request, tool)?.1 == *id)
 }
 /// Whether `request` starts a program of the toolchain `sys` around rustc, as Cargo does
 /// for Clippy. Another wrapper can read files that nobody reports.
@@ -146,6 +197,7 @@ pub fn own(file: &Path) -> Option<PathBuf> {
     Some(file.parent()?.parent()?.to_owned())
 }
 /// The compiler and the libraries of a toolchain.
+#[derive(PartialEq)]
 struct Contents {
     stamps: BTreeMap<PathBuf, Stamp>,
     settled: bool,
@@ -161,6 +213,13 @@ impl Contents {
         }
         Ok(())
     }
+}
+/// The toolchain that `file` is a program of, and what is in it.
+fn around(file: &Path) -> Option<(PathBuf, Contents)> {
+    let sys = own(file)?;
+    let mut found = contents(&sys).ok()?;
+    found.add(file.into()).ok()?;
+    Some((sys, found))
 }
 fn contents(sys: &Path) -> Result<Contents> {
     let mut found = Contents {
@@ -451,6 +510,54 @@ mod tests {
         assert_eq!(one, ask(&plain, "own")?);
         fs::write(at.join("own.json"), "another")?;
         assert_ne!(one, ask(&named, "own")?);
+        Ok(())
+    }
+    #[test]
+    fn a_tool_is_looked_for_from_the_folder_of_the_command() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (cwd, tool) = (dir.path(), OsStr::new("a-tool-of-this-test"));
+        for d in ["", "bin", "other"] {
+            fs::create_dir_all(cwd.join(d))?;
+            let p = cwd.join(d).join(tool);
+            fs::write(&p, "")?;
+            fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+        }
+        let find = |path: &str| find(tool, cwd, Some(path.as_ref()));
+        assert_eq!(find("/nowhere:bin:other")?, cwd.join("bin").join(tool));
+        assert_eq!(find("/nowhere::bin")?, cwd.join(tool));
+        let whole = cwd.join("other");
+        assert_eq!(find(whole.to_str().unwrap())?, whole.join(tool));
+        assert!(find("/nowhere").is_err());
+        Ok(())
+    }
+    /// Compiles do not all look at its files first, and still their results may not count as
+    /// those of a compiler that was replaced meanwhile.
+    #[test]
+    fn a_compiler_that_is_replaced_is_noticed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sys = dir.path().canonicalize()?;
+        let (rustc, library) = (sys.join("bin/rustc"), sys.join("lib/librustc_driver.so"));
+        fs::create_dir(sys.join("bin"))?;
+        fs::create_dir_all(sys.join("lib/rustlib"))?;
+        fs::write(&library, "one")?;
+        // Only what a compiled program says is remembered.
+        fs::copy("/bin/sh", &rustc)?;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let (digests, mut request) = (Digests::new(None), request(&sys, vec![]));
+        request.program = rustc.clone().into();
+        request.args = vec!["-vV".into()];
+        let (tool, id) = (&request.program, Blob::bytes(b"one"));
+        let known = (around(&rustc).unwrap().1, (sys.clone(), id.clone()));
+        let question = question(&request, tool)?;
+        KNOWN.lock().unwrap().insert(question, known);
+        let ask = || known_compiler(&digests, &request, tool);
+        let same = |id| is_same_compiler(&digests, &request, tool, id).unwrap_or(false);
+        assert_eq!(ask()?, ((sys, id.clone()), true));
+        assert!(same(&id));
+        fs::write(&library, "two")?;
+        assert!(!same(&id));
+        // It asks the program again, and this one is no compiler.
+        assert!(ask().is_err());
         Ok(())
     }
     #[cfg(target_os = "macos")]

@@ -185,6 +185,9 @@ impl Made {
     pub fn remove(&self, metadata: &Path) {
         self.0.lock().unwrap().remove(metadata);
     }
+    pub fn has(&self, metadata: &Path) -> bool {
+        self.0.lock().unwrap().contains_key(metadata)
+    }
     /// The digest, if it was compiled here. It is read once for all who ask.
     pub fn digest(&self, metadata: &Path) -> Option<Blob> {
         let once = self.0.lock().unwrap().get(metadata)?.clone();
@@ -193,8 +196,16 @@ impl Made {
     }
 }
 thread_local! {
-    /// Set in a thread that is one of several for the same work.
+    /// Set in a thread that is one of several for the same work, or should be the only one.
     static ONE_OF_MANY: Cell<bool> = const { Cell::new(false) };
+}
+/// `work` with this thread alone. To wake several processors for short work beside a compiler
+/// makes that slower, also if others are idle.
+pub fn alone<T>(work: impl FnOnce() -> T) -> T {
+    let was = ONE_OF_MANY.replace(true);
+    let made = work();
+    ONE_OF_MANY.set(was);
+    made
 }
 /// What `make` finds out about each of many things, with several processors: before a link,
 /// all the libraries that were just compiled are read. Within another `each` it takes one.

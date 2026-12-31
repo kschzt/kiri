@@ -173,17 +173,13 @@ impl Noted {
         let has = |k: &OsStr| k.to_str().is_none_or(|k| group.has(k));
         Known(request.variables(has))
     }
-    pub fn compiler(
-        &mut self,
-        digests: &Digests,
-        request: &Request,
-        tool: &OsStr,
-    ) -> Result<(PathBuf, Known<Blob>)> {
-        let (sys, id) = toolchain::compiler(digests, request, tool)?;
-        let id = self.note(id, |l, vars| {
-            l.compilers.insert((tool.into(), vars.clone()));
-        });
-        Ok((sys, id))
+    /// `id`: what `toolchain` says that `tool` is.
+    pub fn compiler(&mut self, request: &Request, tool: &OsStr, id: Blob) -> Known<Blob> {
+        self.note(id.clone(), |l, vars| {
+            let cwd = outside::from(request, Some(tool), vars);
+            l.compilers.insert((tool.into(), cwd, vars.clone()));
+            l.then.insert(id);
+        })
     }
     /// The files that describe a target.
     pub fn target(
@@ -194,7 +190,9 @@ impl Noted {
         name: &str,
     ) -> Result<Known<Vec<Blob>>> {
         let found = toolchain::described(digests, request, sys, name)?;
+        let id = digest::key(&found)?;
         Ok(self.note(found, |l, vars| {
+            l.then.insert(id);
             let of = (name.into(), sys.into(), request.cwd.clone(), vars.clone());
             l.targets.insert(of);
         }))
@@ -208,14 +206,14 @@ impl Noted {
     ) -> Result<(linker::Programs, Known<Blob>)> {
         let found = linker::programs(digests, request, sys)?;
         let key = self.note(found.key.clone(), |l, vars| {
+            l.then.insert(found.key.clone());
             let options = linker::options(&request.args);
-            // Only an option can name something from this folder.
+            // An option can name something from this folder.
             let cwd = match options.is_empty() {
-                true => Path::new("/"),
-                false => &request.cwd,
+                true => outside::from(request, None, vars),
+                false => Some(request.cwd.clone()),
             };
-            let of = (options, sys.into(), cwd.into(), vars.clone());
-            l.linkers.insert(of);
+            l.linkers.insert((options, sys.into(), cwd, vars.clone()));
         });
         Ok((found, key))
     }
@@ -226,8 +224,11 @@ impl Noted {
         request: &Request,
     ) -> Result<Known<BTreeMap<PathBuf, Blob>>> {
         let found = toolchain::tools(digests, request)?;
+        let id = digest::key(&found)?;
         Ok(self.note(found, |l, vars| {
-            l.scripts.insert(vars.clone());
+            l.then.insert(id);
+            let cwd = outside::from(request, None, vars);
+            l.scripts.insert((cwd, vars.clone()));
         }))
     }
     /// `key`, joined with this machine's processor if the texts ask for it.

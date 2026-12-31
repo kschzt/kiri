@@ -16,7 +16,7 @@ use crate::{
         remote::{self, Job},
         services::Services,
         stage::Stage,
-        toolchain::c_tool,
+        toolchain::{self, c_tool},
         why::Seen,
     },
     Blob,
@@ -330,7 +330,8 @@ impl Script {
             started.env.extend(l.variables(request.var("LD_PRELOAD")));
         }
         let mut noted = Noted::new(request);
-        let (sys, compiler) = noted.compiler(digests, request, rustc)?;
+        let (sys, compiler) = toolchain::compiler(digests, request, rustc)?;
+        let compiler = noted.compiler(request, rustc, compiler);
         Ok(Self {
             services,
             places: Places::new(request, &out, &sys),
