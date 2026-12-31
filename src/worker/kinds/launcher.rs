@@ -59,6 +59,8 @@ fn launcher(services: &Services, request: &Request, program: &Path) -> Result<()
     let mode = fs::metadata(program)?.permissions();
     let t = tempfile::NamedTempFile::new_in(program.parent().context("program directory")?)?;
     let t = t.into_temp_path();
+    // ext4 waits for the disk if a file is emptied first, even if there was nothing in it.
+    fs::remove_file(&t)?;
     if cfg!(target_os = "macos") {
         checked(services, program, &t)?;
     } else {
@@ -82,7 +84,6 @@ fn checked(services: &Services, program: &Path, to: &Path) -> Result<()> {
     let kept = services.digests.folder().map(|d| d.join(name));
     let same = |kept: &PathBuf| fs::read(kept).is_ok_and(|b| Some(b) == fs::read(&own).ok());
     if let Some(kept) = kept.as_ref().filter(|p| same(p)) {
-        fs::remove_file(to)?;
         if fs::hard_link(kept, to).is_ok() {
             File::open(to)?.set_modified(SystemTime::now())?;
             return Ok(());

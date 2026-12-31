@@ -706,12 +706,14 @@ fn lookup<A: Action>(
             let copy = copy.and_then(Result::ok);
             let _ = db.used(&key);
             for n in action.text() {
-                // A new file: the one that was fetched may be held for another store.
-                let (from, to) = (dir.join(n), dir.join("text"));
-                let text = places.real(&fs::read(&from)?);
-                fs::copy(&from, &to)?;
-                fs::write(&to, &text)?;
-                fs::rename(to, from)?;
+                // A new file: the one that was fetched may be held for another store. And ext4
+                // waits for the disk if a file is emptied or replaced by another one.
+                let file = dir.join(n);
+                let text = places.real(&fs::read(&file)?);
+                let mode = fs::metadata(&file)?.permissions();
+                fs::remove_file(&file)?;
+                fs::write(&file, &text)?;
+                fs::set_permissions(&file, mode)?;
                 for (_, b) in files.iter_mut().filter(|(f, _)| f == n) {
                     *b = Blob::bytes(&text);
                 }
