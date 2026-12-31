@@ -761,6 +761,9 @@ fn lookup<A: Action>(
             Err(e) => failed(services, action, tier, &e),
         }
     }
+    if let Some(e) = early {
+        e.miss();
+    }
     None
 }
 /// Put the first result there is into `dir`, and tell which of `ways` led to it.

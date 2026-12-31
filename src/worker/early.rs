@@ -15,7 +15,7 @@ use crate::{
     Blob,
 };
 use anyhow::{ensure, Result};
-use futures_util::future::try_join;
+use futures_util::future::{pending, select, try_join, Either};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
@@ -23,6 +23,7 @@ use std::{
     env, fs,
     ops::ControlFlow,
     path::{Path, PathBuf},
+    pin::pin,
     sync::{Arc, Mutex, OnceLock},
     thread,
     time::{Duration, Instant, SystemTime},
@@ -79,6 +80,8 @@ pub struct Early {
     dir: PathBuf,
     used: Mutex<Used>,
     found: OnceLock<Found>,
+    /// Whether some command had no result. Nobody knows then what else has changed.
+    missed: watch::Sender<bool>,
 }
 #[derive(Default)]
 struct Used {
@@ -120,6 +123,7 @@ impl Early {
             dir,
             used: Mutex::default(),
             found: OnceLock::new(),
+            missed: watch::Sender::new(false),
         })
     }
     /// Fetch what the nearest store that has a hint names in it.
@@ -185,9 +189,11 @@ impl Early {
         done.map(|()| true)
     }
     /// The next transfer begins when the line has room for it, so that a command which asks for
-    /// something itself finds a line that is not full, however slow it is.
+    /// something itself finds a line that is not full. On a slow one what nobody needs would
+    /// take longer than the way to the store that this saves, so it ends when that is likely.
     async fn fetch_units(&'static self, db: &Arc<Store>, found: &'static Found) -> Result<()> {
-        let (mut going, mut most) = (JoinSet::new(), 2);
+        let (mut going, mut most, mut slow) = (JoinSet::new(), 2, false);
+        let mut missed = self.missed.subscribe();
         let mut next = 0..found.units.len();
         loop {
             while going.len() < most {
@@ -200,10 +206,20 @@ impl Early {
                     (there, began.elapsed() < SOON * parts as u32)
                 });
             }
-            match going.join_next().await.transpose()? {
+            let useless = async {
+                match slow {
+                    true => drop(missed.wait_for(|m| *m).await),
+                    false => pending().await,
+                }
+            };
+            let done = match select(pin!(going.join_next()), pin!(useless)).await {
+                Either::Left((done, _)) => done.transpose()?,
+                Either::Right(_) => return Ok(()),
+            };
+            match done {
                 None | Some((ControlFlow::Break(()), _)) => return Ok(()),
                 Some((_, true)) => most = AT_ONCE.min(most + 1),
-                Some((_, false)) => most = 1.max(most / 2),
+                Some((_, false)) => (most, slow) = (1.max(most / 2), true),
             }
         }
     }
@@ -291,6 +307,9 @@ impl Early {
             let _ = fs::remove_file(to);
         }
         put
+    }
+    pub fn miss(&self) {
+        self.missed.send_replace(true);
     }
     /// The next build will ask for this too.
     pub fn led(&self, entry: &Blob, record: &Blob) {
