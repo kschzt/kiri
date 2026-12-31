@@ -261,6 +261,16 @@ impl Compile {
         }
         Ok(named)
     }
+    /// An error if the compiler is another one than the build's earlier compiles found.
+    fn same_compiler(&self) -> Result<()> {
+        let Some(id) = &self.remembered else {
+            return Ok(());
+        };
+        let (given, digests) = (&self.given, &self.services.digests);
+        let same = is_same_compiler(digests, given, &given.program, id)?;
+        ensure!(same, "the compiler changed");
+        Ok(())
+    }
     /// What the state of this command is stored under. It belongs to its folders. rustc is done
     /// with it before it links, so what is in the linker does not count.
     fn state(&self) -> Result<Blob> {
@@ -361,11 +371,8 @@ impl Action for Compile {
         reads: &Inputs,
         after: Option<&Libraries>,
     ) -> Result<(Blob, Seen)> {
-        if let Some(id) = &self.remembered {
-            let (given, digests) = (&self.given, &self.services.digests);
-            let same = is_same_compiler(digests, given, &given.program, id)?;
-            ensure!(same, "the compiler changed");
-        }
+        // Before `read` is known: without that, `keep` stores no state either.
+        self.same_compiler()?;
         match after {
             Some(after) => {
                 if self.request.watch.is_some() {
@@ -508,8 +515,14 @@ impl Action for Compile {
     fn prepare(&self) -> Option<PathBuf> {
         let root = self.request.watch.as_ref()?;
         let command = self.state().ok()?;
-        let (folder, slot) =
-            state::load(self.services, &self.given, &command, root, &self.without)?;
+        let (folder, slot) = state::load(
+            self.services,
+            &self.given,
+            &command,
+            root,
+            &self.without,
+            || self.same_compiler().is_ok(),
+        )?;
         let _ = self.loaded.set(slot);
         Some(folder)
     }

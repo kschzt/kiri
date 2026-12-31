@@ -2042,6 +2042,112 @@ fn state_does_not_depend_on_the_linker() {
     assert_eq!(build("one", false).0, ["library_hit"]);
 }
 
+/// A project with state whose compiler can be another one after its build script has run.
+struct Replaced {
+    _tmp: tempfile::TempDir,
+    app: PathBuf,
+    sys: PathBuf,
+    /// With the real toolchain's Cargo. That of rustup names its libraries for rustc.
+    path: std::ffi::OsString,
+}
+impl Replaced {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let (app, sys) = (dir.join("app"), dir.join("sys"));
+        let real = Command::new("rustc").args(["--print", "sysroot"]).output();
+        let real = String::from_utf8(real.unwrap().stdout).unwrap();
+        let real = Path::new(real.trim());
+        fs::create_dir_all(sys.join("bin")).unwrap();
+        fs::create_dir(sys.join("lib")).unwrap();
+        fs::copy(real.join("bin/rustc"), sys.join("bin/rustc")).unwrap();
+        for e in fs::read_dir(real.join("lib")).unwrap() {
+            let (from, to) = (e.as_ref().unwrap().path(), sys.join("lib"));
+            let to = to.join(e.unwrap().file_name());
+            // rustc looks for its folder around this one.
+            match from.to_string_lossy().contains("rustc_driver") {
+                true => drop(fs::copy(from, to).unwrap()),
+                false => std::os::unix::fs::symlink(from, to).unwrap(),
+            }
+        }
+        // As another build of the same version has.
+        write(&sys.join("lib/part"), "one");
+        package(&app, "app", "");
+        let part = sys.join("lib/part");
+        let replace = format!("fn main() {{ println!(\"cargo::rerun-if-changed=replace\"); if std::path::Path::new(\"replace\").exists() {{ std::fs::write({part:?}, \"two\").unwrap(); }} }}");
+        write(&app.join("build.rs"), &replace);
+        let path = std::env::var_os("PATH").unwrap();
+        let path = [real.join("bin")]
+            .into_iter()
+            .chain(std::env::split_paths(&path));
+        let path = std::env::join_paths(path).unwrap();
+        Self {
+            _tmp: tmp,
+            app,
+            sys,
+            path,
+        }
+    }
+    /// What happened with the library and with its state.
+    fn build(&self, edit: u32, replace: bool) -> Vec<(String, String)> {
+        let app = &self.app;
+        // Seconds on any machine: that of a compile that is done in a moment is not stored.
+        let slow = "#[allow(long_running_const_eval)] pub const SLOW: u64 = { let (mut x, mut i) = (1, 0); while i < 4_000_000 { x = x ^ (x << 1) ^ i; i += 1; } x };";
+        let source = format!("{slow}\npub fn f() -> u32 {{ {edit} }}\n");
+        write(&app.join("src/lib.rs"), &source);
+        if replace {
+            write(&app.join("replace"), "");
+        }
+        // The compile has to begin after the last change of its sources.
+        sleep(Duration::from_millis(50));
+        let _ = fs::remove_dir_all(app.join("target"));
+        let log = app.join("events");
+        let _ = fs::remove_file(&log);
+        let out = kiri(app)
+            .arg("build")
+            .env("RUSTC", self.sys.join("bin/rustc"))
+            .env("PATH", &self.path)
+            // The Cargo that runs this test did the same.
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("DYLD_FALLBACK_LIBRARY_PATH")
+            .env("CARGO_INCREMENTAL", "1")
+            .env("CI", "true")
+            .env("KIRI_NATIVE_METRICS", &log)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = |e: &serde_json::Value, k: &str| e[k].as_str().unwrap_or_default().to_owned();
+        let of = events(&log).into_iter().filter(|e| e["crate"] == "app");
+        of.map(|e| (text(&e, "phase"), text(&e, "reason")))
+            .filter(|(p, _)| p.starts_with("state") || p == "library_local")
+            .collect()
+    }
+}
+/// Its state is of the new compiler, and the build knows it by the old one's name.
+#[test]
+fn a_compiler_that_is_replaced_during_the_build_leaves_no_state() {
+    let project = Replaced::new();
+    let all = project.build(1, true);
+    let local = ("library_local".into(), "the compiler changed".into());
+    assert!(all.contains(&local), "{all:?}");
+    let stored = |p: &str| all.iter().any(|(phase, _)| phase == p);
+    assert!(
+        !stored("state_stored") && !stored("state_not_stored"),
+        "{all:?}"
+    );
+}
+/// The old one's state is there, and the new one must not go on from it.
+#[test]
+fn a_compiler_that_is_replaced_during_the_build_gets_no_state() {
+    let project = Replaced::new();
+    let all = project.build(1, false);
+    let phases: Vec<_> = all.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(phases, ["state_not_loaded", "state_stored"], "{all:?}");
+    let all = project.build(2, true);
+    let local = ("library_local".into(), "the compiler changed".into());
+    assert_eq!(all, [local]);
+}
+
 /// Cargo compiles a crate as soon as the libraries below it have metadata, so it can be done
 /// while one of them still makes code.
 #[test]
