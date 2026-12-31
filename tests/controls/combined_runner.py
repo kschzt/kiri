@@ -1114,13 +1114,6 @@ def selections(shared):
     print(f'{c.root.name}: passed; {c.count} cargo runs')
 
 
-# Takes a moment to compile, but nothing with state. Many more steps, and rustc would warn.
-SLOW = '#[allow(long_running_const_eval)] pub const %s: u64 = {let (mut x, mut i) = (%s, 0u64); while i < 300_000 {x = x ^ (x << 1) ^ i; i += 1;} x};\n'
-# Kiri may not see the state of a compile without that. It is a small part of the slow work in
-# a crate of `Chain`, so on any machine the state still saves most of the compile.
-QUICK = SLOW.replace('300_000', '100_000')
-
-
 class Chain(Case):
     """Crates that take long enough to compile for their state to be stored."""
     crates = {'low', 'mid', 'high', 'app'}

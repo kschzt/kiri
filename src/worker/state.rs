@@ -140,7 +140,8 @@ pub struct Without {
 /// Before a compile: if a store has state for `command` and rustc has none, put some in
 /// place, the one with the fewest changed files. Returns the folder that was filled, and the
 /// slot that the state came from. If there is none although it was looked for, `without` gets
-/// the reason.
+/// the reason. `complete` gets the session before rustc can find it, and adds what belongs to
+/// it elsewhere.
 pub fn load(
     services: &Services,
     request: &Request,
@@ -148,6 +149,7 @@ pub fn load(
     root: &Path,
     without: &OnceLock<Without>,
     same_compiler: impl Fn() -> bool,
+    complete: impl Fn(&Path) -> Result<()>,
 ) -> Option<(PathBuf, Blob)> {
     // rustc deletes a session that did not finish.
     let finished = |s: &String| !s.ends_with("-working");
@@ -211,6 +213,7 @@ pub fn load(
             let to = made.join(&place.session);
             let files = names[1..].iter().map(|n| dir.join(n)).collect();
             pieces::unpack(files, |r| archive::read(r, &to))?;
+            complete(&to)?;
             File::create(made.join(lock))?;
             // Empty, if it is there. This fails if another compile was quicker.
             let folder = root.join(&place.folder);

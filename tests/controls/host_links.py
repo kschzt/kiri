@@ -596,16 +596,36 @@ def debug_info(way):
     # On macOS an object file, or a library with the name of its member. A program names the
     # toolchain's too, which are not on this machine.
     pattern = rb'/[^\0]*?(?:\.rcgu\.o|\.rlib)(?=[\0(])' if MAC else rb'/[^\0]*?\.dwo(?=\0)'
-    named = {Path(os.fsdecode(n)) for p in (c.target / 'debug').glob('*all*') if p.is_file() and p.suffix != '.rlib'
-             for n in re.findall(pattern, p.read_bytes())}
-    named = {n for n in named if c.root in n.parents}
-    missing = [n for n in named if not n.exists()]
-    assert way == 'packed' or named and not missing, missing
+
+    def missing():
+        named = {Path(os.fsdecode(n)) for p in (c.target / 'debug').glob('*all*') if p.is_file() and p.suffix != '.rlib'
+                 for n in re.findall(pattern, p.read_bytes())}
+        named = {n for n in named if c.root in n.parents}
+        assert way == 'packed' or named
+        return [] if way == 'packed' else [n for n in named if not n.exists()]
+    assert not missing(), missing()
     # Nothing of earlier compiles comes with it, unless reused code still names it.
     outputs = b''.join(p.read_bytes() for p in c.target.rglob('*all*') if p.is_file() and p.suffix in ('', SHARED))
     outputs += b''.join(p.read_bytes() for p in c.target.rglob('*.rlib'))
     extra = [p.name for p in c.target.rglob('*.rcgu.o' if MAC else '*.dwo') if 'incremental' not in p.parts and p.name.encode() not in outputs]
     assert not extra, extra
+    # Edits on machines that are new each time. Each goes on from the state that the one before
+    # left, and code that was reused names a file of the compile that made it, however long ago.
+    # The constants make state worth storing.
+    source.write_text('pub mod a; pub mod b; pub mod c; pub fn word()->i32 {42}\n' + ''.join(SLOW % (f'LONG{i}', i) for i in range(8)))
+    for on in (False, True):
+        for n in 'abc':
+            write(source.with_name(n + '.rs'), f'pub fn {n}()->i32 {{1}}\n')
+        for i, n in enumerate(' bcbc'):
+            if i:
+                source.with_name(n + '.rs').write_text(f'pub fn {n}()->i32 {{{i + 10}}}\n' + QUICK % ('EDIT', i))
+            build(on, keep=not on and i > 0, CARGO_INCREMENTAL='1')
+            if on:
+                state = {e['phase']: e.get('changed_files') for e in c.events if e.get('crate') == 'lower' and e['phase'].startswith('state')}
+                assert set(state) == {'state_loaded' if i else 'state_not_loaded', 'state_stored'} and (not i or state['state_loaded'] == 1), (i, state)
+            assert not missing(), ('an edit', on, i, missing())
+            if on:
+                assert not build(CARGO_INCREMENTAL='1')[1] and not missing(), ('restored', i, missing(), c.local())
     if MAC:
         # What debuggers and backtraces read, from what was restored.
         program = c.target / 'debug/all'
