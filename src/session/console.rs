@@ -29,5 +29,5 @@ impl Attached {
         Self
     }
     pub(super) fn start(&mut self, _cargo: u32) {}
-    pub(super) fn finish(self) {}
+    pub(super) fn finish(self, _succeeded: bool) {}
 }
