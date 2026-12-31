@@ -2063,7 +2063,8 @@ fn a_tool_in_the_folder_of_the_package_counts() {
     let path = std::env::var_os("PATH").unwrap();
     let path = std::iter::once("tools".into()).chain(std::env::split_paths(&path));
     let path = std::env::join_paths(path).unwrap();
-    let log = app.join("events");
+    // Not in the package either, where a file that changes during the run counts.
+    let log = tmp.path().join("events");
     let build = |says: &str| {
         let tool = app.join("tools/cmake");
         script(&tool, &format!("#!/bin/sh\necho {says}\n"));
@@ -2071,7 +2072,6 @@ fn a_tool_in_the_folder_of_the_package_counts() {
         let _ = fs::remove_file(&log);
         let mut c = kiri(&app);
         c.args(["run", "-q"]).env("PATH", &path).env("CI", "true");
-        // Not in the package, where a run may not write.
         c.env("XDG_CACHE_HOME", tmp.path().join("cache"));
         let out = c.env("KIRI_NATIVE_METRICS", &log).output().unwrap();
         assert!(out.status.success(), "{out:?}");
@@ -2117,24 +2117,29 @@ fn a_source_that_a_path_through_out_dir_leads_to_counts() {
             &app.join("src/main.rs"),
             "fn main() { print!(env!(\"SAID\")) }",
         );
-        let log = app.join("events");
+        // Not in the package either, where a file that changes during the run counts.
+        let log = tmp.path().join("events");
         let build = |value: &str| {
             write(&app.join("value.in"), value);
             let _ = fs::remove_dir_all(app.join("target"));
             let _ = fs::remove_file(&log);
             let mut c = kiri(&app);
             c.args(["run", "-q"]).env("CI", "true");
-            // Not in the package, where a run may not write.
             c.env("XDG_CACHE_HOME", tmp.path().join("cache"));
             let out = c.env("KIRI_NATIVE_METRICS", &log).output().unwrap();
             assert!(out.status.success(), "{out:?}");
-            let hit = events(&log).iter().any(|e| e["phase"] == "script_hit");
-            (String::from_utf8(out.stdout).unwrap(), hit)
+            let events = events(&log);
+            let hit = events.iter().any(|e| e["phase"] == "script_hit");
+            (String::from_utf8(out.stdout).unwrap(), hit, events)
         };
-        assert_eq!(build("1"), ("1".into(), false), "{named}");
-        assert_eq!(build("1"), ("1".into(), true), "{named}");
-        assert_eq!(build("2"), ("2".into(), false), "{named}");
-        assert_eq!(build("1"), ("1".into(), true), "{named}");
+        let expect = |value: &str, stored: bool| {
+            let (said, hit, events) = build(value);
+            assert_eq!((&*said, hit), (value, stored), "{named}: {events:?}");
+        };
+        expect("1", false);
+        expect("1", true);
+        expect("2", false);
+        expect("1", true);
     }
 }
 /// The same for a linker: the compiler driver looks for one in PATH and after `-B`.
