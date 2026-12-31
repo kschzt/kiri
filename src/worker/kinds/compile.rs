@@ -241,7 +241,9 @@ impl Compile {
             made: declared(self.printed(), "rustc-env").collect(),
             state: self.request.watch.as_ref().and_then(|_| {
                 let command = self.state().ok()?;
-                state::Plan::new(self.services, &command)
+                let plan = state::Plan::new(self.services, &command)?;
+                // Of two builds of one version, rustc takes the other's state.
+                self.same_compiler().ok().map(|()| plan)
             }),
             link: self.link.as_ref(),
             split: !self.read_by_compiles(),
