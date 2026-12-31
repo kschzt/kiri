@@ -231,7 +231,7 @@ pub fn load(
             ensure!(files[0].1 == list, "replaced meanwhile");
             let made = dir.join(&place.folder);
             let files = names[1..].iter().map(|n| dir.join(n)).collect();
-            unpacked(&made, &place.session, files, complete)?;
+            unpacked(&made, &place.session, files, &complete)?;
             // Empty, if it is there. This fails if another compile was quicker.
             let folder = root.join(&place.folder);
             let _ = fs::remove_dir(&folder);
@@ -738,11 +738,12 @@ impl Left {
 }
 /// On the worker, before the compile: what `load` does here.
 pub fn fill(root: &Path, folder: &str, session: &str, pieces: Vec<PathBuf>) -> Result<()> {
-    let folder = root.join(folder);
-    unpacked(&folder, session, pieces, |_| Ok(())).inspect_err(|_| {
-        // rustc begins without.
-        let _ = fs::remove_dir_all(&folder);
-    })
+    // If it fails or is killed, rustc finds nothing and begins without. Beside `root`, where `pack`
+    // does not look.
+    let part = root.with_extension("part");
+    unpacked(&part, session, pieces, |_| Ok(()))?;
+    fs::create_dir_all(root)?;
+    Ok(fs::rename(part, root.join(folder))?)
 }
 /// On the worker, after a compile that `took` so many milliseconds: put its state into `to`, if
 /// it is worth it.
