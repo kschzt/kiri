@@ -464,6 +464,12 @@ def values():
         write(tool, f'#!/bin/sh\necho {n}\n')
         tool.chmod(0o755)
     compare(p, tool_says, 'build')
+    # One that is found from the folder of the package.
+    p = Project('values-relative')
+    tool = p.dir / 'silent/tools/cmake'
+    write(p.dir / 'silent/build.rs', 'fn main() { println!("cargo:rerun-if-changed=build.rs"); let o = std::process::Command::new("cmake").output().unwrap(); println!("cargo:rustc-env=DATA={}", String::from_utf8(o.stdout).unwrap().trim()); }')
+    p.env['PATH'] = f'{sdk}:tools:/usr/bin:/bin'
+    compare(p, tool_says, 'build')
     # Another folder with settings for Clippy.
     p = Project('values-clippy')
     write(p.dir / 'app/src/main.rs', 'fn many(_: u8, _: u8, _: u8) {}\nfn main() { many(1, 2, 3) }\n')
@@ -498,6 +504,50 @@ def values():
     p.settle()
     p.filled()
     p.hit()
+
+
+def replaced():
+    """The compiler becomes another one of the same version during the build: before a command that it had not begun, or after the last one has begun."""
+    real = Path(subprocess.run([sdk / 'rustc', '--print', 'sysroot'], check=True, capture_output=True, text=True).stdout.strip())
+    for how in ('script', 'linker'):
+        p = Project(f'replaced-{how}')
+        own = p.dir.parent / 'toolchain'
+        (own / 'bin').mkdir(parents=True)
+        (own / 'lib').mkdir()
+        shutil.copy(real / 'bin/rustc', own / 'bin/rustc')
+        for f in (real / 'lib').iterdir():
+            # rustc looks for its folder around this one.
+            if 'rustc_driver' in f.name:
+                shutil.copy(f, own / 'lib' / f.name)
+            else:
+                (own / 'lib' / f.name).symlink_to(f)
+        part, replace = own / 'lib/part', p.dir / 'replace'
+        env = dict(RUSTC=str(own / 'bin/rustc'))
+        if how == 'script':
+            write(p.dir / 'other/build.rs', f'fn main() {{ println!("cargo:rerun-if-changed=build.rs"); if let Ok(n) = std::fs::read({str(replace)!r}) {{ std::fs::write({str(part)!r}, n).unwrap(); }} }}'.replace("'", '"'))
+        else:
+            (p.dir / 'other/src/lib.rs').unlink()
+            write(p.dir / 'other/src/main.rs', 'fn main() {}\n')
+            linker = p.dir.parent / 'linker'
+            write(linker, f'#!/bin/sh\n[ -e {replace} ] && cat {replace} > {part}\nexec cc "$@"\n')
+            linker.chmod(0o755)
+            env['RUSTFLAGS'] = f'-Clinker={linker}'
+        args = ('build', '-p', 'other')
+        write(part, 'one')
+        write(replace, 'two')
+        p.settle()
+        whole, _, _ = p.build(*args, **env)
+        assert whole == ['whole_miss', 'whole_local'], (how, p.events())
+        # Neither the new one nor the old one has a result of this build.
+        for now in ('two', 'one'):
+            write(part, now)
+            write(replace, now)
+            p.settle()
+            p.miss(*args, **env)
+        replace.unlink()
+        p.settle()
+        p.build(*args, **env)
+        p.hit(*args, **env)
 
 
 def surroundings():
@@ -658,7 +708,7 @@ def losses():
     p.hit()
 
 
-side_by_side({f.__name__: f for f in (edits, commands, values, surroundings, kills, losses, folders, beside, hits)})
+side_by_side({f.__name__: f for f in (edits, commands, values, replaced, surroundings, kills, losses, folders, beside, hits)})
 # Alone: nothing else takes the time that this one counts on.
 cancelled()
 shutil.rmtree(top)
