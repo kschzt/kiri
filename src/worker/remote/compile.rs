@@ -212,12 +212,13 @@ impl Compile<'_> {
             wait_for_writers(&p);
             fs::rename(p, u.out.join(n))?;
         }
+        let plan = order.state.as_ref().map(|(_, plan)| plan);
         let left = u.incremental.is_some().then(|| {
             let list = state.and_then(|n| fs::read(made.path().join(n)).ok());
-            Left::new(told.took, list, |n| done.output(n).ok())
+            Box::new(Left::new(told.took, list, |n| done.output(n).ok(), plan))
         });
         client.add("fetch", began.elapsed());
-        errand.facts["state"] = json!(order.state.as_ref().map(|(_, plan)| plan.event()));
+        errand.facts["state"] = json!(plan.map(Plan::event));
         let run = Run {
             left,
             ..done.finished()
