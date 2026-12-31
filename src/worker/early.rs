@@ -15,7 +15,7 @@ use crate::{
     Blob,
 };
 use anyhow::{ensure, Result};
-use futures_util::future::{pending, select, try_join, Either};
+use futures_util::future::{pending, select, try_join, Either, FutureExt};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
@@ -190,7 +190,8 @@ impl Early {
     }
     /// The next transfer begins when the line has room for it, so that a command which asks for
     /// something itself finds a line that is not full. On a slow one what nobody needs would
-    /// take longer than the way to the store that this saves, so it ends when that is likely.
+    /// take longer than the way to the store that this saves, so no more begin when that is
+    /// likely. Those that have begun go on: somebody may wait for them.
     async fn fetch_units(&'static self, db: &Arc<Store>, found: &'static Found) -> Result<()> {
         let (mut going, mut most, mut slow) = (JoinSet::new(), 2, false);
         let mut missed = self.missed.subscribe();
@@ -206,15 +207,16 @@ impl Early {
                     (there, began.elapsed() < SOON * parts as u32)
                 });
             }
-            let useless = async {
-                match slow {
-                    true => drop(missed.wait_for(|m| *m).await),
-                    false => pending().await,
-                }
+            let useless = match slow {
+                true => Either::Left(missed.wait_for(|m| *m).map(drop)),
+                false => Either::Right(pending()),
             };
             let done = match select(pin!(going.join_next()), pin!(useless)).await {
                 Either::Left((done, _)) => done.transpose()?,
-                Either::Right(_) => return Ok(()),
+                Either::Right(_) => {
+                    (next, slow) = (0..0, false);
+                    continue;
+                }
             };
             match done {
                 None | Some((ControlFlow::Break(()), _)) => return Ok(()),
