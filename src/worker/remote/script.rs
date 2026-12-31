@@ -83,14 +83,21 @@ impl Script<'_> {
         let mut errand = Errand::new(client, services, request, sys, key, start, more)?;
         (errand.kind, errand.past) = (tools, past);
         errand.first = PathBuf::from(&request.program);
+        // The program that Cargo starts around rustc is Kiri itself, which only starts rustc there.
+        let wrapper = request.var("RUSTC_WRAPPER").filter(|w| {
+            let path = request.var("PATH");
+            crate::worker::is_this(w, &request.cwd, path)
+        });
+        let wrapper = wrapper.map(|w| executable(request, w)).transpose()?;
+        let program = PathBuf::from(&request.program);
         // Other scripts have packages of their own.
         let own = self.trees.iter().cloned().chain([self.out.to_owned()]);
-        errand.belongs(own.collect());
+        let named = [&program, &rustc].into_iter().chain(&wrapper);
+        errand.belongs(own.collect(), named.cloned());
         let targets = ["TARGET", "HOST"].map(|t| request.var(t).unwrap_or_default());
         // Every shell takes all variables, so what can go at all goes at once.
         let first = |k: &str| of_a_session(k) || read_by_scripts(k) || for_compilers(k, &targets);
         errand.variables(&[], first)?;
-        let program = PathBuf::from(&request.program);
         let mut files: BTreeSet<_> = toolchain::files(sys)?.into_iter().collect();
         files.extend(shared(&services.digests, request, [&program]).unwrap_or_default());
         for t in &self.trees {
@@ -100,13 +107,7 @@ impl Script<'_> {
         for p in files.into_iter().chain([program, rustc.clone()]) {
             errand.sent.give(&p);
         }
-        // The program that Cargo starts around rustc is Kiri itself, which only starts rustc there.
-        let wrapper = request.var("RUSTC_WRAPPER").filter(|w| {
-            let path = request.var("PATH");
-            crate::worker::is_this(w, &request.cwd, path)
-        });
-        if let Some(w) = wrapper {
-            let at = executable(request, w)?;
+        if let Some(at) = wrapper {
             errand.sent.give(&at);
             let loaded = shared(&services.digests, request, [&at]).unwrap_or_default();
             loaded.iter().for_each(|p| errand.sent.give(p));
