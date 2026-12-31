@@ -42,7 +42,8 @@ pub struct Request {
     pub id: String,
     /// Find out which lock the command holds in a folder in here.
     pub watch: Option<PathBuf>,
-    /// Cargo already knows that the metadata is ready, and must not hear it twice.
+    /// Cargo already has the messages up to the one that the metadata is ready, and must not get
+    /// them twice.
     pub announced: bool,
     /// The folder that Cargo runs in, or whoever started this process.
     pub cargo: Option<PathBuf>,
@@ -221,23 +222,29 @@ pub struct Cost {
 /// Run a command here and pass its messages on as they come: Cargo starts dependents
 /// as soon as it hears that the metadata is ready. Then `ready` gets that message too.
 pub fn local(request: &Request, mut ready: impl FnMut(&[u8])) -> io::Result<Run> {
+    /// `seen`: Cargo has these messages up to the one that `announces`. Then they are held back until
+    /// that one comes, and passed on after all if it does not.
     fn pass(
         from: impl io::Read,
         mut to: impl Write,
-        skip: fn(&[u8]) -> bool,
+        seen: bool,
         mut passed: impl FnMut(&[u8]),
     ) -> Vec<u8> {
-        let (mut from, mut all) = (BufReader::new(from), Vec::new());
+        let (mut from, mut all, mut held) = (BufReader::new(from), Vec::new(), seen);
         loop {
             let old = all.len();
             if !matches!(from.read_until(b'\n', &mut all), Ok(n) if n > 0) {
+                if held {
+                    let _ = to.write_all(&all).and_then(|()| to.flush());
+                }
                 return all;
             }
             let line = &all[old..];
-            if !skip(line) {
+            if !held {
                 let _ = to.write_all(line).and_then(|()| to.flush());
                 passed(line);
             }
+            held &= !announces(line);
         }
     }
     let began = Instant::now();
@@ -249,13 +256,8 @@ pub fn local(request: &Request, mut ready: impl FnMut(&[u8])) -> io::Result<Run>
     let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
     let (pid, watch) = (child.id(), request.watch.as_ref());
     let (done, running) = channel::<()>();
-    let skip = if request.announced {
-        announces
-    } else {
-        |_: &[u8]| false
-    };
     let (stdout, stderr, lock) = thread::scope(|s| {
-        let out = s.spawn(|| pass(out, io::stdout(), |_| false, |_| ()));
+        let out = s.spawn(|| pass(out, io::stdout(), false, |_| ()));
         let lock = s.spawn(move || {
             let root = watch?;
             while running.recv_timeout(LOOK) == Err(RecvTimeoutError::Timeout) {
@@ -265,7 +267,7 @@ pub fn local(request: &Request, mut ready: impl FnMut(&[u8])) -> io::Result<Run>
             }
             None
         });
-        let err = pass(err, io::stderr(), skip, |line| {
+        let err = pass(err, io::stderr(), request.announced, |line| {
             if announces(line) {
                 ready(line)
             }

@@ -47,7 +47,7 @@ if root and 'low' in a and os.path.exists(flag):
     when, which = (open(flag).read() + ' s-*-*-*').split()[:2]
     if glob.glob(root[0] + '/low-*/' + which):
         if when == 'late':
-            subprocess.run([RUSTC, *a], check=True)
+            subprocess.run([RUSTC, *a], check=True, close_fds=False)
         sys.exit(101)
 '''
 
@@ -1153,6 +1153,8 @@ class Chain(Case):
         self.use('kiri')
         got = self.run({}, rc, args=self.show)
         assert re.findall('^total .*', got.stdout, re.M) == re.findall('^total .*', want.stdout, re.M), what
+        want, said = (re.findall('`low` .* generated .*', q.stderr) for q in (want, got))
+        assert said == want, (what, said, want)
         assert not notices(got) and (loaded is None or self.loaded_for(loaded)), (what, self.events)
 
     def missing(self):
@@ -1299,6 +1301,8 @@ def states_crash(shared):
     the metadata is ready. Without that state it works, and the store gets a new one."""
     c = Chain('states-crash-' + shared.split(':')[0], shared)
     edited, good, crates, show, state = c.edited, c.good, c.crates, c.show, c.state
+    # Cargo gets this warning once, also if it came before the crash.
+    good += 'fn unused() {}\n'
     shim, crash = c.root / 'rustc', c.root / 'crash'
     shim.write_text(shim.read_text().replace('os.execv', CRASH.replace('RUSTC', repr(str(sdk / 'rustc'))) + 'os.execv'))
     edited.write_text(good)
