@@ -164,7 +164,7 @@ impl Compile {
         }
         let asked = asked(given, &unit, &places)?;
         let mut command = key(&(&asked, &tools))?;
-        if unit.incremental.is_some() && unit.leaves_dwo() {
+        if unit.incremental.is_some() && unit.dwo().is_some() {
             // Up to December 2026 such a result could lack a .dwo file that the program names,
             // so a debugger found nothing about that code. Those are not used any more.
             command = key(&("kiri/compile/dwo/1", &command))?;
@@ -293,18 +293,16 @@ impl Compile {
 /// in the state to a new name, and counts on the old file being there still. In an empty
 /// target it is not, so put it there too, and it becomes a part of the result. Apple's linkers
 /// name the new files, and rustc packs from those.
-fn place_debug_files(session: &Path, unit: &Unit) -> Result<()> {
-    if !unit.leaves_dwo() {
-        return Ok(());
-    }
+/// Their names begin with `stem`, see `Unit::dwo`, and `out` is where rustc writes.
+pub fn place_debug_files(session: &Path, out: &Path, stem: &str) -> Result<()> {
     for e in at(session, fs::read_dir(session))? {
         let object = e?.path();
         if object.extension() != Some(OsStr::new("o")) {
             continue;
         }
         let saved = object.with_extension("dwo");
-        for name in debug_names(&at(&object, fs::read(&object))?, unit) {
-            let to = unit.out.join(name);
+        for name in debug_names(&at(&object, fs::read(&object))?, stem) {
+            let to = out.join(name);
             if !to.exists() {
                 ensure!(saved.is_file(), "the state lacks a .dwo file");
                 fs::hard_link(&saved, &to).or_else(|_| fs::copy(&saved, &to).map(drop))?;
@@ -313,15 +311,13 @@ fn place_debug_files(session: &Path, unit: &Unit) -> Result<()> {
     }
     Ok(())
 }
-/// The files with debug info of `unit` that one of its object files names.
-fn debug_names(object: &[u8], unit: &Unit) -> BTreeSet<String> {
-    let apart = unit.debug.apart.as_bytes();
-    let end = [apart, b"\0"].concat();
-    let names = memmem::find_iter(object, &end).filter_map(|i| {
-        let path = &object[..i + apart.len()];
+/// The .dwo files beginning with `stem` that an object file names.
+fn debug_names(object: &[u8], stem: &str) -> BTreeSet<String> {
+    let names = memmem::find_iter(object, b".dwo\0").filter_map(|i| {
+        let path = &object[..i + ".dwo".len()];
         let from = path.iter().rposition(|b| matches!(b, 0 | b'/'));
         let name = std::str::from_utf8(&path[from.map_or(0, |z| z + 1)..]).ok()?;
-        unit.debug_file(name).then(|| name.to_owned())
+        name.starts_with(stem).then(|| name.to_owned())
     });
     names.collect()
 }
@@ -568,7 +564,10 @@ impl Action for Compile {
             root,
             &self.without,
             || self.same_compiler().is_ok(),
-            |session| place_debug_files(session, &self.unit),
+            |session| match self.unit.dwo() {
+                Some(stem) => place_debug_files(session, &self.unit.out, stem),
+                None => Ok(()),
+            },
         )?;
         let _ = self.loaded.set(slot);
         Some(folder)
@@ -1319,28 +1318,25 @@ mod tests {
     fn an_object_file_names_its_debug_file() -> Result<()> {
         let raw = "--crate-name a --crate-type lib --emit=dep-info,link -C extra-filename=-1 --out-dir /t src/lib.rs --target x86_64-unknown-linux-gnu -C split-debuginfo=unpacked";
         let raw: Vec<_> = raw.split(' ').map(OsString::from).collect();
-        let mut unit = parse(&raw, Path::new("/w"))?;
+        let unit = parse(&raw, Path::new("/w"))?;
+        let stem = unit.dwo().unwrap();
         // Another crate's, one that is not a whole name, and its own in two folders.
         let object =
             b"\0/t/b-1.x.0.rcgu.dwo\0/t/a-1.y.0.rcgu.dwo2\0/t/a-1.x.0.rcgu.dwo\0a-1.z.0.rcgu.dwo\0";
         let names = ["a-1.x.0.rcgu.dwo", "a-1.z.0.rcgu.dwo"].map(str::to_owned);
-        assert_eq!(debug_names(object, &unit), BTreeSet::from(names));
+        assert_eq!(debug_names(object, stem), BTreeSet::from(names));
 
         let dir = tempfile::tempdir()?;
         let (session, out) = (dir.path().join("s"), dir.path().join("out"));
         fs::create_dir(&session)?;
         fs::create_dir(&out)?;
-        unit.out = out;
-        let (one, other) = (
-            unit.out.join("a-1.x.0.rcgu.dwo"),
-            unit.out.join("a-1.z.0.rcgu.dwo"),
-        );
+        let [one, other] = ["a-1.x.0.rcgu.dwo", "a-1.z.0.rcgu.dwo"].map(|n| out.join(n));
         fs::write(session.join("x.o"), object)?;
         // Without its file the state is of no use.
-        assert!(place_debug_files(&session, &unit).is_err());
+        assert!(place_debug_files(&session, &out, stem).is_err());
         fs::write(session.join("x.dwo"), "saved")?;
         fs::write(&other, "there")?;
-        place_debug_files(&session, &unit)?;
+        place_debug_files(&session, &out, stem)?;
         assert_eq!(fs::read(one)?, b"saved");
         assert_eq!(fs::read(other)?, b"there");
         Ok(())

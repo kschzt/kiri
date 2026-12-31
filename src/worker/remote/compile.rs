@@ -163,6 +163,7 @@ impl Compile<'_> {
             any,
             foreign,
             state: u.incremental.as_deref().zip(self.state.clone()),
+            dwo: u.dwo(),
         };
         let (done, told) = errand.run(&mut order).await?;
         let began = Instant::now();

@@ -737,11 +737,17 @@ impl Left {
     }
 }
 /// On the worker, before the compile: what `load` does here.
-pub fn fill(root: &Path, folder: &str, session: &str, pieces: Vec<PathBuf>) -> Result<()> {
+pub fn fill(
+    root: &Path,
+    folder: &str,
+    session: &str,
+    pieces: Vec<PathBuf>,
+    complete: impl Fn(&Path) -> Result<()>,
+) -> Result<()> {
     // If it fails or is killed, rustc finds nothing and begins without. Beside `root`, where `pack`
     // does not look.
     let part = root.with_extension("part");
-    unpacked(&part, session, pieces, |_| Ok(()))?;
+    unpacked(&part, session, pieces, complete)?;
     fs::create_dir_all(root)?;
     Ok(fs::rename(part, root.join(folder))?)
 }
@@ -967,14 +973,14 @@ mod tests {
         assert_eq!((&*place.folder, &*place.session), ("a-1", session));
         assert_eq!((place.ms, place.size), (5000, 1));
         let pieces = || vec![out.join(piece(0))];
-        fill(&to, &place.folder, &place.session, pieces()).unwrap();
+        fill(&to, &place.folder, &place.session, pieces(), |_| Ok(())).unwrap();
         assert!(to.join("a-1/s-abc-def.lock").exists());
         let there = fs::read(to.join("a-1").join(session).join("dep-graph.bin"));
         assert_eq!(there.unwrap(), b"x");
         // With damaged state rustc begins without.
         fs::write(out.join(piece(0)), "damaged").unwrap();
         let _ = fs::remove_dir_all(&to);
-        assert!(fill(&to, &place.folder, &place.session, pieces()).is_err());
+        assert!(fill(&to, &place.folder, &place.session, pieces(), |_| Ok(())).is_err());
         assert!(!to.join("a-1").exists());
     }
     #[test]

@@ -17,6 +17,7 @@ use super::{
     digest::{each, Digests},
     executor::{Request, Run},
     files::{modified, writable},
+    kinds::compile::place_debug_files,
     kinds::compile::{package_variable, read_by_rustc},
     linker::VARIABLES,
     pieces,
@@ -112,17 +113,22 @@ pub fn on_worker() -> io::Result<i32> {
     done.map_err(io::Error::other)?;
     Ok(0)
 }
-/// `args` are rustc's folder, those of the state in it, and how many pieces there are.
+/// `args` are rustc's folder, those of the state in it, how many pieces there are, and what
+/// `place_debug_files` needs, if it is needed.
 fn fill(args: &[OsString]) -> Result<()> {
     let [root, names @ ..] = args else {
         bail!("no folder")
     };
     let names: Vec<_> = names.iter().filter_map(|a| a.to_str()).collect();
-    let [folder, session, n] = names[..] else {
+    let [folder, session, n, ref debug @ ..] = names[..] else {
         bail!("no state")
     };
     let pieces = (0..n.parse()?).map(|n| Path::new(STATE).join(state::piece(n)));
-    state::fill(Path::new(root), folder, session, pieces.collect())
+    let complete = |session: &Path| match debug {
+        [out, stem] => place_debug_files(session, Path::new(out), stem),
+        _ => Ok(()),
+    };
+    state::fill(Path::new(root), folder, session, pieces.collect(), complete)
 }
 /// `args` are rustc's folder and `Plan::limits`.
 fn pack(args: &[OsString], to: &Path) -> Result<()> {
@@ -409,6 +415,7 @@ pub async fn ask(service: Arc<Remote>, pool: &Pool) -> Result<()> {
         any: false,
         foreign: false,
         state: None,
+        dwo: None,
     };
     let (inputs, moves) = inputs(&sent, &digests)?;
     let vars = request.env.iter();
@@ -550,7 +557,10 @@ fn script(
         let root = path(root)?;
         if let Some(names) = plan.place() {
             let names = names.map(quote).join(" ");
-            let fill = format!("{FILL} {root} {names} {}", plan.pieces().len());
+            let mut fill = format!("{FILL} {root} {names} {}", plan.pieces().len());
+            if let Some(stem) = order.dwo {
+                fill += &format!(" {} {}", path(order.out)?, quote(stem));
+            }
             around[0] = inside("", &fill) + " 2>/dev/null\n";
         }
         if let Some([least, ms]) = plan.limits() {
@@ -698,6 +708,8 @@ struct Order<'a> {
     foreign: bool,
     /// The folder for rustc's state, and what to do with it.
     state: Option<(&'a Path, state::Plan)>,
+    /// `Unit::dwo`.
+    dwo: Option<&'a str>,
 }
 impl Order<'_> {
     /// Let it begin without state. False: it did.

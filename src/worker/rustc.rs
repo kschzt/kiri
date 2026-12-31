@@ -143,10 +143,12 @@ impl Unit {
         let whole = name.strip_suffix(self.debug.whole).map(str::to_owned);
         part.is_some_and(|p| !p.contains('/')) || whole.is_some_and(|n| self.slots.contains(&n))
     }
-    /// Whether a .dwo file for each unit of code stays beside the outputs, which name them.
-    pub fn leaves_dwo(&self) -> bool {
+    /// What their names begin with, if a .dwo file for each unit of code stays beside the
+    /// outputs, which name them.
+    pub fn dwo(&self) -> Option<&str> {
         let code = |n: &String| !n.ends_with(".d") && !n.ends_with(".rmeta");
-        self.unpacked && self.debug.apart == ".dwo" && self.slots.iter().any(code)
+        let stay = self.unpacked && self.debug.apart == ".dwo" && self.slots.iter().any(code);
+        stay.then(|| self.stem())
     }
     /// Where dependencies are. Newer Cargo lists only indirect ones for searching.
     pub fn library_dirs(&self) -> impl Iterator<Item = &Path> {
