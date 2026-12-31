@@ -12,10 +12,10 @@ use super::{
     space::{is_full, Full},
     stage::{Item, Stage},
     state::Left,
-    store::{Member, Restored, Store, Stored, Streams, Tier, LOOKUP},
+    store::{Member, Restored, Store, Stored, Streams, Tier},
     why::{Memory, Seen},
 };
-use crate::{remote::within, Blob};
+use crate::Blob;
 use anyhow::{ensure, Result};
 use futures_util::future::{join, select, Either};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -638,9 +638,9 @@ fn lookup<A: Action>(
             let stage = Stage::beside(action.out())?;
             let dir = stage.dir();
             let list = [A::LIST.into()];
-            let listed = within(LOOKUP, db.restore(selector, &list, |_| false, dir, early));
+            let listed = db.answer(db.restore(selector, &list, |_| false, dir, early));
             // After the first question is on its way. A store that has them all costs no more.
-            let known = within(LOOKUP, async { Ok(new.is_empty() || db.has(&new).await?) });
+            let known = db.answer(async { Ok(new.is_empty() || db.has(&new).await?) });
             let (listed, known) = match select(pin!(listed), pin!(known)).await {
                 Either::Left((listed, known)) => match listed? {
                     Ok(_) => (true, known.await?),
@@ -666,7 +666,7 @@ fn lookup<A: Action>(
             if other {
                 // Asked only now, so that what is found at once costs nothing more.
                 let lists = lists(selector)?;
-                let others = within(LOOKUP, async {
+                let others = db.answer(async {
                     // The first one can be that of the last build, and not the latest.
                     let latest_now = async {
                         match db.was_known(selector, early)? {

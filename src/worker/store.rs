@@ -34,8 +34,9 @@ use std::{
 };
 use tokio::{runtime::Runtime, sync::OnceCell};
 
-/// For a question. What moves contents has no limit in all, see `unless_silent`.
-pub const LOOKUP: Duration = SILENT;
+/// To reach a store, and for the answer of a folder. A server has no limit in all while something
+/// moves, see `Remote::answer`.
+const LOOKUP: Duration = SILENT;
 /// Between the first two questions whether a store answers again, and between later ones.
 const PAUSE: Duration = Duration::from_secs(1);
 const PAUSES: Duration = Duration::from_secs(10);
@@ -356,6 +357,13 @@ impl Store {
         match self {
             Self::Directory(_) => f.await,
             Self::Remote(r) => r.unless_silent(f).await,
+        }
+    }
+    /// Wait for the answer to a question, see `Remote::answer`.
+    pub async fn answer<T>(&self, f: impl Future<Output = Result<T>>) -> Result<T> {
+        match self {
+            Self::Directory(_) => within(LOOKUP, f).await,
+            Self::Remote(r) => r.answer(f).await,
         }
     }
     async fn lookup(&self, entry: &Blob) -> Result<Option<Blob>> {

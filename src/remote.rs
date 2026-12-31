@@ -505,6 +505,18 @@ impl Remote {
     /// does not hang while something is packed, or gives way to what others fetch. Whoever finds
     /// out first does so for all who wait: their calls end with something on the line.
     pub async fn unless_silent<T>(&self, f: impl Future<Output = Result<T>>) -> Result<T> {
+        self.while_moving(f, CONFIRM).await
+    }
+    /// The same for a question. A command waits for the answer, also while something is sent.
+    /// But an answer can come late because contents fill the line, so it has no limit in all.
+    pub async fn answer<T>(&self, f: impl Future<Output = Result<T>>) -> Result<T> {
+        self.while_moving(f, SILENT).await
+    }
+    async fn while_moving<T>(
+        &self,
+        f: impl Future<Output = Result<T>>,
+        confirm: Duration,
+    ) -> Result<T> {
         let mut f = pin!(f);
         let now = tokio::time::Instant::now;
         let mut last = (now(), self.moved.load(Relaxed));
@@ -516,13 +528,12 @@ impl Remote {
             if moved != last.1 || self.in_flight.load(Relaxed) == 0 {
                 last = (now(), moved);
             }
-            let limit = match self.writing.load(Relaxed) {
-                0 => SILENT,
-                _ => CONFIRM,
-            };
-            if now() - last.0 >= limit {
+            let (silent, sends) = (now() - last.0, self.writing.load(Relaxed) > 0);
+            if silent >= if sends { CONFIRM } else { SILENT } {
                 self.hangs.store(true, Relaxed);
             }
+            // What is being sent may still be confirmed.
+            ensure!(!sends || silent < confirm, Unreachable);
             ensure!(!self.hangs.load(Relaxed), Unreachable);
         }
     }
@@ -852,7 +863,13 @@ impl Remote {
         }
         stream::iter(batches(files.keys().cloned()))
             .map(|chunk| async move {
-                let _slot = self.fetches.acquire().await?;
+                // Something small would wait for many times what it takes. The answer to a
+                // question is that small.
+                let size: u64 = chunk.iter().map(|b| b.size).sum();
+                let _slot = match size > SMALL {
+                    true => Some(self.fetches.acquire().await?),
+                    false => None,
+                };
                 self.fetch_chunk(chunk, files).await
             })
             .buffer_unordered(WINDOW)
