@@ -288,6 +288,58 @@ async fn a_server_that_hangs_is_given_up_and_a_busy_one_is_not() -> Result<()> {
     Ok(())
 }
 
+/// However long it takes: contents that Kiri fetches itself can be before it on the line.
+#[tokio::test(start_paused = true)]
+async fn an_answer_may_be_late_while_something_moves() -> Result<()> {
+    let late = SILENT * 5;
+    for (moves, sends) in [(true, false), (false, false), (false, true)] {
+        let peer = Peer {
+            late: BTreeMap::from([(GET, late)]),
+            lookup_error: Some(Status::not_found("")),
+            ..Peer::default()
+        };
+        let (remote, _) = client(peer, true);
+        let _sends = sends.then(|| remote.start(STREAM_PUT));
+        let line = async {
+            loop {
+                tokio::time::sleep(SILENT / 2).await;
+                remote.moved.fetch_add(moves.into(), Relaxed);
+            }
+        };
+        let recipe = Blob::bytes(b"recipe");
+        let began = tokio::time::Instant::now();
+        let answer = tokio::select! {
+            answer = remote.answer(remote.lookup(&recipe)) => answer,
+            () = line => unreachable!(),
+        };
+        let took = began.elapsed();
+        if moves {
+            assert_eq!(answer?, None);
+            assert!(took >= late, "{took:?}");
+        } else {
+            assert!(answer.unwrap_err().is::<Unreachable>());
+            assert!(took >= SILENT && took < SILENT + LOOK * 5, "{took:?}");
+        }
+        // What is being sent may still be confirmed.
+        assert_eq!(remote.hangs.load(Relaxed), !moves && !sends);
+    }
+    Ok(())
+}
+
+/// Every turn is taken by large contents, for as long as the test runs.
+#[tokio::test(start_paused = true)]
+async fn something_small_waits_for_no_turn() -> Result<()> {
+    let (remote, peer) = client(Peer::default(), false);
+    let _taken = remote.fetches.acquire_many(WINDOW as u32).await?;
+    let to = tempfile::tempdir()?;
+    let small = BTreeMap::from([(Blob::bytes(b"list"), to.path().join("list"))]);
+    let fetched = tokio::time::timeout(SILENT, remote.fetch(&small));
+    // This server has no contents.
+    assert!(fetched.await?.is_err());
+    assert_eq!(*peer.calls.lock().unwrap(), [BATCH_GET]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn only_ac_not_found_is_a_miss() -> Result<()> {
     for code in [Code::NotFound, Code::PermissionDenied, Code::Unavailable] {
