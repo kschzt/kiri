@@ -54,12 +54,13 @@ The idea of avoiding work through knowledge of the build comes from [Siso](https
 
 ### The hint
 
-At the end of a build that succeeded, the session stores one more entry. It says which record each entry led to, and which contents were fetched or stored, in this order. The next build of the same request fetches that entry, and at once everything it names. When a command then makes its key, what the key leads to is here already or on its way.
+At the end of a build that succeeded, the session stores one more entry. It says which record each entry led to, which contents were fetched or stored, in this order, and how long each command took when it last ran. The next build of the same request fetches that entry, and at once everything it names. When a command then makes its key, what the key leads to is here already or on its way.
 
 - **It decides nothing.** What was fetched is used only under a key that a command made itself, and only if its digest is right. So a hint that is old, damaged or of another branch costs bytes, and never a result. If what it names for a key is gone or leads to nothing, the command asks the store as it would without a hint.
 - **Only for a new target folder.** Cargo asks the compiler for its version there and nowhere else, and that question starts it. In a folder that is kept it costs nothing.
 - **After an edit it still helps,** because most of what the last build used has not changed.
 - **It gives way.** What is fetched early has transfers of its own, so a command never stands in line behind it. What has not begun to come, a command fetches itself. Another transfer begins only while each takes less than a second, up to 24 at once. If one took longer, the line is slow, and then nothing more begins after the first command without a result: nobody knows how much of the rest is still of use.
+- **Nobody waits for what is made sooner.** While a command waits for its result from a server, Kiri compares two times: what the line still needs for it, at the speed of the last second and shared with all else that is being fetched, and what the command takes when it runs. If running is quicker, it runs. The store stays in use for all others, and the result, which is there already, isn't stored again. Then the hint also stops what it fetches for nobody. Without a known time a command waits: if no build of this request ever ran it, in a target folder that is kept, or with the compiler wrapper alone. With remote workers it always waits, because there a compile doesn't cost what it took on this machine.
 - **A server sees that it was used.** The session asks for all the entries that the hint names, so that a full server doesn't drop them.
 
 A request is the arguments, the folder, the kind of machine and the variables that change what Cargo builds. These are not there for correctness. Without them, two builds that take turns would each fetch what the other needs.
@@ -129,7 +130,7 @@ Cargo starts rustdoc itself too, and rustdoc starts the compiler of its own tool
 | File | Owns |
 |---|---|
 | `store.rs` | the local store, which is compressed, and the shared one; the entry format, time limits, going on without a store that does not answer |
-| `early.rs` | the hint: what the last build used, fetching it, and who may wait for it |
+| `early.rs` | the hint: what the last build used and how long it took, fetching it, and who may wait for it |
 | `limit.rs` | the size of Kiri's own local store, and what is deleted first |
 | `digest.rs` | the memory of file digests, and `key`, which makes the hash of a key's parts |
 | `why.rs` | the last inputs of each command in a folder, only to say why it ran |
@@ -156,7 +157,7 @@ Cargo starts rustdoc itself too, and rustdoc starts the compiler of its own tool
 
 - **Kiri never changes what a command builds.** It may add only what it needs to observe the command, without changing the result. Optimization levels and incremental compilation are Cargo's to decide.
 - **Never slower than Cargo alone.** What Cargo or rustc already has in the target directory is used where it is. Kiri loads something only when that is quicker than making it.
-- **A cache problem is not a build problem.** A missing or damaged entry is a miss: build it. A shared store is given up when a call is open and nothing has moved on its connection for 3 seconds. While something is being sent that is 30 seconds, because a busy server can be slow to confirm what it received. A transfer that goes on may take up to ten minutes for each file. Nobody waits a second time for a store that did not answer; the session tries again beside the build and uses the store once it answers. Exit status and messages are the command's own.
+- **A cache problem is not a build problem.** A missing or damaged entry is a miss: build it. A shared store is given up when a call is open and nothing has moved on its connection for 3 seconds. While something is being sent that is 30 seconds, because a busy server can be slow to confirm what it received; a command that waits for an answer goes on after 3. A line that is only slow is no reason to give up a store: then each command [decides for itself](#the-hint). A transfer that goes on may take up to ten minutes for each file. Nobody waits a second time for a store that did not answer; the session tries again beside the build and uses the store once it answers. Exit status and messages are the command's own.
 - **Ask of every key input which wrong result it prevents.** If two builds can differ in it and still make the same bytes, leave it out.
 - **Ask of every setting whether an unknown project needs it.** If only one user's machines do, it goes. Never decide on a crate or package name.
 

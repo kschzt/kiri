@@ -102,7 +102,7 @@ You notice a store that is too small by builds of unchanged source that compile,
 
 ## When it is slow or down
 
-No build fails because of the store. Kiri gives it up when nothing has moved on the connection for 3 seconds, or for 30 seconds while something is being sent. Then the build goes on with the local store and the compiler. In the background Kiri asks the server again, less often after each failure, and uses it once it answers. A server that is only slow is waited for as long as something arrives.
+No build fails because of the store. Kiri gives it up when nothing has moved on the connection for 3 seconds, or for 30 seconds while something is being sent. Then the build goes on with the local store and the compiler. In the background Kiri asks the server again, less often after each failure, and uses it once it answers. A server that is only slow stays in use. A command that is [made sooner than fetched](architecture.md#the-hint) runs, if Kiri knows from an earlier build how long that takes.
 
 Builds with `CI` set and an empty target folder, three rounds, medians:
 
