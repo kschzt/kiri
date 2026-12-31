@@ -2566,6 +2566,60 @@ fn a_script_sees_changes_in_unusual_places() {
         expect("1", 2);
     }
 }
+/// A script that declares nothing depends on its package: also on what links in it lead to, but
+/// not on another package in one of its folders. And one that writes to its package is not stored,
+/// also if the lookup has just listed that.
+#[test]
+fn a_script_that_declares_nothing_depends_on_its_package() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let (app, log) = (dir.join("app"), dir.join("events"));
+    package(&app, "app", "");
+    write(&app.join("src/main.rs"), "fn main() {}");
+    write(
+        &app.join("build.rs"),
+        "fn main() {
+            if std::fs::read_to_string(\"data/writes\").unwrap() == \"yes\" {
+                std::fs::write(\"data/value\", \"written\").unwrap();
+            }
+        }",
+    );
+    write(&dir.join("outside/value"), "1");
+    std::os::unix::fs::symlink(dir.join("outside"), app.join("data-link")).unwrap();
+    package(&app.join("data/other"), "other", "");
+    package(&dir.join("far"), "far", "");
+    std::os::unix::fs::symlink(dir.join("far"), app.join("data/far")).unwrap();
+    let restored = |file: &Path, text: &str| {
+        write(file, text);
+        let _ = fs::remove_dir_all(app.join("target"));
+        let _ = fs::remove_file(&log);
+        let mut c = kiri(&app);
+        c.arg("build")
+            .env("CI", "true")
+            .env("XDG_CACHE_HOME", dir.join("cache"));
+        let out = c.env("KIRI_NATIVE_METRICS", &log).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        events(&log).iter().any(|e| e["phase"] == "script_hit")
+    };
+    let (value, writes) = (app.join("data/value"), app.join("data/writes"));
+    write(&writes, "no");
+    assert!(!restored(&value, "1"));
+    assert!(restored(&value, "1"));
+    assert!(!restored(&value, "2"), "a file");
+    assert!(restored(&value, "1"));
+    assert!(!restored(&dir.join("outside/value"), "2"), "behind a link");
+    assert!(restored(&dir.join("outside/value"), "1"));
+    for other in [app.join("data/other"), dir.join("far")] {
+        let source = other.join("src/lib.rs");
+        assert!(restored(&source, "// Another package."), "{other:?}");
+    }
+    assert!(!restored(&writes, "yes"));
+    assert_eq!(fs::read_to_string(&value).unwrap(), "written");
+    assert!(
+        !restored(&value, "1"),
+        "stored though it wrote to its package"
+    );
+}
 /// The same for a linker: the compiler driver looks for one in PATH and after `-B`.
 #[test]
 fn a_linker_in_the_folder_of_the_package_counts() {
