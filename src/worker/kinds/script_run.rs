@@ -175,6 +175,7 @@ impl Action for Script {
         let (compiler, program, _) = &self.parts;
         seen.add("the compiler".into(), compiler);
         seen.add("the build script".into(), program);
+        seen.of.made.insert(program.clone());
         let given = self.given.env.iter();
         let given =
             given.filter_map(|(k, v)| Some((k.to_str().filter(|k| relevant(k))?, Text::from(v))));
@@ -182,6 +183,10 @@ impl Action for Script {
         vars.iter().for_each(|(k, v)| seen.variable(k, v));
         for (p, f) in &found {
             seen.file(&self.given, p, f);
+            let contents = f.contents.iter();
+            seen.of
+                .files
+                .extend(contents.map(|b| (p.to_path_buf(), b.clone())));
         }
         let parts = ("kiri/script-run/3", selector, files, found, &vars);
         let key = self.places.key(&parts)?;
@@ -309,7 +314,6 @@ impl Script {
     fn new(services: &'static Services, request: &Arc<Request>) -> Result<Self> {
         let digests = &services.digests;
         let rustc = request.var("RUSTC").context("no RUSTC")?;
-        let home = request.cargo_home();
         let out = PathBuf::from(request.var("OUT_DIR").context("no OUT_DIR")?);
         let mut started = Request::clone(request);
         // Without it the run is stored all the same, as that of a static program is.
@@ -333,11 +337,7 @@ impl Script {
                 .to_string_lossy()
                 .into(),
             out,
-            // Cargo never looks for changes in these.
-            immutable: home
-                .iter()
-                .flat_map(|h| [h.join("registry"), h.join("git")])
-                .collect(),
+            immutable: request.immutable(),
             parts: (
                 compiler.hash,
                 digests.of(Path::new(&request.program))?,

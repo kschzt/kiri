@@ -1168,6 +1168,12 @@ struct Machines {
 }
 /// The entry of the hint, and what it says.
 type Hint = (String, serde_json::Value);
+/// The record that each entry in it leads to.
+fn led(hint: &Hint) -> BTreeMap<String, serde_json::Value> {
+    let results = hint.1["results"].as_array().unwrap().iter();
+    let led = results.map(|r| (r["entry"]["hash"].to_string(), r["record"].clone()));
+    led.collect()
+}
 impl Machines {
     fn new() -> Self {
         let b = Beside::new("[dependencies]\nupper={path='upper'}\n");
@@ -1363,6 +1369,79 @@ fn a_hint_brings_results_early_and_decides_nothing() {
     assert_eq!(m.build().0, 3);
     assert_eq!(m.made(), two);
 }
+/// Nothing is fetched that this source cannot use, and everything else is.
+#[test]
+fn after_an_edit_the_hint_brings_only_what_is_the_same() {
+    let m = Machines::new();
+    // Another one beside the others.
+    let other = m.b.app.join("other");
+    package(&other, "other", "");
+    let toml = fs::read_to_string(other.join("Cargo.toml")).unwrap();
+    write(
+        &other.join("Cargo.toml"),
+        &toml.replace("[workspace]\n", ""),
+    );
+    write(&other.join("src/lib.rs"), "pub const OTHER: u32 = 1;");
+    let toml = m.b.app.join("Cargo.toml");
+    let text = fs::read_to_string(&toml).unwrap() + "other={path='other'}\n";
+    write(&toml, &text);
+    assert_eq!(m.build().0, 0);
+    // The list of what a command read comes all the same. It is short, and a library is not.
+    let none_unused = || {
+        let session = events(&m.b.log).pop().unwrap();
+        let ran = m.b.count("library_miss") + m.b.count("script_miss");
+        let unused = session["early_unused"].as_u64().unwrap();
+        println!("{unused} bytes unused, {ran} commands ran");
+        unused <= 1000 * ran as u64
+    };
+    let (hits, all, _) = m.build();
+    assert!(hits == 4 && none_unused(), "{hits}");
+    // What stands on it is made of it, though its own files are the same.
+    m.value(2);
+    let (hits, early, _) = m.build();
+    assert!(hits == 1 && none_unused(), "{hits}");
+    assert!(0 < early && early < all, "{early} {all}");
+    // A build of this source again has it all.
+    assert!(m.build().0 == 4 && none_unused());
+    // The one on top.
+    write(
+        &m.b.app.join("src/lib.rs"),
+        "pub use upper::VALUE; pub fn f() {}",
+    );
+    let (hits, most, _) = m.build();
+    assert!(hits == 3 && none_unused(), "{hits}");
+    assert!(early < most, "{early} {most}");
+    assert!(m.build().0 == 4 && none_unused());
+
+    // What a build script makes. The library then finds something else in the same place.
+    let script = |n: u32| {
+        let made = format!("pub const OTHER: u32 = {n};");
+        let text = format!(
+            "fn main() {{ let out = std::env::var(\"OUT_DIR\").unwrap();
+            std::fs::write(out + \"/made.rs\", \"{made}\").unwrap(); }}"
+        );
+        write(&other.join("build.rs"), &text);
+    };
+    script(2);
+    let include = "include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\"));";
+    write(&other.join("src/lib.rs"), include);
+    m.build();
+    let whole = m.build();
+    assert!(whole.0 == 5 && none_unused(), "{whole:?}");
+    script(3);
+    let (hits, some, _) = m.build();
+    assert!(hits == 2 && none_unused(), "{hits}");
+    assert!(0 < some && some < whole.1, "{some}");
+    assert!(m.build().0 == 5 && none_unused());
+    // Cargo gives what the manifest says to each command of the package.
+    let toml = fs::read_to_string(other.join("Cargo.toml")).unwrap();
+    let new = toml.replace("version='0.1.0'", "version='0.2.0'");
+    assert_ne!(new, toml);
+    write(&other.join("Cargo.toml"), &new);
+    let (hits, some, _) = m.build();
+    assert!(hits == 2 && none_unused(), "{hits}");
+    assert!(0 < some && some < whole.1, "{some}");
+}
 #[test]
 fn a_wrong_hint_costs_only_time() {
     let m = Machines::new();
@@ -1376,36 +1455,49 @@ fn a_wrong_hint_costs_only_time() {
     let gone = serde_json::to_value(Blob::bytes(b"gone")).unwrap();
     // It names something that the store has dropped, for a command or for none.
     let dropped = changed(&|h| {
-        let entries = h["entries"].as_array_mut().unwrap();
-        entries.iter_mut().for_each(|e| e[1] = gone.clone());
+        let results = h["results"].as_array_mut().unwrap();
+        results.iter_mut().for_each(|r| r["record"] = gone.clone());
     });
     let more = changed(&|h| {
-        let contents = h["contents"].as_array_mut().unwrap();
-        contents.insert(0, serde_json::json!([gone, 1]));
+        let contents = h["results"][0]["contents"].as_array_mut().unwrap();
+        contents.insert(0, gone.clone());
     });
     // Every command is led to what belongs to another one.
     let mixed = changed(&|h| {
-        let entries = h["entries"].as_array_mut().unwrap();
-        let mut all: Vec<_> = entries.iter().map(|e| e[1].clone()).collect();
+        let results = h["results"].as_array_mut().unwrap();
+        let mut all: Vec<_> = results.iter().map(|r| r["record"].clone()).collect();
         all.rotate_left(1);
-        entries.iter_mut().zip(all).for_each(|(e, o)| e[1] = o);
+        let both = results.iter_mut().zip(all);
+        both.for_each(|(r, other)| r["record"] = other);
     });
     // It would write elsewhere.
-    let path = changed(&|h| h["contents"][0][0]["hash"] = "../../../out".into());
-    let huge = changed(&|h| h["contents"][0][0]["size"] = (1u64 << 40).into());
+    let path = changed(&|h| h["results"][0]["record"]["hash"] = "../../../out".into());
+    let huge = changed(&|h| h["results"][0]["record"]["size"] = (1u64 << 40).into());
+    // It says that something was made of what there is not.
+    let far = changed(&|h| {
+        for r in h["results"].as_array_mut().unwrap() {
+            r["files"] = serde_json::json!([1 << 20]);
+            r["results"] = serde_json::json!([1 << 20]);
+        }
+    });
     for (what, hint) in [
         ("dropped", dropped),
         ("more", more),
         ("mixed", mixed),
         ("path", path),
         ("huge", huge),
+        ("far", far),
     ] {
         m.say(&hint);
         let (hits, _, said) = m.build();
         assert!(hits == 3 && said.is_empty(), "{what}: {hits} {said:?}");
         assert!(m.made() == made, "{what}");
         // The next build has a right one.
-        assert_eq!(m.hint().1["entries"], right["entries"], "{what}");
+        assert_eq!(
+            led(&m.hint()),
+            led(&(entry.clone(), right.clone())),
+            "{what}"
+        );
     }
     for text in [&b"nothing"[..], &[]] {
         m.replace(&entry, text.into());
@@ -1477,7 +1569,7 @@ fn a_command_does_not_wait_for_what_it_makes_sooner() {
     assert!(m.made() == made);
     // Nothing is stored again, and the next build is told of all that is there.
     assert_eq!(stored(), before);
-    assert_eq!(m.hint().1["entries"], hint.1["entries"]);
+    assert_eq!(led(&m.hint()), led(&hint));
 
     // With workers it does not cost what it took here. About 1 MB a second, for 25 MB.
     let mut shelf = m.shelf.lock().unwrap();
@@ -1506,12 +1598,12 @@ fn a_command_does_not_wait_for_what_it_makes_sooner() {
     m.shelf.lock().unwrap().pause = Duration::ZERO;
     large(1);
     // This build runs nothing, and its hint is a new one. It still says how long all of it takes.
-    let before = m.say_times(&leaf, 3_600_000).1;
+    let before = m.say_times(&leaf, 3_600_000);
     assert_eq!(m.build().0, 3);
     assert!(m.made() == made);
-    let after = m.hint().1;
-    assert_ne!(after["entries"], before["entries"]);
-    assert_eq!(after["took"], before["took"]);
+    let after = m.hint();
+    assert_ne!(led(&after), led(&before));
+    assert_eq!(after.1["took"], before.1["took"]);
     m.say_times(&leaf, 1);
     m.shelf.lock().unwrap().held = large_files;
     assert_eq!((m.build().0, m.b.count("library_skipped")), (2, 1));

@@ -332,7 +332,7 @@ pub enum Missing {
 pub struct Stored {
     pub entry: Blob,
     pub record: Blob,
-    pub contents: Vec<Blob>,
+    pub contents: BTreeSet<Blob>,
 }
 /// Entries lead from a key to the digest of a `Record`; objects are named by digest.
 pub enum Store {
@@ -543,12 +543,12 @@ impl Store {
             let found = [Some(known.clone())];
             let read = self.read_records(std::slice::from_ref(&entry), &found, dir, early);
             if let Some(Ok(r)) = read.await.ok().and_then(|mut r| r.pop()) {
+                let contents = r.objects().cloned().collect();
                 let done = put(r).await;
                 if is_there(&done) {
-                    early.iter().for_each(|e| {
-                        e.led(&entry, known);
-                        e.used([known]);
-                    });
+                    if let Some(e) = early {
+                        e.used(&entry, known, contents);
+                    }
                     return Ok(done?.ok_or(Missing::Part));
                 }
             }
@@ -560,10 +560,10 @@ impl Store {
             Ok(r) => r,
             Err(missing) => return Ok(Err(missing)),
         };
+        let contents = record.objects().cloned().collect();
         let done = put(record).await;
         if let (Some(e), Some(record), true) = (early, &found[0], is_there(&done)) {
-            e.led(&entry, record);
-            e.used([record]);
+            e.used(&entry, record, contents);
         }
         Ok(done?.ok_or(Missing::Part))
     }
@@ -655,10 +655,16 @@ impl Store {
         let mut failed = None;
         for (i, found) in found.into_iter().enumerate() {
             let put = async {
-                match found?.pop() {
-                    Some(Ok(r)) => self.put(r, names, &also, dir, early).await,
-                    _ => Ok(None),
+                let Some(Ok(r)) = found?.pop() else {
+                    return Ok(None);
+                };
+                let (entry, record) = (r.action.clone(), Blob::bytes(&sorted(&r)?));
+                let contents = r.objects().cloned().collect();
+                let done = self.put(r, names, &also, dir, early).await;
+                if let (Some(e), true) = (early, is_there(&done)) {
+                    e.used(&entry, &record, contents);
                 }
+                done
             };
             match put.await {
                 Ok(Some(files)) => return Ok(Some((i, files))),
@@ -721,9 +727,6 @@ impl Store {
             _ => fetch.await,
         };
         let there = there.map(|there| there.then_some(()));
-        if let (Some(e), true) = (early, is_there(&there)) {
-            e.used(objects.keys());
-        }
         if !matches!(there, Ok(Some(()))) {
             // Something else may be put there next.
             for to in objects.values() {
@@ -866,7 +869,7 @@ fn keep(d: &Path, entry: &Blob, manifest: &Blob, objects: &BTreeMap<Blob, PathBu
     made.persist(d.join("entries").join(name(entry)))?;
     Ok(())
 }
-fn entry(key: &Blob) -> Result<Blob> {
+pub fn entry(key: &Blob) -> Result<Blob> {
     Ok(Blob::bytes(&sorted(&(FORMAT, &key.hash))?))
 }
 fn name(b: &Blob) -> String {

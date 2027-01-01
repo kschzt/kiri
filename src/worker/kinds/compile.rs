@@ -856,14 +856,14 @@ fn product(
     let externs: Vec<_> = u.externs.iter().map(|(n, p)| (n, p, &known[p])).collect();
     let mut seen = Seen::default();
     for (p, (contents, other)) in &files {
-        seen.file(&c.given, p, contents);
+        seen.source(&c.given, p, contents);
         if let Some(p) = other_module(p).filter(|_| *other) {
             seen.file(&c.given, &p, &());
         }
     }
     for (p, now) in &extra {
         match now {
-            (Some(contents), _) => seen.file(&c.given, p, contents),
+            (Some(contents), _) => seen.source(&c.given, p, contents),
             (None, Some(real)) => seen.file(&c.given, p, real),
             (None, None) => {}
         }
@@ -872,7 +872,7 @@ fn product(
     externs.iter().for_each(|(n, _, b)| seen.library(n, b));
     let own = |p: &&PathBuf| u.externs.iter().all(|(_, e)| e != *p);
     let below = inputs.linked.iter().filter(own);
-    below.for_each(|p| seen.file(&c.given, p, &known[p]));
+    below.for_each(|p| seen.linked(&c.given, p, &known[p]));
     let search = |seen: &mut Seen| -> Result<Vec<_>> {
         let mut all = vec![];
         for ((k, d), found) in u.search.iter().zip(&libraries.found) {
@@ -881,7 +881,7 @@ fn product(
                 None => None,
             };
             for (p, b) in files.iter().flatten().filter(|(p, _)| own(p)) {
-                seen.file(&c.given, p, b);
+                seen.linked(&c.given, p, b);
             }
             all.push((k, d, files));
         }
