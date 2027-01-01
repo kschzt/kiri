@@ -102,6 +102,8 @@ pub trait Action: Send + Sync + 'static {
     fn job(&self) -> Option<Result<Job<'_>>> {
         None
     }
+    /// It failed on a worker and has just succeeded here.
+    fn only_failed_there(&self) {}
     /// Something of each input that was made by a run in this session. A store without it has no
     /// result that was made with that input, since what makes an input is stored first.
     fn new_inputs(&self) -> Result<BTreeSet<Blob>> {

@@ -88,6 +88,9 @@ pub fn ran_here<A: Action>(services: &Services, action: &A, run: &Run) {
     };
     let mut past = Past::of(services, action);
     if run.status.success() {
+        if past.why.is_some() {
+            action.only_failed_there();
+        }
         past.took = Some(cost.elapsed);
         past.here += cost.elapsed;
     } else {
