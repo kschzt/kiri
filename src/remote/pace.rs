@@ -18,13 +18,18 @@ const SPAN: Duration = Duration::from_secs(1);
 
 /// To compile takes less time than to wait. It is no fault of the store.
 #[derive(Debug)]
-pub struct Slower {
-    /// What the line still had to bring, and how long that would have taken. None for a question.
-    pub rest: Option<(u64, Duration)>,
+pub enum Slower {
+    /// Than to wait for an answer. Nobody knows what it would have been.
+    Answer,
+    /// Than to fetch something that is there: so many bytes, which take so long.
+    Contents(u64, Duration),
 }
 impl fmt::Display for Slower {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("to fetch it would take longer than to make it")
+        f.write_str(match self {
+            Self::Answer => "the answer takes longer than to make it",
+            Self::Contents(..) => "to fetch it would take longer than to make it",
+        })
     }
 }
 impl std::error::Error for Slower {}
@@ -102,8 +107,7 @@ impl Pace {
             return Ok(());
         }
         let rest = Duration::try_from_secs_f64(left as f64 / speed.unwrap_or_default());
-        let rest = Some((left, rest.unwrap_or(Duration::MAX)));
-        Err(Slower { rest })
+        Err(Slower::Contents(left, rest.unwrap_or(Duration::MAX)))
     }
 }
 impl Coming {

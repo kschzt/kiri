@@ -552,7 +552,7 @@ impl Remote {
             // A line on which nothing moves is not slow: the server hangs, or soon moves it.
             ensure!(
                 !moves || waits < SILENT || without().is_none_or(|w| waits < w),
-                Slower { rest: None }
+                Slower::Answer
             );
         }
     }

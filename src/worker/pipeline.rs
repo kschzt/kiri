@@ -464,10 +464,6 @@ impl<A: Action> Ran<A> {
             times["key"] = json!(ready.key.hash);
             times["bound"] = json!(ready.bound);
             made_of(services, &*action, &ready.key, of);
-            let early = services.early.get();
-            if early.is_some_and(|e| e.is_skipped(&ready.key)) {
-                times["skipped"] = json!(true);
-            }
             let stage = ready.stage.clone();
             services.queue.add(Step::Store, Some(stage), move |room| {
                 let began = Instant::now();
@@ -779,17 +775,19 @@ fn lookup<A: Action>(
                 return Some((streams, Upload::Found(found)));
             }
             Ok(None) => tell(services, action, "miss", why),
-            Err(e) if e.is::<Slower>() => {
-                why["reason"] = json!(format!("{e:#}"));
-                why["run_ms"] = json!(without().map(|w| w.as_millis() as u64));
-                let slower = e.downcast_ref::<Slower>().and_then(|s| s.rest);
-                if let Some((left, rest)) = slower {
-                    why["left_bytes"] = json!(left);
-                    why["rest_ms"] = json!(rest.as_millis() as u64);
+            Err(e) => match e.downcast_ref() {
+                Some(slower) => {
+                    why["reason"] = json!(format!("{e:#}"));
+                    why["run_ms"] = json!(without().map(|w| w.as_millis() as u64));
+                    if let Slower::Contents(left, rest) = slower {
+                        why["left_bytes"] = json!(left);
+                        why["rest_ms"] = json!(rest.as_millis() as u64);
+                    }
+                    tell(services, action, "skipped", why);
+                    early.iter().for_each(|e| e.skip());
                 }
-                tell(services, action, "skipped", why);
-            }
-            Err(e) => failed(services, action, tier, &e),
+                None => failed(services, action, tier, &e),
+            },
         }
     }
     if let Some(e) = early {
@@ -869,14 +867,12 @@ impl<'a> Parcel<'a> {
     async fn publish(&self, services: &Services, db: &Store) -> Result<()> {
         let (selector, key, group) = self.keys;
         let early = services.early.get();
-        if db.is_server() && early.is_some_and(|e| e.is_skipped(key)) {
-            return Ok(());
-        }
         let stored = |new: Stored| early.iter().for_each(|e| e.stored(&new));
         db.file(group, key, selector, 0)?;
         let (digests, newest) = (&services.digests, ("list/1", selector));
         let seen = digests.recall::<Time>(&newest);
-        // At the same time, so that what is stored for the first time takes no longer.
+        // At the same time, so that what is stored for the first time takes no longer. A server
+        // can have it although it was made here: that was quicker than to wait.
         let whole = db.whole(std::slice::from_ref(key), self.dir);
         let (there, more) = join(whole, self.more_lists(db)).await;
         if !there.is_ok_and(|w| w == [true]) {

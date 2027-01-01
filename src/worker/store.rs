@@ -39,7 +39,7 @@ use tokio::{runtime::Runtime, sync::OnceCell};
 fn is_there<T>(done: &Result<Option<T>>) -> bool {
     match done {
         Ok(done) => done.is_some(),
-        Err(e) => e.is::<Slower>(),
+        Err(e) => matches!(e.downcast_ref(), Some(Slower::Contents(..))),
     }
 }
 /// To reach a store, and for the answer of a folder. A server has no limit in all while something
@@ -642,17 +642,9 @@ impl Store {
         dir: &Path,
         early: Option<Asks<'_>>,
     ) -> Result<Option<(usize, Restored)>> {
-        let skip = |key: &Blob| {
-            let (early, key) = (early, key.clone());
-            move |e: &anyhow::Error| {
-                if let (Some(early), true) = (early, e.is::<Slower>()) {
-                    early.skip(&key);
-                }
-            }
-        };
         if let [key] = keys {
             let found = self.restore(key, names, also, dir, early).await;
-            return Ok(found.inspect_err(skip(key))?.ok().map(|r| (0, r)));
+            return Ok(found?.ok().map(|r| (0, r)));
         }
         let asked = keys.iter().map(std::slice::from_ref);
         let found = join_all(asked.map(|k| self.records(k, dir))).await;
@@ -673,10 +665,7 @@ impl Store {
             match put.await {
                 Ok(Some(files)) => return Ok(Some((i, files))),
                 Ok(None) => (),
-                Err(e) if e.is::<Slower>() => {
-                    skip(&keys[i])(&e);
-                    return Err(e);
-                }
+                Err(e) if e.is::<Slower>() => return Err(e),
                 Err(e) => failed = Some(e),
             }
         }

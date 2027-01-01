@@ -938,6 +938,28 @@ struct Shelf {
     pause: Duration,
     /// Of these something comes twice a second, and the end never does.
     held: BTreeSet<String>,
+    /// Whether it loses those as soon as somebody asks for them.
+    loses: bool,
+    /// What was sent to it and is too large for one message.
+    sent: Vec<String>,
+    silent: Silent,
+}
+/// A question for an entry that is not there, which gets no answer. Until somebody has given it
+/// up, what is large comes as if it were held, so that something moves on the line.
+#[derive(Default, PartialEq)]
+enum Silent {
+    #[default]
+    No,
+    /// The next one.
+    Next,
+    Asked,
+}
+/// Dropped with the question.
+struct GivenUp(Arc<Mutex<Shelf>>);
+impl Drop for GivenUp {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().silent = Silent::No;
+    }
 }
 impl Shelf {
     fn large(&self) -> BTreeSet<String> {
@@ -961,25 +983,33 @@ impl tonic::server::ServerStreamingService<proto::Read> for Large {
         std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<proto::Chunk, Status>> + Send>>;
     type Future = std::future::Ready<Result<tonic::Response<Self::ResponseStream>, Status>>;
     fn call(&mut self, q: tonic::Request<proto::Read>) -> Self::Future {
-        let shelf = self.0.lock().unwrap();
+        let all = Arc::clone(&self.0);
+        let mut shelf = self.0.lock().unwrap();
         let name = named(&q.into_inner().resource);
         let Some(data) = shelf.objects.get(&name) else {
             return std::future::ready(Err(Status::not_found("")));
         };
         let held = shelf.held.contains(&name);
-        let pause = match held {
-            true => Duration::from_millis(500),
-            false => shelf.pause,
-        };
         let parts: Vec<_> = data.chunks(1 << 16).map(<[u8]>::to_vec).collect();
+        if held && shelf.loses {
+            shelf.objects.remove(&name);
+        }
         let last = parts.len() - 1;
         let parts = futures_util::stream::iter(parts.into_iter().enumerate());
-        let parts = parts.then(move |(n, data)| async move {
-            tokio::time::sleep(pause).await;
-            if held && n == last {
-                std::future::pending::<()>().await;
+        let parts = parts.then(move |(n, data)| {
+            let all = Arc::clone(&all);
+            async move {
+                let silent = || all.lock().unwrap().silent != Silent::No;
+                let pause = match held || silent() {
+                    true => Duration::from_millis(500),
+                    false => all.lock().unwrap().pause,
+                };
+                tokio::time::sleep(pause).await;
+                if held && n == last {
+                    std::future::pending::<()>().await;
+                }
+                Ok(proto::Chunk { data })
             }
-            Ok(proto::Chunk { data })
         });
         std::future::ready(Ok(tonic::Response::new(Box::pin(parts))))
     }
@@ -997,8 +1027,26 @@ impl tonic::server::ClientStreamingService<proto::Write> for Large {
                 .collect::<Vec<_>>();
             let committed = data.len() as i64;
             let name = named(&parts[0].resource);
-            shelf.lock().unwrap().objects.insert(name, data);
+            let mut shelf = shelf.lock().unwrap();
+            shelf.sent.push(name.clone());
+            shelf.objects.insert(name, data);
             Ok(tonic::Response::new(proto::Written { committed }))
+        })
+    }
+}
+/// What is there, or that the question never gets an answer.
+struct Entry<F>(F);
+type Found = (Option<proto::ActionResult>, Option<GivenUp>);
+impl<F: FnMut(proto::Get) -> Found> tonic::server::UnaryService<proto::Get> for Entry<F> {
+    type Response = proto::ActionResult;
+    type Future = Later<Result<tonic::Response<proto::ActionResult>, Status>>;
+    fn call(&mut self, q: tonic::Request<proto::Get>) -> Self::Future {
+        let (found, silent) = (self.0)(q.into_inner());
+        Box::pin(async move {
+            if let Some(_given_up) = silent {
+                std::future::pending::<()>().await;
+            }
+            found.map(tonic::Response::new).ok_or(Status::not_found(""))
         })
     }
 }
@@ -1053,11 +1101,20 @@ fn store_over_tls([certificate, key]: &[PathBuf; 2]) -> (Runtime, String, Arc<Mu
         let method = q.uri().path().rsplit('/').next().unwrap().to_owned();
         let answer = match &*method {
             "GetActionResult" => {
-                reply!(|q: proto::Get| {
+                let asked = |q: proto::Get| {
                     let entry = hash(q.action);
-                    has().asked.insert(entry.clone());
-                    has().results.get(&entry).cloned()
-                })
+                    let mut has = has();
+                    has.asked.insert(entry.clone());
+                    let found = has.results.get(&entry).cloned();
+                    let silent = found.is_none() && has.silent == Silent::Next;
+                    if silent {
+                        has.silent = Silent::Asked;
+                    }
+                    (found, silent.then(|| GivenUp(Arc::clone(&shelf))))
+                };
+                Grpc::new(ProstCodec::default())
+                    .unary(Entry(asked), q)
+                    .await
             }
             "UpdateActionResult" => reply!(|q: proto::Update| {
                 let result = q.result.unwrap();
@@ -1240,13 +1297,13 @@ impl Machines {
         said.retain(|s| !s.contains(" to the store"));
         (self.b.count("library_hit"), early, said)
     }
-    /// The command that compiles the leaf, as the hint names it, and the large contents that it
+    /// The command that compiles `package`, as the hint names it, and the large contents that it
     /// makes. The store is empty before and after.
-    fn leaf(&self) -> (serde_json::Value, BTreeSet<String>) {
+    fn alone(&self, package: &str) -> (serde_json::Value, BTreeSet<String>) {
         let _ = fs::remove_file(&self.b.log);
         let out = self
             .command("target")
-            .args(["-p", "leaf"])
+            .args(["-p", package])
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
@@ -1545,7 +1602,7 @@ fn a_command_does_not_wait_for_what_it_makes_sooner() {
         write(&m.b.app.join("leaf/src/lib.rs"), &text);
     };
     large(1);
-    let (leaf, large_files) = m.leaf();
+    let (leaf, large_files) = m.alone("leaf");
     assert_eq!(m.build(), (0, 0, vec![]));
     let (made, hint) = (m.made(), m.hint());
     let stored = || {
@@ -1557,6 +1614,7 @@ fn a_command_does_not_wait_for_what_it_makes_sooner() {
     let before = stored();
     // That it ends shows that nobody waited.
     m.shelf.lock().unwrap().held = large_files.clone();
+    m.shelf.lock().unwrap().sent.clear();
     let (hits, _, said) = m.build();
     // Those above it find their results.
     assert!(hits == 2 && said.is_empty(), "{hits} {said:?}");
@@ -1565,13 +1623,23 @@ fn a_command_does_not_wait_for_what_it_makes_sooner() {
     assert_eq!(skipped.len(), 1);
     assert_eq!(skipped[0]["crate"], "leaf");
     assert!(skipped[0]["reason"].as_str().unwrap().contains("longer"));
+    assert!(skipped[0]["left_bytes"].as_u64().unwrap() > 0);
     for other in ["library_miss", "library_store_error", "library_local"] {
         assert_eq!(m.b.count(other), 0, "{other}");
     }
     assert!(m.made() == made);
     // Nothing is stored again, and the next build is told of all that is there.
     assert_eq!(stored(), before);
+    assert!(m.shelf.lock().unwrap().sent.is_empty());
     assert_eq!(led(&m.hint()), led(&hint));
+
+    // The server loses some of it meanwhile. Then it is stored again.
+    m.shelf.lock().unwrap().loses = true;
+    m.build();
+    assert_eq!(m.b.count("library_skipped"), 1);
+    let now = stored().0;
+    assert!(before.0.iter().all(|o| now.contains(o)));
+    m.shelf.lock().unwrap().loses = false;
 
     // With workers it does not cost what it took here. About 1 MB a second, for 25 MB.
     let mut shelf = m.shelf.lock().unwrap();
@@ -1609,6 +1677,55 @@ fn a_command_does_not_wait_for_what_it_makes_sooner() {
     m.say_times(&leaf, 1);
     m.shelf.lock().unwrap().held = large_files;
     assert_eq!((m.build().0, m.b.count("library_skipped")), (2, 1));
+}
+/// It may not be there, also if to make it was quicker than to wait for the answer.
+#[test]
+fn what_nobody_has_is_stored_after_a_question_that_was_given_up() {
+    let m = Machines::new();
+    let edit = |p: &str, from: &str, to: &str| {
+        let text = fs::read_to_string(m.b.app.join(p)).unwrap();
+        assert!(text.contains(from), "{text}");
+        write(&m.b.app.join(p), &text.replace(from, to));
+    };
+    // Neither needs the other. One has something large, and the other a list that stays the
+    // same after an edit, so that only the last question is open.
+    edit("upper/Cargo.toml", "leaf={path='../leaf'}", "");
+    edit(
+        "Cargo.toml",
+        "upper={path='upper'}",
+        "upper={path='upper'}\nleaf={path='leaf'}",
+    );
+    write(
+        &m.b.app.join("src/lib.rs"),
+        "pub use {leaf::BYTES, upper::VALUE};",
+    );
+    write(&m.b.app.join("leaf/src/bytes"), &"kiri".repeat(3 << 20));
+    let bytes = "pub static BYTES: &[u8] = include_bytes!(\"bytes\");";
+    write(&m.b.app.join("leaf/src/lib.rs"), bytes);
+    write(
+        &m.b.app.join("upper/src/lib.rs"),
+        "mod part; pub use part::VALUE;",
+    );
+    let value = |n: u32| {
+        let text = format!("pub const VALUE: u32 = {n};");
+        write(&m.b.app.join("upper/src/part.rs"), &text);
+    };
+    value(1);
+    let (upper, _) = m.alone("upper");
+    m.build();
+    m.say_times(&upper, 1);
+    value(2);
+    m.shelf.lock().unwrap().silent = Silent::Next;
+    assert_eq!(m.build().0, 1);
+    let skipped = |e: &serde_json::Value| e["phase"] == "library_skipped";
+    let skipped: Vec<_> = events(&m.b.log).into_iter().filter(skipped).collect();
+    assert_eq!(m.b.count("library_store_error"), 0);
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["crate"], "upper");
+    assert_eq!(m.build().0, 3);
+    // The event doesn't say that the server has it.
+    assert!(skipped[0]["reason"].as_str().unwrap().contains("answer"));
+    assert!(skipped[0].get("left_bytes").is_none());
 }
 #[test]
 fn what_is_here_is_not_fetched_from_the_server_again() {
