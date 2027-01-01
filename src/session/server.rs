@@ -159,6 +159,7 @@ fn run(
                     if how.explain {
                         s.events.explain();
                     }
+                    s.waits = cargo.is_some() && ci() && !later();
                     listen(Box::leak(Box::new(s)), listener, &owner, cargo, path, how)
                 }
                 // Everybody sees that the session is gone. The first to connect is the `kiri`

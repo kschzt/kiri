@@ -179,8 +179,8 @@ pub(crate) fn with(objects: impl IntoIterator<Item = Vec<u8>>) -> Remote {
 fn client(peer: Peer, writer: bool) -> (Remote, Arc<Peer>) {
     let peer = Arc::new(peer);
     let server = peer.clone();
-    let moved = Arc::<AtomicU64>::default();
-    let count = moved.clone();
+    let moved = Arc::new(Moved::default());
+    let count = Arc::clone(&moved);
     let connector = tower::service_fn(move |_| {
         let server = server.clone();
         let (client, transport) = tokio::io::duplex(128 << 10);
@@ -330,7 +330,7 @@ async fn an_answer_may_be_late_while_something_moves() -> Result<()> {
         let line = async {
             loop {
                 tokio::time::sleep(SILENT / 2).await;
-                remote.moved.fetch_add(moves.into(), Relaxed);
+                remote.moved.came.fetch_add(moves.into(), Relaxed);
             }
         };
         let recipe = Blob::bytes(b"recipe");
@@ -370,7 +370,7 @@ async fn a_question_takes_no_longer_than_the_command_unless_that_is_short() -> R
         let line = async {
             loop {
                 tokio::time::sleep(often).await;
-                remote.moved.fetch_add(1, Relaxed);
+                remote.moved.came.fetch_add(1, Relaxed);
             }
         };
         let recipe = Blob::bytes(b"recipe");
@@ -404,14 +404,14 @@ async fn contents_that_never_come_are_slow_only_if_others_come() -> Result<()> {
                 for _ in 0..10 {
                     tokio::time::sleep(LOOK).await;
                     coming.came(came / 10);
-                    remote.moved.fetch_add(came / 10, Relaxed);
+                    remote.moved.came.fetch_add(came / 10, Relaxed);
                 }
                 std::future::pending::<Result<()>>().await
             };
             let others = async {
                 loop {
                     tokio::time::sleep(LOOK).await;
-                    remote.moved.fetch_add(moves.into(), Relaxed);
+                    remote.moved.came.fetch_add(moves.into(), Relaxed);
                 }
             };
             let without = || Some(SILENT);

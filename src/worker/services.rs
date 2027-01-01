@@ -36,6 +36,8 @@ pub struct Services {
     pub sources: Mutex<BTreeMap<(PathBuf, PathBuf), Sources>>,
     /// If Cargo's target folder is new, so that everything is asked for.
     pub early: OnceLock<Early>,
+    /// Whether a `kiri` command waits at its end until everything is stored.
+    pub waits: bool,
 }
 impl Services {
     /// As the environment of this process asks for them.
@@ -55,6 +57,7 @@ impl Services {
             needed: Mutex::default(),
             sources: Mutex::default(),
             early: OnceLock::new(),
+            waits: false,
         })
     }
     /// A store has an error, and the build goes on without it.
