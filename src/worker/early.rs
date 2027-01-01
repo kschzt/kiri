@@ -357,7 +357,9 @@ impl Early {
             return Cow::Borrowed(objects);
         };
         let mut others = BTreeMap::new();
+        let mut rest = Rest(found, objects.keys().collect());
         for (b, to) in objects {
+            rest.1.remove(b);
             if !self.put(found, b, to).await {
                 others.insert(b.clone(), to.clone());
             }
@@ -368,12 +370,7 @@ impl Early {
         let Some(unit) = found.of.get(b).map(|n| &found.units[*n]) else {
             return false;
         };
-        let last = {
-            let mut left = found.left.lock().unwrap();
-            let left = left.get_mut(b).expect("as in `of`");
-            *left = left.saturating_sub(1);
-            *left == 0
-        };
+        let last = found.asked(b);
         let mut step = unit.step.subscribe();
         if *step.borrow() == Step::Comes {
             let come = step.wait_for(|s| *s != Step::Comes);
@@ -523,7 +520,25 @@ impl Early {
         services.stores.everywhere(send, |_, _| ())
     }
 }
+/// What a command has not come to yet. If it gives up, it asks for none of that either.
+struct Rest<'a>(&'a Found, BTreeSet<&'a Blob>);
+impl Drop for Rest<'_> {
+    fn drop(&mut self) {
+        for b in &self.1 {
+            self.0.asked(b);
+        }
+    }
+}
 impl Found {
+    /// One less will ask for it. True: that was the last one.
+    fn asked(&self, b: &Blob) -> bool {
+        let mut left = self.left.lock().unwrap();
+        let Some(left) = left.get_mut(b) else {
+            return false;
+        };
+        *left = left.saturating_sub(1);
+        *left == 0
+    }
     fn new(server: bool, hint: Hint, room: Taken) -> Self {
         // Small ones come together. In a folder that saves nothing.
         let (small, most, many) = match server {
@@ -562,5 +577,73 @@ impl Found {
             hint,
             _room: room,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{remote::transport_tests::with, worker::space::Space};
+    use tokio::task::yield_now;
+
+    /// No time passes here: a transfer that hangs has a thread that waits for it, and then the
+    /// clock stands still. So nothing is slow.
+    #[tokio::test(start_paused = true)]
+    async fn a_skip_ends_the_transfers_of_its_result_and_no_others() -> Result<()> {
+        let content = |n| vec![n; 600 << 10];
+        let blob = |n| Blob::bytes(&content(n));
+        // The first two are of one result, and the server never ends them.
+        let [a, b, next, last] = [1, 2, 3, 4].map(blob);
+        let db = Arc::new(Store::Remote(Arc::new(with([3, 4].map(content)))));
+        let all = tempfile::tempdir()?;
+        let (dir, to) = (all.path().join("early"), all.path().join("to"));
+        fs::create_dir(&dir)?;
+        fs::create_dir(&to)?;
+        let early: &Early = Box::leak(Box::new(Early {
+            key: Blob::bytes(b"request"),
+            dir,
+            used: Mutex::default(),
+            found: OnceLock::new(),
+            news: watch::Sender::new(News::None),
+            slow: watch::Sender::new(false),
+        }));
+        let contents = [&a, &b, &next, &last].map(|b| (b.clone(), 1)).into();
+        let hint = Hint {
+            contents,
+            ..Hint::default()
+        };
+        let found = Found::new(true, hint, Space::new(all.path())?.take(0)?);
+        assert!(early.found.set(found).is_ok());
+        let found = early.found.get().unwrap();
+        let step = |b: &Blob| *found.units[found.of[b]].step.borrow();
+        // This limit is only for a test that fails.
+        let began = std::time::Instant::now();
+        let until = async |what: &str, is: &dyn Fn() -> bool| {
+            while !is() {
+                ensure!(began.elapsed() < SOON * 60, "never: {what}");
+                yield_now().await;
+            }
+            Ok(())
+        };
+        let fetched = tokio::spawn({
+            let db = db.clone();
+            async move { early.fetch_units(&db, found).await }
+        });
+        let comes = || [&a, &b].iter().all(|b| step(b) == Step::Comes);
+        until("they begin", &comes).await?;
+
+        // The command waits for one of them, and gives up before it comes to the other.
+        let objects = [&a, &b].map(|b| (b.clone(), to.join(&b.hash))).into();
+        let mut take = Box::pin(early.take(&db, &objects));
+        assert!(futures_util::poll!(&mut take).is_pending());
+        assert!(comes());
+        drop(take);
+        early.skip(&Blob::bytes(b"result"));
+        let ended = || [&a, &b].iter().all(|b| step(b) == Step::Not);
+        until("both end", &ended).await?;
+        let others = || [&next, &last].iter().all(|b| step(b) == Step::Here);
+        until("the others come", &others).await?;
+        assert!(!*early.slow.borrow());
+        fetched.await?
     }
 }

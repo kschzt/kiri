@@ -1083,7 +1083,7 @@ fn staging(dest: &Path) -> Result<(File, tempfile::TempPath)> {
 }
 
 #[cfg(test)]
-mod transport_tests;
+pub(crate) mod transport_tests;
 #[cfg(test)]
 pub(crate) mod unary_fixture;
 
