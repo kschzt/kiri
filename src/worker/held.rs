@@ -108,7 +108,8 @@ impl Drop for Held {
         }
     }
 }
-struct Contents<'a>(&'a File, u64);
+/// An open file from this place on. Others can read it at the same time.
+pub struct Contents<'a>(pub &'a File, pub u64);
 impl Read for Contents<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.0.read_at(buf, self.1)?;

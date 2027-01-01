@@ -1,12 +1,15 @@
 //! A long stream as pieces that several threads pack and unpack. Each piece is an object of
 //! its own in a store, and packed already, so that no store has to.
-use super::digest::{stamp, Stamp};
+use super::{
+    digest::{stamp, Stamp},
+    held::Contents,
+};
 use crate::{remote::Copying, Blob};
 use anyhow::{ensure, Context, Result};
 use std::{
     collections::{BTreeSet, VecDeque},
     fs::{self, File, Metadata},
-    io::{self, BufRead, Cursor, Read, Seek, Write},
+    io::{self, BufRead, BufReader, Cursor, Read, Write},
     mem,
     panic::resume_unwind,
     path::{Path, PathBuf},
@@ -75,9 +78,9 @@ impl Pieces {
     }
     /// One after the other they are the file, packed.
     pub fn join(&self, to: &mut File) -> io::Result<()> {
-        for mut piece in &self.here {
-            piece.rewind()?;
-            io::copy(&mut piece, to)?;
+        for piece in &self.here {
+            let from = Contents(piece, 0);
+            io::copy(&mut BufReader::with_capacity(1 << 20, from), to)?;
         }
         Ok(())
     }
@@ -227,6 +230,27 @@ impl Read for Unpacking<'_, '_> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn several_can_read_the_same_pieces() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let here = [0, 1].map(|n| dir.path().join(n.to_string()));
+        for (n, p) in here.iter().enumerate() {
+            fs::write(p, vec![n as u8; 5 << 20])?;
+        }
+        let pieces = Pieces::new(vec![], &here, &here[0])?;
+        let expected = here.map(|p| fs::read(p).unwrap()).concat();
+        let read = || {
+            let (pieces, to) = (&pieces, dir.path());
+            let mut to = NamedTempFile::new_in(to).unwrap();
+            pieces.join(to.as_file_mut()).unwrap();
+            fs::read(to.path()).unwrap() == expected
+        };
+        thread::scope(|s| {
+            let all: Vec<_> = (0..8).map(|_| s.spawn(read)).collect();
+            assert!(all.into_iter().all(|t| t.join().unwrap()));
+        });
+        Ok(())
+    }
     #[test]
     fn a_large_file_is_split_and_a_small_one_stays() -> Result<()> {
         let (dir, to) = (tempfile::tempdir()?, tempfile::tempdir()?);
