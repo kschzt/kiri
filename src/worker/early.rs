@@ -396,12 +396,13 @@ impl Early {
             let wanted = unit.contents.iter().filter(|b| left[b] > 0);
             wanted.map(|b| (b.clone(), self.at(b))).collect()
         };
-        // All who would have used it have asked, and one has given up.
+        // Somebody waited for it in vain, or all who would have used it have asked and one has
+        // given up.
         let over = async {
             let mut news = self.news.subscribe();
             let nobody = || {
                 let left = found.left.lock().unwrap();
-                unit.contents.iter().all(|b| left[b] == 0)
+                *unit.step.borrow() == Step::Not || unit.contents.iter().all(|b| left[b] == 0)
             };
             while !nobody() && news.changed().await.is_ok() {}
         };
@@ -469,7 +470,18 @@ impl Early {
             if unit.size > MAX_BATCH {
                 let _ = come.await;
             } else {
-                let _ = timeout(SOON, come).await;
+                if timeout(SOON, come).await.is_err() {
+                    // Everyone asks for their own part. To wait for it once is enough: the server
+                    // may never send it.
+                    unit.step.send_if_modified(|s| {
+                        let comes = *s == Step::Comes;
+                        if comes {
+                            *s = Step::Not;
+                        }
+                        comes
+                    });
+                    self.news.send_modify(|_| ());
+                }
             }
         }
         if *step.borrow() != Step::Here {
@@ -880,6 +892,29 @@ mod tests {
         until(&[&next, &last], Step::Here).await?;
         assert!(!*early.slow.borrow());
         fetched.await?
+    }
+    #[tokio::test]
+    async fn one_command_waits_for_something_small_that_never_comes_and_no_other() -> Result<()> {
+        // Two need it, and the server never sends it.
+        let [a, b] = [1, 2].map(|n| Blob::bytes(&content(n)));
+        let db = Arc::new(Store::Remote(Arc::new(with([content(2)]))));
+        let dir = tempfile::tempdir()?;
+        let (early, found) = hinted(dir.path(), &[[&a, &b], [&a, &b]])?;
+        let fetched = tokio::spawn({
+            let db = db.clone();
+            async move { early.fetch_units(&db, found).await }
+        });
+        while !all_are(found, &[&a], Step::Comes) {
+            yield_now().await;
+        }
+        let began = std::time::Instant::now();
+        let objects = [(a.clone(), dir.path().join("there"))].into();
+        for _ in 0..2 {
+            assert_eq!(early.take(&db, &objects).await.len(), 1);
+        }
+        assert!(began.elapsed() < SOON * 3 / 2, "{:?}", began.elapsed());
+        // And it takes no more room on the line.
+        timeout(SOON * 5, fetched).await??
     }
     #[tokio::test(start_paused = true)]
     async fn nothing_begins_while_a_command_fetches_something_itself() -> Result<()> {

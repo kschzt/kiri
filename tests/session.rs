@@ -938,6 +938,8 @@ struct Shelf {
     pause: Duration,
     /// Of these something comes twice a second, and the end never does.
     held: BTreeSet<String>,
+    /// Small ones, for which no answer ever comes.
+    never: BTreeSet<String>,
     /// Whether it loses those as soon as somebody asks for them.
     loses: bool,
     /// What was sent to it and is too large for one message.
@@ -1034,20 +1036,20 @@ impl tonic::server::ClientStreamingService<proto::Write> for Large {
         })
     }
 }
-/// What is there, or that the question never gets an answer.
+/// What is there, and how long the answer takes.
 struct Entry<F>(F);
 impl<I, O, F> tonic::server::UnaryService<I> for Entry<F>
 where
     O: Send + 'static,
-    F: FnMut(I) -> (Option<O>, Option<GivenUp>),
+    F: FnMut(I) -> (Option<O>, Option<(Duration, GivenUp)>),
 {
     type Response = O;
     type Future = Later<Result<tonic::Response<O>, Status>>;
     fn call(&mut self, q: tonic::Request<I>) -> Self::Future {
         let (found, silent) = (self.0)(q.into_inner());
         Box::pin(async move {
-            if let Some(_given_up) = silent {
-                std::future::pending::<()>().await;
+            if let Some((time, _given_up)) = silent {
+                tokio::time::sleep(time).await;
             }
             found.map(tonic::Response::new).ok_or(Status::not_found(""))
         })
@@ -1113,7 +1115,10 @@ fn store_over_tls([certificate, key]: &[PathBuf; 2]) -> (Runtime, String, Arc<Mu
                     if silent {
                         has.silent = Silent::Asked;
                     }
-                    (found, silent.then(|| GivenUp(Arc::clone(&shelf))))
+                    (
+                        found,
+                        silent.then(|| (Duration::MAX, GivenUp(Arc::clone(&shelf)))),
+                    )
                 };
                 Grpc::new(ProstCodec::default())
                     .unary(Entry(asked), q)
@@ -1148,9 +1153,13 @@ fn store_over_tls([certificate, key]: &[PathBuf; 2]) -> (Runtime, String, Arc<Mu
                         })
                     };
                     let items = q.digests.iter().map(get).collect::<Option<_>>();
-                    let held = q.digests.iter().any(|d| has.held.contains(&d.hash));
+                    let any =
+                        |some: &BTreeSet<String>| q.digests.iter().any(|d| some.contains(&d.hash));
+                    // Something small comes late.
+                    let late = any(&has.held).then_some(Duration::from_secs(2));
+                    let late = any(&has.never).then_some(Duration::MAX).or(late);
                     let found = items.map(|items| proto::BatchReadResponse { items });
-                    (found, held.then(|| GivenUp(Arc::clone(&shelf))))
+                    (found, late.map(|time| (time, GivenUp(Arc::clone(&shelf)))))
                 };
                 Grpc::new(ProstCodec::default()).unary(Entry(read), q).await
             }
@@ -1642,6 +1651,116 @@ fn a_store_that_hangs_during_the_hint_costs_seconds() {
     // The first that waits finds it out for all. It is not a line that is too slow for one.
     assert_eq!(m.b.count("library_skipped"), 0);
     assert!(m.made() == made);
+}
+/// On a line that is slow enough to give something up, and with something large to decide about.
+#[test]
+fn a_hint_that_lies_costs_only_time() {
+    let m = Machines::new();
+    write(&m.b.app.join("leaf/src/bytes"), &"kiri".repeat(3 << 20));
+    let bytes = "pub static BYTES: &[u8] = include_bytes!(\"bytes\");";
+    let text = format!("{bytes} pub const VALUE: u32 = 1;");
+    write(&m.b.app.join("leaf/src/lib.rs"), &text);
+    m.build();
+    let (made, right) = (m.made(), m.hint());
+    // 64 KB in this time, and two large files at once: about 10 MB a second.
+    m.shelf.lock().unwrap().pause = Duration::from_millis(12);
+    let times = |h: &mut serde_json::Value, ms: u64| {
+        let all = h["took"].as_array_mut().unwrap();
+        all.iter_mut().for_each(|t| t[1] = ms.into());
+    };
+    let each = |h: &mut serde_json::Value, of: &str, what: &dyn Fn(usize) -> serde_json::Value| {
+        let all = h["results"].as_array_mut().unwrap();
+        (0..).zip(all).for_each(|(n, r)| r[of] = what(n));
+    };
+    type Lie<'a> = (&'a str, &'a dyn Fn(&mut serde_json::Value));
+    let lies: [Lie; 5] = [
+        ("no time", &|h| times(h, 0)),
+        ("for ever", &|h| times(h, u64::MAX)),
+        ("in a circle", &|h| {
+            times(h, 1);
+            each(h, "results", &|n| serde_json::json!([n, (n + 1) % 6, 0]));
+        }),
+        ("of nothing", &|h| {
+            times(h, 1);
+            each(h, "results", &|_| serde_json::json!([usize::MAX]));
+        }),
+        ("large", &|h| {
+            for r in h["results"].as_array_mut().unwrap() {
+                let gone = serde_json::json!({"hash": "a".repeat(64), "size": u64::MAX / 2});
+                r["contents"].as_array_mut().unwrap().push(gone);
+            }
+        }),
+    ];
+    let mut skipped = 0;
+    for (what, lie) in lies {
+        let (entry, mut hint) = right.clone();
+        lie(&mut hint);
+        m.say(&(entry, hint));
+        let (hits, _, said) = m.build();
+        let given_up = m.b.count("library_skipped");
+        skipped += given_up;
+        assert!(said.is_empty(), "{what}: {said:?}");
+        assert_eq!(hits + given_up, 3, "{what}");
+        assert!(m.made() == made, "{what}");
+        // The next build has a right one.
+        assert_eq!(led(&m.hint()), led(&right), "{what}");
+    }
+    assert!(skipped > 0, "nothing was decided");
+}
+/// It never sends one small object, on a line that is idle: from the beginning, or as soon as what
+/// is large is given up.
+#[test]
+fn a_server_that_never_sends_something_small_costs_seconds() {
+    for (is_idle, answers_again) in [(true, false), (true, true), (false, false), (false, true)] {
+        let m = Machines::new();
+        let size = if is_idle { 1 } else { 3 << 20 };
+        write(&m.b.app.join("leaf/src/bytes"), &"kiri".repeat(size));
+        let bytes = "pub static BYTES: &[u8] = include_bytes!(\"bytes\");";
+        let text = format!("{bytes} pub const VALUE: u32 = 1;");
+        write(&m.b.app.join("leaf/src/lib.rs"), &text);
+        let (leaf, large) = m.alone("leaf");
+        m.build();
+        m.say_times(&leaf, if is_idle { 3_600_000 } else { 1 });
+        let has_list = |o: &Vec<u8>| String::from_utf8_lossy(o).contains("leaf/src/bytes");
+        let mut shelf = m.shelf.lock().unwrap();
+        let lists = shelf.objects.iter().filter(|(_, o)| has_list(o));
+        let lists = lists.map(|(n, _)| n.clone());
+        shelf.never = lists.filter(|n| !large.contains(n)).collect();
+        assert!(!shelf.never.is_empty());
+        shelf.held = large;
+        drop(shelf);
+        // This one is new, and has to be stored.
+        let text = "pub use upper::VALUE; pub const NEW: u32 = 2;";
+        write(&m.b.app.join("src/lib.rs"), text);
+        let shelf = Arc::clone(&m.shelf);
+        let again = std::thread::spawn(move || {
+            if answers_again {
+                std::thread::sleep(Duration::from_secs(5));
+                shelf.lock().unwrap().never.clear();
+            }
+        });
+        let start = Instant::now();
+        let (_, _, said) = m.build();
+        let took = start.elapsed();
+        again.join().unwrap();
+        let (made, what) = (
+            m.made(),
+            format!("{is_idle} {answers_again} {took:?} {said:?}"),
+        );
+        assert!(took < Duration::from_secs(20), "{what}");
+        let mut shelf = m.shelf.lock().unwrap();
+        (shelf.held, shelf.never) = Default::default();
+        drop(shelf);
+        // What was made has been stored.
+        let (hits, _, _) = m.build();
+        // A library that it makes as quickly as it comes it may make.
+        let all = hits + m.b.count("library_skipped");
+        assert_eq!((all, m.b.count("library_miss")), (3, 0), "{what}");
+        assert!(m.made() == made, "{what}");
+        m.shelf.lock().unwrap().results.clear();
+        m.build();
+        assert!(m.made() == made, "{what}");
+    }
 }
 /// The store has everything. On a slow line one library would come later than it is compiled.
 #[test]
