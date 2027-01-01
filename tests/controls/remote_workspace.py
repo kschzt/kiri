@@ -307,9 +307,10 @@ class Workspace:
         other.unlink(missing_ok=True)
 
     def build(self, remote=None, only=(), incremental=False, split='off', what=('build',), **more):
-        """Build from an empty target: exit status, messages, library digests, events."""
+        """Build from an empty target, unless it is to be kept: exit status, messages, library digests, events."""
         at, kiri = more.pop('url', self.url), more.pop('kiri', None)
-        subprocess.run(['rm', '-rf', self.root / 'target'], check=True)
+        if not more.pop('kept', False):
+            subprocess.run(['rm', '-rf', self.root / 'target'], check=True)
         events = self.top / 'events'
         events.unlink(missing_ok=True)
         env = {'PATH': f'{self.sdk}:/usr/bin:/bin', 'HOME': str(self.top), 'LC_ALL': 'C',

@@ -15,7 +15,7 @@ use crate::{
         pipeline::Action,
         places::{Bound, Places},
         processor::{self, native},
-        remote::{Compile as There, Job},
+        remote::{self, Compile as There, Job},
         rustc::{parse, state_root, values, without_state_folder, Unit},
         services::Services,
         stage::Stage,
@@ -75,6 +75,8 @@ pub struct Compile {
     loaded: OnceLock<Blob>,
     /// The sources that the compile read, and those of its libraries.
     read: OnceLock<Result<state::Files>>,
+    /// The libraries that it names, with the contents that are in its key.
+    named: Mutex<BTreeMap<PathBuf, Blob>>,
 }
 pub struct Link {
     /// The driver, and the linkers it can start.
@@ -192,6 +194,7 @@ impl Compile {
             without: OnceLock::new(),
             loaded: OnceLock::new(),
             read: OnceLock::new(),
+            named: Mutex::default(),
         })
     }
 }
@@ -199,6 +202,29 @@ impl Compile {
     fn printed(&self) -> &str {
         let read = || printed(&self.given).unwrap_or_default();
         self.printed.get_or_init(read)
+    }
+    /// Remember for workers what a crate loads that uses the new library `name`: what this command
+    /// names, and what comes with that. It can be more than rustc says, for what the crate names
+    /// and never uses. If anything is unknown, rustc is asked.
+    fn note_loads(&self, name: &str, contents: &Blob) {
+        let (u, digests) = (&self.unit, &self.services.digests);
+        if !is_library(name) || !remote::is_on(&self.request) || u.search.iter().any(has_crates) {
+            return;
+        }
+        let mut all = BTreeSet::new();
+        // What a macro was made from does not reach the crates that use it.
+        let named = self.named.lock().unwrap();
+        for (p, contents) in named.iter().filter(|_| !u.macros) {
+            let Some(more) = digests.recall::<BTreeSet<String>>(&(LOADS, contents)) else {
+                return;
+            };
+            let Some(name) = p.file_stem().and_then(OsStr::to_str) else {
+                return;
+            };
+            all.insert(name.to_owned());
+            all.extend(more);
+        }
+        digests.remember(&(LOADS, contents), &all);
     }
     /// Where rustc writes the metadata of a library.
     fn metadata(&self) -> impl Iterator<Item = PathBuf> + '_ {
@@ -346,12 +372,7 @@ impl Action for Compile {
         self.unit.debug_file(name)
     }
     fn read_by_compiles(&self) -> bool {
-        let library = |n: &String| {
-            [".rlib", ".rmeta", DLL_SUFFIX]
-                .iter()
-                .any(|e| n.ends_with(e))
-        };
-        self.unit.slots.iter().any(library)
+        self.unit.slots.iter().any(|n| is_library(n))
     }
     /// Cargo links programs to where the user looks for them, but not those of tests.
     fn left_alone(&self) -> bool {
@@ -550,7 +571,9 @@ impl Action for Compile {
     }
     fn teach(&self, reads: &Inputs, stage: &Stage) -> Result<()> {
         for n in &self.unit.slots[1..] {
-            note(self, reads, n, &stage.describe(n)?.0);
+            let contents = stage.describe(n)?.0;
+            note(self, reads, n, &contents);
+            self.note_loads(n, &contents);
         }
         Ok(())
     }
@@ -603,6 +626,7 @@ impl Action for Compile {
         }
         for (n, b) in slots {
             note(self, reads, n, b);
+            self.note_loads(n, b);
             wait_for_writers(&stage.join(n));
             fs::rename(stage.join(n), self.unit.out.join(n))?;
         }
@@ -610,6 +634,17 @@ impl Action for Compile {
     }
 }
 const LINKED: &str = "linked";
+/// By the contents of a library, the names of those that it can load.
+const LOADS: &str = "loads/1";
+
+/// Whether this search directory can hold crates that no argument names.
+fn has_crates((kind, _): &(String, PathBuf)) -> bool {
+    kind != "native" && kind != "framework"
+}
+fn is_library(name: &str) -> bool {
+    let ends = [".rlib", ".rmeta", DLL_SUFFIX];
+    ends.iter().any(|e| name.ends_with(e))
+}
 
 /// Of a file, or of anything in a directory.
 fn last_change(p: &Path) -> Result<Time> {
@@ -809,6 +844,8 @@ fn product(
     let externs = u.externs.iter().map(|(_, p)| p);
     let all = inputs.files.iter().chain(externs).chain(&inputs.linked);
     let known = each(all, |p| libraries.digest(digests, p))?;
+    let named = u.externs.iter().map(|(_, p)| (p.clone(), known[p].clone()));
+    *c.named.lock().unwrap() = named.collect();
     let files: BTreeMap<_, _> = inputs
         .files
         .iter()
@@ -979,11 +1016,9 @@ fn observed(c: &Compile, stage: &Stage, libraries: &Libraries) -> Result<Inputs>
             inputs.macros.extend(comes_with(c, p, libraries)?);
         }
     }
-    // Other directories can hold crates that no argument names.
-    let other = |(k, _): &(String, PathBuf)| k != "native" && k != "framework";
     // A checked program or test leaves empty metadata.
     let none = stage.size(&u.slots[1]) == 0;
-    if !u.links && !u.bundles && !none && u.search.iter().any(other) {
+    if !u.links && !u.bundles && !none && u.search.iter().any(has_crates) {
         // rustc goes by the name of the file.
         let metadata = stage.named(&u.slots[1])?;
         for p in loaded(c, &metadata, libraries)? {
@@ -1150,6 +1185,14 @@ impl Shelves {
             dependency: names(c.unit.library_dirs()),
         })
     }
+    /// The files of these libraries. None if one is not there.
+    fn all(&self, names: &BTreeSet<String>) -> Option<Vec<PathBuf>> {
+        let file = |n: &String| {
+            let mut ends = [".rmeta", ".rlib", DLL_SUFFIX].iter();
+            ends.find_map(|e| self.dependency.get(OsStr::new(&format!("{n}{e}"))))
+        };
+        names.iter().map(|n| file(n).cloned()).collect()
+    }
 }
 /// The crates that `p` loads by this listing.
 fn below(shelves: &Shelves, p: &Path, text: &str) -> Result<Vec<PathBuf>> {
@@ -1197,7 +1240,12 @@ fn crates(c: &Compile) -> Result<BTreeSet<PathBuf>> {
     // Many units use the same library, so its listing is kept.
     let loaded = |p: &Path| {
         let library = Held::new(p)?;
-        let listing = digests.once(&("crates/1", library.digest(digests)?), true, || {
+        let contents = library.digest(digests)?;
+        let noted = digests.recall::<BTreeSet<String>>(&(LOADS, &contents));
+        if let Some(all) = noted.and_then(|n| shelves.all(&n)) {
+            return Ok(all);
+        }
+        let listing = digests.once(&("crates/1", &contents), true, || {
             let listing = crate_listing(c, p)?;
             ensure!(library.is_there(), "replaced meanwhile: {}", p.display());
             Ok(listing)
