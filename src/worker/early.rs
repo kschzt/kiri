@@ -197,8 +197,6 @@ struct Used {
     made_of: BTreeMap<Blob, MadeOf>,
     /// None: it did not run.
     took: BTreeMap<Blob, Option<u64>>,
-    /// The keys of results that a server has, and that were made here because that was quicker.
-    skipped: BTreeSet<Blob>,
 }
 struct Found {
     server: bool,
@@ -487,13 +485,9 @@ impl Early {
         let mut used = self.used.lock().unwrap();
         used.took.insert(command.clone(), Some(ms));
     }
-    /// The result under `key` is not worth the time that the line needs for it.
-    pub fn skip(&self, key: &Blob) {
-        self.used.lock().unwrap().skipped.insert(key.clone());
+    /// To wait for an answer or for contents was not worth the time.
+    pub fn skip(&self) {
         self.news.send_replace(News::Skipped);
-    }
-    pub fn is_skipped(&self, key: &Blob) -> bool {
-        self.used.lock().unwrap().skipped.contains(key)
     }
     pub fn miss(&self) {
         self.news.send_if_modified(|n| {
@@ -784,7 +778,7 @@ mod tests {
         assert!(futures_util::poll!(&mut take).is_pending());
         assert!(all_are(found, &[&a, &b], Step::Comes));
         drop(take);
-        early.skip(&Blob::bytes(b"result"));
+        early.skip();
         until(&[&a, &b], Step::Not).await?;
         until(&[&next, &last], Step::Here).await?;
         assert!(!*early.slow.borrow());
