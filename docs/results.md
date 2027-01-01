@@ -610,12 +610,12 @@ Times that are too short cost nothing here, because ripgrep leaves most of the 2
 
 **To wait for such libraries is no better.** We tried [`3deb2765`](https://github.com/kschzt/kiri/commit/3deb2765) against a version of it in which every incremental library, proc macro and build script waits for its result. 1 January 2027, 10 MB/s, 20 ms away, without debug information, incremental, the versions in turn. ripgrep as above, seven rounds. nativelink (`-p nativelink --bin nativelink`, the edit in `nativelink-util`), two rounds.
 
-| | Skips them | Waits for them | Plain Cargo | Misses, skips | Misses, waits |
+| | Plain Cargo | Kiri, skips them | Kiri, waits for them | Misses, skips | Misses, waits |
 |---|---:|---:|---:|---:|---:|
-| ripgrep, same source | 15.8 s (14.8–19.5) | 17.7 s (15.8–18.7) | **7.8 s** (7.8–7.9) | 8–13 | 0 |
-| ripgrep, edit | 25.2 s (24.0–27.5) | 24.6 s (23.0–27.1) | **7.7 s** (7.7–7.8) | 37–38 | 37 |
-| nativelink, same source | 73.9 s (70.9–76.8) | 84.5 s (83.7–85.2) | 73.2 s (70.2–79.6) | 1 | 0 |
-| nativelink, edit | 138.9 s (138.2–139.7) | not measured | **73.5 s** (72.9–78.1) | 8 | not measured |
+| ripgrep, same source | **7.8 s** (7.8–7.9) | 15.8 s (14.8–19.5) | 17.7 s (15.8–18.7) | 8–13 | 0 |
+| ripgrep, edit | **7.7 s** (7.7–7.8) | 25.2 s (24.0–27.5) | 24.6 s (23.0–27.1) | 37–38 | 37 |
+| nativelink, same source | 73.2 s (70.2–79.6) | 73.9 s (70.9–76.8) | 84.5 s (83.7–85.2) | 1 | 0 |
+| nativelink, edit | **73.5 s** (72.9–78.1) | 138.9 s (138.2–139.7) | not measured | 8 | not measured |
 
 **On this line Kiri loses to Cargo,** except for nativelink with the same source, where both take as long. Plain Cargo ran later the same day, three rounds. Kiri's builds last about as long as their bytes need: ripgrep receives 144 MB, which is 14 of its 16 s. After an edit it sends 86 MB too, and nativelink 839 MB, and with `CI` set the build waits for that at its end. Both directions share the 10 MB/s here. On a line that has as much for each, an edit would cost less. Each command that waits is done sooner than if it ran, but the commands wait for one line and would run on 24 threads.
 
