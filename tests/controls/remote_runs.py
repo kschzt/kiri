@@ -38,11 +38,13 @@ idle, kept_in, single, foreign = (sys.argv[n:n + 1] for n in range(5, 9))
 
 class Relay(socketserver.ThreadingTCPServer):
     """Stands in front of a service and stops passing anything on while an action runs. With `most` it
-    breaks each connection after so many bytes from the service, which take three seconds, and calls `then`."""
+    breaks each connection after so many bytes from the service, which take three seconds, and calls `then`. With `speed` so many
+    bytes a second come from the service."""
     daemon_threads = allow_reuse_address = True
 
-    def __init__(self, behind, most=None, then=None):
+    def __init__(self, behind, most=None, then=None, speed=None):
         super().__init__(('127.0.0.1', 0), None)
+        self.speed = speed or most and most / 3
         self.behind, self.url = behind, f'grpc://127.0.0.1:{self.server_address[1]}'
         self.silent, self.last, self.passed = False, time.monotonic(), 0
         self.most, self.then, self.broken = most, then, 0
@@ -53,7 +55,7 @@ class Relay(socketserver.ThreadingTCPServer):
         # Only a long action, or the end of the build, leaves the line quiet.
         while not self.silent:
             time.sleep(0.1)
-            self.silent = not self.most and self.passed > 100_000 and time.monotonic() - self.last > 4
+            self.silent = not self.speed and self.passed > 100_000 and time.monotonic() - self.last > 4
 
     def finish_request(self, client, _):
         kind, _, at = self.behind.partition('://')
@@ -63,12 +65,12 @@ class Relay(socketserver.ThreadingTCPServer):
         else:
             host, port = at.rsplit(':', 1)
             server = socket.create_connection((host, int(port)))
-        back = threading.Thread(target=self.copy, args=(server, client, self.most), daemon=True)
+        back = threading.Thread(target=self.copy, args=(server, client, self.most, self.speed), daemon=True)
         back.start()
         self.copy(client, server)
         back.join()
 
-    def copy(self, source, to, most=None):
+    def copy(self, source, to, most=None, speed=None):
         came = 0
         try:
             while data := source.recv(1 << 16):
@@ -79,8 +81,8 @@ class Relay(socketserver.ThreadingTCPServer):
                     for s in (source, to):
                         s.shutdown(socket.SHUT_RDWR)
                     return
-                if most:
-                    time.sleep(3 * len(data) / most)
+                if speed:
+                    time.sleep(len(data) / speed)
                 while self.silent:
                     time.sleep(1)
                 self.last, self.passed = time.monotonic(), self.passed + len(data)
@@ -736,11 +738,14 @@ fn main() {
     # it is built again, and then stored whole.
     at, build = project('pieces', {'user': ()})
     (at / 'user/src').mkdir()
-    for how in ('piece damaged', 'piece lost', 'list damaged') if kept_in else ():
-        # The same contents would have the same pieces, and one of those is damaged.
+
+    def renew():
+        # The same contents would have the same pieces, and one of those can be damaged.
         (at / 'user/src/data').write_bytes(os.urandom(40 << 20))
         ws.write('../pieces/user/src/main.rs', 'static DATA: &[u8] = include_bytes!("data");\n'
                  f'fn main() {{ println!("{{}}", DATA[std::env::args().count()..].len()); }} // {uuid.uuid4()}\n#[used]\nstatic NEW: [u8; 36] = *b"{uuid.uuid4()}";\n')
+    for how in ('piece damaged', 'piece lost', 'list damaged') if kept_in else ():
+        renew()
         said, rows = build(True)
         assert crates(rows, 'library_remote') == {'user'}, reasons(rows)
         program = (ws.root / 'target/debug/user').read_bytes()
@@ -777,6 +782,29 @@ fn main() {
             f.unlink() if how == 'piece lost' else f.write_bytes(b'damaged')
         for hit in False, True:
             another(hit)
+
+    # If to make it is quicker than to wait for the pieces, the service has it all the same, and nothing is sent.
+    if kept_in:
+        session = {'kiri': worker.with_name('kiri'), 'CARGO_BUILD_JOBS': '5'}
+        for remote in (False, True):
+            renew()
+            _, rows = build(remote, **session)
+            assert crates(rows, 'library_remote') == ({'user'} if remote else set()), reasons(rows)
+
+        def large():
+            every = Path(kept_in[0], 'with').rglob('*')
+            return {re.search('[0-9a-f]{64}-[0-9]+', f.name)[0] for f in every if f.is_file() and f.stat().st_size > 4 << 20}
+        before = large()
+        with Relay(url, speed=8 << 20) as relay:
+            said, rows = build(False, url=relay.url, XDG_CACHE_HOME=str(ws.top / uuid.uuid4().hex), **session)
+        assert crates(rows, 'library_skipped') == {'user'}, reasons(rows)
+        assert before and large() == before, (large() ^ before, reasons(rows))
+        early = []
+        for _ in range(2):
+            got, rows = build(False, XDG_CACHE_HOME=str(ws.top / uuid.uuid4().hex), **session)
+            assert got == said and crates(rows, 'library_hit') == {'user'}, reasons(rows)
+            early += [r['early_bytes'] for r in rows if r['phase'] == 'session']
+        assert len(early) == 2 and min(early) > 40 << 20, early
 
     # State that makes rustc crash is replaced, so also an edit that is nearest to it goes on from another one. Here a
     # macro crashes if the state has code of the first version.

@@ -23,6 +23,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     env,
+    error::Error as _,
     ffi::OsStr,
     fs::{self, File},
     future::Future,
@@ -350,11 +351,16 @@ impl InPieces {
 }
 /// Files that could not be made from the pieces that a server has. It gets those whole.
 static SPOILED: Mutex<BTreeSet<Blob>> = Mutex::new(BTreeSet::new());
-/// None after an error that says so. A store that does not answer says nothing about the file.
+/// None after an error that says so. A store that does not answer says nothing about the file,
+/// nor does a connection that breaks: only then a status has a source.
 fn or_spoil<T>(made: Result<T>, b: &Blob) -> Result<Option<T>> {
+    let broken = |e: &anyhow::Error| {
+        let status = e.downcast_ref::<tonic::Status>();
+        e.is::<Unreachable>() || status.is_some_and(|s| s.source().is_some())
+    };
     match made {
         Ok(made) => Ok(Some(made)),
-        Err(e) if e.is::<Unreachable>() => Err(e),
+        Err(e) if broken(&e) => Err(e),
         Err(_) => {
             SPOILED.lock().unwrap().insert(b.clone());
             Ok(None)
@@ -1304,6 +1310,23 @@ mod tests {
         let waited = start.elapsed();
         assert!(waited >= LOOKUP, "it could be reached");
         assert!(waited < LOOKUP + LOOKUP / 2, "{waited:?}");
+    }
+    #[test]
+    fn only_what_is_wrong_with_a_file_spoils_it() {
+        let is_spoiled = |name: &str, e: anyhow::Error| {
+            let b = Blob::bytes(name.as_bytes());
+            let none = or_spoil::<()>(Err(e), &b).is_ok_and(|made| made.is_none());
+            assert_eq!(none, SPOILED.lock().unwrap().contains(&b), "{name}");
+            none
+        };
+        let cut = io::Error::from(io::ErrorKind::ConnectionReset);
+        assert!(!is_spoiled(
+            "cut",
+            tonic::Status::from_error(cut.into()).into()
+        ));
+        assert!(!is_spoiled("silent", anyhow!("").context(Unreachable)));
+        assert!(is_spoiled("refused", tonic::Status::data_loss("").into()));
+        assert!(is_spoiled("damaged", anyhow!("corrupt stream")));
     }
     #[test]
     fn damaged_objects_are_deleted_when_read_and_all_made_again() -> Result<()> {
