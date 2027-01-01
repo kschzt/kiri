@@ -70,9 +70,9 @@ Of Cargo's 9,588 commands, 8,566 ran on workers. 964 were build scripts, and 58 
 
 Medians of three rounds, with the fastest and the slowest. The tools took turns in a changing order, each with a store of its own. The leaf edit changes a message in `src/lib.rs`, and 2 compiles run again in both tools. The deep edit changes one in `nativelink-error`, and 10 run again. After every step the program had to pass the same check, and to show both edits.
 
-**One setting of the workers wasn't NativeLink's default.** In all runs here with worker slots, for both tools, the worker's store had `fast_direction: get`. A worker then downloads again what it made itself. That makes the link of the program slower: in one round, a worker laid out its inputs in 1.29 s, and in 0.14 s with the default. Bazel links on a worker too, so the default can make its leaf edits quicker, by more than the lead that Kiri has there. That isn't measured yet.
+**One setting of the workers wasn't NativeLink's default in the earlier runs.** In all runs here with worker slots except [the latest](#the-edits-again-with-a-later-version), for both tools, the worker's store had `fast_direction: get`. A worker then downloads again what it made itself. That makes the link of the program slower: in one round, a worker laid out its inputs in 1.29 s, and in 0.14 s with the default.
 
-**Kiri was faster with all processors of the client, in every step. On one processor with remote workers it was faster in five of six steps, and the leaf edit in a kept folder was a tie.** Until everything is stored, Bazel wins that one.
+**Kiri was faster with all processors of the client, in every step. On one processor with remote workers it was faster in five of six steps, and the leaf edit in a kept folder was a tie.** Until everything is stored, Bazel wins that one. [A later version](#the-edits-again-with-a-later-version) was faster in every step that it was measured in, but until everything is stored Bazel still wins a leaf edit in a folder in use.
 
 ### All processors of the client
 
@@ -136,7 +136,19 @@ Bazel also sets up its external repositories before every build in an empty fold
 
 #### The edits again, with a later version
 
-1 January 2027, version [`59e5c6f8`](https://github.com/kschzt/kiri/commit/59e5c6f8), three rounds with both tools. Here the folder is kept after an edit. The first leaf edit comes right after a client that had nothing else restored the folder, and the second one comes after the deep edit.
+1 January 2027, version [`59e5c6f8`](https://github.com/kschzt/kiri/commit/59e5c6f8), three rounds with both tools, and for the first time with NativeLink's default for the worker's store. Here the folder is kept after an edit. The first leaf edit comes right after a client that had nothing else restored the folder, and the second one comes after the deep edit. Bold means that every round was faster than every round of the other tool.
+
+| Step | Until the build ends: Bazel | Kiri | Until everything is stored: Bazel | Kiri |
+|---|---:|---:|---:|---:|
+| From scratch, empty store | 196.0 s (190.8–197.1) | **109.8 s** (107.8–110.5) | 196.0 s (190.9–197.1) | **116.3 s** (114.5–117.1) |
+| Same source, empty folder | 49.7 s (49.4–50.2) | **7.4 s** (7.3–7.7) | 49.8 s (49.5–50.2) | **10.9 s** (10.9–11.0) |
+| Leaf edit | 7.3 s (7.3–7.4) | **6.6 s** (6.6–6.6) | 7.4 s (7.3–7.4) | 7.3 s (7.3–7.3) |
+| Deep edit | 33.0 s (33.0–33.3) | **23.0 s** (22.6–23.0) | 33.0 s (33.0–33.4) | **24.0 s** (23.7–24.0) |
+| Second leaf edit | 6.6 s (6.5–6.6) | **6.3 s** (6.2–6.4) | **6.6 s** (6.6–6.6) | 6.8 s (6.7–6.9) |
+
+**Until everything is stored, Bazel wins the second leaf edit by 0.2 s, and the first one is a tie.** Kiri's build ends 0.3 s before Bazel's, and then it works for 0.5 s on the finished program: 0.2 s to find its key and 0.3 s to store it. Bazel has nothing left to do by then.
+
+The same with `fast_direction: get`, in three rounds earlier that day:
 
 | Step | Until the build ends: Bazel | Kiri | Until everything is stored: Bazel | Kiri |
 |---|---:|---:|---:|---:|
@@ -146,7 +158,9 @@ Bazel also sets up its external repositories before every build in an empty fold
 | Deep edit | 34.6 s (34.4–34.6) | **23.9 s** (23.9–24.0) | 34.7 s (34.4–34.7) | **24.9 s** (24.9–25.1) |
 | Second leaf edit | 6.9 s (6.9–7.0) | **6.3 s** (6.3–6.4) | 7.0 s (6.9–7.0) | **6.8 s** (6.8–6.9) |
 
-Until everything is stored, the first leaf edit is a tie. Two changes since the table above made the difference, each measured in rounds of its own:
+There the first leaf edit was a tie until everything is stored, and Kiri won the second one. The default helps Bazel more in a leaf edit: its second one became 0.35 s faster, Kiri's 0.05 s.
+
+Two changes made the difference to the version in the tables further up, each measured in rounds of its own, with `get`:
 
 - **A worker prepares a compile more quickly.** One that runs a macro, or links with a linker of the project's own, gets copies of the files that it may change. They are now made several at a time, and the disk needn't write each at once. In three rounds of [`9236b48f`](https://github.com/kschzt/kiri/commit/9236b48f) and [`2e07c659`](https://github.com/kschzt/kiri/commit/2e07c659) the leaf edit went from 7.4 s (7.2–7.4) to 6.8 s (6.8–6.8), the deep one from 24.5 s (24.4–24.9) to 23.9 s (23.9–24.5), and from scratch it went from 117.4 s (116.8–117.5) to 111.0 s (110.4–111.8). Without incremental compilation, in three other rounds without Bazel, the leaf edit went from 7.6 to 6.8 s and the deep one from 37.6 to 36.2 s. The later version has one more change, [for slow lines](https://github.com/kschzt/kiri/pull/189), which isn't measured apart here.
 - **A program that a worker linked isn't sent again.** The worker leaves it in the store in packed pieces, and now it stays there as those. Three more rounds, without Bazel, of [`3deb2765`](https://github.com/kschzt/kiri/commit/3deb2765) and of the version with this change. Until everything is stored:
