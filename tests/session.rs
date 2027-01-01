@@ -1389,10 +1389,12 @@ fn after_an_edit_the_hint_brings_only_what_is_the_same() {
     // The list of what a command read comes all the same. It is short, and a library is not.
     let none_unused = || {
         let session = events(&m.b.log).pop().unwrap();
-        let ran = m.b.count("library_miss") + m.b.count("script_miss");
         let unused = session["early_unused"].as_u64().unwrap();
-        println!("{unused} bytes unused, {ran} commands ran");
-        unused <= 1000 * ran as u64
+        let shelf = m.shelf.lock().unwrap();
+        let lists = shelf.objects.values().filter(|o| o.starts_with(b"{"));
+        let lists: usize = lists.map(|o| o.len()).sum();
+        println!("{unused} bytes unused, all lists have {lists}");
+        unused <= lists as u64
     };
     let (hits, all, _) = m.build();
     assert!(hits == 4 && none_unused(), "{hits}");
