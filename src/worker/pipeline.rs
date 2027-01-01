@@ -2,7 +2,7 @@
 //! See docs/architecture.md.
 use super::{
     digest::{self, each},
-    early::Asks,
+    early::{Asks, MadeOf},
     executor::{announces, crashed, is_artifact, when_idle, Cost, Request, Run},
     files::{self, Listing, Time},
     places::{Bound, Places},
@@ -12,7 +12,7 @@ use super::{
     space::{is_full, Full},
     stage::{Item, Stage},
     state::Left,
-    store::{Member, Restored, Store, Stored, Streams, Tier},
+    store::{entry, Member, Restored, Store, Stored, Streams, Tier},
     why::{Memory, Seen},
 };
 use crate::{remote::pace::Slower, Blob};
@@ -426,7 +426,7 @@ impl<A: Action> Ran<A> {
             }
         };
         let (events, ended) = (&services.events, self.ended);
-        let decided = match digest::alone(|| self.decide(&mut alone)) {
+        let mut decided = match digest::alone(|| self.decide(&mut alone)) {
             Ok(decided) => decided,
             Err(e) => {
                 events.ran_unstored(action.request(), ended, &e);
@@ -438,6 +438,7 @@ impl<A: Action> Ran<A> {
             }
         };
         let why = decided.memory.keep(services, &*action);
+        let of = std::mem::take(&mut decided.memory.seen.of);
         events.ran(action.request(), ended, &why);
         why.note(&mut times);
         let later = action.left_alone();
@@ -462,6 +463,7 @@ impl<A: Action> Ran<A> {
             };
             times["key"] = json!(ready.key.hash);
             times["bound"] = json!(ready.bound);
+            made_of(services, &*action, &ready.key, of);
             let early = services.early.get();
             if early.is_some_and(|e| e.is_skipped(&ready.key)) {
                 times["skipped"] = json!(true);
@@ -711,8 +713,9 @@ fn lookup<A: Action>(
                 reads,
                 bound,
                 key,
-                memory,
+                mut memory,
             } = ways.swap_remove(n);
+            made_of(services, action, &key, std::mem::take(&mut memory.seen.of));
             let copy = (i > 0).then(|| -> Result<_> {
                 let mut held = Stage::new(&services.space)?;
                 fs::write(held.join(A::LIST), &list)?;
@@ -794,6 +797,31 @@ fn lookup<A: Action>(
         e.miss();
     }
     None
+}
+/// For the next build's hint.
+fn made_of<A: Action>(services: &Services, action: &A, key: &Blob, mut of: MadeOf) {
+    let (Some(early), Ok(entry)) = (services.early.get(), entry(key)) else {
+        return;
+    };
+    let request = action.request();
+    let immutable = request.immutable();
+    let ours = |p: &Path| !immutable.iter().any(|d| files::is_in(p, d));
+    let out = request.var("OUT_DIR").map(PathBuf::from);
+    // What a script makes is not there when the hint is asked.
+    let made = |p: &Path| out.as_ref().is_some_and(|out| files::is_in(p, out));
+    of.files.retain(|p, _| ours(p) && !made(p));
+    // Cargo reads it for each command, and no compile says so.
+    let package = request.var("CARGO_MANIFEST_DIR").map(Path::new);
+    let manifest = package.map(|d| d.join("Cargo.toml"));
+    if let Some(p) = manifest.filter(|p| ours(p)) {
+        let contents = services.digests.of(&p).ok();
+        of.files.extend(contents.map(|b| (p, b)));
+    }
+    of.script = out.map(|out| {
+        let its_own = out == action.out();
+        (out, its_own)
+    });
+    early.made_of(entry, of);
 }
 /// Put the first result there is into `dir`, and tell which of `ways` led to it.
 async fn restore<A: Action>(

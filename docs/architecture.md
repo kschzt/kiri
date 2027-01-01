@@ -54,11 +54,11 @@ The idea of avoiding work through knowledge of the build comes from [Siso](https
 
 ### The hint
 
-At the end of a build that succeeded, the session stores one more entry. It says which record each entry led to, which contents were fetched or stored, in this order, and how long each command took when it last ran. The next build of the same request fetches that entry, and at once everything it names. When a command then makes its key, what the key leads to is here already or on its way.
+At the end of a build that succeeded, the session stores one more entry. It says which record each entry led to, which contents were fetched or stored, in this order, which of the project's files and which other results each result was made of, and how long each command took when it last ran. The next build of the same request fetches that entry, and at once everything in it that this source can still use. When a command then makes its key, what the key leads to is here already or on its way.
 
 - **It decides nothing.** What was fetched is used only under a key that a command made itself, and only if its digest is right. So a hint that is old, damaged or of another branch costs bytes, and never a result. If what it names for a key is gone or leads to nothing, the command asks the store as it would without a hint.
 - **Only for a new target folder.** Cargo asks the compiler for its version there and nowhere else, and that question starts it. In a folder that is kept it costs nothing.
-- **After an edit it still helps,** because most of what the last build used has not changed.
+- **After an edit it brings what is still the same.** Kiri compares the project's files with those that each result was made of. It leaves out a result if one of them has changed, also its `Cargo.toml` or its build script, and then all that was made of that result. Otherwise the old programs and tests would come for nothing, and take the line from what the build waits for. The files are read once: the commands need the same digests. What the files don't show, such as a new version of a dependency, still costs the bytes of its old results once.
 - **It gives way.** What is fetched early has transfers of its own, so a command never stands in line behind it. What has not begun to come, a command fetches itself. Another transfer begins only while each takes less than a second, up to 24 at once. If one took longer, the line is slow, and then nothing more begins after the first command without a result: nobody knows how much of the rest is still of use.
 - **Nobody waits for what is made sooner.** While a command waits for its result from a server, Kiri compares two times: what the line still needs for it, at the speed of the last second and shared with all else that is being fetched, and what the command takes when it runs. If running is quicker, it runs. While nothing at all moves on the line it doesn't decide so: a server that hangs is given up after 3 seconds, once for all commands. The store stays in use for all others, and the result, which is there already, isn't stored again. The hint then stops fetching that result. It goes on with the others, unless a transfer has shown that the line is slow: then it stops all that it fetches for nobody. Without a known time a command waits: if no build of this request ever ran it, in a target folder that is kept, or with the compiler wrapper alone. With remote workers it always waits, because there a compile doesn't cost what it took on this machine.
 - **A server sees that it was used.** The session asks for all the entries that the hint names, so that a full server doesn't drop them.
@@ -130,7 +130,7 @@ Cargo starts rustdoc itself too, and rustdoc starts the compiler of its own tool
 | File | Owns |
 |---|---|
 | `store.rs` | the local store, which is compressed, and the shared one; the entry format, time limits, going on without a store that does not answer |
-| `early.rs` | the hint: what the last build used and how long it took, fetching it, and who may wait for it |
+| `early.rs` | the hint: what the last build used, of what it was made and how long it took, fetching what this source can still use, and who may wait for it |
 | `limit.rs` | the size of Kiri's own local store, and what is deleted first |
 | `digest.rs` | the memory of file digests, and `key`, which makes the hash of a key's parts |
 | `why.rs` | the last inputs of each command in a folder, only to say why it ran |

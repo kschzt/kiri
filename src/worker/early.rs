@@ -4,9 +4,9 @@
 //! the store for what that key leads to. Without one, or with one that is old or wrong, a command
 //! asks the store itself.
 use super::{
-    digest::each,
+    digest::{each, Digests},
     services::Services,
-    space::Taken,
+    space::{Space, Taken},
     stage::Item,
     store::{Store, Stored, Tier},
 };
@@ -47,19 +47,73 @@ const SOON: Duration = Duration::from_secs(1);
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Hint {
-    /// The digest of the record that each entry led to.
-    entries: Vec<(Blob, Blob)>,
-    /// Everything that was fetched or stored, in this order, and how often.
-    contents: Vec<(Blob, usize)>,
+    /// What was fetched or stored, in this order.
+    results: Vec<Led>,
+    /// The project's files that they were made of, with the beginning of their digests.
+    files: Vec<(String, String)>,
     /// How many milliseconds each command took when it ran, whatever its files were then.
     took: Vec<(Blob, u64)>,
+}
+/// What is stored under one key, or under a selector.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Led {
+    entry: Blob,
+    record: Blob,
+    /// The record too.
+    contents: BTreeSet<Blob>,
+    /// How many commands use it.
+    times: usize,
+    /// Which of the files it was made of, and which of the results.
+    files: Vec<usize>,
+    results: Vec<usize>,
 }
 impl Hint {
     /// Two builds of the same source ask in another order.
     fn same(&self, other: &Self) -> bool {
-        let all = |h: &Self| BTreeSet::from_iter(h.contents.iter().map(|c| c.0.clone()));
-        self.entries == other.entries && all(self) == all(other)
+        let all = |h: &Self| {
+            let led = h.results.iter();
+            BTreeMap::from_iter(led.map(|r| (r.entry.clone(), r.record.clone())))
+        };
+        all(self) == all(other)
     }
+    /// For each result, whether this build can ask for it. Not if a file that it was made of has
+    /// changed, and then for nothing that was made of it either. Only what is the same is worth
+    /// the line: another build may need that now.
+    fn wanted(&self, digests: &Digests) -> Result<Vec<bool>> {
+        let same = each(0..self.files.len(), |n| {
+            let (file, then) = &self.files[n];
+            // What is not there yet a build script makes.
+            Ok(digests
+                .of(Path::new(file))
+                .map_or(true, |b| begin_of(&b) == then))
+        })?;
+        let same = |r: &Led| r.files.iter().all(|n| same.get(n) != Some(&false));
+        let mut wanted: Vec<_> = self.results.iter().map(same).collect();
+        // One can be stored later than what was made of it.
+        loop {
+            let before = wanted.clone();
+            for (n, r) in self.results.iter().enumerate() {
+                wanted[n] &= r.results.iter().all(|n| wanted.get(*n) != Some(&false));
+            }
+            if wanted == before {
+                return Ok(wanted);
+            }
+        }
+    }
+}
+/// Enough to see a change by. A mistake costs one transfer or one question.
+fn begin_of(b: &Blob) -> &str {
+    &b.hash[..16]
+}
+/// What a result was made of, as far as a hint has a use for it.
+#[derive(Default)]
+pub struct MadeOf {
+    pub files: BTreeMap<PathBuf, Blob>,
+    /// Contents of what other commands made.
+    pub made: BTreeSet<Blob>,
+    /// The folder of the build script, and whether this is what the script made there.
+    pub script: Option<(PathBuf, bool)>,
 }
 /// The request that `kiri` was given. What is another one here only has a hint of its own: two
 /// that take turns with the same would each fetch what the other needs.
@@ -73,7 +127,7 @@ pub fn request(args: &[impl Serialize], folder: &Path) -> Result<Blob> {
     let mut set = Vec::from_iter(set);
     set.sort();
     let machine = (env::consts::OS, env::consts::ARCH);
-    Blob::of(&("kiri/hint/2", machine, args, folder, set))
+    Blob::of(&("kiri/hint/3", machine, args, folder, set))
 }
 
 /// Fetch what the last build of `request` used, beside this one.
@@ -129,9 +183,10 @@ enum News {
 }
 #[derive(Default)]
 struct Used {
-    entries: BTreeMap<Blob, Blob>,
+    /// By their entries.
+    results: BTreeMap<Blob, Led>,
     order: Vec<Blob>,
-    times: BTreeMap<Blob, usize>,
+    made_of: BTreeMap<Blob, MadeOf>,
     /// None: it did not run.
     took: BTreeMap<Blob, Option<u64>>,
     /// The keys of results that a server has, and that were made here because that was quicker.
@@ -147,6 +202,7 @@ struct Found {
     of: BTreeMap<Blob, usize>,
     /// How often somebody will still ask for it.
     left: Mutex<BTreeMap<Blob, usize>>,
+    times: BTreeMap<Blob, usize>,
     /// How many bytes came.
     came: AtomicU64,
     _room: Taken,
@@ -207,12 +263,7 @@ impl Early {
             return Ok(false);
         };
         let hint: Hint = serde_json::from_slice(&zstd::decode_all(&*text)?)?;
-        let size = hint.contents.iter().try_fold(0, |n, (b, _)| {
-            b.validate()?;
-            anyhow::Ok(n + b.size)
-        })?;
-        let room = services.space.take(size)?;
-        let found = Found::new(tier.is_server(), hint, room);
+        let found = Found::new(tier.is_server(), hint, &services.digests, &services.space)?;
         ensure!(self.found.set(found).is_ok(), "two hints");
         let found = self.found.get().expect("just set");
         let done = match found.server {
@@ -441,24 +492,42 @@ impl Early {
             new
         });
     }
-    /// The next build will ask for this too.
-    pub fn led(&self, entry: &Blob, record: &Blob) {
-        let mut used = self.used.lock().unwrap();
-        used.entries.insert(entry.clone(), record.clone());
+    /// The next build will ask for this too: `entry` led to `record`, and that to `contents`.
+    pub fn used(&self, entry: &Blob, record: &Blob, contents: BTreeSet<Blob>) {
+        self.note(entry, record, contents, |before| before + 1);
     }
-    pub fn used<'a>(&self, contents: impl IntoIterator<Item = &'a Blob>) {
+    fn note(
+        &self,
+        entry: &Blob,
+        record: &Blob,
+        mut contents: BTreeSet<Blob>,
+        times: impl Fn(usize) -> usize,
+    ) {
+        contents.insert(record.clone());
         let mut used = self.used.lock().unwrap();
-        for b in contents {
-            let times = used.times.entry(b.clone()).or_default();
-            *times += 1;
-            if *times == 1 {
-                used.order.push(b.clone());
-            }
+        let before = used.results.get(entry).map(|r| r.times);
+        if before.is_none() {
+            used.order.push(entry.clone());
         }
+        let new = Led {
+            entry: entry.clone(),
+            record: record.clone(),
+            contents,
+            times: times(before.unwrap_or_default()),
+            files: vec![],
+            results: vec![],
+        };
+        used.results.insert(entry.clone(), new);
+    }
+    /// What the result under `entry` was made of.
+    pub fn made_of(&self, entry: Blob, of: MadeOf) {
+        self.used.lock().unwrap().made_of.insert(entry, of);
     }
     pub fn stored(&self, new: &Stored) {
-        self.led(&new.entry, &new.record);
-        self.used(&new.contents);
+        // Perhaps a copy of what a command has just used.
+        self.note(&new.entry, &new.record, new.contents.clone(), |before| {
+            before.max(1)
+        });
     }
     /// For the event of the session: how many bytes were fetched before anybody asked, and how
     /// many of them nobody asked for.
@@ -468,25 +537,55 @@ impl Early {
         };
         let left = found.left.lock().unwrap();
         let here = |b| *found.units[found.of[b]].step.borrow() == Step::Here;
-        let unasked = found.hint.contents.iter();
-        let unasked = unasked.filter(|(b, times)| left[b] == *times && here(b));
+        let unasked = found.times.iter();
+        let unasked = unasked.filter(|(b, times)| left[b] == **times && here(b));
         let unasked = unasked.map(|(b, _)| b.size).sum();
         (found.came.load(Relaxed), unasked)
     }
     /// The build has succeeded, and everything is stored: store the hint for the next one.
     pub fn store(&self, services: &Services) -> Result<()> {
-        let used = std::mem::take(&mut *self.used.lock().unwrap());
-        let contents = used.order.into_iter().map(|b| {
-            let times = used.times[&b];
-            (b, times)
-        });
+        let mut used = std::mem::take(&mut *self.used.lock().unwrap());
+        let taken = used.order.iter().filter_map(|e| used.results.remove(e));
+        let mut results = Vec::from_iter(taken);
+        // Two commands can have made the same.
+        let mut by: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (n, r) in results.iter().enumerate() {
+            r.contents
+                .iter()
+                .for_each(|b| by.entry(b.clone()).or_default().push(n));
+        }
+        let mut scripts = BTreeMap::new();
+        for (n, r) in results.iter().enumerate() {
+            let of = used.made_of.get(&r.entry);
+            if let Some((out, true)) = of.and_then(|of| of.script.as_ref()) {
+                scripts.insert(out.clone(), n);
+            }
+        }
+        let (mut files, mut places) = (vec![], BTreeMap::new());
+        for r in &mut results {
+            let Some(of) = used.made_of.remove(&r.entry) else {
+                continue;
+            };
+            for (p, b) in of.files {
+                let Some(name) = p.to_str() else { continue };
+                r.files.push(*places.entry(p.clone()).or_insert_with(|| {
+                    files.push((name.to_owned(), begin_of(&b).to_owned()));
+                    files.len() - 1
+                }));
+            }
+            let made = of.made.iter().filter_map(|b| by.get(b)).flatten();
+            let script = of.script.filter(|(_, its_own)| !its_own);
+            let script = script.and_then(|(out, _)| scripts.get(&out));
+            let all = BTreeSet::from_iter(made.chain(script).copied());
+            r.results = all.into_iter().collect();
+        }
         // What did not run now takes what it took before.
         let before = |s: &Blob| self.found.get()?.took.get(s).copied();
         let took = used.took.into_iter();
         let took = took.filter_map(|(s, now)| now.or_else(|| before(&s)).map(|ms| (s, ms)));
         let hint = Hint {
-            entries: used.entries.into_iter().collect(),
-            contents: contents.collect(),
+            results,
+            files,
             took: took.collect(),
         };
         let same = self.found.get().filter(|f| f.hint.same(&hint));
@@ -514,7 +613,7 @@ impl Early {
             }
             db.used(&self.key)
         };
-        if hint.entries.is_empty() {
+        if hint.results.is_empty() {
             return Ok(());
         }
         services.stores.everywhere(send, |_, _| ())
@@ -539,7 +638,24 @@ impl Found {
         *left = left.saturating_sub(1);
         *left == 0
     }
-    fn new(server: bool, hint: Hint, room: Taken) -> Self {
+    fn new(server: bool, hint: Hint, digests: &Digests, space: &Arc<Space>) -> Result<Self> {
+        let wanted = hint.wanted(digests)?;
+        let wanted = hint.results.iter().zip(wanted).filter(|(_, w)| *w);
+        let (mut order, mut times, mut size) = (vec![], BTreeMap::new(), 0);
+        for (r, _) in wanted {
+            // The record leads to the others.
+            let others = r.contents.iter().filter(|b| **b != r.record);
+            for b in [&r.record].into_iter().chain(others) {
+                b.validate()?;
+                let n = times.entry(b.clone()).or_default();
+                if *n == 0 {
+                    order.push(b.clone());
+                    size += b.size;
+                }
+                *n += r.times;
+            }
+        }
+        let room = space.take(size)?;
         // Small ones come together. In a folder that saves nothing.
         let (small, most, many) = match server {
             true => (SMALL, MAX_BATCH, MOST),
@@ -551,9 +667,9 @@ impl Found {
             step: watch::Sender::new(Step::Waits),
         };
         let (mut units, mut some, mut size) = (vec![], vec![], 0);
-        for (b, _) in &hint.contents {
+        for b in order {
             if b.size > small {
-                units.push(unit(vec![b.clone()]));
+                units.push(unit(vec![b]));
                 continue;
             }
             if size + b.size > most || some.len() == many {
@@ -561,29 +677,33 @@ impl Found {
                 size = 0;
             }
             size += b.size;
-            some.push(b.clone());
+            some.push(b);
         }
         units.push(unit(some));
         let of = units.iter().enumerate();
         let of = of.flat_map(|(n, u)| u.contents.iter().map(move |b| (b.clone(), n)));
-        Self {
+        let records = hint.results.iter();
+        Ok(Self {
             server,
             of: of.collect(),
-            records: hint.entries.iter().cloned().collect(),
+            records: records
+                .map(|r| (r.entry.clone(), r.record.clone()))
+                .collect(),
             took: hint.took.iter().cloned().collect(),
-            left: Mutex::new(hint.contents.iter().cloned().collect()),
+            left: Mutex::new(times.clone()),
+            times,
             came: AtomicU64::new(0),
             units,
             hint,
             _room: room,
-        }
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{remote::transport_tests::with, worker::space::Space};
+    use crate::remote::transport_tests::with;
     use tokio::task::yield_now;
 
     /// No time passes here: a transfer that hangs has a thread that waits for it, and then the
@@ -607,12 +727,20 @@ mod tests {
             news: watch::Sender::new(News::None),
             slow: watch::Sender::new(false),
         }));
-        let contents = [&a, &b, &next, &last].map(|b| (b.clone(), 1)).into();
+        let led = |record: &Blob, other: &Blob| Led {
+            entry: Blob::bytes(record.hash.as_bytes()),
+            record: record.clone(),
+            contents: [record, other].map(Blob::clone).into(),
+            times: 1,
+            files: vec![],
+            results: vec![],
+        };
         let hint = Hint {
-            contents,
+            results: vec![led(&a, &b), led(&next, &last)],
             ..Hint::default()
         };
-        let found = Found::new(true, hint, Space::new(all.path())?.take(0)?);
+        let digests = Digests::new(None);
+        let found = Found::new(true, hint, &digests, &Space::new(all.path())?)?;
         assert!(early.found.set(found).is_ok());
         let found = early.found.get().unwrap();
         let step = |b: &Blob| *found.units[found.of[b]].step.borrow();

@@ -173,6 +173,14 @@ impl Request {
         let named = self.var("CARGO_HOME").map(PathBuf::from);
         named.or_else(|| Some(PathBuf::from(self.var("HOME")?).join(".cargo")))
     }
+    /// Cargo never looks for changes in these.
+    pub fn immutable(&self) -> Vec<PathBuf> {
+        let home = self.cargo_home();
+        let folders = home
+            .iter()
+            .flat_map(|h| [h.join("registry"), h.join("git")]);
+        folders.collect()
+    }
     /// What a program that is not the unit's own can go by. Cargo's variables for the unit are
     /// left out, and the name of this session.
     pub fn surroundings(&self) -> impl Serialize + '_ {

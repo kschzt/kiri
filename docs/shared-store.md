@@ -47,7 +47,7 @@ A week is a good start. Compiler state is part of it if your machines build incr
 
 NativeLink keeps files as they are, also when they [travel compressed](cache.md#local-and-shared-stores). Only state is packed before it is sent.
 
-**Network:** a new machine receives nearly the whole build at once, and the build waits for it. Divide what is received by the speed of the line: that is the least a restored build can take. After an edit it also receives what the last build made of the changed crates, if the line is fast. Put the store near the machines that build.
+**Network:** a new machine receives nearly the whole build at once, and the build waits for it. Divide what is received by the speed of the line: that is the least a restored build can take. Put the store near the machines that build.
 
 **Processor and memory:** NativeLink needed little. Sending bevy's 8 GB took 13 s of processor time, 33 s compressed, and at most 250 MB of memory in any of these builds. So the disk and the line are full long before a few cores are. Compression changes that: plan about 4 s of one core for each GB sent.
 

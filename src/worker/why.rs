@@ -1,7 +1,8 @@
 //! Why a command ran: what differs from the last time in the same folder. This is only for
 //! people. No key, lookup or stored result has anything of it.
 use super::{
-    executor::Request, pipeline::Action, places::Places, services::ci, services::Services,
+    early::MadeOf, executor::Request, pipeline::Action, places::Places, services::ci,
+    services::Services,
 };
 use crate::Blob;
 use serde::{Deserialize, Serialize};
@@ -16,18 +17,34 @@ use std::{
 /// What is in a key, by the names that Cargo has for it. Never the contents or values, only
 /// the beginning of their digests: two files can have one name, such as a library and its
 /// metadata.
-#[derive(Default, PartialEq, Serialize, Deserialize)]
-pub struct Seen(BTreeMap<String, BTreeSet<String>>);
+#[derive(Default, Serialize, Deserialize)]
+pub struct Seen {
+    names: BTreeMap<String, BTreeSet<String>>,
+    /// Not for people but for the hint.
+    #[serde(skip)]
+    pub of: MadeOf,
+}
 impl Seen {
     pub fn add(&mut self, name: String, what: &impl Serialize) {
         let digest = Blob::of(what).map(|b| b.hash[..16].to_owned());
-        self.0.entry(name).or_default().extend(digest);
+        self.names.entry(name).or_default().extend(digest);
     }
     pub fn variable(&mut self, name: &str, value: &impl Serialize) {
         self.add(format!("variable {name}"), value);
     }
     pub fn library(&mut self, name: &str, contents: &Blob) {
+        self.of.made.insert(contents.clone());
         self.add(format!("library {name}"), contents);
+    }
+    /// The same for a file with these contents that people edit.
+    pub fn source(&mut self, request: &Request, p: &Path, contents: &Blob) {
+        self.file(request, p, contents);
+        self.of.files.insert(p.into(), contents.clone());
+    }
+    /// And for one that a command made, or that belongs to the system.
+    pub fn linked(&mut self, request: &Request, p: &Path, contents: &Blob) {
+        self.file(request, p, contents);
+        self.of.made.insert(contents.clone());
     }
     /// A path within the package, if it is there.
     pub fn file(&mut self, request: &Request, p: &Path, what: &impl Serialize) {
@@ -43,10 +60,10 @@ impl Seen {
     /// What differs. If something has changed, not what only came or went: an edited file can
     /// name others.
     fn differ(&self, last: &Self) -> Vec<String> {
-        let names: BTreeSet<_> = self.0.keys().chain(last.0.keys()).collect();
+        let names: BTreeSet<_> = self.names.keys().chain(last.names.keys()).collect();
         let none = BTreeSet::new();
         let both = names.into_iter().map(|n| {
-            let [now, then] = [self, last].map(|s| s.0.get(n).unwrap_or(&none));
+            let [now, then] = [self, last].map(|s| s.names.get(n).unwrap_or(&none));
             (n, now, then)
         });
         let differ: Vec<_> = both.filter(|(_, now, then)| now != then).collect();
@@ -68,7 +85,7 @@ fn library(p: &Path) -> Option<&str> {
 }
 
 /// The last inputs of a command in this folder.
-#[derive(PartialEq, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Memory {
     /// Before it is bound to folders, which are the same here.
     pub key: Blob,
@@ -87,7 +104,7 @@ impl Memory {
             return Why::NotKept;
         };
         let last = services.digests.recall::<Self>(&place);
-        if last.as_ref() != Some(self) {
+        if last.as_ref().is_none_or(|last| last.key != self.key) {
             services.digests.remember(&place, self);
         }
         let Some(last) = last else { return Why::New };
