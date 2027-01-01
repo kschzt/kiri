@@ -70,6 +70,8 @@ Of Cargo's 9,588 commands, 8,566 ran on workers. 964 were build scripts, and 58 
 
 Medians of three rounds, with the fastest and the slowest. The tools took turns in a changing order, each with a store of its own. The leaf edit changes a message in `src/lib.rs`, and 2 compiles run again in both tools. The deep edit changes one in `nativelink-error`, and 10 run again. After every step the program had to pass the same check, and to show both edits.
 
+**One setting of the workers wasn't NativeLink's default.** In all runs here with worker slots, for both tools, the worker's store had `fast_direction: get`. A worker then downloads again what it made itself. That makes the link of the program slower: in one round, a worker laid out its inputs in 1.29 s, and in 0.14 s with the default. Bazel links on a worker too, so the default can make its leaf edits quicker, by more than the lead that Kiri has there. That isn't measured yet.
+
 **Kiri was faster with all processors of the client, in every step. On one processor with remote workers it was faster in five of six steps, and the leaf edit in a kept folder was a tie.** Until everything is stored, Bazel wins that one.
 
 ### All processors of the client
@@ -456,7 +458,7 @@ The same project from empty, NativeLink 1.10.3, now with two workers of 12 slots
 
 ### Build scripts on workers
 
-Build scripts run on workers too since then. The same project from empty, with a client of one processor and a new store with 24 worker slots on another machine. 30 December 2026, three runs each, medians and ranges.
+Build scripts run on workers too since then. The same project from empty, with a client of one processor and a new store with 24 worker slots on another machine. 30 December 2026, three runs each, medians and ranges. The worker's store had `fast_direction: get`, which [isn't the default](#compared-with-bazel).
 
 | | Scripts on the client | Scripts on workers |
 |---|---:|---:|
