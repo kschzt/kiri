@@ -484,6 +484,21 @@ Build scripts run on workers too since then. The same project from empty, with a
 | ripgrep, edit, near | 0.79 s (0.78–0.82) | 0.76 s (0.74–0.77) |
 | ripgrep, edit, 20 ms away | 2.71 s (2.68–2.75) | **1.38 s** (1.36–1.41) |
 
+**With debug information, and beside plain Cargo.** 1 January 2027, `-p nativelink --bin nativelink` in the same set-up, three rounds, the line without a limit. Before the hint is `b08d46bb` again, now is [`6e3e5eee`](https://github.com/kschzt/kiri/commit/6e3e5eee). The edit adds a function to `nativelink-util`. With debug information these are Cargo's own settings for development. Without it, build scripts and macros are also optimized, so Cargo takes longer there.
+
+| | Plain Cargo | Before the hint | Now |
+|---|---:|---:|---:|
+| with debug information, same source, near | 53.5 s (53.3–54.3) | 4.22 s (4.17–4.26) | **3.13 s** (3.12–3.20) |
+| same source, 20 ms away | 52.6 s (52.4–52.7) | 15.6 s (15.4–15.8) | **9.8 s** (7.2–10.3) |
+| edit, near | 53.6 s (52.8–54.1) | 11.9 s (11.2–13.4) | 11.5 s (10.9–11.8) |
+| edit, 20 ms away | 52.1 s (52.1–52.2) | 57.9 s (36.9–58.2) | **32.0 s** (31.6–52.7) |
+| without debug information, same source, near | 73.2 s (69.0–73.5) | 2.36 s (2.36–2.39) | **1.90 s** (1.89–1.90) |
+| same source, 20 ms away | 71.6 s (67.6–74.0) | 10.1 s (10.1–10.3) | **2.34 s** (2.28–2.43) |
+| edit, near | 73.4 s (71.1–76.6) | 8.34 s (8.32–8.52) | 8.23 s (8.21–8.29) |
+| edit, 20 ms away | 68.0 s (66.2–68.6) | 18.3 s (18.3–23.2) | **12.5 s** (12.4–12.5) |
+
+With debug information an edit 20 ms away varies most, and one of the three rounds took as long as Cargo. With `CI` set, the build also waits there until its results are stored.
+
 **A new target folder, the local store.** The edit is deep: 10 commands of nativelink and 6 of ripgrep run again. nativelink 5 rounds, ripgrep 9.
 
 | | Without the hint | With it |
@@ -555,14 +570,14 @@ With `CI` set and a new target folder, from a NativeLink server over a line of 6
 
 After an edit the disk decides more than the hint. It writes about 390 MB/s, less than the line brings, and while it stalls the compiles stand still: the same one took between 3 and 19 s. With the hint five of the eight rounds were quicker, and three slower.
 
-**ripgrep,** all packages with their tests, then Clippy, without debug information, 275 MB on the line. The edit is in four libraries. Seven to fifteen rounds. The two rows with a star are from an earlier version with the same two rules, four rounds.
+**ripgrep,** all packages with their tests, then Clippy, without debug information, 275 MB on the line. The edit is in four libraries. Seven to fifteen rounds.
 
 | | Without the hint | With it |
 |---|---:|---:|
 | same source, near | 0.78 s (0.77–0.79) | **0.67 s** (0.66–0.69) |
-| same source, 20 ms away * | 0.91 s (0.90–0.91) | **0.68 s** (0.67–0.69) |
+| same source, 20 ms away | 0.91 s (0.89–0.93) | **0.70 s** (0.68–0.71) |
 | edit, near | 2.43 s (2.40–2.56) | 2.42 s (2.35–2.49) |
-| edit, 20 ms away * | 2.57 s (2.54–2.63) | **2.42 s** (2.41–2.48) |
+| edit, 20 ms away | 2.56 s (2.53–2.63) | 2.48 s (2.43–2.53) |
 | four builds at once, same source, near | 2.03 s (1.98–2.10) | **1.87 s** (1.84–1.96) |
 | four at once, same source, 20 ms away | 2.21 s (2.18–2.24) | **1.88 s** (1.75–1.96) |
 | four at once, edit, near | **3.90 s** (3.87–3.95) | 4.03 s (3.94–4.12) |
