@@ -881,9 +881,14 @@ pub fn crash(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
 
     # A busy service is no dead one: who waited too long comes home alone.
     for at in single:
-        # Its first command brings the toolchain there. If that were `before`, `long` could wait too long behind it.
+        # What a command had of its worker, in milliseconds.
+        def had(rows):
+            return {r['crate']: [r[f'{k}_ms'] for k in ('wait', 'inputs', 'command', 'outputs')]
+                    for r in rows if r['phase'] == 'library_remote'}
+        # Its first command brings the toolchain there. If that were `before`, `long` would wait for it too.
         code, messages, _, rows = ws.build(remote=True, only=ws.renewed(['before']), url=at, KIRI_REMOTE_PLATFORM='kind=single')
         assert code == 0 and crates(rows, 'library_remote') == {'before'}, (messages, reasons(rows))
+        first = sum(had(rows)['before'][1:]) / 1000
         names = ['long', 'before', *MANY, 'after', 'later']
         only = ws.renewed(names)
         code, messages, plain, _ = ws.build(only=only)
@@ -894,8 +899,8 @@ pub fn crash(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
         home = {r['crate']: r['reason'] for r in rows if r.get('phase') == 'library_remote_declined'}
         assert home and set(home.values()) == {'every worker was busy for 5 s'}, home
         there = crates(rows, 'library_remote')
-        assert there | set(home) == set(names) and {'long', 'later'} <= there, reasons(rows)
-        waits.append(f'busy {ws.took:.0f} s, {len(home)} of {len(names)} came home')
+        assert there | set(home) == set(names) and {'long', 'later'} <= there, (ws.took, first, had(rows), reasons(rows))
+        waits.append(f'busy {ws.took:.0f} s, {len(home)} of {len(names)} came home, the first command there took {first:.1f} s')
 
     # `kiri` keeps more workers at work than this machine has processors.
     for folder in kept_in:
