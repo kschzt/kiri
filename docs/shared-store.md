@@ -59,6 +59,7 @@ NativeLink keeps files as they are, also when they [travel compressed](cache.md#
 - `remote_cache_compression: true` in the instance's `capabilities`, if the line is slow or metered. It saves most of the traffic and costs the server two to three times the processor time.
 - An `eviction_policy` with `max_bytes` for both stores, and no limit by age.
 - Think twice before an `existence_cache`. It answers for the store below, which then doesn't notice that something is still in use.
+- **If NativeLink also runs workers:** leave `fast_direction` of the worker's `fast_slow` store at its default, `both`. With `get`, a worker downloads again what it made itself. Before the link of a large program, laying out the inputs took 1.29 s with it instead of 0.14 s, in [one round](results.md#compared-with-bazel).
 
 A configuration with both stores on one disk:
 
