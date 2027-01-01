@@ -203,31 +203,34 @@ impl Compile {
         let read = || printed(&self.given).unwrap_or_default();
         self.printed.get_or_init(read)
     }
-    /// Remember for workers what a crate loads that uses the new library `name`: what this command
-    /// names, and what comes with that. It can be more than rustc says, for what the crate names
-    /// and never uses. If anything is unknown, nothing is noted and rustc is asked.
-    fn note_loads(&self, name: &str, contents: &Blob) {
+    /// Remember for workers what a crate loads that uses the library of this command, which is in
+    /// each of these `files`: what the command names, and what comes with that. It can be more than
+    /// rustc says, for what the crate names and never uses. If anything is unknown, nothing is noted
+    /// and rustc is asked.
+    fn note_loads(&self, files: &[(String, Blob)]) {
         let (u, digests) = (&self.unit, &self.services.digests);
-        if !is_library(name) || !remote::is_on(&self.request) || u.search.iter().any(has_crates) {
+        if !remote::is_on(&self.request) || u.search.iter().any(has_crates) {
             return;
         }
+        let known = |b: &Blob| digests.recall::<Loads>(&(LOADS, b));
+        let new = files.iter().filter(|(n, _)| is_library(n)).map(|(_, b)| b);
+        let new: Vec<_> = new.filter(|b| known(b).is_none()).collect();
         let named = self.named.lock().unwrap();
-        let (Some(named), None) = (&*named, digests.recall::<Loads>(&(LOADS, contents))) else {
+        let (Some(named), false) = (&*named, new.is_empty()) else {
             return;
         };
         let mut all = BTreeSet::new();
         // What a macro was made from does not reach the crates that use it.
         for (p, contents) in named.iter().filter(|_| !u.macros) {
-            let Some(Some(more)) = digests.recall::<Loads>(&(LOADS, contents)) else {
-                return;
-            };
-            let Some(name) = p.file_stem().and_then(OsStr::to_str) else {
+            let name = p.file_stem().and_then(OsStr::to_str);
+            let (Some(name), Some(Some(more))) = (name, known(contents)) else {
                 return;
             };
             all.insert(name.to_owned());
             all.extend(more);
         }
-        digests.remember(&(LOADS, contents), &Some(all));
+        let all = Some(all);
+        new.iter().for_each(|b| digests.remember(&(LOADS, b), &all));
     }
     /// Where rustc writes the metadata of a library.
     fn metadata(&self) -> impl Iterator<Item = PathBuf> + '_ {
@@ -581,11 +584,11 @@ impl Action for Compile {
             && dependencies(self, reads, libraries, start).is_ok()
     }
     fn teach(&self, reads: &Inputs, stage: &Stage) -> Result<()> {
-        for n in &self.unit.slots[1..] {
-            let contents = stage.describe(n)?.0;
-            note(self, reads, n, &contents);
-            self.note_loads(n, &contents);
-        }
+        let new = self.unit.slots[1..].iter();
+        let new = new.map(|n| Ok((n.clone(), stage.describe(n)?.0)));
+        let new: Vec<_> = new.collect::<Result<_>>()?;
+        new.iter().for_each(|(n, b)| note(self, reads, n, b));
+        self.note_loads(&new);
         Ok(())
     }
     fn prepare(&self) -> Option<PathBuf> {
@@ -635,9 +638,9 @@ impl Action for Compile {
                 fs::rename(from, to)?;
             }
         }
+        self.note_loads(slots);
         for (n, b) in slots {
             note(self, reads, n, b);
-            self.note_loads(n, b);
             wait_for_writers(&stage.join(n));
             fs::rename(stage.join(n), self.unit.out.join(n))?;
         }
