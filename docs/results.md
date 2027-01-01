@@ -518,6 +518,17 @@ With `CI` set and a new target folder, from a NativeLink server over a line of 6
 | edit, near | 10.13 s (10.05–10.19) | **9.91 s** (9.89–10.00) |
 | edit, 20 ms away | 10.37 s (10.25–10.40) | **10.02 s** (9.97–10.06) |
 
+**Four builds of nativelink at once,** near, each with a quarter of the threads. The four receive 7 to 8 GB together. Nine rounds, eight for the edit on a disk.
+
+| | Without the hint | With it |
+|---|---:|---:|
+| same source, target folders in memory | 13.60 s (13.52–13.97) | **12.19 s** (12.01–12.71) |
+| same source, on one disk | 13.84 s (13.49–19.59) | **11.94 s** (11.80–12.68) |
+| edit, target folders in memory | 19.69 s (19.55–20.18) | **18.87 s** (18.74–19.00) |
+| edit, on one disk | 30.1 s (23.9–35.4) | 25.6 s (21.3–37.0) |
+
+After an edit the disk decides more than the hint. It writes about 390 MB/s, less than the line brings, and while it stalls the compiles stand still: the same one took between 3 and 19 s. With the hint five of the eight rounds were quicker, and three slower.
+
 **ripgrep,** all packages with their tests, then Clippy, without debug information, 275 MB on the line. The edit is in four libraries. An earlier version with the same two rules, four to seven rounds.
 
 | | Without the hint | With it |
@@ -531,7 +542,7 @@ With `CI` set and a new target folder, from a NativeLink server over a line of 6
 | four at once, edit, near, no limit on the line | 3.55 s (3.51–3.59) | 3.64 s (3.50–3.69) |
 | four at once, edit, 20 ms away | 3.98 s (3.93–4.01) | 3.92 s (3.90–4.05) |
 
-**What the hint still costs:** with four builds at once near the store after an edit, 0.05 to 0.09 s by the medians. The ranges overlap.
+**What the hint still costs:** with four builds of ripgrep at once near the store after an edit, 0.05 to 0.09 s by the medians. The ranges overlap.
 
 **What came for nothing** was at most 21 kB for each build. A new version of a dependency is not noticed: its old results come once more.
 
