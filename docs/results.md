@@ -134,19 +134,20 @@ Bazel also sets up its external repositories before every build in an empty fold
 
 #### The edits again, with a later version
 
-1 January 2027, version [`2e07c659`](https://github.com/kschzt/kiri/commit/2e07c659), three rounds with Bazel, the version before and the later one in each. Only the folder that is kept. The first leaf edit comes right after the folder was restored by a client that had nothing else; the second one comes after the deep edit.
+1 January 2027, version [`59e5c6f8`](https://github.com/kschzt/kiri/commit/59e5c6f8), three rounds with both tools. Here the folder is kept after an edit. The first leaf edit comes right after a client that had nothing else restored the folder, and the second one comes after the deep edit.
 
-| Step | Bazel | [`9236b48f`](https://github.com/kschzt/kiri/commit/9236b48f) | `2e07c659` |
-|---|---:|---:|---:|
-| Leaf edit, until the build ends | 7.4 s (7.3–7.6) | 7.4 s (7.2–7.4) | **6.8 s** (6.8–6.8) |
-| Leaf edit, until everything is stored | **7.5 s** (7.4–7.7) | 8.5 s (8.4–8.7) | 8.0 s (8.0–8.0) |
-| Deep edit, until the build ends | 34.4 s (33.3–34.5) | 24.5 s (24.4–24.9) | **23.9 s** (23.9–24.5) |
-| Deep edit, until everything is stored | 34.5 s (33.3–34.6) | 26.0 s (25.9–26.5) | **25.5 s** (25.5–26.1) |
-| Second leaf edit, until the build ends | 6.8 s (6.7–7.0) | 7.0 s (6.9–7.2) | **6.4 s** (6.4–6.4) |
-| Second leaf edit, until everything is stored | **6.8 s** (6.7–7.0) | 8.0 s (8.0–8.2) | 7.4 s (7.4–7.5) |
+| Step | Until the build ends: Bazel | Kiri | Until everything is stored: Bazel | Kiri |
+|---|---:|---:|---:|---:|
+| From scratch, empty store | 193.6 s (193.4–194.3) | **111.9 s** (110.3–112.0) | 193.6 s (193.5–194.4) | **118.4 s** (116.8–118.8) |
+| Same source, empty folder | 49.2 s (48.5–49.8) | **7.4 s** (7.3–7.6) | 49.2 s (48.5–49.8) | **11.0 s** (10.9–11.0) |
+| Leaf edit | 7.5 s (7.4–7.6) | **6.8 s** (6.7–6.8) | 7.6 s (7.5–7.6) | 7.5 s (7.4–7.5) |
+| Deep edit | 34.6 s (34.4–34.6) | **23.9 s** (23.9–24.0) | 34.7 s (34.4–34.7) | **24.9 s** (24.9–25.1) |
+| Second leaf edit | 6.9 s (6.9–7.0) | **6.3 s** (6.3–6.4) | 7.0 s (6.9–7.0) | **6.8 s** (6.8–6.9) |
 
-- **A worker prepares a compile more quickly.** One that runs a macro, or links with a linker of the project's own, gets copies of the files that it may change. They are now made several at a time, and the disk needn't write each at once. From scratch that also counts: 117.4 s (116.8–117.5) before and 111.0 s (110.4–111.8) now. Without incremental compilation, in three other rounds without Bazel, the leaf edit went from 7.6 to 6.8 s and the deep one from 37.6 to 36.2 s. The later version has one more change, [for slow lines](https://github.com/kschzt/kiri/pull/189), which isn't measured apart here.
-- **Since then, a program that a worker linked isn't sent again.** The worker leaves it in the store in packed pieces, and now it stays there as those. Three more rounds, without Bazel, of [`3deb2765`](https://github.com/kschzt/kiri/commit/3deb2765) and of the version with this change. Until everything is stored:
+Until everything is stored, the first leaf edit is a tie. Two changes since the table above made the difference, each measured in rounds of its own:
+
+- **A worker prepares a compile more quickly.** One that runs a macro, or links with a linker of the project's own, gets copies of the files that it may change. They are now made several at a time, and the disk needn't write each at once. In three rounds of [`9236b48f`](https://github.com/kschzt/kiri/commit/9236b48f) and [`2e07c659`](https://github.com/kschzt/kiri/commit/2e07c659) the leaf edit went from 7.4 s (7.2–7.4) to 6.8 s (6.8–6.8), the deep one from 24.5 s (24.4–24.9) to 23.9 s (23.9–24.5), and from scratch it went from 117.4 s (116.8–117.5) to 111.0 s (110.4–111.8). Without incremental compilation, in three other rounds without Bazel, the leaf edit went from 7.6 to 6.8 s and the deep one from 37.6 to 36.2 s. The later version has one more change, [for slow lines](https://github.com/kschzt/kiri/pull/189), which isn't measured apart here.
+- **A program that a worker linked isn't sent again.** The worker leaves it in the store in packed pieces, and now it stays there as those. Three more rounds, without Bazel, of [`3deb2765`](https://github.com/kschzt/kiri/commit/3deb2765) and of the version with this change. Until everything is stored:
 
   | Step | Before | Since then | Sent before | Since then |
   |---|---:|---:|---:|---:|
@@ -157,7 +158,8 @@ Bazel also sets up its external repositories before every build in an empty fold
   | Deep edit, empty folder | 31.2 s (31.1–31.5) | **30.7 s** (30.5–30.8) | 47 MB | 8 MB |
 
   Until the build ends there is no difference beyond the spread. Of the 0.7 s that Kiri still needs after the leaf edit, 0.4 s are the key of the finished program.
-- **The first edit after a restore costs more:** in the same rounds, without the restore in between, the leaf edit took 6.2 s (6.2–6.2) and the deep one 23.2 s (23.2–23.2). Part of it is the compiler's state: the client doesn't know yet how long a compile takes at best, so a worker packs and stores the state again, once for each crate.
+
+The first edit after a restore costs more. In the rounds of `2e07c659`, without the restore in between, the leaf edit took 6.2 s (6.2–6.2) and the deep one 23.2 s (23.2–23.2). Part of it is the compiler's state: the client doesn't know yet how long a compile takes at best, so a worker packs and stores the state again, once for each crate.
 
 ### What isn't equal
 
