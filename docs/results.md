@@ -503,6 +503,38 @@ After these edits the hint had read 564 of 1,975 MB for nothing in nativelink, a
 
 **Here any cache was too slow.** Plain Cargo builds ripgrep on that machine in 4.3 s, less than its files take on the line. At 10 MB/s the hint lost 2 to 3 s. Without it every build gave up the store on the way, because an answer took more than 3 s, and compiled the rest, which was quicker than the line. With the hint three of the six builds kept the store to the end. At 5 MB/s all builds gave it up. [The next section](#a-slow-line-to-the-store) has what changed since.
 
+## Only what is still the same comes early
+
+1 January 2027. After an edit the hint used to fetch also what the edited packages and all above them had made, which nobody asks for any more. Near a store that cost more than it saved: four ripgrep builds at once after an edit took 4.51 s (4.44–4.54) with the hint and 3.87 s (3.85–3.94) without, eight rounds. Now it [leaves those out](architecture.md#the-hint), and begins nothing more while a command fetches something itself.
+
+With `CI` set and a new target folder, from a NativeLink server over a line of 600 MB/s, which all builds share. The versions took turns on an x86-64 machine with 24 threads. Medians, with the fastest and the slowest round. Without the hint is the same code with the hint taken out.
+
+**One build of nativelink,** `-p nativelink --bin nativelink` without debug information, 1,978 MB on the line. The edit is in `nativelink-util`, and 8 commands run again. Seven rounds near, five 20 ms away.
+
+| | Without the hint | With it |
+|---|---:|---:|
+| same source, near | 3.87 s (3.86–3.88) | **3.42 s** (3.41–3.43) |
+| same source, 20 ms away | 3.99 s (3.98–4.04) | **3.47 s** (3.45–3.47) |
+| edit, near | 10.13 s (10.05–10.19) | **9.91 s** (9.89–10.00) |
+| edit, 20 ms away | 10.37 s (10.25–10.40) | **10.02 s** (9.97–10.06) |
+
+**ripgrep,** all packages with their tests, then Clippy, without debug information, 275 MB on the line. The edit is in four libraries. An earlier version with the same two rules, four to seven rounds.
+
+| | Without the hint | With it |
+|---|---:|---:|
+| same source, near | 0.78 s (0.77–0.79) | **0.67 s** (0.66–0.68) |
+| same source, 20 ms away | 0.91 s (0.90–0.91) | **0.68 s** (0.67–0.69) |
+| edit, near | 2.46 s (2.41–2.47) | 2.42 s (2.39–2.44) |
+| edit, 20 ms away | 2.57 s (2.54–2.63) | **2.42 s** (2.41–2.48) |
+| four builds at once, same source, near | 2.04 s (2.00–2.08) | **1.84 s** (1.79–1.90) |
+| four at once, edit, near | 3.88 s (3.86–3.93) | 3.93 s (3.86–4.01) |
+| four at once, edit, near, no limit on the line | 3.55 s (3.51–3.59) | 3.64 s (3.50–3.69) |
+| four at once, edit, 20 ms away | 3.98 s (3.93–4.01) | 3.92 s (3.90–4.05) |
+
+**What the hint still costs:** with four builds at once near the store after an edit, 0.05 to 0.09 s by the medians. The ranges overlap.
+
+**What came for nothing** was at most 21 kB for each build. A new version of a dependency is not noticed: its old results come once more.
+
 ## A slow line to the store
 
 31 December 2026 and 1 January 2027. A command no longer waits for a result that it [makes sooner](architecture.md#the-hint). Before is [`db8bfdd6`](https://github.com/kschzt/kiri/commit/db8bfdd6), with the hint and without this. ripgrep in a new target folder with `CI` set, 265 MB uncompressed from a NativeLink server 20 ms away. x86-64, 24 threads, a machine that others used too. Three to five rounds, the versions in turn, median with the fastest and the slowest. At 5 and 10 MB/s the builds of before and of plain Cargo are from another day than those of now.
