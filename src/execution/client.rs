@@ -61,8 +61,7 @@ impl Parts {
     /// only what is between two of its own times counts. A part that it leaves out is not 0.
     fn service(&mut self, whole: Duration, t: &x::Times) {
         let between = |a: &Option<x::Time>, b: &Option<x::Time>| {
-            let nanos = |t: &x::Time| t.seconds as i128 * 1_000_000_000 + t.nanos as i128;
-            let took = nanos(b.as_ref()?) - nanos(a.as_ref()?);
+            let took = b.as_ref()?.nanos() - a.as_ref()?.nanos();
             took.try_into().ok().map(Duration::from_nanos)
         };
         let all = between(&t.queued, &t.stored);

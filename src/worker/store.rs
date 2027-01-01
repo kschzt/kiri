@@ -429,9 +429,14 @@ impl Store {
         }
     }
     async fn lookup(&self, entry: &Blob) -> Result<Option<Blob>> {
+        Ok(self.lookup_timed(entry).await?.map(|(record, _)| record))
+    }
+    /// Also how long the command ran, if a server was told. A folder is asked so quickly that
+    /// nobody has a use for it.
+    async fn lookup_timed(&self, entry: &Blob) -> Result<Option<(Blob, Option<Duration>)>> {
         match self {
             Self::Directory(d) => match fs::read(d.join("entries").join(name(entry))) {
-                Ok(b) => Ok(Some(serde_json::from_slice(&b)?)),
+                Ok(b) => Ok(Some((serde_json::from_slice(&b)?, None))),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(e.into()),
             },
@@ -616,7 +621,12 @@ impl Store {
             }
         }
         let without = || early.and_then(|e| e.without());
-        let found = [self.answer(self.lookup(&entry), without).await?];
+        let found = self.answer(self.lookup_timed(&entry), without).await?;
+        let (record, took) = found.unzip();
+        if let (Some(e), Some(took)) = (early, took.flatten()) {
+            e.took_before(took);
+        }
+        let found = [record];
         let read = self.read_records(std::slice::from_ref(&entry), &found, dir, early);
         let record = match read.await?.pop().unwrap_or(Err(Missing::All)) {
             Ok(r) => r,
@@ -965,12 +975,14 @@ impl Store {
         }
         Ok(made)
     }
-    /// Store `items` under `key`. The entry is written last. `dir` is for small files.
+    /// Store `items` under `key`. The entry is written last. `dir` is for small files. `took`:
+    /// how long the command ran that made them.
     pub async fn publish(
         &self,
         key: &Blob,
         items: &[Item],
         streams: &Streams,
+        took: Option<Duration>,
         dir: &Path,
     ) -> Result<Stored> {
         let mut packed = Packed::new();
@@ -979,7 +991,7 @@ impl Store {
         }
         let sent = items.iter().filter(|i| !packed.contains_key(&i.contents));
         let files = items.iter().map(Member::of).collect();
-        let mut stored = self.send(key, files, sent, streams, dir).await?;
+        let mut stored = self.send(key, files, sent, streams, took, dir).await?;
         stored.contents.extend(packed.keys().cloned());
         stored.in_pieces = packed;
         Ok(stored)
@@ -1007,7 +1019,7 @@ impl Store {
         dir: &Path,
     ) -> Result<Stored> {
         let files = items.iter().map(Member::of).chain(more).collect();
-        self.send(key, files, items, streams, dir).await
+        self.send(key, files, items, streams, None, dir).await
     }
     /// All `files`, of which only `items` may have to be sent.
     async fn send(
@@ -1016,6 +1028,7 @@ impl Store {
         files: Vec<Member>,
         items: impl IntoIterator<Item = &Item>,
         streams: &Streams,
+        took: Option<Duration>,
         dir: &Path,
     ) -> Result<Stored> {
         let entry = entry(key)?;
@@ -1047,7 +1060,7 @@ impl Store {
         match self {
             Self::Directory(d) => when_idle(|| keep(d, &entry, &manifest, &objects)),
             Self::Remote(r) => {
-                r.publish_files(&entry, &manifest, objects, copies.path())
+                r.publish_files(&entry, &manifest, objects, took, copies.path())
                     .await
             }
         }?;
@@ -1235,7 +1248,7 @@ mod tests {
                 pieces: vec![],
             };
             store
-                .publish(key, &[item], &Streams::default(), dir)
+                .publish(key, &[item], &Streams::default(), None, dir)
                 .await?;
             let file = object(&objects.join(".."), &Blob::bytes(text.as_bytes()));
             for e in fs::read_dir(&objects)?.flatten().map(|e| e.path()) {
@@ -1348,7 +1361,7 @@ mod tests {
         let items: Vec<_> = names.iter().zip(&good).map(item).collect::<Result<_>>()?;
         let (key, none) = (Blob::bytes(b"key"), Streams::default());
         let send = async |db: &Store| {
-            db.publish(&key, &items, &none, dir.path()).await?;
+            db.publish(&key, &items, &none, None, dir.path()).await?;
             Ok(())
         };
         let send = || stores.everywhere(send, |_, e| panic!("{e:#}"));
@@ -1398,7 +1411,7 @@ mod tests {
             let (key, none) = (Blob::bytes(&[copied.into()]), Streams::default());
             let items = [item];
             let send = async |db: &Store| {
-                db.publish(&key, &items, &none, dir.path()).await?;
+                db.publish(&key, &items, &none, None, dir.path()).await?;
                 Ok(())
             };
             stores.everywhere(send, |_, e| panic!("{e:#}"))?;

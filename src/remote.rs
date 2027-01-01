@@ -193,7 +193,8 @@ fn index(recipe: &Blob) -> (Blob, [Vec<u8>; 3]) {
     (Blob::bytes(&action), [empty, command, action])
 }
 
-fn extract(result: p::ActionResult) -> Result<Blob> {
+/// The manifest, and how long the command ran, if that is known.
+fn extract(result: p::ActionResult) -> Result<(Blob, Option<Duration>)> {
     ensure!(
         result.exit == 0 && result.files.len() == 1,
         "bad action result"
@@ -202,7 +203,7 @@ fn extract(result: p::ActionResult) -> Result<Blob> {
     ensure!(file.path == "manifest", "bad manifest path");
     let digest = p::Digest::parse(file.digest)?;
     ensure!(digest.size <= 96 << 20, "manifest too large");
-    Ok(digest)
+    Ok((digest, result.times.and_then(|t| t.took())))
 }
 
 fn session_id() -> Result<String> {
@@ -601,7 +602,7 @@ impl Remote {
         .context(CLIENT_DEADLINE)?;
         Ok(reply?.into_inner())
     }
-    pub async fn lookup(&self, recipe: &Blob) -> Result<Option<Blob>> {
+    pub async fn lookup(&self, recipe: &Blob) -> Result<Option<(Blob, Option<Duration>)>> {
         recipe.validate()?;
         let req = p::Get {
             instance: self.scope.clone(),
@@ -626,6 +627,7 @@ impl Remote {
         recipe: &Blob,
         manifest: &Blob,
         mut files: BTreeMap<Blob, PathBuf>,
+        took: Option<Duration>,
         tmp: &Path,
     ) -> Result<()> {
         ensure!(self.writer, "reader cannot publish");
@@ -653,6 +655,7 @@ impl Remote {
                 digest: Some(manifest.into()),
             }],
             exit: 0,
+            times: took.map(p::Times::of),
         };
         self.write_calls.fetch_add(1, Relaxed);
         let ack = self
@@ -665,7 +668,7 @@ impl Remote {
                 },
             )
             .await?;
-        ensure!(extract(ack)? == *manifest, "AC publication mismatch");
+        ensure!(extract(ack)?.0 == *manifest, "AC publication mismatch");
         self.updates.fetch_add(1, Relaxed);
         Ok(())
     }
@@ -1256,8 +1259,29 @@ mod tests {
         assert_ne!(index(&Blob::bytes(b"a")).0, index(&Blob::bytes(b"b")).0);
         assert!(extract(p::ActionResult {
             files: vec![],
-            exit: 1
+            exit: 1,
+            times: None,
         })
         .is_err());
+    }
+    #[test]
+    fn a_time_that_makes_no_sense_is_none() {
+        let took = Duration::from_millis(1234);
+        assert_eq!(p::Times::of(took).took(), Some(took));
+        let at = |seconds, nanos| Some(p::Time { seconds, nanos });
+        let most = (i64::MAX, i32::MAX);
+        for (start, end) in [
+            (None, at(1, 0)),
+            (at(1, 0), None),
+            (at(2, 0), at(1, 0)),
+            (at(-most.0, -most.1), at(most.0, most.1)),
+        ] {
+            let times = p::Times {
+                start,
+                end,
+                ..Default::default()
+            };
+            assert_eq!(times.took(), None);
+        }
     }
 }

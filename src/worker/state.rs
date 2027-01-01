@@ -620,7 +620,7 @@ pub fn store(
         let files = stage.items(&names)?;
         let send = async |db: &Store| {
             let none = Streams::default();
-            db.publish(slot, &files, &none, stage.dir()).await?;
+            db.publish(slot, &files, &none, None, stage.dir()).await?;
             db.file(command, slot, slot, 1)
         };
         services.stores.everywhere(send, |_, _| ())?;
@@ -970,7 +970,7 @@ mod tests {
                 };
                 fs::write(&item.path, text).unwrap();
                 let none = Streams::default();
-                db.publish(key, &[item], &none, &dir).await?;
+                db.publish(key, &[item], &none, None, &dir).await?;
             }
             Ok(())
         });
