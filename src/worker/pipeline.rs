@@ -83,6 +83,11 @@ pub trait Action: Send + Sync + 'static {
     fn command(&self) -> Result<Blob> {
         self.group()
     }
+    /// What the hint keeps the time of a run under. A command without one never runs to save
+    /// time: it waits for its result.
+    fn timed(&self) -> Option<Blob> {
+        self.command().ok()
+    }
     /// The full key: the present contents of what the last run read. And what is in it.
     /// `after` is there for a run that has just ended.
     fn key(
@@ -236,7 +241,7 @@ pub fn run<A: Action>(
             let (run, replace) = here(services, &*action, &mut execute)?;
             remote::ran_here(services, &*action, &run);
             let early = services.early.get().filter(|_| run.status.success());
-            if let (Some(e), Ok(command), Some(c)) = (early, action.command(), &run.cost) {
+            if let (Some(e), Some(command), Some(c)) = (early, action.timed(), &run.cost) {
                 e.took(&command, c.elapsed.as_millis() as u64);
             }
             (run, replace)
@@ -634,8 +639,8 @@ fn lookup<A: Action>(
     // With workers a compile does not cost what it took here.
     let may_skip = !remote::is_on(action.request());
     let early = services.early.get();
-    let command = action.command().ok();
-    let early = early.and_then(|e| Some(e.asks(command.as_ref()?, may_skip)));
+    let command = action.timed();
+    let early = early.map(|e| e.asks(command.as_ref(), may_skip));
     let without = || early.and_then(|e| e.without());
     for (i, tier) in tiers.iter().enumerate() {
         let mut why = json!({"tier":tier.name});
