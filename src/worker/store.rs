@@ -375,7 +375,7 @@ fn piece(b: &Blob) -> String {
 fn in_pieces(whole: &Blob) -> Result<Blob> {
     Blob::of(&("kiri/pieces/1", whole))
 }
-/// What a publication has put into a store.
+/// What a store has under one key.
 pub struct Stored {
     pub entry: Blob,
     pub record: Blob,
@@ -654,19 +654,29 @@ impl Store {
         }
         Ok(())
     }
-    /// For each of `keys`, whether everything stored under it is there. A server answers for
-    /// the contents of what it has.
-    pub async fn whole(&self, keys: &[Blob], dir: &Path) -> Result<Vec<bool>> {
+    /// What is stored under each of `keys`, if all of it is there. A server answers for the
+    /// contents of what it has.
+    pub async fn whole(&self, keys: &[Blob], dir: &Path) -> Result<Vec<Option<Stored>>> {
         let records = self.records(keys, dir).await?;
         let all = records.iter().flatten().flat_map(Record::objects);
         let mut gone = self.gone(&all.cloned().collect()).await?;
         let packed = self.packed(&gone, dir).await?;
         gone.retain(|b| !packed.contains_key(b));
-        let whole = |r: &Result<Record, _>| {
-            let r = r.as_ref().ok();
-            r.is_some_and(|r| r.objects().all(|b| !gone.contains(b)))
+        let whole = |r: Result<Record, _>| {
+            let r = r.ok().filter(|r| r.objects().all(|b| !gone.contains(b)));
+            let stored = |r: Record| -> Result<_> {
+                let contents: BTreeSet<_> = r.objects().cloned().collect();
+                let in_pieces = packed.iter().filter(|(b, _)| contents.contains(b));
+                Ok(Stored {
+                    record: Blob::bytes(&sorted(&r)?),
+                    in_pieces: in_pieces.map(|(b, p)| (b.clone(), p.clone())).collect(),
+                    entry: r.action,
+                    contents,
+                })
+            };
+            r.map(stored).transpose()
         };
-        Ok(records.iter().map(whole).collect())
+        records.into_iter().map(whole).collect()
     }
     /// Those of `gone` that are there in pieces.
     async fn packed(&self, gone: &BTreeSet<Blob>, dir: &Path) -> Result<Packed> {
@@ -1258,7 +1268,9 @@ mod tests {
                 }
             }
         }
-        assert_eq!(store.whole(&keys, dir).await?, [true, false, false, false]);
+        let whole = store.whole(&keys, dir).await?;
+        let whole: Vec<_> = whole.iter().map(Option::is_some).collect();
+        assert_eq!(whole, [true, false, false, false]);
         let texts = store.texts(&keys, dir).await?;
         let texts: Vec<_> = texts.into_iter().map(Result::ok).collect();
         assert_eq!(texts, [Some(b"a".to_vec()), None, None, None]);

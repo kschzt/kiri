@@ -1036,11 +1036,14 @@ impl tonic::server::ClientStreamingService<proto::Write> for Large {
 }
 /// What is there, or that the question never gets an answer.
 struct Entry<F>(F);
-type Found = (Option<proto::ActionResult>, Option<GivenUp>);
-impl<F: FnMut(proto::Get) -> Found> tonic::server::UnaryService<proto::Get> for Entry<F> {
-    type Response = proto::ActionResult;
-    type Future = Later<Result<tonic::Response<proto::ActionResult>, Status>>;
-    fn call(&mut self, q: tonic::Request<proto::Get>) -> Self::Future {
+impl<I, O, F> tonic::server::UnaryService<I> for Entry<F>
+where
+    O: Send + 'static,
+    F: FnMut(I) -> (Option<O>, Option<GivenUp>),
+{
+    type Response = O;
+    type Future = Later<Result<tonic::Response<O>, Status>>;
+    fn call(&mut self, q: tonic::Request<I>) -> Self::Future {
         let (found, silent) = (self.0)(q.into_inner());
         Box::pin(async move {
             if let Some(_given_up) = silent {
@@ -1134,21 +1137,23 @@ fn store_over_tls([certificate, key]: &[PathBuf; 2]) -> (Runtime, String, Arc<Mu
                 let items = q.items.into_iter().map(put).collect();
                 Some(proto::BatchUpdateResponse { items })
             }),
-            "BatchReadBlobs" => reply!(|q: proto::Many| {
-                let get = |d: proto::Digest| {
-                    let data = has().objects.get(&d.hash)?.clone();
-                    let digest = Some(d);
-                    let status = None;
-                    Some(proto::ReadItem {
-                        data,
-                        digest,
-                        status,
-                        ..Default::default()
-                    })
+            "BatchReadBlobs" => {
+                let read = |q: proto::Many| {
+                    let has = has();
+                    let get = |d: &proto::Digest| {
+                        Some(proto::ReadItem {
+                            data: has.objects.get(&d.hash)?.clone(),
+                            digest: Some(d.clone()),
+                            ..Default::default()
+                        })
+                    };
+                    let items = q.digests.iter().map(get).collect::<Option<_>>();
+                    let held = q.digests.iter().any(|d| has.held.contains(&d.hash));
+                    let found = items.map(|items| proto::BatchReadResponse { items });
+                    (found, held.then(|| GivenUp(Arc::clone(&shelf))))
                 };
-                let items = q.digests.into_iter().map(get).collect::<Option<_>>()?;
-                Some(proto::BatchReadResponse { items })
-            }),
+                Grpc::new(ProstCodec::default()).unary(Entry(read), q).await
+            }
             "Read" => {
                 let large = Large(Arc::clone(&shelf));
                 Grpc::new(ProstCodec::default())
@@ -1647,26 +1652,36 @@ fn a_command_does_not_wait_for_what_it_makes_sooner() {
     };
     m.say_times(&leaf, 1);
     let before = stored();
-    // That it ends shows that nobody waited.
-    m.shelf.lock().unwrap().held = large_files.clone();
-    m.shelf.lock().unwrap().sent.clear();
-    let (hits, _, said) = m.build();
-    // Those above it find their results.
-    assert!(hits == 2 && said.is_empty(), "{hits} {said:?}");
-    let skipped = |e: &serde_json::Value| e["phase"] == "library_skipped";
-    let skipped: Vec<_> = events(&m.b.log).into_iter().filter(skipped).collect();
-    assert_eq!(skipped.len(), 1);
-    assert_eq!(skipped[0]["crate"], "leaf");
-    assert!(skipped[0]["reason"].as_str().unwrap().contains("longer"));
-    assert!(skipped[0]["left_bytes"].as_u64().unwrap() > 0);
-    for other in ["library_miss", "library_store_error", "library_local"] {
-        assert_eq!(m.b.count(other), 0, "{other}");
+    // Also if it gives up before it knows what it was to fetch: at the list of its inputs.
+    let has_list = |o: &Vec<u8>| String::from_utf8_lossy(o).contains("leaf/src/bytes");
+    let shelf = m.shelf.lock().unwrap();
+    let lists = shelf.objects.iter().filter(|(_, o)| has_list(o));
+    let lists: BTreeSet<_> = lists.map(|(n, _)| n.clone()).collect();
+    drop(shelf);
+    assert!(!lists.is_subset(&large_files));
+    for held in [large_files.clone(), &large_files | &lists] {
+        // That it ends shows that nobody waited.
+        m.shelf.lock().unwrap().held = held;
+        m.shelf.lock().unwrap().sent.clear();
+        let (hits, _, said) = m.build();
+        // Those above it find their results.
+        assert!(hits == 2 && said.is_empty(), "{hits} {said:?}");
+        let skipped = |e: &serde_json::Value| e["phase"] == "library_skipped";
+        let skipped: Vec<_> = events(&m.b.log).into_iter().filter(skipped).collect();
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0]["crate"], "leaf");
+        assert!(skipped[0]["reason"].as_str().unwrap().contains("longer"));
+        assert!(skipped[0]["left_bytes"].as_u64().unwrap() > 0);
+        for other in ["library_miss", "library_store_error", "library_local"] {
+            assert_eq!(m.b.count(other), 0, "{other}");
+        }
+        assert!(m.made() == made);
+        // Nothing is stored again, and the next build is told of all that is there.
+        assert_eq!(led(&m.hint()), led(&hint));
+        assert_eq!(stored(), before);
+        assert!(m.shelf.lock().unwrap().sent.is_empty());
     }
-    assert!(m.made() == made);
-    // Nothing is stored again, and the next build is told of all that is there.
-    assert_eq!(stored(), before);
-    assert!(m.shelf.lock().unwrap().sent.is_empty());
-    assert_eq!(led(&m.hint()), led(&hint));
+    m.shelf.lock().unwrap().held = large_files.clone();
 
     // The server loses some of it meanwhile. Then it is stored again.
     m.shelf.lock().unwrap().loses = true;

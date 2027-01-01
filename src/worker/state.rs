@@ -14,7 +14,7 @@ use super::{
     queue::Step,
     services::Services,
     stage::Stage,
-    store::{Member, Missing, Store, Streams, Tier},
+    store::{Member, Missing, Store, Stored, Streams, Tier},
 };
 use crate::{
     remote::Unreachable,
@@ -434,7 +434,7 @@ fn stored(services: &Services, command: &Blob) -> Result<Vec<Option<Place>>> {
                     let whole = async |s: Option<Slot>| {
                         let s = s?;
                         let there = db.whole(std::slice::from_ref(&s.key), services.space.dir());
-                        (there.await.ok()? == [true]).then_some(s.place)
+                        there.await.ok()?.pop()?.map(|_| s.place)
                     };
                     let there = listed(services, &db, command).await?;
                     Ok(join_all(there.into_iter().map(whole)).await)
@@ -530,7 +530,7 @@ fn renew(services: &Services, commands: &[Blob]) -> usize {
         let found = found
             .inspect_err(|e| services.stores.failed(tier, e))
             .ok()?;
-        let one = |slots: &&[bool]| slots.contains(&true);
+        let one = |slots: &&[Option<Stored>]| slots.iter().any(Option::is_some);
         Some(found.chunks(KEPT as usize).filter(one).count())
     };
     // A damaged entry spoils only its own answer.
