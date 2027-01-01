@@ -625,15 +625,21 @@ impl Early {
             return Ok(());
         }
         let send = async |db: &Store| {
-            let hint = match db.is_server() {
-                true => &hint.in_pieces(&used.in_pieces),
-                // A folder has all files whole.
-                false => &hint,
+            // A folder has all files whole.
+            let mut hint = match db.is_server() {
+                true => Cow::Owned(hint.in_pieces(&used.in_pieces)),
+                false => Cow::Borrowed(&hint),
             };
-            let same = self.found.get().filter(|f| f.hint.same(hint));
+            let same = self.found.get().filter(|f| f.hint.same(&hint));
             // What came from a server is in the local store by now, so that needs the hint too.
             if !same.is_some_and(|f| db.is_server() || !f.server) {
-                let text = zstd::encode_all(&*serde_json::to_vec(hint)?, 3)?;
+                // What came from a folder says nothing about the server.
+                let all = hint.results.iter().flat_map(|r| &r.contents);
+                let more = db.in_pieces(&all.cloned().collect(), &self.dir).await?;
+                if !more.is_empty() {
+                    hint = Cow::Owned(hint.in_pieces(&more));
+                }
+                let text = zstd::encode_all(&*serde_json::to_vec(&hint)?, 3)?;
                 let path = self.dir.join("hint");
                 fs::write(&path, &text)?;
                 let item = Item {

@@ -755,7 +755,7 @@ fn main() {
         lists = [f for f, data in kept.items() if data.startswith(b'{') and all(n in data for n in names)]
         assert pieces and lists, (how, pieces, lists)
         def another(hit, **more):
-            got, rows = build(False, XDG_CACHE_HOME=str(ws.top / uuid.uuid4().hex), **more)
+            got, rows = build(False, **{'XDG_CACHE_HOME': str(ws.top / uuid.uuid4().hex), **more})
             there = crates(rows, 'library_hit') == {'user'}
             assert got == said and there == hit, (how, hit, got, said, reasons(rows))
             assert (ws.root / 'target/debug/user').read_bytes() == program, how
@@ -765,6 +765,12 @@ fn main() {
         another(True, kiri=worker.with_name('kiri'))
         early = another(True, kiri=worker.with_name('kiri'))
         size = sum({f.name.split('-')[0]: len(kept[f]) for f in pieces}.values())
+        assert len(early) == 1 and early[0][0] >= size and not early[0][1], (early, size)
+        # Another request has no hint. On a machine that has the program already nobody asks the service for it.
+        here, other = str(ws.top / uuid.uuid4().hex), {'kiri': worker.with_name('kiri'), 'CARGO_BUILD_JOBS': '7'}
+        another(True, XDG_CACHE_HOME=here)
+        another(True, XDG_CACHE_HOME=here, **other)
+        early = another(True, **other)
         assert len(early) == 1 and early[0][0] >= size and not early[0][1], (early, size)
         for f in lists if how == 'list damaged' else [p for p in pieces if names[0].decode() in p.name]:
             f.chmod(0o600)

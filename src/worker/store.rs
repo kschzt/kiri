@@ -342,10 +342,24 @@ pub struct InPieces {
     /// What has to be there: the list and the pieces.
     pub contents: Vec<Blob>,
 }
+impl InPieces {
+    fn new(list: (Blob, Blob), pieces: &[Blob]) -> Self {
+        let contents = [&list.1].into_iter().chain(pieces).cloned().collect();
+        Self { list, contents }
+    }
+}
 /// Files that could not be made from the pieces that a server has. It gets those whole.
 static SPOILED: Mutex<BTreeSet<Blob>> = Mutex::new(BTreeSet::new());
-fn spoil(b: &Blob) {
-    SPOILED.lock().unwrap().insert(b.clone());
+/// None after an error that says so. A store that does not answer says nothing about the file.
+fn or_spoil<T>(made: Result<T>, b: &Blob) -> Result<Option<T>> {
+    match made {
+        Ok(made) => Ok(Some(made)),
+        Err(e) if e.is::<Unreachable>() => Err(e),
+        Err(_) => {
+            SPOILED.lock().unwrap().insert(b.clone());
+            Ok(None)
+        }
+    }
 }
 /// Where a piece is put. A server need not pack a file with such a name.
 fn piece(b: &Blob) -> String {
@@ -363,7 +377,7 @@ pub struct Stored {
     /// Those of them that it has in pieces.
     pub in_pieces: Packed,
 }
-type Packed = BTreeMap<Blob, InPieces>;
+pub type Packed = BTreeMap<Blob, InPieces>;
 /// Entries lead from a key to the digest of a `Record`; objects are named by digest.
 pub enum Store {
     Directory(PathBuf),
@@ -630,18 +644,35 @@ impl Store {
         let records = self.records(keys, dir).await?;
         let all = records.iter().flatten().flat_map(Record::objects);
         let mut gone = self.gone(&all.cloned().collect()).await?;
-        for b in gone.clone().iter().filter(|b| self.may_split(b)) {
-            if let Some((_, pieces)) = self.pieces_of(b, None, dir, None).await {
-                if self.gone(&pieces.into_iter().collect()).await?.is_empty() {
-                    gone.remove(b);
-                }
-            }
-        }
+        let packed = self.packed(&gone, dir).await?;
+        gone.retain(|b| !packed.contains_key(b));
         let whole = |r: &Result<Record, _>| {
             let r = r.as_ref().ok();
             r.is_some_and(|r| r.objects().all(|b| !gone.contains(b)))
         };
         Ok(records.iter().map(whole).collect())
+    }
+    /// Those of `gone` that are there in pieces.
+    async fn packed(&self, gone: &BTreeSet<Blob>, dir: &Path) -> Result<Packed> {
+        let large = gone.iter().filter(|b| self.may_split(b));
+        let packed = large.map(async |b| {
+            let Some((list, pieces)) = self.pieces_of(b, None, dir, None).await? else {
+                return Ok(None);
+            };
+            let there = self.gone(&pieces.iter().cloned().collect()).await?;
+            let there = there.is_empty();
+            anyhow::Ok(there.then(|| (b.clone(), InPieces::new(list, &pieces))))
+        });
+        Ok(try_join_all(packed).await?.into_iter().flatten().collect())
+    }
+    /// Those of `files` that a server has only in pieces.
+    pub async fn in_pieces(&self, files: &BTreeSet<Blob>, dir: &Path) -> Result<Packed> {
+        let large = files.iter().filter(|b| self.may_split(b));
+        let large: BTreeSet<_> = large.cloned().collect();
+        if large.is_empty() {
+            return Ok(Packed::new());
+        }
+        self.packed(&self.gone(&large).await?, dir).await
     }
     /// For each of `keys`, the first file stored under it, which is small.
     pub async fn texts(&self, keys: &[Blob], dir: &Path) -> Result<Vec<Result<Vec<u8>, Missing>>> {
@@ -850,10 +881,10 @@ impl Store {
         let entry = entry(&in_pieces(b)?)?;
         let join = async |list| match list {
             Some(list) => self.join(b, to, dir, list, early, packed).await,
-            None => false,
+            None => Ok(false),
         };
         if let Some(known) = early.and_then(|e| e.record(self, &entry)) {
-            if join(self.pieces_of(b, Some(known), dir, early).await).await {
+            if join(self.pieces_of(b, Some(known), dir, early).await?).await? {
                 return Ok(true);
             }
         }
@@ -870,7 +901,7 @@ impl Store {
                 false => list,
             },
         };
-        Ok(join(list).await)
+        join(list?).await
     }
     /// The entry of the list with its record, and the pieces in their order. `known`: this is the
     /// record. None if there is no list, or a damaged one.
@@ -880,25 +911,22 @@ impl Store {
         known: Option<Blob>,
         dir: &Path,
         early: Option<Asks<'_>>,
-    ) -> Option<((Blob, Blob), Vec<Blob>)> {
-        let entry = entry(&in_pieces(b).ok()?).ok()?;
+    ) -> Result<Option<((Blob, Blob), Vec<Blob>)>> {
+        let entry = entry(&in_pieces(b)?)?;
         let record = match known {
-            Some(known) => known,
-            None => self.lookup(&entry).await.ok()??,
+            Some(known) => Some(known),
+            None => or_spoil(self.lookup(&entry).await, b)?.flatten(),
+        };
+        let Some(record) = record else {
+            return Ok(None);
         };
         let found = [Some(record.clone())];
         let read = self.read_records(std::slice::from_ref(&entry), &found, dir, early);
-        match read.await.map(|mut r| r.pop()) {
-            Ok(Some(Ok(r))) => {
-                let pieces = r.files.into_iter().map(|f| f.contents).collect();
-                Some(((entry, record), pieces))
-            }
-            Ok(_) => None,
-            Err(_) => {
-                spoil(b);
-                None
-            }
-        }
+        let read = or_spoil(read.await, b)?.and_then(|mut r| r.pop()?.ok());
+        Ok(read.map(|r| {
+            let pieces = r.files.into_iter().map(|f| f.contents).collect();
+            ((entry, record), pieces)
+        }))
     }
     /// Make the file at `to` from its pieces. False if that fails.
     async fn join(
@@ -909,11 +937,10 @@ impl Store {
         (list, pieces): ((Blob, Blob), Vec<Blob>),
         early: Option<Asks<'_>>,
         packed: &Mutex<Packed>,
-    ) -> bool {
+    ) -> Result<bool> {
         let at = |b: &Blob| dir.join(piece(b));
         let objects = pieces.iter().map(|p| (p.clone(), at(p))).collect();
-        let contents = [&list.1].into_iter().chain(&pieces).cloned().collect();
-        let new = InPieces { list, contents };
+        let new = InPieces::new(list, &pieces);
         packed.lock().unwrap().insert(b.clone(), new);
         let (files, made) = (pieces.iter().map(at).collect(), dir.join(name(b)));
         let whole = b.clone();
@@ -926,11 +953,11 @@ impl Store {
             fs::rename(tokio::task::spawn_blocking(join).await??, to)?;
             anyhow::Ok(true)
         };
-        let made = made.await.inspect_err(|_| spoil(b)).unwrap_or(false);
+        let made = or_spoil(made.await, b)?.unwrap_or(false);
         if !made {
             packed.lock().unwrap().remove(b);
         }
-        made
+        Ok(made)
     }
     /// Store `items` under `key`. The entry is written last. `dir` is for small files.
     pub async fn publish(
@@ -962,11 +989,7 @@ impl Store {
         let (key, none) = (in_pieces(&i.contents)?, Streams::default());
         let list = self.publish_with(&key, &[], pieces.collect(), &none, dir);
         let list = list.await?;
-        let contents = [&list.record].into_iter().chain(&i.pieces);
-        Ok(Some(InPieces {
-            contents: contents.cloned().collect(),
-            list: (list.entry, list.record),
-        }))
+        Ok(Some(InPieces::new((list.entry, list.record), &i.pieces)))
     }
     /// The same with `more` files, which were stored before.
     pub async fn publish_with(
