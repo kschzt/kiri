@@ -328,12 +328,17 @@ async fn worthwhile<T>(
             continue;
         }
         let rest = time.as_secs_f64() * size.saturating_sub(have) as f64 / came as f64;
-        ensure!(
-            rest.is_nan() || rest <= without.as_secs_f64() / 2.0,
-            "the rest would take {rest:.1} s, and a compile without state {:.1} s",
-            without.as_secs_f64()
-        );
+        is_worth(rest, without)?;
     }
+}
+/// Loading may take half of a compile `without` state. In seconds.
+fn is_worth(load: f64, without: Duration) -> Result<()> {
+    let without = without.as_secs_f64();
+    ensure!(
+        load.is_nan() || load <= without / 2.0,
+        "loading would take {load:.1} s, and a compile without state {without:.1} s"
+    );
+    Ok(())
 }
 /// The size of the files in `dir`, finished or not.
 fn arrived(dir: &Path) -> u64 {
@@ -619,6 +624,11 @@ pub fn store(
         fs::write(stage.join(LIST), serde_json::to_vec(&place)?)?;
         let files = stage.items(&names)?;
         let send = async |db: &Store| {
+            // Nobody is made to wait for what is not worth fetching back.
+            if let (true, Some(speed)) = (services.waits, db.speed()) {
+                let without = Duration::from_millis(place.ms);
+                is_worth(place.packed() as f64 / speed, without)?;
+            }
             let none = Streams::default();
             db.publish(slot, &files, &none, None, stage.dir()).await?;
             db.file(command, slot, slot, 1)
@@ -917,6 +927,7 @@ mod tests {
             sources: Default::default(),
             early: Default::default(),
             space: Space::new(dir).unwrap(),
+            waits: false,
         }
     }
     #[test]
@@ -1019,6 +1030,14 @@ mod tests {
     fn state_of_a_quick_compile_is_not_worth_a_load() {
         assert!(quick(300, 0) && !quick(1000, 10 << 20));
         assert!(quick(3000, 400 << 20) && !quick(4000, 400 << 20));
+    }
+
+    #[test]
+    fn a_load_may_take_half_of_a_compile() {
+        let compile = Duration::from_secs(4);
+        assert!(is_worth(2.0, compile).is_ok() && is_worth(2.1, compile).is_err());
+        // Nothing is left, and nothing comes.
+        assert!(is_worth(f64::NAN, compile).is_ok() && is_worth(f64::INFINITY, compile).is_err());
     }
 
     #[tokio::test(start_paused = true)]

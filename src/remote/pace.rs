@@ -1,5 +1,5 @@
 //! Whether waiting for contents takes longer than making them here.
-use super::{Remote, LOOK, MAX_BATCH};
+use super::{Moved, Remote, LOOK, MAX_BATCH};
 use crate::Blob;
 use anyhow::Result;
 use std::{
@@ -40,7 +40,7 @@ fn is_quicker(left: u64, speed: f64, without: Duration) -> bool {
 }
 /// What was asked for on one connection and is not here, and how fast it comes.
 #[derive(Default)]
-pub struct Pace(Mutex<Line>);
+pub struct Pace(Mutex<Line>, Arc<Moved>);
 #[derive(Default)]
 struct Line {
     next: u64,
@@ -50,6 +50,10 @@ struct Line {
     /// What came in which time, while enough was asked for to fill the line. A line with little
     /// to do says nothing about its speed.
     came: f64,
+    /// As it was on the line, perhaps compressed.
+    packed: f64,
+    /// All that the line has brought until the last event.
+    before: u64,
     took: Duration,
     last: Option<Instant>,
 }
@@ -58,20 +62,27 @@ impl Line {
         self.coming.values().map(|c| c.1).sum::<u64>() >= MAX_BATCH
     }
     /// Time counts up to now if the line was full since the last event.
-    fn pass(&mut self) {
+    fn pass(&mut self, moved: &Moved) {
         let now = Instant::now();
+        let brought = moved.came.load(Relaxed);
+        let new = brought - std::mem::replace(&mut self.before, brought);
         if let (Some(last), true) = (self.last, self.is_full()) {
             self.took += now - last;
+            self.packed += new as f64;
         }
         self.last = Some(now);
         while self.took > SPAN {
             self.took /= 2;
             self.came /= 2.0;
+            self.packed /= 2.0;
         }
     }
     /// None as long as nobody can know.
     fn speed(&self) -> Option<f64> {
-        (self.took >= SPAN / 2).then(|| self.came / self.took.as_secs_f64())
+        self.a_second(self.came)
+    }
+    fn a_second(&self, bytes: f64) -> Option<f64> {
+        (self.took >= SPAN / 2).then(|| bytes / self.took.as_secs_f64())
     }
     /// Those who fetch at the same time share the line, so `mine` are here when each of the
     /// others has got as much, or all it wants.
@@ -91,9 +102,17 @@ impl Line {
 /// One fetch. What it still waits for is forgotten with it.
 pub struct Coming(Arc<Pace>, u64);
 impl Pace {
+    pub fn on(line: Arc<Moved>) -> Self {
+        Self(Mutex::default(), line)
+    }
+    /// In bytes as the line has them. The others are counted as they are after zstd.
+    pub fn of_the_line(&self) -> Option<f64> {
+        let line = self.0.lock().unwrap();
+        line.a_second(line.packed).filter(|s| *s > 0.0)
+    }
     pub fn fetch(self: &Arc<Self>, b: &Blob) -> Coming {
         let mut line = self.0.lock().unwrap();
-        line.pass();
+        line.pass(&self.1);
         line.next += 1;
         let n = line.next;
         line.coming.insert(n, (b.clone(), b.size));
@@ -101,7 +120,7 @@ impl Pace {
     }
     fn check(&self, mine: &BTreeMap<Blob, u64>, without: Duration) -> Result<(), Slower> {
         let mut line = self.0.lock().unwrap();
-        line.pass();
+        line.pass(&self.1);
         let (left, speed) = (line.left(mine), line.speed());
         if speed.is_none_or(|s| is_quicker(left, s, without)) {
             return Ok(());
@@ -113,7 +132,7 @@ impl Pace {
 impl Coming {
     pub fn came(&self, bytes: u64) {
         let mut line = self.0 .0.lock().unwrap();
-        line.pass();
+        line.pass(&self.0 .1);
         if line.is_full() {
             line.came += bytes as f64;
         }
@@ -125,7 +144,7 @@ impl Coming {
 impl Drop for Coming {
     fn drop(&mut self) {
         let mut line = self.0 .0.lock().unwrap();
-        line.pass();
+        line.pass(&self.0 .1);
         line.coming.remove(&self.1);
     }
 }
@@ -143,7 +162,7 @@ impl Remote {
         let mut f = pin!(f);
         let mut moved = None;
         loop {
-            let before = moved.replace(self.moved.load(Relaxed));
+            let before = moved.replace(self.moved.all());
             if let (Some(without), true) = (without(), moved != before) {
                 self.pace.check(&mine(), without)?;
             }
@@ -198,6 +217,25 @@ mod tests {
         // What nobody fetches any more does not count.
         drop(first);
         assert!(pace.is_worth(&all(&[&mine]), Duration::from_millis(1100)));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn what_is_compressed_says_less_about_the_line() {
+        let moved = Arc::new(Moved::default());
+        let pace = Arc::new(Pace::on(Arc::clone(&moved)));
+        // What came before it was full does not count.
+        moved.came.fetch_add(50 * MB, Relaxed);
+        let large = pace.fetch(&blob("large", 100 * MB));
+        assert_eq!(pace.of_the_line(), None);
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            moved.came.fetch_add(MB / 40, Relaxed);
+            large.came(MB / 10);
+        }
+        let line = pace.of_the_line().unwrap() / MB as f64;
+        assert!((2.4..2.6).contains(&line), "{line}");
+        // It says so also when it is done.
+        drop(large);
+        assert!(pace.of_the_line().is_some());
     }
     #[tokio::test(start_paused = true)]
     async fn a_line_with_little_to_do_has_no_speed() {

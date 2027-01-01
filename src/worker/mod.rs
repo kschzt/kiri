@@ -201,6 +201,7 @@ mod tests {
             needed: Default::default(),
             sources: Default::default(),
             early: Default::default(),
+            waits: false,
         }));
         services.queue.start();
         services.queue.pace(queue::Pace::Full);

@@ -115,8 +115,7 @@ pub struct Remote {
     updates: AtomicU64,
     uploaded: AtomicU64,
     downloaded: AtomicU64,
-    /// Bytes on the line, in both directions.
-    moved: Arc<AtomicU64>,
+    moved: Arc<Moved>,
     pace: Arc<Pace>,
     /// Somebody gave up waiting for it.
     hangs: AtomicBool,
@@ -302,10 +301,21 @@ pub fn check(url: &str) -> Result<()> {
     }
     endpoint(url).map(drop)
 }
+/// Bytes on the line.
+#[derive(Default)]
+pub struct Moved {
+    came: AtomicU64,
+    went: AtomicU64,
+}
+impl Moved {
+    fn all(&self) -> u64 {
+        self.came.load(Relaxed) + self.went.load(Relaxed)
+    }
+}
 /// Connect to `reapi+unix:///socket`, `grpc://host:port`, or `grpcs://host:port`,
 /// which is encrypted and checked against the certificates this machine trusts. `moved` counts
 /// the bytes.
-async fn channel(url: &str, moved: Arc<AtomicU64>) -> Result<Channel> {
+async fn channel(url: &str, moved: Arc<Moved>) -> Result<Channel> {
     if let Some(socket) = url.strip_prefix("reapi+unix://") {
         let socket = std::path::PathBuf::from(socket);
         let connector = tower::service_fn(move |_: tonic::transport::Uri| {
@@ -342,7 +352,7 @@ fn prompt(_s: &TcpStream) {
     let _ = _s.set_quickack(true);
 }
 /// A connection, the count of its bytes, and what to do after a read.
-struct Line<S>(S, Arc<AtomicU64>, fn(&S));
+struct Line<S>(S, Arc<Moved>, fn(&S));
 impl<S: AsyncRead + Unpin> AsyncRead for Line<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -353,6 +363,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Line<S> {
         let read = Pin::new(&mut self.0).poll_read(cx, buf);
         if read.is_ready() {
             self.1
+                .came
                 .fetch_add((buf.filled().len() - before) as u64, Relaxed);
             self.2(&self.0);
         }
@@ -362,7 +373,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Line<S> {
 impl<S> Line<S> {
     fn wrote(&self, n: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
         if let Poll::Ready(Ok(n)) = n {
-            self.1.fetch_add(n as u64, Relaxed);
+            self.1.went.fetch_add(n as u64, Relaxed);
         }
         n
     }
@@ -409,10 +420,11 @@ pub(crate) fn wide(endpoint: Endpoint) -> Endpoint {
 
 impl Remote {
     pub async fn connect(url: &str, scope: &str, writer: bool) -> Result<Self> {
-        let moved = Arc::default();
+        let moved: Arc<Moved> = Arc::default();
         let channel = channel(url, Arc::clone(&moved)).await?;
         let new = Self::from_channel(channel, scope, writer);
-        Ok(Self { moved, ..new })
+        let pace = Arc::new(Pace::on(Arc::clone(&moved)));
+        Ok(Self { moved, pace, ..new })
     }
     /// What the server says about itself. One that says nothing gets the plain protocol.
     async fn offers(&self) -> &Offers {
@@ -498,6 +510,10 @@ impl Remote {
         unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) };
         Some(file)
     }
+    /// How many bytes a second the line brings. None as long as nobody can know.
+    pub fn speed(&self) -> Option<f64> {
+        self.pace.of_the_line()
+    }
     async fn nobody_fetches(&self) {
         let open = |p| fs::File::create(p).ok();
         let Some(file) = self.fetching.as_ref().and_then(open) else {
@@ -532,12 +548,12 @@ impl Remote {
         let mut f = pin!(f);
         let now = tokio::time::Instant::now;
         let began = now();
-        let mut last = (now(), self.moved.load(Relaxed));
+        let mut last = (now(), self.moved.all());
         loop {
             if let Ok(done) = tokio::time::timeout(LOOK, &mut f).await {
                 return done;
             }
-            let moved = self.moved.load(Relaxed);
+            let moved = self.moved.all();
             let moves = moved != last.1 || self.in_flight.load(Relaxed) == 0;
             if moves {
                 last = (now(), moved);

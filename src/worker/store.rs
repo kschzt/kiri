@@ -404,6 +404,13 @@ impl Store {
     pub fn is_server(&self) -> bool {
         matches!(self, Self::Remote(_))
     }
+    /// How many bytes a second it sends. None for a folder, and as long as nobody can know.
+    pub fn speed(&self) -> Option<f64> {
+        match self {
+            Self::Directory(_) => None,
+            Self::Remote(r) => r.speed(),
+        }
+    }
     async fn runs(&self) -> Result<bool> {
         match self {
             Self::Directory(_) => Ok(false),

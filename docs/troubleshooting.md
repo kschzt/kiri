@@ -129,7 +129,7 @@ State only saves time. Without it, a crate is compiled as Cargo would compile it
 | `no store has it` | Nobody compiled this crate with this command and compiler at this path, or the server has dropped its state. If it comes often on a shared store, the store is [too small](shared-store.md#when-it-is-full). |
 | `already in the target` | No store has it, but the target folder already had state for this command, for example from plain Cargo. Nothing is missing. |
 | `part of it is gone` | The server dropped some of its files. The same advice. |
-| `the store takes long to answer`, `the rest would take … s, and a compile without state … s` | Loading would not have paid. The connection is slow or busy. |
+| `the store takes long to answer`, `loading would take … s, and a compile without state … s` | Loading would not have paid. The connection is slow or busy. |
 | `a store does not answer` | See [below](#kiri-prints-a-line). |
 
 Crates that compile in under half a second have no such event: their state is never stored.
@@ -140,6 +140,7 @@ Crates that compile in under half a second have no such event: their state is ne
 |---|---|
 | `a stored state is nearly as good` | Few files changed since, and it saved most of the compile. The usual case after a small edit. |
 | `compiling without state is about as quick` | The crate is small. |
+| `loading would take … s, and a compile without state … s` | The build waits for its uploads, and this machine would not load the state again over its line. [`KIRI_SAVE=later`](cache.md#incremental-builds) stores it. |
 | `the sources of LIBRARY are not known` | Plain Cargo or an older Kiri filled this target folder, or it was copied here from another path. Kiri can't tell how near the state would be to others, so it stores none. The crate's result is stored as usual. An empty target folder ends it. |
 | `rustc's lock was not seen` | The compile was over in a moment. |
 | `a later compile started` | You were quicker than Kiri. The next compile stores its own. |

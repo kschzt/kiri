@@ -1744,6 +1744,89 @@ fn a_command_does_not_wait_for_what_it_makes_sooner() {
     m.shelf.lock().unwrap().held = large_files;
     assert_eq!((m.build().0, m.b.count("library_skipped")), (2, 1));
 }
+/// On a slow line the next machine would not load it, so nobody waits until it is stored.
+#[test]
+fn a_build_does_not_wait_for_state_that_is_not_worth_a_load() {
+    let m = Machines::new();
+    // Something that takes a while to fetch, so that the speed is known.
+    write(&m.b.app.join("leaf/src/bytes"), &"kiri".repeat(3 << 20));
+    let bytes = "pub static BYTES: &[u8] = include_bytes!(\"bytes\");";
+    let leaf = format!("{bytes} pub const VALUE: u32 = 1;");
+    write(&m.b.app.join("leaf/src/lib.rs"), &leaf);
+    // It is beside the program, which would get a new key if it were made again.
+    let toml = m.b.app.join("Cargo.toml");
+    let text = fs::read_to_string(&toml).unwrap();
+    let text = text.replace("upper={path='upper'}", "");
+    let text = text.replace("[workspace]", "[workspace]\nmembers=['upper', 'leaf']");
+    write(&toml, &text);
+    fs::remove_file(m.b.app.join("src/lib.rs")).unwrap();
+    // State that nothing makes smaller, of a compile that takes a while.
+    let mut random = vec![0; 4 << 20];
+    let mut from = fs::File::open("/dev/urandom").unwrap();
+    std::io::Read::read_exact(&mut from, &mut random).unwrap();
+    fs::write(m.b.app.join("src/random"), random).unwrap();
+    let edit = |n: u32| {
+        let slow = "#[allow(long_running_const_eval)] const SLOW: u64 = { let (mut x, mut i) = (EDIT, 0); while i < 1_500_000 { x = x ^ (x << 1) ^ i; i += 1; } x };";
+        let main = format!("static RANDOM: &[u8] = include_bytes!(\"random\"); const EDIT: u64 = {n}; {slow}\nfn main() {{ println!(\"{{}} {{}} {{}}\", EDIT, SLOW > 0, RANDOM[RANDOM.len() / 2] as u32 * 0); }}\n");
+        write(&m.b.app.join("src/main.rs"), &main);
+    };
+    let build = |later: bool| {
+        let _ = fs::remove_file(&m.b.log);
+        for n in ["target", "cache-target"] {
+            let _ = fs::remove_dir_all(m.b.app.with_file_name(n));
+        }
+        let mut c = m.command("target");
+        c.arg("--workspace").env("CARGO_INCREMENTAL", "1");
+        if later {
+            c.env("KIRI_SAVE", "later");
+        }
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        eventually("a session does not end", || m.b.count("session") == 1);
+        let program = m.b.app.with_file_name("target/debug/app");
+        let said = Command::new(program).output().unwrap().stdout;
+        let mut all = events(&m.b.log);
+        // That of the program.
+        all.retain(|e| e["role"] == "bin" && e["crate"] == "app");
+        (all, String::from_utf8(said).unwrap())
+    };
+    let named = |all: &[serde_json::Value], phase: &str| {
+        let found = all.iter().find(|e| e["phase"] == phase);
+        found.map(|e| e["reason"].as_str().unwrap_or_default().to_owned())
+    };
+    // Nobody knows the speed yet.
+    edit(1);
+    let (all, said) = build(false);
+    assert!(named(&all, "state_stored").is_some(), "{all:?}");
+    assert_eq!(said, "1 true 0\n");
+
+    // About 600 KB a second.
+    m.shelf.lock().unwrap().pause = Duration::from_millis(100);
+    edit(2);
+    let (all, said) = build(false);
+    let why = named(&all, "state_not_stored").unwrap();
+    assert!(why.starts_with("loading would take"), "{why}");
+    // The result is there all the same.
+    assert!(named(&all, "library_published").is_some(), "{all:?}");
+    assert_eq!(said, "2 true 0\n");
+    m.shelf.lock().unwrap().pause = Duration::ZERO;
+    let (all, said) = build(false);
+    assert!(named(&all, "library_hit").is_some(), "{all:?}");
+    assert_eq!(said, "2 true 0\n");
+
+    // The next machine goes on from older state.
+    edit(3);
+    let (all, said) = build(false);
+    assert!(named(&all, "state_loaded").is_some(), "{all:?}");
+    assert_eq!(said, "3 true 0\n");
+
+    // Where nobody waits, it is stored on the same slow line.
+    m.shelf.lock().unwrap().pause = Duration::from_millis(100);
+    edit(4);
+    let (all, said) = build(true);
+    assert!(named(&all, "state_stored").is_some(), "{all:?}");
+    assert_eq!(said, "4 true 0\n");
+}
 /// Each run of it would give other files, and all that is built on them a new key.
 #[test]
 fn what_a_build_script_made_is_waited_for() {
