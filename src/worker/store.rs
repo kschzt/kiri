@@ -466,7 +466,11 @@ impl Store {
             Some(e) => e.take(self, objects).await,
             None => Cow::Borrowed(objects),
         };
-        Ok(rest.is_empty() || self.fetch(&rest).await?)
+        if rest.is_empty() {
+            return Ok(true);
+        }
+        let _waits = early.as_ref().map(|e| e.waits());
+        self.fetch(&rest).await
     }
     /// The contents of those that are there, by way of files in a folder in `dir`.
     async fn read(
