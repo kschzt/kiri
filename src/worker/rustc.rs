@@ -581,6 +581,11 @@ mod tests {
             assert_eq!(u.externs.len(), 2);
         }
         assert!(of(&format!("{base} --extern b=/t/b.rlib --extern b=/u/b.rlib")).is_err());
+        // It changes what a library can load, in ways that nobody here knows.
+        for option in ["priv", "noprelude", "new"] {
+            let with = format!("{base} --extern {option}:b=/t/libb.rlib");
+            assert!(of(&with).is_err(), "{option}");
+        }
         let link = base.replace(",metadata", "");
         let kind = |k| of(&link.replace("type lib", k));
         assert_eq!(kind("type bin").unwrap().slots, ["a-1.d", "a-1"]);

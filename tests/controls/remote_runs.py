@@ -859,6 +859,82 @@ pub fn crash(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
         assert (('replaces', 'the compiler changed') in reasons(rows)) == replace, reasons(rows)
     shutil.rmtree(own)
 
+    # What a library can load is known from its command, and all that rustc says must be in it.
+    def crate(name, src, deps=(), more='', main='lib', version='0.1.0', at=None):
+        deps = ''.join(f'{n} = {{ path = "../{d}", package = "{p}" }}\n' for n, d, p in deps)
+        ws.write(f'../loads/{at or name}/Cargo.toml', f'[package]\nname = "{name}"\nversion = "{version}"\nedition = "2021"\n'
+                 f'{more}[dependencies]\n{deps}')
+        ws.write(f'../loads/{at or name}/src/{main}.rs', f'{src}\n// {uuid.uuid4()}\n')
+
+    def macro(name, text):
+        return (f'use proc_macro::TokenStream;\n#[proc_macro] pub fn {name}(_: TokenStream) -> TokenStream '
+                f'{{ {text}.parse().unwrap() }}')
+
+    def top():
+        crate('top', 'fn main() { println!("{}", mid::mid() + over::over()); }', same('mid', 'over'), main='main')
+        time.sleep(2.1)
+
+    def same(*names):
+        return [(n, n, n) for n in names]
+    below = ['two1', 'two2', 'deepest', 'bare', 'below', 'unused', 'text', 'seven', 'idle', 'dynamic', 'again', 'mid', 'over']
+    ws.write('../loads/Cargo.toml', f'[workspace]\nresolver = "2"\nmembers = ["top"]\nexclude = {json.dumps(below)}\n')
+    crate('two', 'pub struct T;\npub fn two() -> i32 { 1 }', version='1.0.0', at='two1')
+    crate('two', 'pub fn two() -> i32 { 2 }', version='2.0.0', at='two2')
+    crate('deepest', '#![no_std]\npub fn zero() -> i32 { 0 }')
+    crate('bare', '#![no_std]\npub fn bare() -> i32 { deepest::zero() }', same('deepest'))
+    crate('below', 'pub fn below() -> i32 { 3 }')
+    crate('unused', 'pub fn unused() -> i32 { below::below() }', same('below'))
+    crate('text', 'pub fn text() -> String { "7".into() }')
+    crate('seven', macro('seven', 'text::text()'), same('text'), '[lib]\nproc-macro = true\n')
+    crate('idle', macro('idle', '"8"'), more='[lib]\nproc-macro = true\n')
+    crate('dynamic', 'pub fn dynamic() -> i32 { below::below() }', same('below'), '[lib]\ncrate-type = ["dylib", "rlib"]\n')
+    crate('again', 'pub use seven::seven;\npub use two::T;\n#[macro_export] macro_rules! again { () => { $crate::seven!() } }',
+          [*same('seven', 'idle'), ('two', 'two1', 'two')])
+    crate('mid', 'pub use bare;\npub fn mid() -> i32 { other::two() + two::two() + bare::bare() + again::again!() }',
+          [*same('bare', 'unused', 'again'), ('other', 'two1', 'two'), ('two', 'two2', 'two')])
+    crate('over', 'pub fn over() -> i32 { dynamic::dynamic() }', same('dynamic'))
+    top()
+    loads = dict(only=('--manifest-path', '../loads/Cargo.toml'), CARGO_TARGET_DIR=str(ws.root / 'target'))
+    code, messages, _, rows = ws.build(remote=True, **loads)
+    assert code == 0, (messages, reasons(rows))
+    assert output(ws, 'top') == '13\n', output(ws, 'top')
+
+    def noted(library):
+        """Where Kiri remembers what this library can load."""
+        contents = library.read_bytes()
+        contents = {'hash': hashlib.sha256(contents).hexdigest(), 'size': len(contents)}
+        key = json.dumps(['loads/1', contents], separators=(',', ':'))
+        return ws.top / '.cache/kiri/digests' / hashlib.sha256(key.encode()).hexdigest()
+
+    def made(name='lib'):
+        """Without the file that `meddle` writes."""
+        made = (p for p in (ws.root / 'target').rglob(f'{name}*') if p.suffix in ('.rlib', '.rmeta', '.so'))
+        return sorted(p for p in made if 'incremental' not in p.parts and not p.name.startswith('libother-'))
+    more = {}
+    for p in made():
+        said = subprocess.run([sdk / 'rustc', '-Zls=root', p], env={'RUSTC_BOOTSTRAP': '1', 'PATH': '/usr/bin:/bin'},
+                              capture_output=True, text=True, check=True).stdout
+        about, names = said.split('=External Dependencies=\n')
+        names = {f'lib{l.split()[1]}' for l in names.splitlines() if l.strip()}
+        names = {n for n in names if not list(sdk.parent.glob(f'lib/rustlib/*/lib/{n}.*'))}
+        known = set(json.loads(noted(p).read_text()))
+        # What a macro was made from does not reach the crates that use it.
+        assert 'proc_macro true' in about and not known or names <= known, (p.name, names - known)
+        more[p.stem.rsplit('-', 1)[0]] = len(known - names)
+    assert set(more) == {f'lib{n}' for n in ('two', *below[2:])} and more['libmid'] >= 1, more
+    # Without such a list rustc is asked. One that is too short costs a try there, and no more.
+    for short in (False, True):
+        for p in made('libmid-'):
+            noted(p).write_text('[]') if short else noted(p).unlink()
+        top()
+        code, messages, _, rows = ws.build(remote=True, kept=True, **loads)
+        assert code == 0 and not messages and output(ws, 'top') == '13\n', (short, messages, reasons(rows))
+        home = [r['reason'] for r in rows if r['phase'] == 'library_remote_declined']
+        if short:
+            assert len(home) == 1 and home[0].startswith('it failed there'), home
+        else:
+            assert crates(rows, 'library_remote') == {'top'}, (home, rows)
+
     # Nobody waits twice for a service without workers, or for one that goes silent.
     def alone(what, at, **more):
         for name in ('traces/src/lib.rs', 'relays/src/lib.rs', 'sleeps/src/lib.rs'):
