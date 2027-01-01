@@ -130,8 +130,23 @@ Bazel also sets up its external repositories before every build in an empty fold
 - **After the leaf edit Kiri stores for another 1.3 s.** It computes the key of the finished program and sends it, 39 MB. That can't overlap the build, because the program is the last thing the build makes. But the worker that linked it has left the same contents in the store already, in packed pieces, so most of this could go.
 - **Without incremental compilation Kiri loses the deep edit in a kept folder.** Cargo compiles incrementally by default, so leave that setting alone here.
 - **A worker now goes on from the compiler's state,** which it gets from the store and leaves there. In the same rounds, the version before ([`f285d9cc`](https://github.com/kschzt/kiri/commit/f285d9cc)) took 45.9 s for the deep edit in a kept folder and 53.8 s in an empty one, against 25.0 s and 31.6 s now. From scratch there is no difference beyond the spread: 117.2 s (116.9–119.8) before and 118.2 s (115.2–118.4) now. But leaving the state does cost time there: the last five compiles, which wait for each other, took 36.6 s before and 37.5 s now, added up.
-- **Since then, a worker prepares a compile more quickly.** One that runs a macro, or links with a linker of the project's own, gets copies of the files that it may change. They are now made several at a time, and the disk needn't write each at once. In three other rounds, before and after this change: leaf edit in a kept folder 6.9 s (6.9–6.9) and **6.1 s** (6.1–6.2), deep edit 24.0 s (24.0–24.2) and **23.0 s** (22.9–23.1), from scratch 117.4 s (117.2–118.5) and **111.0 s** (110.8–111.6). Without incremental compilation 7.6 and **6.8 s**, 37.6 and **36.2 s**, 110.8 and **102.7 s**. Bazel did not run in these rounds, and the version before was quicker in them than in the table, 6.9 instead of 7.5 s for the leaf edit. So don't compare these times with Bazel's.
-- **Kiri moves more data:** from scratch the client received 567 MB and sent 747 MB, against 55 and 479 MB with Bazel. Over a slow line that would count.
+- **Kiri moves more data:** from scratch the client received 567 MB and sent 747 MB, against 55 and 479 MB with Bazel. Over a slow line that would count. What it sends, counted by file in one run of a later version: 270 MB of Rust toolchain, Clang and lld, 232 MB of the crates' sources, 112 MB of the system's C compiler, headers and libraries, 61 MB of the project's own and generated files, 6 MB of Kiri itself and 3 MB of results. Those are sent once: after the leaf edit in an empty folder the client sent 4 MB.
+
+#### The edits again, with a later version
+
+1 January 2027, version [`2e07c659`](https://github.com/kschzt/kiri/commit/2e07c659), three rounds with Bazel, the version before and the later one in each. Only the folder that is kept. The first leaf edit comes right after the folder was restored by a client that had nothing else; the second one comes after the deep edit.
+
+| Step | Bazel | [`9236b48f`](https://github.com/kschzt/kiri/commit/9236b48f) | `2e07c659` |
+|---|---:|---:|---:|
+| Leaf edit, until the build ends | 7.4 s (7.3–7.6) | 7.4 s (7.2–7.4) | **6.8 s** (6.8–6.8) |
+| Leaf edit, until everything is stored | **7.5 s** (7.4–7.7) | 8.5 s (8.4–8.7) | 8.0 s (8.0–8.0) |
+| Deep edit, until the build ends | 34.4 s (33.3–34.5) | 24.5 s (24.4–24.9) | **23.9 s** (23.9–24.5) |
+| Deep edit, until everything is stored | 34.5 s (33.3–34.6) | 26.0 s (25.9–26.5) | **25.5 s** (25.5–26.1) |
+| Second leaf edit, until the build ends | 6.8 s (6.7–7.0) | 7.0 s (6.9–7.2) | **6.4 s** (6.4–6.4) |
+| Second leaf edit, until everything is stored | **6.8 s** (6.7–7.0) | 8.0 s (8.0–8.2) | 7.4 s (7.4–7.5) |
+
+- **A worker prepares a compile more quickly.** One that runs a macro, or links with a linker of the project's own, gets copies of the files that it may change. They are now made several at a time, and the disk needn't write each at once. From scratch that also counts: 117.4 s (116.8–117.5) before and 111.0 s (110.4–111.8) now. Without incremental compilation, in three other rounds without Bazel, the leaf edit went from 7.6 to 6.8 s and the deep one from 37.6 to 36.2 s. The later version has one more change, [for slow lines](https://github.com/kschzt/kiri/pull/189), which isn't measured apart here.
+- **The first edit after a restore costs more:** in the same rounds, without the restore in between, the leaf edit took 6.2 s (6.2–6.2) and the deep one 23.2 s (23.2–23.2). Part of it is the compiler's state: the client doesn't know yet how long a compile takes at best, so a worker packs and stores the state again, once for each crate.
 
 ### What isn't equal
 
