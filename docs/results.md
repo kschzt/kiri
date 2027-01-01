@@ -177,6 +177,16 @@ Two changes made the difference to the version in the tables further up, each me
 
 The first edit after a restore costs more. In the rounds of `2e07c659`, without the restore in between, the leaf edit took 6.2 s (6.2–6.2) and the deep one 23.2 s (23.2–23.2). Part of it is the compiler's state: the client doesn't know yet how long a compile takes at best, so a worker packs and stores the state again, once for each crate.
 
+Another part was asking rustc what a library can load, before the first compile that used it went to a worker. Kiri now knows that from the command that made the library. On 1 January 2027, in three rounds without Bazel, with NativeLink's default for the worker's store, of [`1f06523c`](https://github.com/kschzt/kiri/commit/1f06523c) and of the version with this change, until the build ends:
+
+| Step | Before | Since then |
+|---|---:|---:|
+| From scratch, empty store | 108.5 s (108.3–109.8) | 106.9 s (106.6–108.4) |
+| Same source, empty folder | 7.8 s (7.4–7.8) | 7.4 s (7.4–7.8) |
+| First leaf edit after it | 6.6 s (6.6–6.6) | **6.3 s** (6.3–6.4) |
+
+From scratch the client used 28.7 s of processor time instead of 35.6 s. For the same source there is no difference beyond the spread. Until everything was stored it took 11.2 s (11.1–11.4) instead of 11.1 s (11.0–11.2).
+
 ### What isn't equal
 
 - **Bazel does more from scratch:** 2,287 actions, against 496 compiles and 47 build scripts, partly because it builds its own C and C++ runtime libraries. Kiri got the same Clang, linker and libraries ready-made.
