@@ -555,20 +555,21 @@ With `CI` set and a new target folder, from a NativeLink server over a line of 6
 
 After an edit the disk decides more than the hint. It writes about 390 MB/s, less than the line brings, and while it stalls the compiles stand still: the same one took between 3 and 19 s. With the hint five of the eight rounds were quicker, and three slower.
 
-**ripgrep,** all packages with their tests, then Clippy, without debug information, 275 MB on the line. The edit is in four libraries. An earlier version with the same two rules, four to seven rounds.
+**ripgrep,** all packages with their tests, then Clippy, without debug information, 275 MB on the line. The edit is in four libraries. Seven to fifteen rounds. The two rows with a star are from an earlier version with the same two rules, four rounds.
 
 | | Without the hint | With it |
 |---|---:|---:|
-| same source, near | 0.78 s (0.77–0.79) | **0.67 s** (0.66–0.68) |
-| same source, 20 ms away | 0.91 s (0.90–0.91) | **0.68 s** (0.67–0.69) |
-| edit, near | 2.46 s (2.41–2.47) | 2.42 s (2.39–2.44) |
-| edit, 20 ms away | 2.57 s (2.54–2.63) | **2.42 s** (2.41–2.48) |
-| four builds at once, same source, near | 2.04 s (2.00–2.08) | **1.84 s** (1.79–1.90) |
-| four at once, edit, near | 3.88 s (3.86–3.93) | 3.93 s (3.86–4.01) |
-| four at once, edit, near, no limit on the line | 3.55 s (3.51–3.59) | 3.64 s (3.50–3.69) |
-| four at once, edit, 20 ms away | 3.98 s (3.93–4.01) | 3.92 s (3.90–4.05) |
+| same source, near | 0.78 s (0.77–0.79) | **0.67 s** (0.66–0.69) |
+| same source, 20 ms away * | 0.91 s (0.90–0.91) | **0.68 s** (0.67–0.69) |
+| edit, near | 2.43 s (2.40–2.56) | 2.42 s (2.35–2.49) |
+| edit, 20 ms away * | 2.57 s (2.54–2.63) | **2.42 s** (2.41–2.48) |
+| four builds at once, same source, near | 2.03 s (1.98–2.10) | **1.87 s** (1.84–1.96) |
+| four at once, same source, 20 ms away | 2.21 s (2.18–2.24) | **1.88 s** (1.75–1.96) |
+| four at once, edit, near | **3.90 s** (3.87–3.95) | 4.03 s (3.94–4.12) |
+| four at once, edit, near, no limit on the line | 3.65 s (3.64–3.71) | 3.71 s (3.60–3.79) |
+| four at once, edit, 20 ms away | 3.98 s (3.93–4.03) | 3.89 s (3.86–3.91) |
 
-**What the hint still costs:** with four builds of ripgrep at once near the store after an edit, 0.05 to 0.09 s by the medians. The ranges overlap.
+**What the hint still costs:** with four builds of ripgrep at once near the store after an edit, 0.13 s by the medians of 15 rounds, and the ranges hardly overlap. Without a limit on the line it is 0.06 s, within the spread.
 
 **What came for nothing** was at most 21 kB for each build. A new version of a dependency is not noticed: its old results come once more.
 
@@ -604,6 +605,21 @@ Times that are too short cost nothing here, because ripgrep leaves most of the 2
 **Without a known time nothing changes:** the build waits for the whole line. That is so if every result came from another request, for example from another folder, or from a version of Kiri without this. A guess from the times that are known would not do: with those of a project's own crates per byte, 47 % of the dependencies' times in ripgrep and 16 % in atuin come out within a factor of two.
 
 **A result that is made here instead costs hardly any other.** A third of the stored results was taken away, and all that needs them still found its own: all 3,158 in ripgrep, b3sum and atuin without incremental compilation, and all but 5 of 3,158 with it. Those 5 are programs, linked from a library of the workspace that came out with other bytes.
+
+**Why a library comes out with other bytes:** in an incremental compile rustc puts a random word into the names of the object files, and the library holds them. On a slow line this happens in every build. ripgrep with all tests and Clippy, the same source at 10 MB/s, had 4 to 13 misses in each of 24 builds, all of them programs and tests. In two of the builds we compared 13 programs each with the store: they were the same, byte for byte. After an edit built on the slow line, the next machine missed 6 commands once. With `CARGO_INCREMENTAL=0` nothing was missed.
+
+**To wait for such libraries is no better.** We tried [`3deb2765`](https://github.com/kschzt/kiri/commit/3deb2765) against a version of it in which every incremental library, proc macro and build script waits for its result. 1 January 2027, 10 MB/s, 20 ms away, without debug information, incremental, the versions in turn. ripgrep as above, seven rounds. nativelink (`-p nativelink --bin nativelink`, the edit in `nativelink-util`), two rounds.
+
+| | Skips them | Waits for them | Misses, skips | Misses, waits |
+|---|---:|---:|---:|---:|
+| ripgrep, same source | 15.8 s (14.8–19.5) | 17.7 s (15.8–18.7) | 8–13 | 0 |
+| ripgrep, edit | 25.2 s (24.0–27.5) | 24.6 s (23.0–27.1) | 37–38 | 37 |
+| nativelink, same source | **73.9 s** (70.9–76.8) | 84.5 s (83.7–85.2) | 1 | 0 |
+| nativelink, edit | 138.9 s (138.2–139.7) | not measured | 8 | not measured |
+
+nativelink's own libraries are large: to wait for them brought 823 instead of 532 MB over the line. So Kiri goes on skipping libraries. Only the run of a build script [always waits](architecture.md#the-hint). Those that were skipped here saved at most 0.15 s each, and one that writes the commit or the time would change all that is built on it. These times contain the uploads, which a build with `CI` set waits for at its end.
+
+**To ask whether the store has what was skipped costs nothing we could measure.** ripgrep at 10 MB/s with the questions and without them, eight pairs: 17.7 s (16.2–19.3) and 18.0 s (17.0–18.6) for the same source, 26.2 s (24.3–27.9) and 27.0 s (25.9–28.2) after an edit.
 
 ## Compressed transfer
 
