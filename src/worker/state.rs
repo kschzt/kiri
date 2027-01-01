@@ -994,7 +994,7 @@ mod tests {
                     mode: 0o644,
                     contents: Blob::bytes(text),
                     path: dir.join(&key.hash),
-                    pieces: vec![],
+                    pieces: None,
                 };
                 fs::write(&item.path, text).unwrap();
                 let none = Streams::default();

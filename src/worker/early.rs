@@ -694,7 +694,7 @@ impl Early {
                     mode: 0o644,
                     contents: Blob::bytes(&text),
                     path,
-                    pieces: vec![],
+                    pieces: None,
                 };
                 db.publish(
                     &self.key,
