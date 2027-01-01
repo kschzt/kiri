@@ -765,6 +765,12 @@ fn main() {
             assert got == said and there == hit, (how, hit, got, said, reasons(rows))
             assert (ws.root / 'target/debug/user').read_bytes() == program, how
             return [(r['early_bytes'], r['early_unused']) for r in rows if r['phase'] == 'session']
+        # This machine keeps them one after the other, without packing anything again, and needs no service for it.
+        order = sorted({f.name.split('-')[0]: f for f in pieces}.values(), key=lambda f: parts.index(
+            subprocess.run(['zstd', '-dcq', f], stdout=subprocess.PIPE, check=True).stdout))
+        (mine,) = (ws.top / '.cache/kiri').rglob(f'{digest}-{len(program)}.zst')
+        assert len(order) == len(parts) and mine.read_bytes() == b''.join(kept[f] for f in order), how
+        another(True, XDG_CACHE_HOME=str(ws.top / '.cache'), url='grpc://127.0.0.1:1')
         another(True)
         # The hint names the pieces, so the next build fetches them before the program is asked for.
         another(True, kiri=worker.with_name('kiri'))
