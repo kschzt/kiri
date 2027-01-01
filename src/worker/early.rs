@@ -25,10 +25,7 @@ use std::{
     ops::{ControlFlow, Deref},
     path::{Path, PathBuf},
     pin::pin,
-    sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
-        Arc, Mutex, OnceLock,
-    },
+    sync::{Arc, Mutex, OnceLock},
     thread,
     time::{Duration, SystemTime},
 };
@@ -287,9 +284,9 @@ struct Found {
     of: BTreeMap<Blob, usize>,
     /// How often somebody will still ask for it.
     left: Mutex<BTreeMap<Blob, usize>>,
-    times: BTreeMap<Blob, usize>,
-    /// How many bytes came.
-    came: AtomicU64,
+    came: Mutex<BTreeSet<Blob>>,
+    /// What a command came to. Not what it would have needed if it had not given up.
+    used: Mutex<BTreeSet<Blob>>,
     _room: Taken,
 }
 /// Contents that come together.
@@ -466,9 +463,7 @@ impl Early {
         };
         let here = matches!(there, Ok(true));
         if here {
-            found
-                .came
-                .fetch_add(wanted.keys().map(|b| b.size).sum(), Relaxed);
+            found.came.lock().unwrap().extend(wanted.into_keys());
         }
         unit.step
             .send_replace(if here { Step::Here } else { Step::Not });
@@ -493,6 +488,7 @@ impl Early {
             return false;
         };
         let last = found.asked(b);
+        found.used.lock().unwrap().insert(b.clone());
         let mut step = unit.step.subscribe();
         if *step.borrow() == Step::Comes {
             let come = step.wait_for(|s| *s != Step::Comes);
@@ -620,12 +616,10 @@ impl Early {
         let Some(found) = self.found.get() else {
             return (0, 0);
         };
-        let left = found.left.lock().unwrap();
-        let here = |b| *found.units[found.of[b]].step.borrow() == Step::Here;
-        let unasked = found.times.iter();
-        let unasked = unasked.filter(|(b, times)| left[b] == **times && here(b));
-        let unasked = unasked.map(|(b, _)| b.size).sum();
-        (found.came.load(Relaxed), unasked)
+        let (came, used) = (found.came.lock().unwrap(), found.used.lock().unwrap());
+        let size = |b: &Blob| b.size;
+        let unused = came.difference(&used).map(size).sum();
+        (came.iter().map(size).sum(), unused)
     }
     /// The build has succeeded, and everything is stored: store the hint for the next one.
     pub fn store(&self, services: &Services) -> Result<()> {
@@ -788,9 +782,9 @@ impl Found {
                 .map(|r| (r.entry.clone(), r.record.clone()))
                 .collect(),
             took: hint.took.iter().cloned().collect(),
-            left: Mutex::new(times.clone()),
-            times,
-            came: AtomicU64::new(0),
+            left: Mutex::new(times),
+            came: Mutex::default(),
+            used: Mutex::default(),
             units,
             hint,
             _room: room,
@@ -891,7 +885,13 @@ mod tests {
                 &Space::new(dir.path())?,
             )
         };
-        let all = |f: Found| f.times.into_iter().collect::<BTreeMap<_, _>>();
+        let all = |f: Found| {
+            f.left
+                .into_inner()
+                .unwrap()
+                .into_iter()
+                .collect::<BTreeMap<_, _>>()
+        };
         let some = |b: &[&Blob]| {
             b.iter()
                 .map(|b| (Blob::clone(b), 2))
@@ -990,6 +990,8 @@ mod tests {
         until(found, &[&small, &list], Step::Not).await?;
         until(found, &[&next, &last], Step::Here).await?;
         assert_eq!(found.left.lock().unwrap()[&piece], 0);
+        let unused = next.size + last.size;
+        assert_eq!(early.count(), (text.size + unused, unused));
         fetched.await?
     }
     #[tokio::test]
