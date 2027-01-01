@@ -15,7 +15,7 @@ use crate::{
     Blob,
 };
 use anyhow::{ensure, Result};
-use futures_util::future::{pending, select, try_join, Either};
+use futures_util::future::{select, try_join, Either};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -171,6 +171,14 @@ pub struct Early {
     news: watch::Sender<News>,
     /// A transfer took longer than `SOON`.
     slow: watch::Sender<bool>,
+    /// How many commands fetch something themselves now.
+    waiting: watch::Sender<usize>,
+}
+pub struct Waits<'a>(&'a Early);
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
+        self.0.waiting.send_modify(|n| *n -= 1);
+    }
 }
 /// What the commands have found out about the hint.
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
@@ -232,6 +240,7 @@ impl Early {
             found: OnceLock::new(),
             news: watch::Sender::new(News::None),
             slow: watch::Sender::new(false),
+            waiting: watch::Sender::new(0),
         })
     }
     /// Fetch what the nearest store that has a hint names in it.
@@ -298,47 +307,50 @@ impl Early {
         }
         done.map(|()| true)
     }
-    /// The next transfer begins when the line has room for it, so that a command which asks for
-    /// something itself finds a line that is not full. On a slow one what nobody needs would
-    /// take longer than the way to the store that this saves, so no more begin when that is
-    /// likely. Those that have begun go on: somebody may wait for them. When a command has given
-    /// up waiting, only those go on that somebody waits for now.
+    /// The next transfer begins when the line has room for it, and while no command waits for
+    /// one of its own: the line is then better used for that. On a slow one what nobody needs
+    /// would take longer than the way to the store that this saves, so no more begin when that
+    /// is likely. Those that have begun go on: somebody may wait for them. When a command has
+    /// given up waiting, only those go on that somebody waits for now.
     async fn fetch_units(&'static self, db: &Arc<Store>, found: &'static Found) -> Result<()> {
         let (mut going, mut most) = (JoinSet::new(), 2);
         let mut next = 0..found.units.len();
         loop {
-            while going.len() < most {
-                let Some(n) = next.next() else { break };
-                let db = Arc::clone(db);
-                going.spawn(async move {
-                    let parts = found.units[n].size.div_ceil(MAX_BATCH).max(1);
-                    let late = pin!(sleep(SOON * parts as u32));
-                    match select(pin!(self.get(&db, found, n)), late).await {
-                        Either::Left((there, _)) => (there, true),
-                        Either::Right((_, there)) => {
-                            self.slow.send_replace(true);
-                            (there.await, false)
+            tokio::select! {
+                biased;
+                Some(done) = going.join_next() => match done? {
+                    (ControlFlow::Break(()), _) => return Ok(()),
+                    (_, true) => most = AT_ONCE.min(most + 1),
+                    (_, false) => most = 1.max(most / 2),
+                },
+                () = self.useless(News::Missed), if !next.is_empty() => next = 0..0,
+                () = self.nobody_waits(), if !next.is_empty() && going.len() < most => {
+                    let n = next.next().expect("not empty");
+                    let db = Arc::clone(db);
+                    going.spawn(async move {
+                        let parts = found.units[n].size.div_ceil(MAX_BATCH).max(1);
+                        let late = pin!(sleep(SOON * parts as u32));
+                        match select(pin!(self.get(&db, found, n)), late).await {
+                            Either::Left((there, _)) => (there, true),
+                            Either::Right((_, there)) => {
+                                self.slow.send_replace(true);
+                                (there.await, false)
+                            }
                         }
-                    }
-                });
-            }
-            let useless = match next.is_empty() {
-                true => Either::Left(pending()),
-                false => Either::Right(self.useless(News::Missed)),
-            };
-            let done = match select(pin!(going.join_next()), pin!(useless)).await {
-                Either::Left((done, _)) => done.transpose()?,
-                Either::Right(_) => {
-                    next = 0..0;
-                    continue;
+                    });
                 }
-            };
-            match done {
-                None | Some((ControlFlow::Break(()), _)) => return Ok(()),
-                Some((_, true)) => most = AT_ONCE.min(most + 1),
-                Some((_, false)) => most = 1.max(most / 2),
+                else => return Ok(()),
             }
         }
+    }
+    /// Until no command fetches something itself.
+    async fn nobody_waits(&self) {
+        let _ = self.waiting.subscribe().wait_for(|n| *n == 0).await;
+    }
+    /// A command fetches something itself until this is dropped.
+    pub fn waits(&self) -> Waits<'_> {
+        self.waiting.send_modify(|n| *n += 1);
+        Waits(self)
     }
     /// Until the line is slow and there is such news. On a quick one each command that finds
     /// nothing here would lose more on its way to the store.
@@ -706,49 +718,55 @@ mod tests {
     use crate::remote::transport_tests::with;
     use tokio::task::yield_now;
 
-    /// No time passes here: a transfer that hangs has a thread that waits for it, and then the
-    /// clock stands still. So nothing is slow.
-    #[tokio::test(start_paused = true)]
-    async fn a_skip_ends_the_transfers_of_its_result_and_no_others() -> Result<()> {
-        let content = |n| vec![n; 600 << 10];
-        let blob = |n| Blob::bytes(&content(n));
-        // The first two are of one result, and the server never ends them.
-        let [a, b, next, last] = [1, 2, 3, 4].map(blob);
-        let db = Arc::new(Store::Remote(Arc::new(with([3, 4].map(content)))));
-        let all = tempfile::tempdir()?;
-        let (dir, to) = (all.path().join("early"), all.path().join("to"));
-        fs::create_dir(&dir)?;
-        fs::create_dir(&to)?;
-        let early: &Early = Box::leak(Box::new(Early {
-            key: Blob::bytes(b"request"),
-            dir,
-            used: Mutex::default(),
-            found: OnceLock::new(),
-            news: watch::Sender::new(News::None),
-            slow: watch::Sender::new(false),
-        }));
-        let led = |record: &Blob, other: &Blob| Led {
+    fn content(n: u8) -> Vec<u8> {
+        vec![n; 600 << 10]
+    }
+    /// What the hint names: results of two contents each.
+    fn hinted(dir: &Path, results: &[[&Blob; 2]]) -> Result<(&'static Early, &'static Found)> {
+        let led = |[record, other]: &[&Blob; 2]| Led {
             entry: Blob::bytes(record.hash.as_bytes()),
-            record: record.clone(),
-            contents: [record, other].map(Blob::clone).into(),
+            record: (*record).clone(),
+            contents: [*record, *other].map(Blob::clone).into(),
             times: 1,
             files: vec![],
             results: vec![],
         };
         let hint = Hint {
-            results: vec![led(&a, &b), led(&next, &last)],
+            results: results.iter().map(led).collect(),
             ..Hint::default()
         };
-        let digests = Digests::new(None);
-        let found = Found::new(true, hint, &digests, &Space::new(all.path())?)?;
-        assert!(early.found.set(found).is_ok());
-        let found = early.found.get().unwrap();
-        let step = |b: &Blob| *found.units[found.of[b]].step.borrow();
+        let found = Found::new(true, hint, &Digests::new(None), &Space::new(dir)?)?;
+        let early: &Early = Box::leak(Box::new(Early {
+            key: Blob::bytes(b"request"),
+            dir: dir.join("early"),
+            used: Mutex::default(),
+            found: found.into(),
+            news: watch::Sender::new(News::None),
+            slow: watch::Sender::new(false),
+            waiting: watch::Sender::new(0),
+        }));
+        fs::create_dir(&early.dir)?;
+        Ok((early, early.found.get().unwrap()))
+    }
+    fn all_are(found: &Found, contents: &[&Blob], step: Step) -> bool {
+        let is = |b: &&Blob| *found.units[found.of[*b]].step.borrow() == step;
+        contents.iter().all(is)
+    }
+
+    /// No time passes here: a transfer that hangs has a thread that waits for it, and then the
+    /// clock stands still. So nothing is slow.
+    #[tokio::test(start_paused = true)]
+    async fn a_skip_ends_the_transfers_of_its_result_and_no_others() -> Result<()> {
+        // The first two are of one result, and the server never ends them.
+        let [a, b, next, last] = [1, 2, 3, 4].map(|n| Blob::bytes(&content(n)));
+        let db = Arc::new(Store::Remote(Arc::new(with([3, 4].map(content)))));
+        let dir = tempfile::tempdir()?;
+        let (early, found) = hinted(dir.path(), &[[&a, &b], [&next, &last]])?;
         // This limit is only for a test that fails.
         let began = std::time::Instant::now();
-        let until = async |what: &str, is: &dyn Fn() -> bool| {
-            while !is() {
-                ensure!(began.elapsed() < SOON * 60, "never: {what}");
+        let until = async |contents: &[&Blob], step| {
+            while !all_are(found, contents, step) {
+                ensure!(began.elapsed() < SOON * 60, "never");
                 yield_now().await;
             }
             Ok(())
@@ -757,21 +775,37 @@ mod tests {
             let db = db.clone();
             async move { early.fetch_units(&db, found).await }
         });
-        let comes = || [&a, &b].iter().all(|b| step(b) == Step::Comes);
-        until("they begin", &comes).await?;
+        until(&[&a, &b], Step::Comes).await?;
 
         // The command waits for one of them, and gives up before it comes to the other.
-        let objects = [&a, &b].map(|b| (b.clone(), to.join(&b.hash))).into();
+        let objects = [&a, &b].map(|b| (b.clone(), dir.path().join(&b.hash)));
+        let objects = objects.into();
         let mut take = Box::pin(early.take(&db, &objects));
         assert!(futures_util::poll!(&mut take).is_pending());
-        assert!(comes());
+        assert!(all_are(found, &[&a, &b], Step::Comes));
         drop(take);
         early.skip(&Blob::bytes(b"result"));
-        let ended = || [&a, &b].iter().all(|b| step(b) == Step::Not);
-        until("both end", &ended).await?;
-        let others = || [&next, &last].iter().all(|b| step(b) == Step::Here);
-        until("the others come", &others).await?;
+        until(&[&a, &b], Step::Not).await?;
+        until(&[&next, &last], Step::Here).await?;
         assert!(!*early.slow.borrow());
         fetched.await?
+    }
+    #[tokio::test(start_paused = true)]
+    async fn nothing_begins_while_a_command_fetches_something_itself() -> Result<()> {
+        let [a, b] = [1, 2].map(|n| Blob::bytes(&content(n)));
+        let db = Arc::new(Store::Remote(Arc::new(with([1, 2].map(content)))));
+        let dir = tempfile::tempdir()?;
+        let (early, found) = hinted(dir.path(), &[[&a, &b]])?;
+        let (one, two) = (early.waits(), early.waits());
+        let fetched = tokio::spawn(async move { early.fetch_units(&db, found).await });
+        // The clock goes on when nobody has anything to do.
+        sleep(SOON).await;
+        drop(one);
+        sleep(SOON).await;
+        assert!(all_are(found, &[&a, &b], Step::Waits));
+        drop(two);
+        fetched.await??;
+        assert!(all_are(found, &[&a, &b], Step::Here));
+        Ok(())
     }
 }
