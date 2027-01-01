@@ -2003,7 +2003,8 @@ fn what_nobody_has_is_stored_after_a_question_that_was_given_up() {
         write(&m.b.app.join(p), &text.replace(from, to));
     };
     // Neither needs the other. One has something large, and the other a list that stays the
-    // same after an edit, so that only the last question is open.
+    // same after an edit, so that only the last question is open. What is larger still can be
+    // there in pieces, and that would be one more question that nobody has an answer to.
     edit("upper/Cargo.toml", "leaf={path='../leaf'}", "");
     edit(
         "Cargo.toml",
@@ -2014,7 +2015,7 @@ fn what_nobody_has_is_stored_after_a_question_that_was_given_up() {
         &m.b.app.join("src/lib.rs"),
         "pub use {leaf::BYTES, upper::VALUE};",
     );
-    write(&m.b.app.join("leaf/src/bytes"), &"kiri".repeat(3 << 20));
+    write(&m.b.app.join("leaf/src/bytes"), &"kiri".repeat(900 << 10));
     let bytes = "pub static BYTES: &[u8] = include_bytes!(\"bytes\");";
     write(&m.b.app.join("leaf/src/lib.rs"), bytes);
     write(
@@ -2028,7 +2029,8 @@ fn what_nobody_has_is_stored_after_a_question_that_was_given_up() {
     value(1);
     let (upper, _) = m.alone("upper");
     m.build();
-    m.say_times(&upper, 1);
+    // Less than the answer takes, and more than the list does.
+    m.say_times(&upper, 2000);
     value(2);
     m.shelf.lock().unwrap().silent = Silent::Next;
     assert_eq!(m.build().0, 1);
