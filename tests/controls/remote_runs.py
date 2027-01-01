@@ -870,8 +870,8 @@ pub fn crash(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
         return (f'use proc_macro::TokenStream;\n#[proc_macro] pub fn {name}(_: TokenStream) -> TokenStream '
                 f'{{ {text}.parse().unwrap() }}')
 
-    def top():
-        crate('top', 'fn main() { println!("{}", mid::mid() + over::over()); }', same('mid', 'over'), main='main')
+    def top(name='top'):
+        crate(name, 'fn main() { println!("{}", mid::mid() + over::over()); }', same('mid', 'over'), main='main', at='top')
         time.sleep(2.1)
 
     def same(*names):
@@ -934,6 +934,13 @@ pub fn crash(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
             assert len(home) == 1 and home[0].startswith('it failed there'), home
         else:
             assert crates(rows, 'library_remote') == {'top'}, (home, rows)
+    # From then on rustc is asked about that library, also after it was restored.
+    for kept in (True, False):
+        top(f'peak{int(kept)}')
+        code, messages, _, rows = ws.build(remote=True, kept=kept, **loads)
+        assert code == 0 and not messages, (messages, reasons(rows))
+        assert crates(rows, 'library_remote') == {f'peak{int(kept)}'}, (kept, reasons(rows))
+        assert [json.loads(noted(p).read_text()) for p in made('libmid-') if p.suffix == '.rlib'] == [None], kept
 
     # Nobody waits twice for a service without workers, or for one that goes silent.
     def alone(what, at, **more):
