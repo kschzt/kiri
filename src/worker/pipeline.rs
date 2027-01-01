@@ -28,7 +28,7 @@ use std::{
     pin::pin,
     process::ExitStatus,
     sync::{Arc, LazyLock, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// A command whose result can be stored, and what is particular to its kind.
@@ -371,7 +371,14 @@ impl<A: Action> Copied<A> {
     }
     fn parcel(&self) -> Result<Parcel<'_>> {
         let keys = (&self.selector, &self.key, &self.group);
-        Parcel::new(&*self.action, keys, self.since, &self.stage, &self.streams)
+        Parcel::new(
+            &*self.action,
+            keys,
+            self.since,
+            None,
+            &self.stage,
+            &self.streams,
+        )
     }
 }
 pub struct Ran<A: Action> {
@@ -408,8 +415,9 @@ struct Ready {
     key: Blob,
     group: Blob,
     bound: Bound,
-    /// When the run began.
+    /// When the run began, and how long it took on this machine.
     since: Time,
+    took: Option<Duration>,
     streams: Streams,
     stage: Arc<Stage>,
 }
@@ -606,6 +614,7 @@ impl<A: Action> Decided<A> {
             selector: self.selector,
             bound,
             since: self.since,
+            took: self.run.cost.map(|c| c.elapsed),
             streams,
             stage: self.stage,
         })
@@ -614,7 +623,14 @@ impl<A: Action> Decided<A> {
 impl Ready {
     fn store<A: Action>(&self, services: &Services, action: &A) -> Result<()> {
         let keys = (&self.selector, &self.key, &self.group);
-        let parcel = Parcel::new(action, keys, self.since, &self.stage, &self.streams)?;
+        let parcel = Parcel::new(
+            action,
+            keys,
+            self.since,
+            self.took,
+            &self.stage,
+            &self.streams,
+        )?;
         // Asks again which there are: the lookup may have found one that does not answer.
         let send = async |db: &Store| parcel.publish(services, db).await;
         let stores = &services.stores;
@@ -844,6 +860,7 @@ async fn restore<A: Action>(
 struct Parcel<'a> {
     keys: (&'a Blob, &'a Blob, &'a Blob),
     since: Time,
+    took: Option<Duration>,
     files: Vec<Item>,
     list: Vec<Item>,
     streams: &'a Streams,
@@ -855,12 +872,14 @@ impl<'a> Parcel<'a> {
         action: &A,
         keys: (&'a Blob, &'a Blob, &'a Blob),
         since: Time,
+        took: Option<Duration>,
         stage: &'a Stage,
         streams: &'a Streams,
     ) -> Result<Self> {
         Ok(Self {
             keys,
             since,
+            took,
             files: stage.items(&stored(action, stage)?)?,
             list: stage.items(&[A::LIST.into()])?,
             streams,
@@ -886,7 +905,7 @@ impl<'a> Parcel<'a> {
         let whole = db.whole(std::slice::from_ref(key), self.dir);
         let (there, more) = join(whole, self.more_lists(db)).await;
         if !there.is_ok_and(|w| w == [true]) {
-            let result = db.publish(key, &self.files, self.streams, self.dir);
+            let result = db.publish(key, &self.files, self.streams, self.took, self.dir);
             stored(result.await?);
         }
         let _turn = digests.turn(&format!("list-{}", &selector.hash[..2]));
@@ -909,7 +928,10 @@ impl<'a> Parcel<'a> {
             return Ok(());
         }
         let none = Streams::default();
-        stored(db.publish(selector, &self.list, &none, self.dir).await?);
+        stored(
+            db.publish(selector, &self.list, &none, None, self.dir)
+                .await?,
+        );
         digests.remember(&newest, &self.since);
         Ok(())
     }

@@ -2,6 +2,7 @@
 use crate::Blob;
 use anyhow::{Context, Result};
 use prost::Message;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, PartialEq, Message)]
 pub struct Digest {
@@ -65,6 +66,66 @@ pub struct ActionResult {
     pub files: Vec<OutputFile>,
     #[prost(int32, tag = "4")]
     pub exit: i32,
+    #[prost(message, optional, tag = "9")]
+    pub times: Option<Times>,
+}
+/// ExecutedActionMetadata: when each part began and ended, by the service's own clocks.
+#[derive(Clone, PartialEq, Message)]
+pub struct Times {
+    #[prost(message, optional, tag = "2")]
+    pub queued: Option<Time>,
+    #[prost(message, optional, tag = "3")]
+    pub taken: Option<Time>,
+    #[prost(message, optional, tag = "5")]
+    pub fetch: Option<Time>,
+    #[prost(message, optional, tag = "6")]
+    pub fetched: Option<Time>,
+    #[prost(message, optional, tag = "7")]
+    pub start: Option<Time>,
+    #[prost(message, optional, tag = "8")]
+    pub end: Option<Time>,
+    #[prost(message, optional, tag = "9")]
+    pub store: Option<Time>,
+    #[prost(message, optional, tag = "10")]
+    pub stored: Option<Time>,
+}
+impl Times {
+    /// Of a run that ends now.
+    pub fn of(took: Duration) -> Self {
+        let end = SystemTime::now();
+        Self {
+            start: end.checked_sub(took).map(Into::into),
+            end: Some(end.into()),
+            ..Self::default()
+        }
+    }
+    /// How long it ran. None if nobody has said so, or if it makes no sense.
+    pub fn took(&self) -> Option<Duration> {
+        let at = |t: &Option<Time>| Some(t.as_ref()?.nanos());
+        let took = at(&self.end)?.checked_sub(at(&self.start)?)?;
+        Some(Duration::from_nanos(took.try_into().ok()?))
+    }
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct Time {
+    #[prost(int64, tag = "1")]
+    pub seconds: i64,
+    #[prost(int32, tag = "2")]
+    pub nanos: i32,
+}
+impl Time {
+    pub fn nanos(&self) -> i128 {
+        i128::from(self.seconds) * 1_000_000_000 + i128::from(self.nanos)
+    }
+}
+impl From<SystemTime> for Time {
+    fn from(t: SystemTime) -> Self {
+        let t = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+        Self {
+            seconds: t.as_secs() as i64,
+            nanos: t.subsec_nanos() as i32,
+        }
+    }
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct OutputFile {

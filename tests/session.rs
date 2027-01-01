@@ -1387,6 +1387,41 @@ impl Machines {
         self.replace(entry, zstd::encode_all(&*text, 3).unwrap());
     }
 }
+/// A hint says how long its commands take, also if another request ran them.
+#[test]
+fn a_result_says_how_long_it_took() {
+    let m = Machines::new();
+    assert_eq!(m.build().0, 0);
+    let first = m.hint();
+    assert_eq!(first.1["took"].as_array().unwrap().len(), 3);
+    // Another request, which finds everything.
+    let other = || {
+        let _ = fs::remove_file(&m.b.log);
+        for n in ["target", "cache-target"] {
+            let _ = fs::remove_dir_all(m.b.app.with_file_name(n));
+        }
+        let out = m.command("target").arg("--lib").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        eventually("a session does not end", || m.b.count("session") == 1);
+        let (entry, hint) = m.hints().into_iter().find(|h| h.0 != first.0).unwrap();
+        // It is as new again.
+        m.shelf.lock().unwrap().results.remove(&entry);
+        (m.b.count("library_hit"), hint["took"].clone())
+    };
+    assert_eq!(other(), (3, first.1["took"].clone()));
+    // An older Kiri has stored no times, and a server may say anything.
+    let all = |times: Option<proto::Times>| {
+        let mut shelf = m.shelf.lock().unwrap();
+        shelf
+            .results
+            .values_mut()
+            .for_each(|r| r.times = times.clone());
+    };
+    for times in [None, Some(proto::Times::default())] {
+        all(times);
+        assert_eq!(other(), (3, serde_json::json!([])));
+    }
+}
 #[test]
 fn a_hint_brings_results_early_and_decides_nothing() {
     let m = Machines::new();
@@ -1640,6 +1675,22 @@ fn a_command_does_not_wait_for_what_it_makes_sooner() {
     let now = stored().0;
     assert!(before.0.iter().all(|o| now.contains(o)));
     m.shelf.lock().unwrap().loses = false;
+
+    // Without a hint, the store says how long it took.
+    let mut held = m.shelf.lock().unwrap();
+    let shelf = &mut *held;
+    shelf.results.remove(&hint.0);
+    let timed = shelf.results.values_mut().filter(|r| r.times.is_some());
+    for r in timed {
+        let record = &shelf.objects[&r.files[0].digest.as_ref().unwrap().hash];
+        let record = String::from_utf8_lossy(record);
+        let large = large_files.iter().any(|f| record.contains(f));
+        let hour = Duration::from_secs(3600);
+        r.times = Some(proto::Times::of(if large { Duration::ZERO } else { hour }));
+    }
+    drop(held);
+    assert_eq!((m.build().0, m.b.count("library_skipped")), (2, 1));
+    assert!(m.made() == made);
 
     // With workers it does not cost what it took here. About 1 MB a second, for 25 MB.
     let mut shelf = m.shelf.lock().unwrap();

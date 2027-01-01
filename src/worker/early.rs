@@ -165,14 +165,21 @@ pub struct Asks<'a> {
     may_skip: bool,
 }
 impl Asks<'_> {
-    /// How long the command takes if it runs here. The hint can come after it began to ask.
+    /// How long the command takes if it runs here. The hint can come after it began to ask, and
+    /// without one the store says it with the result.
     pub fn without(&self) -> Option<Duration> {
-        let found = self.found.get().filter(|_| self.may_skip)?;
-        found
-            .took
-            .get(self.command?)
-            .copied()
-            .map(Duration::from_millis)
+        let command = self.command.filter(|_| self.may_skip)?;
+        let hinted = self.found.get().and_then(|f| f.took.get(command).copied());
+        let stored = || self.used.lock().unwrap().before.get(command).copied();
+        hinted.or_else(stored).map(Duration::from_millis)
+    }
+    /// The store says so. What it took on this machine, or what the hint says, counts more.
+    pub fn took_before(&self, time: Duration) {
+        if let Some(command) = self.command {
+            let mut used = self.used.lock().unwrap();
+            let took = used.before.entry(command.clone());
+            took.or_insert(time.as_millis() as u64);
+        }
     }
 }
 impl Deref for Asks<'_> {
@@ -218,6 +225,8 @@ struct Used {
     in_pieces: BTreeMap<Blob, InPieces>,
     /// None: it did not run.
     took: BTreeMap<Blob, Option<u64>>,
+    /// What the store says about those.
+    before: BTreeMap<Blob, u64>,
 }
 struct Found {
     server: bool,
@@ -613,7 +622,8 @@ impl Early {
             r.results = all.into_iter().collect();
         }
         // What did not run now takes what it took before.
-        let before = |s: &Blob| self.found.get()?.took.get(s).copied();
+        let hinted = |s: &Blob| self.found.get()?.took.get(s);
+        let before = |s: &Blob| hinted(s).or_else(|| used.before.get(s)).copied();
         let took = used.took.into_iter();
         let took = took.filter_map(|(s, now)| now.or_else(|| before(&s)).map(|ms| (s, ms)));
         let hint = Hint {
@@ -653,6 +663,7 @@ impl Early {
                     &self.key,
                     std::slice::from_ref(&item),
                     &Default::default(),
+                    None,
                     &self.dir,
                 )
                 .await?;
