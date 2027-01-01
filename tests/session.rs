@@ -1342,10 +1342,22 @@ impl Machines {
             fs::read_dir(&waiting).map_or(0, Iterator::count) == 0
         });
     }
-    /// The library that was built last.
+    /// The library as rustc left it. Since 1.102 Cargo puts none beside the programs.
     fn made(&self) -> Vec<u8> {
-        let target = self.b.app.with_file_name("target");
-        fs::read(target.join("debug/libapp.rlib")).unwrap()
+        let mut folders = vec![self.b.app.with_file_name("target/debug")];
+        let mut found = Vec::new();
+        while let Some(folder) = folders.pop() {
+            for e in fs::read_dir(folder).unwrap().flatten() {
+                let name = e.file_name().into_string().unwrap();
+                if e.file_type().unwrap().is_dir() {
+                    folders.push(e.path());
+                } else if name.starts_with("libapp-") && name.ends_with(".rlib") {
+                    found.push(e.path());
+                }
+            }
+        }
+        assert_eq!(found.len(), 1, "{found:?}");
+        fs::read(&found[0]).unwrap()
     }
     fn hints(&self) -> Vec<Hint> {
         let shelf = self.shelf.lock().unwrap();
