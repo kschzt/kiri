@@ -219,8 +219,13 @@ impl Compile<'_> {
         });
         client.add("fetch", began.elapsed());
         errand.facts["state"] = json!(plan.map(Plan::event));
+        let split = split.iter().map(|(n, pieces)| {
+            let pieces = pieces.iter().map(|p| done.output(p));
+            Ok(((*n).to_owned(), pieces.collect::<Result<_>>()?))
+        });
         let run = Run {
             left,
+            pieces: split.collect::<Result<_>>()?,
             ..done.finished()
         };
         Ok((run, errand.facts))

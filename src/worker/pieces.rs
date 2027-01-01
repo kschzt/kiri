@@ -1,5 +1,6 @@
 //! A long stream as pieces that several threads pack and unpack. Each piece is an object of
 //! its own in a store, and packed already, so that no store has to.
+use crate::{remote::Copying, Blob};
 use anyhow::{ensure, Context, Result};
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -17,7 +18,7 @@ use tempfile::NamedTempFile;
 const SIZE: usize = 32 << 20;
 const THREADS: usize = 4;
 /// Below this, packing a file saves no time.
-const LARGE: u64 = 4 << 20;
+pub const LARGE: u64 = 4 << 20;
 
 /// Work on a few things at once, with the results in order.
 struct Ahead<'s, 'e, T> {
@@ -137,6 +138,14 @@ pub fn unpack(
         };
         read(from)?;
         ensure!(from.fill_buf()?.is_empty(), "damaged entry");
+        Ok(())
+    })
+}
+/// Make the file `to` from its pieces. An error if it is another one than `whole`.
+pub fn join(files: Vec<PathBuf>, to: &Path, whole: &Blob) -> Result<()> {
+    unpack(files, |from| {
+        let made = Blob::read(Copying(from.take(whole.size), File::create(to)?))?;
+        ensure!(made == *whole, "these are not its pieces");
         Ok(())
     })
 }

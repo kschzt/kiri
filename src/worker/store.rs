@@ -3,7 +3,7 @@ use super::{
     early::Asks,
     executor::when_idle,
     limit::{self, Filed},
-    remote,
+    pieces, remote,
     services::{ci, folder},
     space::{fits, made},
     stage::Item,
@@ -14,7 +14,10 @@ use crate::{
     Blob,
 };
 use anyhow::{anyhow, ensure, Result};
-use futures_util::{future::join_all, stream, StreamExt, TryStreamExt};
+use futures_util::{
+    future::{join_all, select, try_join, try_join_all, Either},
+    stream, StreamExt, TryStreamExt,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
@@ -26,6 +29,7 @@ use std::{
     io::{self, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    pin::pin,
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
         Arc, LazyLock, Mutex,
@@ -328,12 +332,38 @@ pub enum Missing {
     /// An entry is there, but not everything it leads to.
     Part,
 }
+/// How a server has a large file that a worker made: in pieces, which the worker left there. So
+/// it need not be sent again. The list of them has an entry of its own. An older version finds
+/// that the file is gone.
+#[derive(Clone)]
+pub struct InPieces {
+    /// The entry of the list, and the record that it leads to.
+    pub list: (Blob, Blob),
+    /// What has to be there: the list and the pieces.
+    pub contents: Vec<Blob>,
+}
+/// Files that could not be made from the pieces that a server has. It gets those whole.
+static SPOILED: Mutex<BTreeSet<Blob>> = Mutex::new(BTreeSet::new());
+fn spoil(b: &Blob) {
+    SPOILED.lock().unwrap().insert(b.clone());
+}
+/// Where a piece is put. A server need not pack a file with such a name.
+fn piece(b: &Blob) -> String {
+    format!("{}.zst", name(b))
+}
+/// The key of the list for a file.
+fn in_pieces(whole: &Blob) -> Result<Blob> {
+    Blob::of(&("kiri/pieces/1", whole))
+}
 /// What a publication has put into a store.
 pub struct Stored {
     pub entry: Blob,
     pub record: Blob,
     pub contents: BTreeSet<Blob>,
+    /// Those of them that it has in pieces.
+    pub in_pieces: Packed,
 }
+type Packed = BTreeMap<Blob, InPieces>;
 /// Entries lead from a key to the digest of a `Record`; objects are named by digest.
 pub enum Store {
     Directory(PathBuf),
@@ -466,11 +496,19 @@ impl Store {
             Some(e) => e.take(self, objects).await,
             None => Cow::Borrowed(objects),
         };
-        if rest.is_empty() {
+        self.fetch_now(&rest, early).await
+    }
+    /// The hint gives way to this.
+    async fn fetch_now(
+        &self,
+        objects: &BTreeMap<Blob, PathBuf>,
+        early: Option<Asks<'_>>,
+    ) -> Result<bool> {
+        if objects.is_empty() {
             return Ok(true);
         }
         let _waits = early.as_ref().map(|e| e.waits());
-        self.fetch(&rest).await
+        self.fetch(objects).await
     }
     /// The contents of those that are there, by way of files in a folder in `dir`.
     async fn read(
@@ -591,7 +629,14 @@ impl Store {
     pub async fn whole(&self, keys: &[Blob], dir: &Path) -> Result<Vec<bool>> {
         let records = self.records(keys, dir).await?;
         let all = records.iter().flatten().flat_map(Record::objects);
-        let gone = self.gone(&all.cloned().collect()).await?;
+        let mut gone = self.gone(&all.cloned().collect()).await?;
+        for b in gone.clone().iter().filter(|b| self.may_split(b)) {
+            if let Some((_, pieces)) = self.pieces_of(b, None, dir, None).await {
+                if self.gone(&pieces.into_iter().collect()).await?.is_empty() {
+                    gone.remove(b);
+                }
+            }
+        }
         let whole = |r: &Result<Record, _>| {
             let r = r.as_ref().ok();
             r.is_some_and(|r| r.objects().all(|b| !gone.contains(b)))
@@ -711,15 +756,31 @@ impl Store {
         for b in [&r.stdout, &r.stderr] {
             objects.entry(b.clone()).or_insert(at(b));
         }
-        let fetch = self.fetch_rest(&objects, early);
+        let packed = Mutex::new(Packed::new());
+        let fetch = self.fetch_all(&objects, other.path(), early, &packed);
         let there = match (self, early) {
             (Self::Remote(r), Some(e)) => {
-                let mine = || e.missing(self, &objects);
+                let mine = || {
+                    let mut all = objects.clone();
+                    for (b, p) in &*packed.lock().unwrap() {
+                        if all.remove(b).is_some_and(|to| !to.exists()) {
+                            all.extend(
+                                p.contents
+                                    .iter()
+                                    .map(|b| (b.clone(), other.path().join(piece(b)))),
+                            );
+                        }
+                    }
+                    e.missing(self, &all)
+                };
                 r.unless_slower(fetch, mine, || e.without()).await
             }
             _ => fetch.await,
         };
         let there = there.map(|there| there.then_some(()));
+        if let (Some(e), true) = (early, is_there(&there)) {
+            e.in_pieces(packed.into_inner().unwrap());
+        }
         if !matches!(there, Ok(Some(()))) {
             // Something else may be put there next.
             for to in objects.values() {
@@ -740,6 +801,137 @@ impl Store {
         let files = r.files.into_iter().map(|f| (f.name, f.contents)).collect();
         Ok(Some((streams, files)))
     }
+    /// Like `fetch_rest`. A large file can be there in pieces instead.
+    async fn fetch_all(
+        &self,
+        objects: &BTreeMap<Blob, PathBuf>,
+        dir: &Path,
+        early: Option<Asks<'_>>,
+        packed: &Mutex<Packed>,
+    ) -> Result<bool> {
+        let rest = match early {
+            Some(e) => e.take(self, objects).await,
+            None => Cow::Borrowed(objects),
+        };
+        let rest = rest.into_owned().into_iter();
+        let (large, rest): (BTreeMap<_, _>, BTreeMap<_, _>) =
+            rest.partition(|(b, _)| self.may_split(b));
+        // The first that is gone ends the others.
+        let there = |there: Result<bool>| match there {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(None),
+            Err(e) => Err(Some(e)),
+        };
+        let rest = async { there(self.fetch_now(&rest, early).await) };
+        let large = large
+            .iter()
+            .map(|(b, to)| async move { there(self.fetch_large(b, to, dir, early, packed).await) });
+        match try_join(rest, try_join_all(large)).await {
+            Ok(_) => Ok(true),
+            Err(None) => Ok(false),
+            Err(Some(e)) => Err(e),
+        }
+    }
+    /// Whether it can be there in pieces.
+    fn may_split(&self, b: &Blob) -> bool {
+        let spoiled = || SPOILED.lock().unwrap().contains(b);
+        self.is_server() && b.size >= pieces::LARGE && !spoiled()
+    }
+    /// The list is asked for together with the file, so that nobody waits for the answer that
+    /// one of them is not there. If the last build had it in pieces, those come first.
+    async fn fetch_large(
+        &self,
+        b: &Blob,
+        to: &Path,
+        dir: &Path,
+        early: Option<Asks<'_>>,
+        packed: &Mutex<Packed>,
+    ) -> Result<bool> {
+        let entry = entry(&in_pieces(b)?)?;
+        let join = async |list| match list {
+            Some(list) => self.join(b, to, dir, list, early, packed).await,
+            None => false,
+        };
+        if let Some(known) = early.and_then(|e| e.record(self, &entry)) {
+            if join(self.pieces_of(b, Some(known), dir, early).await).await {
+                return Ok(true);
+            }
+        }
+        let whole = [(b.clone(), to.to_owned())].into();
+        let (whole, list) = (
+            self.fetch_now(&whole, early),
+            self.pieces_of(b, None, dir, None),
+        );
+        let list = match select(pin!(whole), pin!(list)).await {
+            Either::Left((Ok(false), list)) => list.await,
+            Either::Left((whole, _)) => return whole,
+            Either::Right((list, whole)) => match whole.await? {
+                true => return Ok(true),
+                false => list,
+            },
+        };
+        Ok(join(list).await)
+    }
+    /// The entry of the list with its record, and the pieces in their order. `known`: this is the
+    /// record. None if there is no list, or a damaged one.
+    async fn pieces_of(
+        &self,
+        b: &Blob,
+        known: Option<Blob>,
+        dir: &Path,
+        early: Option<Asks<'_>>,
+    ) -> Option<((Blob, Blob), Vec<Blob>)> {
+        let entry = entry(&in_pieces(b).ok()?).ok()?;
+        let record = match known {
+            Some(known) => known,
+            None => self.lookup(&entry).await.ok()??,
+        };
+        let found = [Some(record.clone())];
+        let read = self.read_records(std::slice::from_ref(&entry), &found, dir, early);
+        match read.await.map(|mut r| r.pop()) {
+            Ok(Some(Ok(r))) => {
+                let pieces = r.files.into_iter().map(|f| f.contents).collect();
+                Some(((entry, record), pieces))
+            }
+            Ok(_) => None,
+            Err(_) => {
+                spoil(b);
+                None
+            }
+        }
+    }
+    /// Make the file at `to` from its pieces. False if that fails.
+    async fn join(
+        &self,
+        b: &Blob,
+        to: &Path,
+        dir: &Path,
+        (list, pieces): ((Blob, Blob), Vec<Blob>),
+        early: Option<Asks<'_>>,
+        packed: &Mutex<Packed>,
+    ) -> bool {
+        let at = |b: &Blob| dir.join(piece(b));
+        let objects = pieces.iter().map(|p| (p.clone(), at(p))).collect();
+        let contents = [&list.1].into_iter().chain(&pieces).cloned().collect();
+        let new = InPieces { list, contents };
+        packed.lock().unwrap().insert(b.clone(), new);
+        let (files, made) = (pieces.iter().map(at).collect(), dir.join(name(b)));
+        let whole = b.clone();
+        let made = async {
+            if !self.fetch_rest(&objects, early).await? {
+                return Ok(false);
+            }
+            // Not at `to`: if nobody waits any more, something else may be put there.
+            let join = move || pieces::join(files, &made, &whole).map(|()| made);
+            fs::rename(tokio::task::spawn_blocking(join).await??, to)?;
+            anyhow::Ok(true)
+        };
+        let made = made.await.inspect_err(|_| spoil(b)).unwrap_or(false);
+        if !made {
+            packed.lock().unwrap().remove(b);
+        }
+        made
+    }
     /// Store `items` under `key`. The entry is written last. `dir` is for small files.
     pub async fn publish(
         &self,
@@ -748,7 +940,33 @@ impl Store {
         streams: &Streams,
         dir: &Path,
     ) -> Result<Stored> {
-        self.publish_with(key, items, vec![], streams, dir).await
+        let mut packed = Packed::new();
+        for i in items.iter().filter(|i| self.may_split(&i.contents)) {
+            packed.extend(self.list(i, dir).await?.map(|p| (i.contents.clone(), p)));
+        }
+        let sent = items.iter().filter(|i| !packed.contains_key(&i.contents));
+        let files = items.iter().map(Member::of).collect();
+        let mut stored = self.send(key, files, sent, streams, dir).await?;
+        stored.contents.extend(packed.keys().cloned());
+        stored.in_pieces = packed;
+        Ok(stored)
+    }
+    /// If the store has the pieces of this file, store the list of them.
+    async fn list(&self, i: &Item, dir: &Path) -> Result<Option<InPieces>> {
+        let all: BTreeSet<_> = i.pieces.iter().cloned().collect();
+        if all.is_empty() || !self.gone(&all).await?.is_empty() {
+            return Ok(None);
+        }
+        let pieces = (0..).zip(&i.pieces);
+        let pieces = pieces.map(|(n, b)| Member::stored(format!("{n}.zst"), b));
+        let (key, none) = (in_pieces(&i.contents)?, Streams::default());
+        let list = self.publish_with(&key, &[], pieces.collect(), &none, dir);
+        let list = list.await?;
+        let contents = [&list.record].into_iter().chain(&i.pieces);
+        Ok(Some(InPieces {
+            contents: contents.cloned().collect(),
+            list: (list.entry, list.record),
+        }))
     }
     /// The same with `more` files, which were stored before.
     pub async fn publish_with(
@@ -759,13 +977,24 @@ impl Store {
         streams: &Streams,
         dir: &Path,
     ) -> Result<Stored> {
+        let files = items.iter().map(Member::of).chain(more).collect();
+        self.send(key, files, items, streams, dir).await
+    }
+    /// All `files`, of which only `items` may have to be sent.
+    async fn send(
+        &self,
+        key: &Blob,
+        files: Vec<Member>,
+        items: impl IntoIterator<Item = &Item>,
+        streams: &Streams,
+        dir: &Path,
+    ) -> Result<Stored> {
         let entry = entry(key)?;
         let copies = tempfile::tempdir_in(dir)?;
-        let mut objects = BTreeMap::new();
-        for i in items {
-            objects.insert(i.contents.clone(), i.path.clone());
-        }
-        let files = items.iter().map(Member::of).chain(more).collect();
+        let items = items.into_iter();
+        let mut objects: BTreeMap<_, _> = items
+            .map(|i| (i.contents.clone(), i.path.clone()))
+            .collect();
         let mut add = |bytes: &[u8]| -> Result<Blob> {
             let b = Blob::bytes(bytes);
             let f = copies.path().join(name(&b));
@@ -784,6 +1013,7 @@ impl Store {
             entry: entry.clone(),
             record: manifest.clone(),
             contents: objects.keys().cloned().collect(),
+            in_pieces: Packed::new(),
         };
         match self {
             Self::Directory(d) => when_idle(|| keep(d, &entry, &manifest, &objects)),
@@ -973,6 +1203,7 @@ mod tests {
                 mode: 0o644,
                 contents: Blob::bytes(text.as_bytes()),
                 path,
+                pieces: vec![],
             };
             store
                 .publish(key, &[item], &Streams::default(), dir)
@@ -1065,6 +1296,7 @@ mod tests {
                 mode: 0o600,
                 contents: Blob::bytes(good),
                 path: dir.path().join(n),
+                pieces: vec![],
             })
         };
         let items: Vec<_> = names.iter().zip(&good).map(item).collect::<Result<_>>()?;
@@ -1115,6 +1347,7 @@ mod tests {
                 mode: 0o600,
                 contents: Blob::bytes(&packed),
                 path: made.path().into(),
+                pieces: vec![],
             };
             let (key, none) = (Blob::bytes(&[copied.into()]), Streams::default());
             let items = [item];

@@ -1183,6 +1183,7 @@ impl Done {
             printed: false,
             cost: None,
             left: None,
+            pieces: BTreeMap::new(),
         }
     }
 }
