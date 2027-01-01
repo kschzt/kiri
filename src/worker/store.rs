@@ -1334,6 +1334,8 @@ mod tests {
             let mut stage = Stage::new(&Space::new(dir)?)?;
             stage.hold("program", &file)?;
             stage.pieces.insert("program".into(), pieces.clone());
+            let (weight, open) = (stage.weight(), parts.concat().len() + text.len());
+            assert_eq!((weight.files, weight.bytes), (4, open as u64));
             let items = stage.items(&["program".into()])?;
             let (contents, key) = (&items[0].contents, Blob::bytes(&text));
             assert_eq!(*contents, key);
