@@ -11,6 +11,8 @@ use tonic::{codegen::http, server, Response, Status};
 
 #[derive(Default)]
 struct Peer {
+    /// What a read gets, by digest. A read of anything else never ends.
+    objects: Option<BTreeMap<String, Vec<u8>>>,
     stall_read: bool,
     /// These answers come late.
     late: BTreeMap<&'static str, Duration>,
@@ -26,14 +28,21 @@ struct Peer {
     written: Arc<Mutex<Vec<p::Write>>>,
 }
 use super::unary_fixture::Unary;
-struct ReadParts(Vec<Result<p::Chunk, Status>>, bool);
+struct ReadParts(Arc<Peer>);
 impl server::ServerStreamingService<p::Read> for ReadParts {
     type Response = p::Chunk;
     type ResponseStream = stream::BoxStream<'static, Result<p::Chunk, Status>>;
     type Future = Ready<Result<Response<Self::ResponseStream>, Status>>;
-    fn call(&mut self, _: Request<p::Read>) -> Self::Future {
-        let parts = stream::iter(std::mem::take(&mut self.0));
-        let parts = if self.1 {
+    fn call(&mut self, q: Request<p::Read>) -> Self::Future {
+        let (mut parts, mut stalls) = (self.0.read.clone(), self.0.stall_read);
+        if let Some(objects) = &self.0.objects {
+            let hash = q.get_ref().resource.rsplit('/').nth(1).unwrap();
+            let data = objects.get(hash).cloned();
+            stalls = data.is_none();
+            parts.extend(data.map(|data| p::Chunk { data }).map(Ok));
+        }
+        let parts = stream::iter(parts);
+        let parts = if stalls {
             parts.chain(stream::pending()).boxed()
         } else {
             parts.boxed()
@@ -127,7 +136,7 @@ async fn dispatch(
         }
         "/google.bytestream.ByteStream/Read" => {
             server::Grpc::new(ProstCodec::default())
-                .server_streaming(ReadParts(peer.read.clone(), peer.stall_read), req)
+                .server_streaming(ReadParts(peer.clone()), req)
                 .await
         }
         ASK => {
@@ -157,6 +166,15 @@ async fn dispatch(
     };
     peer.sending.fetch_sub(sends, Relaxed);
     Ok(reply)
+}
+/// A server that has these, and never ends a read of anything else.
+pub(crate) fn with(objects: impl IntoIterator<Item = Vec<u8>>) -> Remote {
+    let objects = objects.into_iter().map(|o| (Blob::bytes(&o).hash, o));
+    let peer = Peer {
+        objects: Some(objects.collect()),
+        ..Peer::default()
+    };
+    client(peer, true).0
 }
 fn client(peer: Peer, writer: bool) -> (Remote, Arc<Peer>) {
     let peer = Arc::new(peer);

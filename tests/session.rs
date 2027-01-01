@@ -1514,39 +1514,6 @@ fn a_command_does_not_wait_for_what_it_makes_sooner() {
     m.shelf.lock().unwrap().held = large_files;
     assert_eq!((m.build().0, m.b.count("library_skipped")), (2, 1));
 }
-/// That one result comes too late does not make the line slow: the others still come early.
-#[test]
-fn the_hint_goes_on_after_one_result_was_not_worth_the_wait() {
-    let m = Machines::new();
-    for name in ["leaf", "upper"] {
-        let source = m.b.app.join(name).join("src");
-        write(&source.join("bytes"), &name.repeat((24 << 20) / name.len()));
-        let mut text = fs::read_to_string(source.join("lib.rs")).unwrap();
-        text += " pub static BYTES: &[u8] = include_bytes!(\"bytes\");";
-        write(&source.join("lib.rs"), &text);
-    }
-    let (leaf, held) = m.leaf();
-    m.build();
-    let next: u64 = {
-        let shelf = m.shelf.lock().unwrap();
-        let others = shelf.large();
-        let others = others.difference(&held);
-        let sizes = others.map(|hash| shelf.objects[hash].len() as u64);
-        sizes.min().unwrap()
-    };
-    assert!(held.len() >= 2, "{held:?}");
-    let (entry, mut hint) = m.say_times(&leaf, 1);
-    // The leaf's come first, and there are no more turns than those until one has ended.
-    let contents = hint["contents"].as_array_mut().unwrap();
-    contents.sort_by_key(|c| !held.contains(c[0]["hash"].as_str().unwrap()));
-    m.say(&(entry, hint));
-    m.shelf.lock().unwrap().held = held;
-    let (hits, early, said) = m.build();
-    assert!(hits == 2 && said.is_empty(), "{hits} {said:?}");
-    assert_eq!(m.b.count("library_skipped"), 1);
-    // The leaf's cannot have come: only if the skip has ended them, others could begin.
-    assert!(early >= next, "{early} {next}");
-}
 #[test]
 fn what_is_here_is_not_fetched_from_the_server_again() {
     let m = Machines::new();
