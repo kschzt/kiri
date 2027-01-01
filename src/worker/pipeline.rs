@@ -904,10 +904,14 @@ impl<'a> Parcel<'a> {
         // can have it although it was made here: that was quicker than to wait.
         let whole = db.whole(std::slice::from_ref(key), self.dir);
         let (there, more) = join(whole, self.more_lists(db)).await;
-        if !there.is_ok_and(|w| w == [true]) {
-            let result = db.publish(key, &self.files, self.streams, self.took, self.dir);
-            stored(result.await?);
-        }
+        // The next hint needs it in either case.
+        stored(match there.ok().and_then(|mut w| w.pop()).flatten() {
+            Some(there) => there,
+            None => {
+                let result = db.publish(key, &self.files, self.streams, self.took, self.dir);
+                result.await?
+            }
+        });
         let _turn = digests.turn(&format!("list-{}", &selector.hash[..2]));
         let last = digests.recall::<Time>(&newest);
         // Asked again now that no other process here changes it.
