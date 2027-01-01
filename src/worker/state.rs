@@ -340,6 +340,21 @@ fn is_worth(load: f64, without: Duration) -> Result<()> {
     );
     Ok(())
 }
+/// Nobody is made to wait for what is not worth fetching back: an error if the build `waits`
+/// until these bytes are stored. But one that takes the place of a state over which rustc
+/// `crashed` is for all who would load that. `ms`: see `Place`.
+fn wanted(
+    waits: bool,
+    crashed: Option<&Blob>,
+    speed: Option<f64>,
+    packed: u64,
+    ms: u64,
+) -> Result<()> {
+    match speed.filter(|_| waits && crashed.is_none()) {
+        Some(speed) => is_worth(packed as f64 / speed, Duration::from_millis(ms)),
+        None => Ok(()),
+    }
+}
 /// The size of the files in `dir`, finished or not.
 fn arrived(dir: &Path) -> u64 {
     let files = fs::read_dir(dir).into_iter().flatten().flatten();
@@ -624,11 +639,13 @@ pub fn store(
         fs::write(stage.join(LIST), serde_json::to_vec(&place)?)?;
         let files = stage.items(&names)?;
         let send = async |db: &Store| {
-            // Nobody is made to wait for what is not worth fetching back.
-            if let (true, Some(speed)) = (services.waits, db.speed()) {
-                let without = Duration::from_millis(place.ms);
-                is_worth(place.packed() as f64 / speed, without)?;
-            }
+            wanted(
+                services.waits,
+                crashed,
+                db.speed(),
+                place.packed(),
+                known.ms,
+            )?;
             let none = Streams::default();
             db.publish(slot, &files, &none, None, stage.dir()).await?;
             db.file(command, slot, slot, 1)
@@ -1040,6 +1057,15 @@ mod tests {
         assert!(is_worth(f64::NAN, compile).is_ok() && is_worth(f64::INFINITY, compile).is_err());
     }
 
+    #[test]
+    fn only_who_waits_leaves_out_state_and_never_what_replaces_a_broken_one() {
+        let (slow, packed, ms) = (Some(1e6), 3_000_000, 4000);
+        assert!(wanted(true, None, slow, packed, ms).is_err());
+        assert!(wanted(true, Some(&Blob::bytes(b"slot")), slow, packed, ms).is_ok());
+        assert!(wanted(true, None, Some(2e6), packed, ms).is_ok());
+        assert!(wanted(true, None, None, packed, ms).is_ok());
+        assert!(wanted(false, None, slow, packed, ms).is_ok());
+    }
     #[tokio::test(start_paused = true)]
     async fn a_load_that_gets_nothing_waits_for_its_turn_but_not_for_long() {
         let (dir, began) = (tempfile::tempdir().unwrap(), tokio::time::Instant::now());
