@@ -936,6 +936,17 @@ struct Shelf {
     until: Option<usize>,
     /// How long each 64 KiB of something large take.
     pause: Duration,
+    /// Of these something comes twice a second, and the end never does.
+    held: BTreeSet<String>,
+}
+impl Shelf {
+    fn large(&self) -> BTreeSet<String> {
+        let large = self
+            .objects
+            .iter()
+            .filter(|(_, data)| data.len() > 10 << 20);
+        large.map(|(hash, _)| hash.clone()).collect()
+    }
 }
 /// Contents that are too large for one answer.
 struct Large(Arc<Mutex<Shelf>>);
@@ -951,13 +962,23 @@ impl tonic::server::ServerStreamingService<proto::Read> for Large {
     type Future = std::future::Ready<Result<tonic::Response<Self::ResponseStream>, Status>>;
     fn call(&mut self, q: tonic::Request<proto::Read>) -> Self::Future {
         let shelf = self.0.lock().unwrap();
-        let Some(data) = shelf.objects.get(&named(&q.into_inner().resource)) else {
+        let name = named(&q.into_inner().resource);
+        let Some(data) = shelf.objects.get(&name) else {
             return std::future::ready(Err(Status::not_found("")));
         };
+        let held = shelf.held.contains(&name);
+        let pause = match held {
+            true => Duration::from_millis(500),
+            false => shelf.pause,
+        };
         let parts: Vec<_> = data.chunks(1 << 16).map(<[u8]>::to_vec).collect();
-        let pause = shelf.pause;
-        let parts = futures_util::stream::iter(parts).then(move |data| async move {
+        let last = parts.len() - 1;
+        let parts = futures_util::stream::iter(parts.into_iter().enumerate());
+        let parts = parts.then(move |(n, data)| async move {
             tokio::time::sleep(pause).await;
+            if held && n == last {
+                std::future::pending::<()>().await;
+            }
             Ok(proto::Chunk { data })
         });
         std::future::ready(Ok(tonic::Response::new(Box::pin(parts))))
@@ -1213,6 +1234,38 @@ impl Machines {
         said.retain(|s| !s.contains(" to the store"));
         (self.b.count("library_hit"), early, said)
     }
+    /// The command that compiles the leaf, as the hint names it, and the large contents that it
+    /// makes. The store is empty before and after.
+    fn leaf(&self) -> (serde_json::Value, BTreeSet<String>) {
+        let _ = fs::remove_file(&self.b.log);
+        let out = self
+            .command("target")
+            .args(["-p", "leaf"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        eventually("a session does not end", || self.b.count("session") == 1);
+        let hint = self.hint().1;
+        let took = hint["took"].as_array().unwrap();
+        assert_eq!(took.len(), 1);
+        let mut shelf = self.shelf.lock().unwrap();
+        let large = shelf.large();
+        shelf.results.clear();
+        shelf.objects.clear();
+        (took[0][0].clone(), large)
+    }
+    /// The next build is told that the leaf takes `leaf` milliseconds and each other an hour.
+    fn say_times(&self, command: &serde_json::Value, leaf: u32) -> Hint {
+        let (entry, mut hint) = self.hint();
+        let all = hint["took"].as_array_mut().unwrap();
+        let times = |t: &serde_json::Value| t[0] == *command;
+        assert_eq!((all.len(), all.iter().filter(|t| times(t)).count()), (3, 1));
+        for t in all {
+            t[1] = if times(t) { leaf } else { 3_600_000 }.into();
+        }
+        self.say(&(entry.clone(), hint.clone()));
+        (entry, hint)
+    }
     /// What was fetched early goes with its session.
     fn nothing_is_left(&self, target: &str) {
         let cache = self.b.app.with_file_name(format!("cache-{target}"));
@@ -1396,6 +1449,7 @@ fn a_command_does_not_wait_for_what_it_makes_sooner() {
         write(&m.b.app.join("leaf/src/lib.rs"), &text);
     };
     large(1);
+    let (leaf, large_files) = m.leaf();
     assert_eq!(m.build(), (0, 0, vec![]));
     let (made, hint) = (m.made(), m.hint());
     let stored = || {
@@ -1403,16 +1457,11 @@ fn a_command_does_not_wait_for_what_it_makes_sooner() {
         let objects: Vec<_> = shelf.objects.keys().cloned().collect();
         (objects, shelf.results.len())
     };
+    m.say_times(&leaf, 1);
     let before = stored();
-    // About 1 MB a second, for 38 MB.
-    m.shelf.lock().unwrap().pause = Duration::from_millis(60);
-    let start = Instant::now();
+    // That it ends shows that nobody waited.
+    m.shelf.lock().unwrap().held = large_files.clone();
     let (hits, _, said) = m.build();
-    assert!(
-        start.elapsed() < Duration::from_secs(20),
-        "{:?}",
-        start.elapsed()
-    );
     // Those above it find their results.
     assert!(hits == 2 && said.is_empty(), "{hits} {said:?}");
     let skipped = |e: &serde_json::Value| e["phase"] == "library_skipped";
@@ -1428,7 +1477,10 @@ fn a_command_does_not_wait_for_what_it_makes_sooner() {
     assert_eq!(stored(), before);
     assert_eq!(m.hint().1["entries"], hint.1["entries"]);
 
-    // With workers it does not cost what it took here.
+    // With workers it does not cost what it took here. About 1 MB a second, for 25 MB.
+    let mut shelf = m.shelf.lock().unwrap();
+    (shelf.held, shelf.pause) = (BTreeSet::new(), Duration::from_millis(60));
+    drop(shelf);
     let _ = fs::remove_file(&m.b.log);
     for n in ["target", "cache-target"] {
         let _ = fs::remove_dir_all(m.b.app.with_file_name(n));
@@ -1452,23 +1504,14 @@ fn a_command_does_not_wait_for_what_it_makes_sooner() {
     m.shelf.lock().unwrap().pause = Duration::ZERO;
     large(1);
     // This build runs nothing, and its hint is a new one. It still says how long all of it takes.
-    // Whether a real compile is quicker than the line at its best depends on the machine.
-    let say = |ms: u32| {
-        let (entry, mut hint) = m.hint();
-        let all = hint["took"].as_array_mut().unwrap();
-        assert_eq!(all.len(), 3);
-        all.iter_mut().for_each(|t| t[1] = ms.into());
-        m.say(&(entry, hint.clone()));
-        hint
-    };
-    let before = say(3_600_000);
+    let before = m.say_times(&leaf, 3_600_000).1;
     assert_eq!(m.build().0, 3);
     assert!(m.made() == made);
     let after = m.hint().1;
     assert_ne!(after["entries"], before["entries"]);
     assert_eq!(after["took"], before["took"]);
-    say(100);
-    m.shelf.lock().unwrap().pause = Duration::from_millis(60);
+    m.say_times(&leaf, 1);
+    m.shelf.lock().unwrap().held = large_files;
     assert_eq!((m.build().0, m.b.count("library_skipped")), (2, 1));
 }
 /// That one result comes too late does not make the line slow: the others still come early.
@@ -1477,40 +1520,32 @@ fn the_hint_goes_on_after_one_result_was_not_worth_the_wait() {
     let m = Machines::new();
     for name in ["leaf", "upper"] {
         let source = m.b.app.join(name).join("src");
-        write(&source.join("bytes"), &name.repeat((12 << 20) / name.len()));
+        write(&source.join("bytes"), &name.repeat((24 << 20) / name.len()));
         let mut text = fs::read_to_string(source.join("lib.rs")).unwrap();
         text += " pub static BYTES: &[u8] = include_bytes!(\"bytes\");";
         write(&source.join("lib.rs"), &text);
     }
+    let (leaf, held) = m.leaf();
     m.build();
-    let (entry, mut hint) = m.hint();
-    let took = hint["took"].as_array_mut().unwrap();
-    assert_eq!(took.len(), 3);
-    // Some 10 MB a second for each transfer: every one is here long before it counts as slow.
-    m.shelf.lock().unwrap().pause = Duration::from_millis(5);
-    // Which of the times is the leaf's is not in the hint, so try each.
-    let mut skipped = 0;
-    for n in 0..3 {
-        let took = hint["took"].as_array_mut().unwrap();
-        for (i, t) in took.iter_mut().enumerate() {
-            t[1] = if i == n { 1 } else { 3_600_000 }.into();
-        }
-        m.say(&(entry.clone(), hint.clone()));
-        let (hits, early, said) = m.build();
-        assert!(said.is_empty(), "{said:?}");
-        let all = events(&m.b.log);
-        let leaf = |e: &serde_json::Value| e["phase"] == "library_skipped" && e["crate"] == "leaf";
-        if !all.iter().any(leaf) {
-            continue;
-        }
-        skipped += 1;
-        assert_eq!((hits, m.b.count("library_skipped")), (2, 1));
-        // That of the next one, and not all of this one.
-        assert!(early > 10 << 20, "{early}");
-        let unused = all.last().unwrap()["early_unused"].as_u64().unwrap();
-        assert!(unused < 20 << 20, "{unused}");
-    }
-    assert_eq!(skipped, 1);
+    let next: u64 = {
+        let shelf = m.shelf.lock().unwrap();
+        let others = shelf.large();
+        let others = others.difference(&held);
+        let sizes = others.map(|hash| shelf.objects[hash].len() as u64);
+        sizes.min().unwrap()
+    };
+    assert!(held.len() >= 2, "{held:?}");
+    let (entry, mut hint) = m.say_times(&leaf, 1);
+    // The leaf's come first, and there are no more turns than those until one has ended.
+    let contents = hint["contents"].as_array_mut().unwrap();
+    contents.sort_by_key(|c| !held.contains(c[0]["hash"].as_str().unwrap()));
+    m.say(&(entry, hint));
+    m.shelf.lock().unwrap().held = held;
+    let (hits, early, said) = m.build();
+    assert!(hits == 2 && said.is_empty(), "{hits} {said:?}");
+    assert_eq!(m.b.count("library_skipped"), 1);
+    // The leaf's cannot have come: only if the skip has ended them, others could begin.
+    assert!(early >= next, "{early} {next}");
 }
 #[test]
 fn what_is_here_is_not_fetched_from_the_server_again() {
