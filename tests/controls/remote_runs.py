@@ -881,6 +881,9 @@ pub fn crash(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
 
     # A busy service is no dead one: who waited too long comes home alone.
     for at in single:
+        # Its first command brings the toolchain there. If that were `before`, `long` could wait too long behind it.
+        code, messages, _, rows = ws.build(remote=True, only=ws.renewed(['before']), url=at, KIRI_REMOTE_PLATFORM='kind=single')
+        assert code == 0 and crates(rows, 'library_remote') == {'before'}, (messages, reasons(rows))
         names = ['long', 'before', *MANY, 'after', 'later']
         only = ws.renewed(names)
         code, messages, plain, _ = ws.build(only=only)
