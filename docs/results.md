@@ -592,6 +592,8 @@ After an edit the disk decides more than the hint. It writes about 390 MB/s, les
 
 31 December 2026 and 1 January 2027. A command no longer waits for a result that it [makes sooner](architecture.md#the-hint). Before is [`db8bfdd6`](https://github.com/kschzt/kiri/commit/db8bfdd6), with the hint and without this. ripgrep in a new target folder with `CI` set, 265 MB uncompressed from a NativeLink server 20 ms away. x86-64, 24 threads, a machine that others used too. Three to five rounds, the versions in turn, median with the fastest and the slowest. At 5 and 10 MB/s the builds of before and of plain Cargo are from another day than those of now.
 
+**The server in this section did not offer compression.** For a slow line we [recommend to turn it on](shared-store.md), since libraries and programs then need far fewer bytes. Measurements with it follow.
+
 | | Before | Now | Plain Cargo |
 |---|---:|---:|---:|
 | 5 MB/s, same source | 45.0 s (33.1–47.1) | **7.6 s** (7.3–7.7) | 5.7 s (4.5–6.7) |
