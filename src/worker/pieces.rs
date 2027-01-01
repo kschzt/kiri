@@ -1,11 +1,12 @@
 //! A long stream as pieces that several threads pack and unpack. Each piece is an object of
 //! its own in a store, and packed already, so that no store has to.
+use super::digest::{stamp, Stamp};
 use crate::{remote::Copying, Blob};
 use anyhow::{ensure, Context, Result};
 use std::{
     collections::{BTreeSet, VecDeque},
-    fs::{self, File},
-    io::{self, BufRead, Cursor, Read, Write},
+    fs::{self, File, Metadata},
+    io::{self, BufRead, Cursor, Read, Seek, Write},
     mem,
     panic::resume_unwind,
     path::{Path, PathBuf},
@@ -43,6 +44,44 @@ impl<'s, 'e, T: Send + 's> Ahead<'s, 'e, T> {
     }
 }
 
+/// What a worker packed a file into that it made.
+pub struct Pieces {
+    /// The worker has left them in the service.
+    pub there: Vec<Blob>,
+    /// The same here. They have no names, so nothing of them outlives this process.
+    here: Vec<File>,
+    /// The file that was made of them here, as it was then.
+    whole: Stamp,
+}
+impl Pieces {
+    pub fn new(there: Vec<Blob>, here: &[PathBuf], whole: &Path) -> Result<Self> {
+        Ok(Self {
+            there,
+            here: here.iter().map(File::open).collect::<io::Result<_>>()?,
+            whole: stamp(&fs::metadata(whole)?),
+        })
+    }
+    /// Whether nothing has changed the file since.
+    pub fn are(&self, file: &Metadata) -> bool {
+        self.whole == stamp(file)
+    }
+    /// How many are open here.
+    pub fn count(&self) -> u64 {
+        self.here.len() as u64
+    }
+    /// The space that they take here.
+    pub fn size(&self) -> u64 {
+        self.there.iter().map(|b| b.size).sum()
+    }
+    /// One after the other they are the file, packed.
+    pub fn join(&self, to: &mut File) -> io::Result<()> {
+        for mut piece in &self.here {
+            piece.rewind()?;
+            io::copy(&mut piece, to)?;
+        }
+        Ok(())
+    }
+}
 /// The nth piece of the file `name`.
 fn piece(name: &str, n: usize) -> String {
     format!("{name}.{n}.zst")

@@ -3,6 +3,7 @@ use super::{
     digest::{settled, stamp, Digests, Stamp, STEP},
     files::{identity, same},
     held::Held,
+    pieces::Pieces,
     space::{free, Space, Taken},
 };
 use crate::Blob;
@@ -30,7 +31,7 @@ pub struct Stage {
     /// Digests that were already made, and of held files what the file looked like then.
     known: Mutex<BTreeMap<String, (Blob, Option<Stamp>)>>,
     /// See `Item::pieces`.
-    pub pieces: BTreeMap<String, Vec<Blob>>,
+    pub pieces: BTreeMap<String, Arc<Pieces>>,
     space: Option<Arc<Space>>,
     /// For what is a copy here.
     copies: Mutex<Vec<Taken>>,
@@ -41,8 +42,8 @@ pub struct Item {
     pub mode: u32,
     pub contents: Blob,
     pub path: PathBuf,
-    /// The worker that made it has left it in the service in these pieces.
-    pub pieces: Vec<Blob>,
+    /// If it still is what a worker sent in these.
+    pub pieces: Option<Arc<Pieces>>,
 }
 impl Stage {
     /// For collecting a result. Nothing is left in the build's folders.
@@ -246,22 +247,25 @@ impl Stage {
     pub fn items(&self, names: &[String]) -> Result<Vec<Item>> {
         let item = |name: &String| {
             let (contents, mode) = self.describe(name)?;
+            let held = self.held.get(name).map(|h| &h.finished);
+            let pieces = self.pieces.get(name);
             Ok(Item {
                 name: name.clone(),
                 mode,
                 contents,
                 path: self.source(name)?,
-                pieces: self.pieces.get(name).cloned().unwrap_or_default(),
+                pieces: pieces.filter(|p| held.is_some_and(|h| p.are(h))).cloned(),
             })
         };
         names.iter().map(item).collect()
     }
     /// What keeping the held files costs.
     pub fn weight(&self) -> Weight {
-        let files = || self.held.values();
+        let (files, pieces) = (|| self.held.values(), || self.pieces.values());
         Weight {
-            files: files().count() as u64,
-            bytes: files().map(|h| h.finished.len()).sum(),
+            files: files().count() as u64 + pieces().map(|p| p.count()).sum::<u64>(),
+            bytes: files().map(|h| h.finished.len()).sum::<u64>()
+                + pieces().map(|p| p.size()).sum::<u64>(),
             free: files().next().map_or(0, |h| free(&h.file)),
         }
     }

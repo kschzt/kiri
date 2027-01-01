@@ -1,12 +1,13 @@
 //! Running a command and handing its outcome to Cargo.
 use super::{
     kinds::{doctest, launcher},
+    pieces::Pieces,
     remote,
     rustc::operand,
     state::Left,
     toolchain::executable,
 };
-use crate::{process::Process, Blob};
+use crate::process::Process;
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
@@ -19,7 +20,10 @@ use std::{
     panic::resume_unwind,
     path::{Path, PathBuf},
     process::{self, Command, ExitStatus, Stdio},
-    sync::mpsc::{channel, RecvTimeoutError},
+    sync::{
+        mpsc::{channel, RecvTimeoutError},
+        Arc,
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -217,7 +221,7 @@ pub struct Run {
     /// What it left there for a later one.
     pub left: Option<Box<Left>>,
     /// See `stage::Item`.
-    pub pieces: BTreeMap<String, Vec<Blob>>,
+    pub pieces: BTreeMap<String, Arc<Pieces>>,
 }
 /// What a run took, and what it left for a later one.
 #[derive(Clone, Default, Serialize, Deserialize)]

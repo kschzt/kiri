@@ -7,7 +7,8 @@ use crate::{
         executor::{Request, Run},
         files::{library_files, wait_for_writers},
         kinds::compile::{clippy_files, Link},
-        linker, pieces,
+        linker,
+        pieces::{self, Pieces},
         rustc::{codegen, Unit},
         services::Services,
         state::{Left, Plan, LIST},
@@ -190,10 +191,13 @@ impl Compile<'_> {
         for (from, to) in copies {
             fs::copy(from, to)?;
         }
+        let here = |pieces: &[String]| -> Vec<_> {
+            let here = pieces.iter().map(|p| made.path().join(p));
+            here.collect()
+        };
         for (n, pieces) in &split {
-            let pieces = pieces.iter().map(|p| made.path().join(p)).collect();
             let mut to = fs::File::create(made.path().join(n))?;
-            pieces::unpack(pieces, |from| Ok(io::copy(from, &mut to).map(drop)?))?;
+            pieces::unpack(here(pieces), |from| Ok(io::copy(from, &mut to).map(drop)?))?;
         }
         if let Some(link) = self.link {
             fs::copy(made.path().join(LINKED), &link.list)?;
@@ -220,8 +224,10 @@ impl Compile<'_> {
         client.add("fetch", began.elapsed());
         errand.facts["state"] = json!(plan.map(Plan::event));
         let split = split.iter().map(|(n, pieces)| {
-            let pieces = pieces.iter().map(|p| done.output(p));
-            Ok(((*n).to_owned(), pieces.collect::<Result<_>>()?))
+            let there = pieces.iter().map(|p| done.output(p));
+            let there = there.collect::<Result<_>>()?;
+            let pieces = Pieces::new(there, &here(pieces), &u.out.join(n))?;
+            Ok(((*n).to_owned(), Arc::new(pieces)))
         });
         let run = Run {
             left,

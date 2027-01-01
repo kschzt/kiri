@@ -3,7 +3,8 @@ use super::{
     early::Asks,
     executor::when_idle,
     limit::{self, Filed},
-    pieces, remote,
+    pieces::{self, Pieces},
+    remote,
     services::{ci, folder},
     space::{fits, made},
     stage::Item,
@@ -1021,16 +1022,22 @@ impl Store {
     }
     /// If the store has the pieces of this file, store the list of them.
     async fn list(&self, i: &Item, dir: &Path) -> Result<Option<InPieces>> {
-        let all: BTreeSet<_> = i.pieces.iter().cloned().collect();
-        if all.is_empty() || !self.gone(&all).await?.is_empty() {
+        let Some(pieces) = i.pieces.as_ref().map(|p| &p.there) else {
+            return Ok(None);
+        };
+        if !self
+            .gone(&pieces.iter().cloned().collect())
+            .await?
+            .is_empty()
+        {
             return Ok(None);
         }
-        let pieces = (0..).zip(&i.pieces);
-        let pieces = pieces.map(|(n, b)| Member::stored(format!("{n}.zst"), b));
+        let members = (0..).zip(pieces);
+        let members = members.map(|(n, b)| Member::stored(format!("{n}.zst"), b));
         let (key, none) = (in_pieces(&i.contents)?, Streams::default());
-        let list = self.publish_with(&key, &[], pieces.collect(), &none, dir);
+        let list = self.publish_with(&key, &[], members.collect(), &none, dir);
         let list = list.await?;
-        Ok(Some(InPieces::new((list.entry, list.record), &i.pieces)))
+        Ok(Some(InPieces::new((list.entry, list.record), pieces)))
     }
     /// The same with `more` files, which were stored before.
     pub async fn publish_with(
@@ -1056,10 +1063,11 @@ impl Store {
     ) -> Result<Stored> {
         let entry = entry(key)?;
         let copies = tempfile::tempdir_in(dir)?;
-        let items = items.into_iter();
-        let mut objects: BTreeMap<_, _> = items
-            .map(|i| (i.contents.clone(), i.path.clone()))
-            .collect();
+        let (mut objects, mut pieces) = (BTreeMap::new(), BTreeMap::new());
+        for i in items {
+            objects.insert(i.contents.clone(), i.path.clone());
+            pieces.extend(i.pieces.as_deref().map(|p| (&i.contents, p)));
+        }
         let mut add = |bytes: &[u8]| -> Result<Blob> {
             let b = Blob::bytes(bytes);
             let f = copies.path().join(name(&b));
@@ -1081,7 +1089,7 @@ impl Store {
             in_pieces: Packed::new(),
         };
         match self {
-            Self::Directory(d) => when_idle(|| keep(d, &entry, &manifest, &objects)),
+            Self::Directory(d) => when_idle(|| keep(d, &entry, &manifest, &objects, &pieces)),
             Self::Remote(r) => {
                 r.publish_files(&entry, &manifest, objects, took, copies.path())
                     .await
@@ -1131,7 +1139,13 @@ pub fn needs(d: &Path, name: &OsStr) -> Result<Vec<PathBuf>> {
 /// Atomic, and the last writer wins. Contents are checked when read, so an entry damaged by
 /// a crash is made again, and so is an object that something wrote into while it was packed.
 /// Making its digest here too would take a quarter more time.
-fn keep(d: &Path, entry: &Blob, manifest: &Blob, objects: &BTreeMap<Blob, PathBuf>) -> Result<()> {
+fn keep(
+    d: &Path,
+    entry: &Blob,
+    manifest: &Blob,
+    objects: &BTreeMap<Blob, PathBuf>,
+    pieces: &BTreeMap<&Blob, &Pieces>,
+) -> Result<()> {
     for (b, f) in objects {
         if holds(d, b) {
             continue;
@@ -1147,6 +1161,8 @@ fn keep(d: &Path, entry: &Blob, manifest: &Blob, objects: &BTreeMap<Blob, PathBu
         let mut made = tempfile::NamedTempFile::new_in(d.join("objects"))?;
         if packed {
             io::copy(&mut File::open(f)?, &mut made)?;
+        } else if let Some(pieces) = pieces.get(b) {
+            pieces.join(made.as_file_mut())?;
         } else {
             zstd::stream::copy_encode(File::open(f)?, &mut made, 1)?;
         }
@@ -1211,7 +1227,7 @@ fn sorted(v: &impl Serialize) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::worker::space::Space;
+    use crate::worker::{digest::STEP, space::Space, stage::Stage};
     use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
     use std::{
         net::{TcpListener, TcpStream},
@@ -1268,7 +1284,7 @@ mod tests {
                 mode: 0o644,
                 contents: Blob::bytes(text.as_bytes()),
                 path,
-                pieces: vec![],
+                pieces: None,
             };
             store
                 .publish(key, &[item], &Streams::default(), None, dir)
@@ -1287,6 +1303,49 @@ mod tests {
         let texts = store.texts(&keys, dir).await?;
         let texts: Vec<_> = texts.into_iter().map(Result::ok).collect();
         assert_eq!(texts, [Some(b"a".to_vec()), None, None, None]);
+        Ok(())
+    }
+    /// Several packed streams one after the other are one. Anything else than the file that the
+    /// pieces were is packed again.
+    #[tokio::test]
+    async fn a_folder_gets_the_pieces_of_a_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dir = dir.path();
+        let store = Store::new(&format!("file://{}/store", dir.display()), "").await?;
+        let file = dir.join("program");
+        let (mut there, mut here) = (vec![], vec![]);
+        for n in ["one", "two", "three"] {
+            // Not as Kiri packs, so that they can be told from that.
+            let packed = zstd::encode_all(n.as_bytes(), 19)?;
+            there.push(Blob::bytes(&packed));
+            here.push(dir.join(n));
+            fs::write(dir.join(n), packed)?;
+        }
+        fs::write(&file, "onetwothree")?;
+        let pieces = Arc::new(Pieces::new(there, &here, &file)?);
+        let parts: Vec<_> = here.iter().map(fs::read).collect::<io::Result<_>>()?;
+        here.iter().try_for_each(fs::remove_file)?;
+        for changed in [false, true] {
+            if changed {
+                sleep(STEP);
+                fs::write(&file, "another one")?;
+            }
+            let text = fs::read(&file)?;
+            let mut stage = Stage::new(&Space::new(dir)?)?;
+            stage.hold("program", &file)?;
+            stage.pieces.insert("program".into(), pieces.clone());
+            let items = stage.items(&["program".into()])?;
+            let (contents, key) = (&items[0].contents, Blob::bytes(&text));
+            assert_eq!(*contents, key);
+            store
+                .publish(&key, &items, &Streams::default(), None, dir)
+                .await?;
+            let kept = fs::read(object(&dir.join("store"), contents))?;
+            assert_eq!(kept == parts.concat(), !changed);
+            let to = dir.join("back");
+            assert!(store.fetch_early(&[(key, to.clone())].into()).await?);
+            assert_eq!(fs::read(&to)?, text);
+        }
         Ok(())
     }
     /// It takes connections and never answers.
@@ -1380,7 +1439,7 @@ mod tests {
                 mode: 0o600,
                 contents: Blob::bytes(good),
                 path: dir.path().join(n),
-                pieces: vec![],
+                pieces: None,
             })
         };
         let items: Vec<_> = names.iter().zip(&good).map(item).collect::<Result<_>>()?;
@@ -1431,7 +1490,7 @@ mod tests {
                 mode: 0o600,
                 contents: Blob::bytes(&packed),
                 path: made.path().into(),
-                pieces: vec![],
+                pieces: None,
             };
             let (key, none) = (Blob::bytes(&[copied.into()]), Streams::default());
             let items = [item];
