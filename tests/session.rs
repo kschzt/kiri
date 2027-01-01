@@ -1436,6 +1436,8 @@ fn a_store_that_hangs_during_the_hint_costs_seconds() {
         "{said:?}"
     );
     assert!(m.b.count("library_store_error") > 0);
+    // The first that waits finds it out for all. It is not a line that is too slow for one.
+    assert_eq!(m.b.count("library_skipped"), 0);
     assert!(m.made() == made);
 }
 /// The store has everything. On a slow line one library would come later than it is compiled.

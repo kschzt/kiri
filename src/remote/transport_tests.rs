@@ -310,7 +310,16 @@ async fn a_server_that_hangs_is_given_up_and_a_busy_one_is_not() -> Result<()> {
 #[tokio::test(start_paused = true)]
 async fn an_answer_may_be_late_while_something_moves() -> Result<()> {
     let late = SILENT * 5;
-    for (moves, sends) in [(true, false), (false, false), (false, true)] {
+    let short = Some(SILENT / 30);
+    let cases = [
+        (true, false, None),
+        (false, false, None),
+        (false, true, None),
+        // That it hangs is for all to know, also from a command that is done sooner.
+        (false, false, short),
+        (false, true, short),
+    ];
+    for (moves, sends, without) in cases {
         let peer = Peer {
             late: BTreeMap::from([(GET, late)]),
             lookup_error: Some(Status::not_found("")),
@@ -327,7 +336,7 @@ async fn an_answer_may_be_late_while_something_moves() -> Result<()> {
         let recipe = Blob::bytes(b"recipe");
         let began = tokio::time::Instant::now();
         let answer = tokio::select! {
-            answer = remote.answer(remote.lookup(&recipe), || None) => answer,
+            answer = remote.answer(remote.lookup(&recipe), || without) => answer,
             () = line => unreachable!(),
         };
         let took = began.elapsed();
@@ -344,10 +353,15 @@ async fn an_answer_may_be_late_while_something_moves() -> Result<()> {
     Ok(())
 }
 
-/// A server can answer others and not this one.
+/// A server can answer others and not this one, or the line is full of what another build gets.
 #[tokio::test(start_paused = true)]
 async fn a_question_takes_no_longer_than_the_command_unless_that_is_short() -> Result<()> {
-    for (without, limit) in [(SILENT / 30, SILENT), (SILENT * 2, SILENT * 2)] {
+    // How often something moves does not matter.
+    for (without, limit, often) in [
+        (SILENT / 30, SILENT, LOOK),
+        (SILENT * 2, SILENT * 2, LOOK),
+        (SILENT / 30, SILENT, SILENT / 2),
+    ] {
         let peer = Peer {
             late: BTreeMap::from([(GET, SILENT * 50)]),
             ..Peer::default()
@@ -355,7 +369,7 @@ async fn a_question_takes_no_longer_than_the_command_unless_that_is_short() -> R
         let (remote, _) = client(peer, true);
         let line = async {
             loop {
-                tokio::time::sleep(LOOK).await;
+                tokio::time::sleep(often).await;
                 remote.moved.fetch_add(1, Relaxed);
             }
         };
@@ -367,8 +381,51 @@ async fn a_question_takes_no_longer_than_the_command_unless_that_is_short() -> R
         };
         assert!(answer.unwrap_err().is::<Slower>());
         let took = began.elapsed();
-        assert!(took >= limit && took < limit + LOOK * 3, "{took:?}");
+        assert!(took >= limit && took < limit + often + LOOK * 3, "{took:?}");
         assert!(!remote.hangs.load(Relaxed));
+    }
+    Ok(())
+}
+
+/// Here the command has asked for something large. Its questions are answered.
+#[tokio::test(start_paused = true)]
+async fn contents_that_never_come_are_slow_only_if_others_come() -> Result<()> {
+    let large = Blob {
+        size: 100 << 20,
+        ..Blob::bytes(b"large")
+    };
+    let mine = || BTreeMap::from([(large.clone(), large.size)]);
+    for came in [0, 50 << 20] {
+        for moves in [false, true] {
+            let (remote, _) = client(Peer::default(), true);
+            let fetch = async {
+                let _call = remote.start(STREAM_GET);
+                let coming = remote.pace.fetch(&large);
+                for _ in 0..10 {
+                    tokio::time::sleep(LOOK).await;
+                    coming.came(came / 10);
+                    remote.moved.fetch_add(came / 10, Relaxed);
+                }
+                std::future::pending::<Result<()>>().await
+            };
+            let others = async {
+                loop {
+                    tokio::time::sleep(LOOK).await;
+                    remote.moved.fetch_add(moves.into(), Relaxed);
+                }
+            };
+            let without = || Some(SILENT);
+            let began = tokio::time::Instant::now();
+            let e = tokio::select! {
+                e = remote.unless_silent(remote.unless_slower(fetch, mine, without)) => e.unwrap_err(),
+                () = others => unreachable!(),
+            };
+            let took = began.elapsed();
+            assert_eq!(e.is::<Slower>(), moves, "{came} {took:?}");
+            assert_eq!(e.is::<Unreachable>(), !moves);
+            assert_eq!(remote.hangs.load(Relaxed), !moves);
+            assert!(took < SILENT * 2, "{took:?}");
+        }
     }
     Ok(())
 }

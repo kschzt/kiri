@@ -7,7 +7,7 @@ use std::{
     fmt,
     future::Future,
     pin::pin,
-    sync::{Arc, Mutex},
+    sync::{atomic::Ordering::Relaxed, Arc, Mutex},
     time::Duration,
 };
 use tokio::time::{timeout, Instant};
@@ -128,7 +128,8 @@ impl Drop for Coming {
 impl Remote {
     /// Do `f`, which fetches `mine`, unless a command that takes `without` is done sooner. Asked
     /// before it begins and while it goes on: others may come, or be done, and what the command
-    /// takes can become known.
+    /// takes can become known. Not while nothing moves on the line: whether the server hangs is
+    /// then to be seen first, and for all.
     pub async fn unless_slower<T>(
         &self,
         f: impl Future<Output = Result<T>>,
@@ -136,8 +137,10 @@ impl Remote {
         without: impl Fn() -> Option<Duration>,
     ) -> Result<T> {
         let mut f = pin!(f);
+        let mut moved = None;
         loop {
-            if let Some(without) = without() {
+            let before = moved.replace(self.moved.load(Relaxed));
+            if let (Some(without), true) = (without(), moved != before) {
                 self.pace.check(&mine(), without)?;
             }
             if let Ok(done) = timeout(LOOK, &mut f).await {
