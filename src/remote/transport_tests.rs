@@ -167,6 +167,19 @@ async fn dispatch(
     peer.sending.fetch_sub(sends, Relaxed);
     Ok(reply)
 }
+/// The same on a line that has just brought so many bytes a second.
+pub(crate) async fn with_line(contents: impl IntoIterator<Item = Vec<u8>>, speed: u64) -> Remote {
+    let remote = with(contents);
+    let other = Blob {
+        hash: Blob::bytes(b"other").hash,
+        size: 1 << 40,
+    };
+    let coming = remote.pace.fetch(&other);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    coming.came(speed);
+    drop(coming);
+    remote
+}
 /// A server that has these, and never ends a read of anything else.
 pub(crate) fn with(objects: impl IntoIterator<Item = Vec<u8>>) -> Remote {
     let objects = objects.into_iter().map(|o| (Blob::bytes(&o).hash, o));

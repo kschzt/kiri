@@ -163,8 +163,57 @@ pub struct Asks<'a> {
     early: &'a Early,
     command: Option<&'a Blob>,
     may_skip: bool,
+    /// Of the result that it fetches.
+    rest: Option<&'a Rest<'a>>,
 }
-impl Asks<'_> {
+impl<'a> Asks<'a> {
+    /// What this command will ask for, with the pieces that the last build found in `lists`. Nobody
+    /// waits for any of it if the command gives up, also before it asks for the first.
+    pub fn rest(
+        &self,
+        db: &Store,
+        objects: &BTreeMap<Blob, PathBuf>,
+        lists: &[Blob],
+    ) -> Option<Rest<'a>> {
+        let found = self.early.found(db)?;
+        let lists = found
+            .hint
+            .results
+            .iter()
+            .filter(|r| lists.contains(&r.entry));
+        let pieces = lists.flat_map(|r| &r.contents);
+        let all = objects.keys().chain(pieces).cloned().collect();
+        Some(Rest(found, Mutex::new(all)))
+    }
+    /// The same command, which now fetches that.
+    pub fn with<'b>(&self, rest: Option<&'b Rest<'b>>) -> Asks<'b>
+    where
+        'a: 'b,
+    {
+        Asks { rest, ..*self }
+    }
+    /// Put those of `objects` in place that are here or just come, and return the others.
+    pub async fn take<'b>(
+        &self,
+        db: &Store,
+        objects: &'b BTreeMap<Blob, PathBuf>,
+    ) -> Cow<'b, BTreeMap<Blob, PathBuf>> {
+        let Some(found) = self.found(db) else {
+            return Cow::Borrowed(objects);
+        };
+        let mut others = BTreeMap::new();
+        let mine = Rest(found, Mutex::new(objects.keys().cloned().collect()));
+        if let Some(rest) = self.rest {
+            rest.1.lock().unwrap().retain(|b| !objects.contains_key(b));
+        }
+        for (b, to) in objects {
+            mine.1.lock().unwrap().remove(b);
+            if !self.early.put(found, b, to).await {
+                others.insert(b.clone(), to.clone());
+            }
+        }
+        Cow::Owned(others)
+    }
     /// How long the command takes if it runs here. The hint can come after it began to ask, and
     /// without one the store says it with the result.
     pub fn without(&self) -> Option<Duration> {
@@ -439,25 +488,6 @@ impl Early {
         let found = self.found(db).filter(|f| f.server)?;
         found.records.get(entry).cloned()
     }
-    /// Put those of `objects` in place that are here or just come, and return the others.
-    pub async fn take<'a>(
-        &self,
-        db: &Store,
-        objects: &'a BTreeMap<Blob, PathBuf>,
-    ) -> Cow<'a, BTreeMap<Blob, PathBuf>> {
-        let Some(found) = self.found(db) else {
-            return Cow::Borrowed(objects);
-        };
-        let mut others = BTreeMap::new();
-        let mut rest = Rest(found, objects.keys().collect());
-        for (b, to) in objects {
-            rest.1.remove(b);
-            if !self.put(found, b, to).await {
-                others.insert(b.clone(), to.clone());
-            }
-        }
-        Cow::Owned(others)
-    }
     async fn put(&self, found: &Found, b: &Blob, to: &Path) -> bool {
         let Some(unit) = found.of.get(b).map(|n| &found.units[*n]) else {
             return false;
@@ -522,6 +552,7 @@ impl Early {
             early: self,
             command,
             may_skip,
+            rest: None,
         }
     }
     /// How long it ran, without the time before its turn.
@@ -687,10 +718,10 @@ impl Early {
     }
 }
 /// What a command has not come to yet. If it gives up, it asks for none of that either.
-struct Rest<'a>(&'a Found, BTreeSet<&'a Blob>);
+pub struct Rest<'a>(&'a Found, Mutex<BTreeSet<Blob>>);
 impl Drop for Rest<'_> {
     fn drop(&mut self) {
-        for b in &self.1 {
+        for b in self.1.get_mut().unwrap().iter() {
             self.0.asked(b);
         }
     }
@@ -770,7 +801,13 @@ impl Found {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::transport_tests::with;
+    use crate::{
+        remote::{
+            pace::Slower,
+            transport_tests::{with, with_line},
+        },
+        worker::{pieces::LARGE, store},
+    };
     use tokio::task::yield_now;
 
     fn content(n: u8) -> Vec<u8> {
@@ -790,6 +827,9 @@ mod tests {
             results: results.iter().map(led).collect(),
             ..Hint::default()
         };
+        early(dir, hint)
+    }
+    fn early(dir: &Path, hint: Hint) -> Result<(&'static Early, &'static Found)> {
         let found = Found::new(true, hint, &Digests::new(None), &Space::new(dir)?)?;
         let early: &Early = Box::leak(Box::new(Early {
             key: Blob::bytes(b"request"),
@@ -806,6 +846,16 @@ mod tests {
     fn all_are(found: &Found, contents: &[&Blob], step: Step) -> bool {
         let is = |b: &&Blob| *found.units[found.of[*b]].step.borrow() == step;
         contents.iter().all(is)
+    }
+
+    async fn until(found: &Found, contents: &[&Blob], step: Step) -> Result<()> {
+        // This limit is only for a test that fails.
+        let began = std::time::Instant::now();
+        while !all_are(found, contents, step) {
+            ensure!(began.elapsed() < SOON * 60, "never");
+            yield_now().await;
+        }
+        Ok(())
     }
 
     #[test]
@@ -865,32 +915,81 @@ mod tests {
         let db = Arc::new(Store::Remote(Arc::new(with([3, 4].map(content)))));
         let dir = tempfile::tempdir()?;
         let (early, found) = hinted(dir.path(), &[[&a, &b], [&next, &last]])?;
-        // This limit is only for a test that fails.
-        let began = std::time::Instant::now();
-        let until = async |contents: &[&Blob], step| {
-            while !all_are(found, contents, step) {
-                ensure!(began.elapsed() < SOON * 60, "never");
-                yield_now().await;
-            }
-            Ok(())
-        };
         let fetched = tokio::spawn({
             let db = db.clone();
             async move { early.fetch_units(&db, found).await }
         });
-        until(&[&a, &b], Step::Comes).await?;
+        until(found, &[&a, &b], Step::Comes).await?;
 
         // The command waits for one of them, and gives up before it comes to the other.
         let objects = [&a, &b].map(|b| (b.clone(), dir.path().join(&b.hash)));
         let objects = objects.into();
-        let mut take = Box::pin(early.take(&db, &objects));
+        let asks = early.asks(None, true);
+        let mut take = Box::pin(asks.take(&db, &objects));
         assert!(futures_util::poll!(&mut take).is_pending());
         assert!(all_are(found, &[&a, &b], Step::Comes));
         drop(take);
         early.skip();
-        until(&[&a, &b], Step::Not).await?;
-        until(&[&next, &last], Step::Here).await?;
+        until(found, &[&a, &b], Step::Not).await?;
+        until(found, &[&next, &last], Step::Here).await?;
         assert!(!*early.slow.borrow());
+        fetched.await?
+    }
+    /// It sees before it has asked for anything of its result that the line is too slow.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_comes_for_a_command_that_gives_up_at_once() -> Result<()> {
+        let [small, list, piece, next, last] = [1, 2, 3, 4, 5].map(|n| Blob::bytes(&content(n)));
+        let program = Blob {
+            size: LARGE,
+            ..Blob::bytes(b"program")
+        };
+        let (key, command) = (Blob::bytes(b"key"), Blob::bytes(b"command"));
+        let entry = store::entry(&key)?;
+        let file = |name, contents| json!({"name":name,"mode":0o644,"contents":contents});
+        let files = [file("lib", &small), file("program", &program)];
+        let record = json!({"action":entry,"stdout":small,"stderr":small,"files":files});
+        // This server has nothing small.
+        let mut record = serde_json::to_vec(&record)?;
+        record.resize(600 << 10, b' ');
+        let led = |entry: &Blob, record: &Blob, contents: &[&Blob]| Led {
+            entry: entry.clone(),
+            record: record.clone(),
+            contents: contents.iter().copied().cloned().collect(),
+            times: 1,
+            files: vec![],
+            results: vec![],
+        };
+        let text = Blob::bytes(&record);
+        let pieces = store::entry(&store::in_pieces(&program)?)?;
+        let hint = Hint {
+            results: vec![
+                led(&entry, &text, &[&text, &small]),
+                led(&pieces, &list, &[&list, &piece]),
+                led(&next, &next, &[&next, &last]),
+            ],
+            files: vec![],
+            took: vec![(command.clone(), 100)],
+        };
+        // The server never ends what the command needs.
+        let remote = with_line([record, content(4), content(5)], 1 << 20).await;
+        let db = Arc::new(Store::Remote(Arc::new(remote)));
+        let dir = tempfile::tempdir()?;
+        let (early, found) = early(dir.path(), hint)?;
+        let fetched = tokio::spawn({
+            let db = db.clone();
+            async move { early.fetch_units(&db, found).await }
+        });
+        until(found, &[&small, &list], Step::Comes).await?;
+
+        let names = ["lib", "program"].map(String::from);
+        let asks = early.asks(Some(&command), true);
+        let to = tempfile::tempdir()?;
+        let gives_up = db.restore(&key, &names, |_| false, to.path(), Some(asks));
+        assert!(gives_up.await.is_err_and(|e| e.is::<Slower>()));
+        early.skip();
+        until(found, &[&small, &list], Step::Not).await?;
+        until(found, &[&next, &last], Step::Here).await?;
+        assert_eq!(found.left.lock().unwrap()[&piece], 0);
         fetched.await?
     }
     #[tokio::test]
@@ -904,13 +1003,11 @@ mod tests {
             let db = db.clone();
             async move { early.fetch_units(&db, found).await }
         });
-        while !all_are(found, &[&a], Step::Comes) {
-            yield_now().await;
-        }
+        until(found, &[&a], Step::Comes).await?;
         let began = std::time::Instant::now();
         let objects = [(a.clone(), dir.path().join("there"))].into();
         for _ in 0..2 {
-            assert_eq!(early.take(&db, &objects).await.len(), 1);
+            assert_eq!(early.asks(None, true).take(&db, &objects).await.len(), 1);
         }
         assert!(began.elapsed() < SOON * 3 / 2, "{:?}", began.elapsed());
         // And it takes no more room on the line.

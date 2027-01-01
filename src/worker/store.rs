@@ -372,7 +372,7 @@ fn piece(b: &Blob) -> String {
     format!("{}.zst", name(b))
 }
 /// The key of the list for a file.
-fn in_pieces(whole: &Blob) -> Result<Blob> {
+pub(super) fn in_pieces(whole: &Blob) -> Result<Blob> {
     Blob::of(&("kiri/pieces/1", whole))
 }
 /// What a store has under one key.
@@ -820,6 +820,12 @@ impl Store {
         for b in [&r.stdout, &r.stderr] {
             objects.entry(b.clone()).or_insert(at(b));
         }
+        let large = objects.keys().filter(|b| self.may_split(b));
+        let lists = large.map(|b| entry(&in_pieces(b)?));
+        let lists: Vec<_> = lists.collect::<Result<_>>()?;
+        // It may give up before it has begun.
+        let rest = early.and_then(|e| e.rest(self, &objects, &lists));
+        let early = early.map(|e| e.with(rest.as_ref()));
         let packed = Mutex::new(Packed::new());
         let fetch = self.fetch_all(&objects, other.path(), early, &packed);
         let there = match (self, early) {
