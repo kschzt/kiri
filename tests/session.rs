@@ -1678,6 +1678,41 @@ fn a_command_does_not_wait_for_what_it_makes_sooner() {
     m.shelf.lock().unwrap().held = large_files;
     assert_eq!((m.build().0, m.b.count("library_skipped")), (2, 1));
 }
+/// Each run of it would give other files, and all that is built on them a new key.
+#[test]
+fn what_a_build_script_made_is_waited_for() {
+    let m = Machines::new();
+    // To write this takes much less time than to fetch it, and nothing makes it smaller.
+    let script = "use std::{env, fs, path::Path, time::SystemTime};
+        fn main() {
+            println!(\"cargo:rerun-if-changed=build.rs\");
+            let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos() as u64 | 1;
+            let out = env::var(\"OUT_DIR\").unwrap();
+            fs::write(Path::new(&out).join(\"now\"), now.to_string()).unwrap();
+            let mut n = now;
+            let bytes = (0..1 << 20).flat_map(|_| {
+                (n ^= n << 13, n ^= n >> 7, n ^= n << 17);
+                n.to_le_bytes()
+            });
+            fs::write(Path::new(&out).join(\"bytes\"), bytes.collect::<Vec<_>>()).unwrap();
+        }";
+    write(&m.b.app.join("leaf/build.rs"), script);
+    write(
+        &m.b.app.join("leaf/src/lib.rs"),
+        "pub const VALUE: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/now\"));",
+    );
+    m.build();
+    let made = m.made();
+    // About 2 MB a second.
+    m.shelf.lock().unwrap().pause = Duration::from_millis(30);
+    let (_, _, said) = m.build();
+    assert!(said.is_empty(), "{said:?}");
+    assert_eq!(m.b.count("script_hit"), 1);
+    for other in ["script_published", "library_miss", "library_store_error"] {
+        assert_eq!(m.b.count(other), 0, "{other}");
+    }
+    assert!(m.made() == made);
+}
 /// It may not be there, also if to make it was quicker than to wait for the answer.
 #[test]
 fn what_nobody_has_is_stored_after_a_question_that_was_given_up() {

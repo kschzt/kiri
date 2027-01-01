@@ -142,7 +142,7 @@ pub fn begin(services: &'static Services, request: &Blob) {
 #[derive(Clone, Copy)]
 pub struct Asks<'a> {
     early: &'a Early,
-    command: &'a Blob,
+    command: Option<&'a Blob>,
     may_skip: bool,
 }
 impl Asks<'_> {
@@ -151,7 +151,7 @@ impl Asks<'_> {
         let found = self.found.get().filter(|_| self.may_skip)?;
         found
             .took
-            .get(self.command)
+            .get(self.command?)
             .copied()
             .map(Duration::from_millis)
     }
@@ -471,9 +471,11 @@ impl Early {
         let missing = objects.iter().filter(|(b, to)| !to.exists() && !here(b));
         missing.map(|(b, _)| (b.clone(), b.size)).collect()
     }
-    pub fn asks<'a>(&'a self, command: &'a Blob, may_skip: bool) -> Asks<'a> {
-        let mut used = self.used.lock().unwrap();
-        used.took.entry(command.clone()).or_default();
+    pub fn asks<'a>(&'a self, command: Option<&'a Blob>, may_skip: bool) -> Asks<'a> {
+        if let Some(command) = command {
+            let mut used = self.used.lock().unwrap();
+            used.took.entry(command.clone()).or_default();
+        }
         Asks {
             early: self,
             command,

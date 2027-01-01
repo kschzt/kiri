@@ -143,6 +143,11 @@ impl Action for Script {
     fn command(&self) -> Result<Blob> {
         self.places.key(&("script", &self.given.cwd, &self.out))
     }
+    /// Another run can write something else, such as the commit or the time, and all that is
+    /// built on it would get new keys.
+    fn timed(&self) -> Option<Blob> {
+        None
+    }
     fn key(&self, selector: &Blob, d: &Declared, after: Option<&()>) -> Result<(Blob, Seen)> {
         let mut found = Vec::new();
         if d.files.is_empty() && d.env.is_empty() && !self.fixed(&self.given.cwd) {
