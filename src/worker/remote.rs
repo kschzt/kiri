@@ -100,7 +100,9 @@ pub fn on_worker() -> io::Result<i32> {
         return hold(&fs::read(&args[1])?).map(|()| 0);
     }
     if args[0] == OWN {
-        return own(&fs::read(&args[1])?).map(|()| 0);
+        return own(&fs::read(&args[1])?)
+            .map(|()| 0)
+            .map_err(io::Error::other);
     }
     let to = Path::new("/").join(OUT);
     let done = match args[0].to_str() {
@@ -147,41 +149,56 @@ fn pack(args: &[OsString], to: &Path) -> Result<()> {
 /// `list` has a mode, a time and a path for each, folders after what is in them. A service gives
 /// all files the same mode, and may share them with other actions. So each of these becomes one
 /// of its own.
-fn own(list: &[u8]) -> io::Result<()> {
-    let bad = || io::Error::other("the list of files is not whole");
-    for line in list.split(|b| *b == 0).filter(|l| !l.is_empty()) {
-        let mut parts = line.splitn(4, |b| *b == b' ');
-        let mut number = |base| {
-            let part = std::str::from_utf8(parts.next()?).ok()?;
-            u64::from_str_radix(part, base).ok()
+fn own(list: &[u8]) -> Result<()> {
+    let all = list.split(|b| *b == 0).filter(|l| !l.is_empty());
+    let all: Vec<_> = all.map(Own::new).collect::<Result<_>>()?;
+    // A folder gets its time when nothing in it changes any more.
+    let (folders, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|o| o.kind.is_dir());
+    each(0..others.len(), |n| others[n].make())?;
+    folders.iter().try_for_each(Own::make)
+}
+struct Own<'a> {
+    path: &'a Path,
+    kind: fs::FileType,
+    mode: u32,
+    time: libc::timespec,
+}
+impl<'a> Own<'a> {
+    fn new(line: &'a [u8]) -> Result<Self> {
+        let parts = Vec::from_iter(line.splitn(4, |b| *b == b' '));
+        let [mode, s, ns, path] = parts[..] else {
+            bail!("the list of files is not whole");
         };
-        let all = (number(8), number(10), number(10));
-        let (Some(mode), Some(s), Some(ns)) = all else {
-            return Err(bad());
-        };
-        let path = Path::new(OsStr::from_bytes(parts.next().ok_or_else(bad)?));
-        let kind = fs::symlink_metadata(path)?.file_type();
-        if kind.is_file() {
-            let new = path.with_file_name(".kiri-own");
+        let path = Path::new(OsStr::from_bytes(path));
+        Ok(Self {
+            path,
+            kind: fs::symlink_metadata(path)?.file_type(),
+            mode: u32::from_str_radix(std::str::from_utf8(mode)?, 8)?,
+            time: libc::timespec {
+                tv_sec: std::str::from_utf8(s)?.parse()?,
+                tv_nsec: std::str::from_utf8(ns)?.parse()?,
+            },
+        })
+    }
+    fn make(&self) -> Result<()> {
+        if self.kind.is_file() {
+            let mut from = fs::File::open(self.path)?;
+            // Not renamed over the old one: ext4 then writes the new one to the disk at once.
+            fs::remove_file(self.path)?;
             // Not `fs::copy`, which takes the mode along.
-            io::copy(&mut fs::File::open(path)?, &mut fs::File::create(&new)?)?;
-            fs::rename(&new, path)?;
+            io::copy(&mut from, &mut fs::File::create_new(self.path)?)?;
         }
-        if !kind.is_symlink() {
-            fs::set_permissions(path, fs::Permissions::from_mode(mode as u32))?;
+        if !self.kind.is_symlink() {
+            fs::set_permissions(self.path, fs::Permissions::from_mode(self.mode))?;
         }
-        let name = CString::new(path.as_os_str().as_bytes())?;
-        let time = libc::timespec {
-            tv_sec: s as _,
-            tv_nsec: ns as _,
-        };
+        let name = CString::new(self.path.as_os_str().as_bytes())?;
         let (at, link) = (libc::AT_FDCWD, libc::AT_SYMLINK_NOFOLLOW);
         // Safety: the name ends with a zero, and there are two times.
-        if unsafe { libc::utimensat(at, name.as_ptr(), [time; 2].as_ptr(), link) } != 0 {
-            return Err(io::Error::last_os_error());
+        if unsafe { libc::utimensat(at, name.as_ptr(), [self.time; 2].as_ptr(), link) } != 0 {
+            return Err(io::Error::last_os_error().into());
         }
+        Ok(())
     }
-    Ok(())
 }
 /// A service may share a file with other actions, and the user that has it here can change its mode
 /// and then the file, for all of them. So each of these, and of those for Kiri itself, becomes one
@@ -1320,6 +1337,45 @@ mod tests {
         let expected = all(&["etc", "usr/lib", "usr/local/share"]);
         assert_eq!(closed(&sent, &tops), expected);
         assert_eq!(closed(&sent, &[top.clone()].into()), BTreeSet::new());
+    }
+    #[test]
+    fn each_file_that_a_command_may_change_becomes_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().canonicalize().unwrap();
+        let (shared, dir) = (top.join("shared"), top.join("dir"));
+        fs::write(&shared, "same").unwrap();
+        fs::create_dir(&dir).unwrap();
+        // Two files of an action that the service has once.
+        let files = [dir.join("a"), dir.join("b")];
+        for f in &files {
+            fs::hard_link(&shared, f).unwrap();
+        }
+        let links = [dir.join("file"), top.join("link")];
+        std::os::unix::fs::symlink("a", &links[0]).unwrap();
+        std::os::unix::fs::symlink("dir", &links[1]).unwrap();
+        let line = |mode, s, p: &Path| format!("{mode:o} {s} 7 {}\0", p.display());
+        let list = [
+            line(0o777, 4, &links[1]),
+            line(0o777, 3, &links[0]),
+            line(0o640, 2, &files[1]),
+            line(0o755, 1, &files[0]),
+            line(0o750, 5, &dir),
+        ];
+        own(list.concat().as_bytes()).unwrap();
+        let is = |p: &Path| {
+            let m = fs::symlink_metadata(p).unwrap();
+            (m.permissions().mode() & 0o7777, modified(&m))
+        };
+        assert_eq!(is(&files[0]), (0o755, (1, 7)));
+        assert_eq!(is(&files[1]), (0o640, (2, 7)));
+        assert_eq!(is(&dir), (0o750, (5, 7)));
+        assert_eq!((is(&links[0]).1, is(&links[1]).1), ((3, 7), (4, 7)));
+        assert_eq!(fs::read_link(&links[0]).unwrap(), Path::new("a"));
+        fs::write(&files[0], "other").unwrap();
+        let all = [&shared, &files[0], &files[1]].map(|p| fs::read_to_string(p).unwrap());
+        assert_eq!(all, ["same", "other", "same"]);
+        // Nothing starts with a part of them.
+        assert!(own(line(0o644, 1, &dir.join("gone")).as_bytes()).is_err());
     }
     #[test]
     fn one_killed_run_says_nothing_about_workers_that_did_their_work() {
