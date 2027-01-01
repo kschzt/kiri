@@ -537,7 +537,8 @@ impl Remote {
                 return done;
             }
             let moved = self.moved.load(Relaxed);
-            if moved != last.1 || self.in_flight.load(Relaxed) == 0 {
+            let moves = moved != last.1 || self.in_flight.load(Relaxed) == 0;
+            if moves {
                 last = (now(), moved);
             }
             let (silent, sends) = (now() - last.0, self.writing.load(Relaxed) > 0);
@@ -548,8 +549,9 @@ impl Remote {
             ensure!(!sends || silent < confirm, Unreachable);
             ensure!(!self.hangs.load(Relaxed), Unreachable);
             let waits = now() - began;
+            // A line on which nothing moves is not slow: the server hangs, or soon moves it.
             ensure!(
-                waits < SILENT || without().is_none_or(|w| waits < w),
+                !moves || waits < SILENT || without().is_none_or(|w| waits < w),
                 Slower { rest: None }
             );
         }
