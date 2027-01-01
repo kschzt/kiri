@@ -305,8 +305,18 @@ impl Early {
             let wanted = unit.contents.iter().filter(|b| left[b] > 0);
             wanted.map(|b| (b.clone(), self.at(b))).collect()
         };
+        // All who would have used it have asked, and one has given up.
+        let over = async {
+            let mut news = self.news.subscribe();
+            let nobody = || {
+                let left = found.left.lock().unwrap();
+                unit.contents.iter().all(|b| left[b] == 0)
+            };
+            while !nobody() && news.changed().await.is_ok() {}
+        };
         let useless = async {
-            self.useless(News::Skipped).await;
+            select(pin!(self.useless(News::Skipped)), pin!(over)).await;
+            // Who waits now still gets it.
             unit.step.closed().await;
         };
         let there = match select(pin!(db.fetch_early(&wanted)), pin!(useless)).await {

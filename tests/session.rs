@@ -1505,7 +1505,10 @@ fn the_hint_goes_on_after_one_result_was_not_worth_the_wait() {
         }
         skipped += 1;
         assert_eq!((hits, m.b.count("library_skipped")), (2, 1));
+        // That of the next one, and not all of this one.
         assert!(early > 10 << 20, "{early}");
+        let unused = all.last().unwrap()["early_unused"].as_u64().unwrap();
+        assert!(unused < 20 << 20, "{unused}");
     }
     assert_eq!(skipped, 1);
 }
