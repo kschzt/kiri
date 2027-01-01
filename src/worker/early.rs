@@ -8,7 +8,7 @@ use super::{
     services::Services,
     space::{Space, Taken},
     stage::Item,
-    store::{Store, Stored, Tier},
+    store::{InPieces, Store, Stored, Tier},
 };
 use crate::{
     remote::{Unreachable, MAX_BATCH, MOST, SMALL},
@@ -44,7 +44,7 @@ const AT_ONCE: usize = 24;
 /// asks for it itself.
 const SOON: Duration = Duration::from_secs(1);
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Hint {
     /// What was fetched or stored, in this order.
@@ -55,7 +55,7 @@ struct Hint {
     took: Vec<(Blob, u64)>,
 }
 /// What is stored under one key, or under a selector.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Led {
     entry: Blob,
@@ -76,6 +76,25 @@ impl Hint {
             BTreeMap::from_iter(led.map(|r| (r.entry.clone(), r.record.clone())))
         };
         all(self) == all(other)
+    }
+    /// This hint for a server that has `files` in pieces. The list of the pieces is a result too,
+    /// made of the one that has the file.
+    fn in_pieces(&self, files: &BTreeMap<Blob, InPieces>) -> Self {
+        let (mut new, mut lists) = (self.clone(), vec![]);
+        for (n, r) in new.results.iter_mut().enumerate() {
+            for (_, p) in files.iter().filter(|(b, _)| r.contents.remove(b)) {
+                lists.push(Led {
+                    entry: p.list.0.clone(),
+                    record: p.list.1.clone(),
+                    contents: p.contents.iter().cloned().collect(),
+                    times: r.times,
+                    files: vec![],
+                    results: vec![n],
+                });
+            }
+        }
+        new.results.extend(lists);
+        new
     }
     /// For each result, whether this build can ask for it. Not if a file that it was made of has
     /// changed, and then for nothing that was made of it either. Only what is the same is worth
@@ -195,6 +214,8 @@ struct Used {
     results: BTreeMap<Blob, Led>,
     order: Vec<Blob>,
     made_of: BTreeMap<Blob, MadeOf>,
+    /// What a server has in pieces.
+    in_pieces: BTreeMap<Blob, InPieces>,
     /// None: it did not run.
     took: BTreeMap<Blob, Option<u64>>,
 }
@@ -531,11 +552,15 @@ impl Early {
     pub fn made_of(&self, entry: Blob, of: MadeOf) {
         self.used.lock().unwrap().made_of.insert(entry, of);
     }
-    pub fn stored(&self, new: &Stored) {
+    pub fn in_pieces(&self, files: BTreeMap<Blob, InPieces>) {
+        self.used.lock().unwrap().in_pieces.extend(files);
+    }
+    pub fn stored(&self, new: Stored) {
         // Perhaps a copy of what a command has just used.
-        self.note(&new.entry, &new.record, new.contents.clone(), |before| {
+        self.note(&new.entry, &new.record, new.contents, |before| {
             before.max(1)
         });
+        self.in_pieces(new.in_pieces);
     }
     /// For the event of the session: how many bytes were fetched before anybody asked, and how
     /// many of them nobody asked for.
@@ -596,20 +621,28 @@ impl Early {
             files,
             took: took.collect(),
         };
-        let same = self.found.get().filter(|f| f.hint.same(&hint));
-        // What came from a server is in the local store by now, so that needs the hint too.
-        let has = |db: &Store| same.is_some_and(|f| db.is_server() || !f.server);
-        let text = zstd::encode_all(&*serde_json::to_vec(&hint)?, 3)?;
-        let path = self.dir.join("hint");
-        fs::write(&path, &text)?;
-        let item = Item {
-            name: "hint".into(),
-            mode: 0o644,
-            contents: Blob::bytes(&text),
-            path,
-        };
+        if hint.results.is_empty() {
+            return Ok(());
+        }
         let send = async |db: &Store| {
-            if !has(db) {
+            let hint = match db.is_server() {
+                true => &hint.in_pieces(&used.in_pieces),
+                // A folder has all files whole.
+                false => &hint,
+            };
+            let same = self.found.get().filter(|f| f.hint.same(hint));
+            // What came from a server is in the local store by now, so that needs the hint too.
+            if !same.is_some_and(|f| db.is_server() || !f.server) {
+                let text = zstd::encode_all(&*serde_json::to_vec(hint)?, 3)?;
+                let path = self.dir.join("hint");
+                fs::write(&path, &text)?;
+                let item = Item {
+                    name: "hint".into(),
+                    mode: 0o644,
+                    contents: Blob::bytes(&text),
+                    path,
+                    pieces: vec![],
+                };
                 db.publish(
                     &self.key,
                     std::slice::from_ref(&item),
@@ -621,9 +654,6 @@ impl Early {
             }
             db.used(&self.key)
         };
-        if hint.results.is_empty() {
-            return Ok(());
-        }
         services.stores.everywhere(send, |_, _| ())
     }
 }
@@ -749,6 +779,54 @@ mod tests {
         contents.iter().all(is)
     }
 
+    #[test]
+    fn the_list_of_a_program_in_pieces_goes_with_the_result_that_has_it() -> Result<()> {
+        let [record, program, other, entry, list, piece, file] =
+            [1, 2, 3, 4, 5, 6, 7].map(|n| Blob::bytes(&[n]));
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("main.rs");
+        fs::write(&source, [7])?;
+        let hint = Hint {
+            results: vec![Led {
+                entry: Blob::bytes(b"key"),
+                record: record.clone(),
+                contents: [&record, &program, &other].map(Blob::clone).into(),
+                times: 2,
+                files: vec![0],
+                results: vec![],
+            }],
+            files: vec![(source.to_str().unwrap().into(), begin_of(&file).into())],
+            took: vec![],
+        };
+        let pieces = InPieces {
+            list: (entry.clone(), list.clone()),
+            contents: vec![list.clone(), piece.clone()],
+        };
+        let new = hint.in_pieces(&[(program.clone(), pieces)].into());
+        assert!(!new.same(&hint));
+        let found = |h: &Hint| {
+            Found::new(
+                true,
+                h.clone(),
+                &Digests::new(None),
+                &Space::new(dir.path())?,
+            )
+        };
+        let all = |f: Found| f.times.into_iter().collect::<BTreeMap<_, _>>();
+        let some = |b: &[&Blob]| {
+            b.iter()
+                .map(|b| (Blob::clone(b), 2))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let there = found(&new)?;
+        assert_eq!(there.records.get(&entry), Some(&list));
+        assert_eq!(all(there), some(&[&record, &other, &list, &piece]));
+        assert_eq!(all(found(&hint)?), some(&[&record, &program, &other]));
+        // An edit: nothing of it is worth the line.
+        fs::write(&source, [8])?;
+        assert_eq!(all(found(&new)?), some(&[]));
+        Ok(())
+    }
     /// No time passes here: a transfer that hangs has a thread that waits for it, and then the
     /// clock stands still. So nothing is slow.
     #[tokio::test(start_paused = true)]

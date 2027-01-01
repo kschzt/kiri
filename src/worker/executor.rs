@@ -6,7 +6,7 @@ use super::{
     state::Left,
     toolchain::executable,
 };
-use crate::process::Process;
+use crate::{process::Process, Blob};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
@@ -216,6 +216,8 @@ pub struct Run {
     pub cost: Option<Cost>,
     /// What it left there for a later one.
     pub left: Option<Box<Left>>,
+    /// See `stage::Item`.
+    pub pieces: BTreeMap<String, Vec<Blob>>,
 }
 /// What a run took, and what it left for a later one.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -296,6 +298,7 @@ pub fn local(request: &Request, mut ready: impl FnMut(&[u8])) -> io::Result<Run>
             lock,
         }),
         left: None,
+        pieces: BTreeMap::new(),
         printed: true,
     })
 }

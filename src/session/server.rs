@@ -26,7 +26,7 @@ use crate::{
     Blob,
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File},
     io,
@@ -594,6 +594,7 @@ impl Host for Asker<'_> {
                         stderr,
                         cost,
                         left: None,
+                        pieces: BTreeMap::new(),
                         printed: true,
                     });
                 }

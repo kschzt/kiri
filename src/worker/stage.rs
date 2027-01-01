@@ -29,6 +29,8 @@ pub struct Stage {
     held: BTreeMap<String, Arc<Held>>,
     /// Digests that were already made, and of held files what the file looked like then.
     known: Mutex<BTreeMap<String, (Blob, Option<Stamp>)>>,
+    /// See `Item::pieces`.
+    pub pieces: BTreeMap<String, Vec<Blob>>,
     space: Option<Arc<Space>>,
     /// For what is a copy here.
     copies: Mutex<Vec<Taken>>,
@@ -39,6 +41,8 @@ pub struct Item {
     pub mode: u32,
     pub contents: Blob,
     pub path: PathBuf,
+    /// The worker that made it has left it in the service in these pieces.
+    pub pieces: Vec<Blob>,
 }
 impl Stage {
     /// For collecting a result. Nothing is left in the build's folders.
@@ -60,6 +64,7 @@ impl Stage {
             dir,
             held,
             known: Mutex::default(),
+            pieces: BTreeMap::new(),
             space: None,
             copies: Mutex::default(),
         }
@@ -246,6 +251,7 @@ impl Stage {
                 mode,
                 contents,
                 path: self.source(name)?,
+                pieces: self.pieces.get(name).cloned().unwrap_or_default(),
             })
         };
         names.iter().map(item).collect()

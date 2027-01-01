@@ -130,14 +130,14 @@ Cargo starts rustdoc itself too, and rustdoc starts the compiler of its own tool
 
 | File | Owns |
 |---|---|
-| `store.rs` | the local store, which is compressed, and the shared one; the entry format, time limits, going on without a store that does not answer |
+| `store.rs` | the local store, which is compressed, and the shared one; the entry format, and the list of pieces for a large program, time limits, going on without a store that does not answer |
 | `early.rs` | the hint: what the last build used, of what it was made and how long it took, fetching what this source can still use, and who may wait for it |
 | `limit.rs` | the size of Kiri's own local store, and what is deleted first |
 | `digest.rs` | the memory of file digests, and `key`, which makes the hash of a key's parts |
 | `why.rs` | the last inputs of each command in a folder, only to say why it ran |
 | `places.rs` | the folders that differ between checkouts: their symbols in keys, and which results depend on them |
 | `state.rs` | rustc's incremental state: choosing the nearest one and filling an empty folder before a compile, storing it after one, here and on a worker |
-| `pieces.rs` | packing state in pieces of 32 MB, several at a time |
+| `pieces.rs` | packing state, and large programs on a worker, in pieces of 32 MB, several at a time |
 | `events.rs` | the metrics file, and one `kiri:` line per session |
 | `queue.rs` | the results that are not stored yet, and whether anyone compiles |
 | `space.rs` | the files that Kiri makes itself before it stores them, and the space they may take |

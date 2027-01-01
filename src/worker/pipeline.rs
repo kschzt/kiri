@@ -258,6 +258,7 @@ pub fn run<A: Action>(
         let (selector, before, start) = ready?;
         let mut stage = Stage::new(&services.space)?;
         let (read, after) = action.collect(start, &run, &mut stage)?;
+        stage.pieces.clone_from(&run.pieces);
         anyhow::Ok(Upload::Ran(Ran {
             services,
             action: Arc::clone(&action),
@@ -872,7 +873,11 @@ impl<'a> Parcel<'a> {
     async fn publish(&self, services: &Services, db: &Store) -> Result<()> {
         let (selector, key, group) = self.keys;
         let early = services.early.get();
-        let stored = |new: Stored| early.iter().for_each(|e| e.stored(&new));
+        let stored = |new: Stored| {
+            if let Some(early) = early {
+                early.stored(new)
+            }
+        };
         db.file(group, key, selector, 0)?;
         let (digests, newest) = (&services.digests, ("list/1", selector));
         let seen = digests.recall::<Time>(&newest);

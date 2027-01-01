@@ -732,6 +732,46 @@ fn main() {
         assert there == {'too long': [], 'killed': [False], None: [True]}[how], (x, there, reasons(rows))
         assert ('plain' in crates(rows, 'library_remote_declined')) == (how == 'too long'), reasons(rows)
 
+    # A large program stays in the pieces in which a worker left it, and is not sent again. If they are damaged or lost,
+    # it is built again, and then stored whole.
+    at, build = project('pieces', {'user': ()})
+    (at / 'user/src').mkdir()
+    for how in ('piece damaged', 'piece lost', 'list damaged') if kept_in else ():
+        # The same contents would have the same pieces, and one of those is damaged.
+        (at / 'user/src/data').write_bytes(os.urandom(40 << 20))
+        ws.write('../pieces/user/src/main.rs', 'static DATA: &[u8] = include_bytes!("data");\n'
+                 f'fn main() {{ println!("{{}}", DATA[std::env::args().count()..].len()); }} // {uuid.uuid4()}\n#[used]\nstatic NEW: [u8; 36] = *b"{uuid.uuid4()}";\n')
+        said, rows = build(True)
+        assert crates(rows, 'library_remote') == {'user'}, reasons(rows)
+        program = (ws.root / 'target/debug/user').read_bytes()
+        kept = {f: f.read_bytes() for f in filter(Path.is_file, Path(kept_in[0], 'with').rglob('*'))}
+        digest = hashlib.sha256(program).hexdigest()
+        assert not [f for f in kept if digest in f.name], how
+        parts = [program[n:n + (32 << 20)] for n in range(0, len(program), 32 << 20)]
+        def is_piece(data):
+            return len(data) > 1 << 20 and data.startswith(b'\x28\xb5\x2f\xfd') and subprocess.run(['zstd', '-dcq'], input=data, stdout=subprocess.PIPE, check=True).stdout in parts
+        pieces = [f for f, data in kept.items() if is_piece(data)]
+        names = [re.search('[0-9a-f]{64}', f.name)[0].encode() for f in pieces]
+        lists = [f for f, data in kept.items() if data.startswith(b'{') and all(n in data for n in names)]
+        assert pieces and lists, (how, pieces, lists)
+        def another(hit, **more):
+            got, rows = build(False, XDG_CACHE_HOME=str(ws.top / uuid.uuid4().hex), **more)
+            there = crates(rows, 'library_hit') == {'user'}
+            assert got == said and there == hit, (how, hit, got, said, reasons(rows))
+            assert (ws.root / 'target/debug/user').read_bytes() == program, how
+            return [(r['early_bytes'], r['early_unused']) for r in rows if r['phase'] == 'session']
+        another(True)
+        # The hint names the pieces, so the next build fetches them before the program is asked for.
+        another(True, kiri=worker.with_name('kiri'))
+        early = another(True, kiri=worker.with_name('kiri'))
+        size = sum({f.name.split('-')[0]: len(kept[f]) for f in pieces}.values())
+        assert len(early) == 1 and early[0][0] >= size and not early[0][1], (early, size)
+        for f in lists if how == 'list damaged' else [p for p in pieces if names[0].decode() in p.name]:
+            f.chmod(0o600)
+            f.unlink() if how == 'piece lost' else f.write_bytes(b'damaged')
+        for hit in False, True:
+            another(hit)
+
     # State that makes rustc crash is replaced, so also an edit that is nearest to it goes on from another one. Here a
     # macro crashes if the state has code of the first version.
     at, build = project('crashes', {'mac': (), 'user': ('mac',)})
