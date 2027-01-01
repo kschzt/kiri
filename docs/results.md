@@ -504,20 +504,23 @@ After these edits the hint had read 564 of 1,975 MB for nothing in nativelink, a
 
 ## A slow line to the store
 
-31 December 2026. A command no longer waits for a result that it [makes sooner](architecture.md#the-hint). Before is [`db8bfdd6`](https://github.com/kschzt/kiri/commit/db8bfdd6), with the hint and without this. ripgrep in a new target folder with `CI` set, 265 MB uncompressed from a NativeLink server 20 ms away. x86-64, 24 threads, a machine that others used too. Five rounds, the versions in turn, median with the fastest and the slowest.
+31 December 2026 and 1 January 2027. A command no longer waits for a result that it [makes sooner](architecture.md#the-hint). Before is [`db8bfdd6`](https://github.com/kschzt/kiri/commit/db8bfdd6), with the hint and without this. ripgrep in a new target folder with `CI` set, 265 MB uncompressed from a NativeLink server 20 ms away. x86-64, 24 threads, a machine that others used too. Three to five rounds, the versions in turn, median with the fastest and the slowest. At 5 and 10 MB/s the builds of before and of plain Cargo are from another day than those of now.
 
 | | Before | Now | Plain Cargo |
 |---|---:|---:|---:|
-| 5 MB/s, same source | 45.0 s (33.1–47.1) | **7.5 s** (6.2–10.6) | 5.7 s (4.5–6.7) |
-| 5 MB/s, edit | 36.1 s (29.4–43.5) | **8.1 s** (7.3–10.4) | 4.8 s (4.3–7.4) |
-| 10 MB/s, same source | 27.6 s (26.8–27.8) | **6.6 s** (6.0–7.3) | 4.3 s (4.3–4.6) |
-| 10 MB/s, edit | 22.9 s (19.0–24.2) | **6.7 s** (6.4–9.8) | 4.4 s (4.3–7.6) |
-| 40 MB/s, same source | 6.9 s (6.9–6.9) | 6.8 s (5.7–7.3) | 4.6 s (4.3–4.8) |
-| 40 MB/s, edit | 8.4 s (8.3–8.5) | 7.5 s (6.5–7.9) | 4.6 s (4.3–4.8) |
+| 5 MB/s, same source | 45.0 s (33.1–47.1) | **7.6 s** (7.3–7.7) | 5.7 s (4.5–6.7) |
+| 5 MB/s, edit | 36.1 s (29.4–43.5) | **8.4 s** (8.0–9.1) | 4.8 s (4.3–7.4) |
+| 10 MB/s, same source | 27.6 s (26.8–27.8) | **8.2 s** (6.7–12.1) | 4.3 s (4.3–4.6) |
+| 10 MB/s, edit | 22.9 s (19.0–24.2) | **7.5 s** (7.3–12.1) | 4.4 s (4.3–7.6) |
+| 40 MB/s, same source | 6.9 s (6.9–7.0) | 6.9 s (6.3–7.3) | 4.6 s (4.3–4.8) |
+| 40 MB/s, edit | 8.3 s (8.0–8.7) | **7.6 s** (7.4–7.8) | 4.6 s (4.3–4.8) |
+| 80 MB/s, same source | 3.7 s (3.6–3.7) | 3.6 s (3.4–3.8) | |
 
-**Kiri still loses here,** by 2 to 3 s in each row. A build begins to fetch before it can know the speed of the line, and every command still asks the store first.
+**Kiri still loses to Cargo on a slow line,** by 2 to 4 s up to 40 MB/s. A build begins to fetch before it can know the speed of the line, and every command still asks the store first.
 
-**The time of a compile comes from an earlier build,** which can have run on another machine. The same with all those times wrong, three rounds:
+**On a quick line nothing changes.** nativelink (`-p nativelink --bin nativelink`, without debug information) from a server 20 ms away over about 420 MB/s, four rounds: the same source 5.5 s (5.5–5.6) before and 5.5 s (5.5–5.6) now, an edit 16.4 s (16.3–21.9) and 16.3 s (16.2–16.5).
+
+**The time of a compile comes from an earlier build,** which can have run on another machine. The same with all those times wrong, three rounds, a day earlier and before the last two changes to how the hint gives way:
 
 | | Right | Three times too long | A third |
 |---|---:|---:|---:|
