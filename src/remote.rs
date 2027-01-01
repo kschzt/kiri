@@ -548,17 +548,18 @@ impl Remote {
         let mut f = pin!(f);
         let now = tokio::time::Instant::now;
         let began = now();
-        let mut last = (now(), self.moved.all());
+        let (mut silent, mut before) = (Duration::ZERO, self.moved.all());
         loop {
             if let Ok(done) = tokio::time::timeout(LOOK, &mut f).await {
                 return done;
             }
             let moved = self.moved.all();
-            let moves = moved != last.1 || self.in_flight.load(Relaxed) == 0;
-            if moves {
-                last = (now(), moved);
-            }
-            let (silent, sends) = (now() - last.0, self.writing.load(Relaxed) > 0);
+            let moves = moved != before || self.in_flight.load(Relaxed) == 0;
+            // Each look counts the same, however late it is: while this machine stands still, nobody
+            // sees what the server sends.
+            silent = if moves { Duration::ZERO } else { silent + LOOK };
+            before = moved;
+            let sends = self.writing.load(Relaxed) > 0;
             if silent >= if sends { CONFIRM } else { SILENT } {
                 self.hangs.store(true, Relaxed);
             }

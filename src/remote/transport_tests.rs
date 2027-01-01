@@ -306,6 +306,24 @@ async fn a_server_that_hangs_is_given_up_and_a_busy_one_is_not() -> Result<()> {
     Ok(())
 }
 
+/// A machine with too much to do does not see what the server sends.
+#[tokio::test(start_paused = true)]
+async fn a_server_does_not_hang_while_this_machine_stands_still() -> Result<()> {
+    let (remote, _) = client(Peer::default(), true);
+    let _asks = remote.start(GET);
+    let mut waits = std::pin::pin!(remote.unless_silent(std::future::pending::<Result<()>>()));
+    for _ in 0..3 {
+        assert!(futures_util::poll!(&mut waits).is_pending());
+        tokio::time::advance(SILENT * 2).await;
+    }
+    assert!(futures_util::poll!(&mut waits).is_pending());
+    // Now it looks, and nothing comes.
+    let began = tokio::time::Instant::now();
+    assert!(waits.await.unwrap_err().is::<Unreachable>());
+    assert!(began.elapsed() > SILENT / 2, "{:?}", began.elapsed());
+    Ok(())
+}
+
 /// However long it takes: contents that Kiri fetches itself can be before it on the line.
 #[tokio::test(start_paused = true)]
 async fn an_answer_may_be_late_while_something_moves() -> Result<()> {
