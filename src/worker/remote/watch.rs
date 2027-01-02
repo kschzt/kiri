@@ -913,7 +913,9 @@ fn sorted(pid: i32, at: u64, count: usize, order: &HashMap<OsString, usize>) -> 
 fn orders(list: &Path) -> Orders {
     let list = fs::read(list).unwrap_or_default();
     let name = |n: &[u8]| OsString::from_vec(n.into());
-    let folders = list.split(|b| *b == b'\n').map(|f| f.split(|b| *b == 0));
+    // Without a list there is one empty line.
+    let lines = list.split(|b| *b == b'\n').filter(|l| !l.is_empty());
+    let folders = lines.map(|f| f.split(|b| *b == 0));
     folders
         .filter_map(|mut f| Some((name(f.next()?), f.map(name).zip(0..).collect())))
         .collect()
@@ -1353,6 +1355,17 @@ const _: () = assert!(size_of::<Stopped>() == 88);
 mod tests {
     use super::*;
 
+    #[test]
+    fn without_a_list_there_are_no_folders() {
+        let top = tempfile::tempdir().unwrap();
+        let list = top.path().join("list");
+        assert!(orders(&list).is_empty());
+        fs::write(&list, "").unwrap();
+        assert!(orders(&list).is_empty());
+        fs::write(&list, "/a\0one\0two\n/b\0three\n").unwrap();
+        let all = orders(&list);
+        assert!(all.len() == 2 && all[OsStr::new("/a")][OsStr::new("two")] == 1);
+    }
     #[test]
     fn a_name_that_is_only_there_is_known_by_its_folder() {
         let top = tempfile::tempdir().unwrap();
