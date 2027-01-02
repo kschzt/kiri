@@ -5,8 +5,8 @@
 //! done, so that the lists have what is there and what is not. A call that nobody here
 //! knows is listed too: then the answer may be another one than on the user's machine.
 use super::{
-    differs, listing, shown, ALL, ASKED, ASKS, CHANGED, CODE, GONE, HEARD, LISTED, LOOKED, MADE,
-    PRELOAD, SEEN, STARTED, STRANGE, TAKES, TOOK, TRIED, UNHEARD,
+    differs, listing, shown, ALL, ASKED, ASKS, CHANGED, CODE, ENDED, GONE, HEARD, LISTED, LOOKED,
+    MADE, PRELOAD, SEEN, STARTED, STRANGE, TAKES, TOOK, TRIED, UNHEARD,
 };
 use crate::worker::{
     asked::{self, loader, Listener, ENVIRONMENT, EVERY, STEP, TRAP, WANTED},
@@ -63,6 +63,7 @@ pub fn run(args: &[OsString]) -> io::Result<i32> {
     let mut seen = Seen {
         first: fs::canonicalize(program).unwrap_or_default().into(),
         orders: orders(super::ORDER.as_ref()),
+        there: orders(super::THERE.as_ref()),
         machine: fs::read(super::MACHINE).ok(),
         groups: fs::read(super::GROUPS).ok(),
         disk: fs::read(super::DISK).ok(),
@@ -139,6 +140,9 @@ pub fn run(args: &[OsString]) -> io::Result<i32> {
     }
     if seen.all {
         part(ALL, &mut [OsString::from("1")].iter())?;
+    }
+    if seen.ended {
+        part(ENDED, &mut [OsString::from("1")].iter())?;
     }
     file.flush()?;
     if packs {
@@ -217,7 +221,13 @@ struct Seen {
     takes: BTreeSet<OsString>,
     libraries: HashMap<OsString, bool>,
     /// The names in folders with their place on the user's machine.
-    orders: HashMap<OsString, HashMap<OsString, usize>>,
+    orders: Orders,
+    /// The same for folders that it has looked into, with all names that are there.
+    there: Orders,
+    /// When it first looked for one of those that is not here.
+    vain: Option<Instant>,
+    /// It was not worth going on.
+    ended: bool,
     /// What `uname` says on the user's machine, if that was sent.
     machine: Option<Vec<u8>>,
     /// What `statfs` says of OUT_DIR there, likewise.
@@ -762,6 +772,9 @@ impl Seen {
             let to = behind(Path::new(&path));
             self.looked.extend(to.into_iter().map(Into::into));
         }
+        if self.vain.is_none() && is_only_there(&self.there, &path) {
+            self.vain = Some(Instant::now());
+        }
         self.looked.insert(path);
     }
     /// Whether it is in OUT_DIR, whose disk the user's machine told. Then that is the answer.
@@ -893,7 +906,21 @@ fn sorted(pid: i32, at: u64, count: usize, order: &HashMap<OsString, usize>) -> 
     memory.write_all_at(&new, at).ok()
 }
 /// For each folder that is named in this file, the names after it in their order.
-fn orders(list: &Path) -> HashMap<OsString, HashMap<OsString, usize>> {
+type Orders = HashMap<OsString, HashMap<OsString, usize>>;
+/// Whether `there` has something at this path that is not here, or in this folder if the path ends
+/// with a slash. Without the folder around it nobody here knows.
+fn is_only_there(there: &Orders, path: &OsStr) -> bool {
+    let names = |d: &Path| there.get(fs::canonicalize(d).ok()?.as_os_str());
+    let at = Path::new(path);
+    if path.as_bytes().ends_with(b"/") {
+        return names(at).is_some_and(|all| all.keys().any(|n| !exists(at.join(n))));
+    }
+    let (Some(dir), Some(name)) = (at.parent(), at.file_name()) else {
+        return false;
+    };
+    !exists(at) && names(dir).is_some_and(|all| all.contains_key(name))
+}
+fn orders(list: &Path) -> Orders {
     let list = fs::read(list).unwrap_or_default();
     let name = |n: &[u8]| OsString::from_vec(n.into());
     let folders = list.split(|b| *b == b'\n').map(|f| f.split(|b| *b == 0));
@@ -1018,6 +1045,7 @@ fn watch(command: &[OsString], expanded: &OsStr, seen: &mut Seen) -> io::Result<
     drop(go);
     watched?;
     let (mut alive, mut ended) = (BTreeSet::new(), None);
+    let began = Instant::now();
     loop {
         // Cargo goes on when nobody can write to it any more. Who runs on after that writes to
         // OUT_DIR at any time, and ends with this process here.
@@ -1048,6 +1076,12 @@ fn watch(command: &[OsString], expanded: &OsStr, seen: &mut Seen) -> io::Result<
         let mut go_on = (libc::PTRACE_CONT, 0);
         if event == libc::PTRACE_EVENT_SECCOMP {
             seen.call(pid);
+            // It goes on for as long as it took until then, to tell what else is missing. All that
+            // it started ends with this process here.
+            if seen.vain.is_some_and(|at| at.elapsed() >= at - began) {
+                seen.ended = true;
+                return Ok(1);
+            }
             if !expanded.is_empty() && seen.changed.contains_key(expanded) {
                 // From here on it is rustc itself that reads variables, for the linker.
                 let _ = open_environment(pid);
@@ -1311,3 +1345,31 @@ fn piece(pid: i32, mut at: u64) -> Option<(Vec<u8>, bool)> {
     Some((all, false))
 }
 const _: () = assert!(size_of::<Stopped>() == 88);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_that_is_only_there_is_known_by_its_folder() {
+        let top = tempfile::tempdir().unwrap();
+        let top = fs::canonicalize(top.path()).unwrap();
+        fs::create_dir(top.join("bin")).unwrap();
+        File::create(top.join("bin/here")).unwrap();
+        std::os::unix::fs::symlink("bin", top.join("link")).unwrap();
+        let names = |all: &[&str]| all.iter().map(|n| OsString::from(*n)).zip(0..).collect();
+        let there = Orders::from([
+            (top.clone().into(), names(&["bin", "link", "empty"])),
+            (top.join("bin").into(), names(&["here", "tool"])),
+        ]);
+        let only = |p: &str| is_only_there(&there, top.join(p).as_os_str());
+        assert!(only("bin/tool") && only("link/tool") && only("empty") && only("bin/"));
+        assert!(!only("bin/here") && !only("bin/other") && !only("bin"));
+        // The folder is there and not here: it can be empty, as `/usr/local/sbin` often is.
+        assert!(!only("empty/tool") && !only("empty/"));
+        assert!(!is_only_there(
+            &Orders::new(),
+            top.join("bin/tool").as_os_str()
+        ));
+    }
+}

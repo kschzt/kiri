@@ -1,7 +1,9 @@
 //! A build script on a worker, with the C compiles and other tools it starts.
 //!
 //! A script that does not find a tool or a header often goes on and builds something else, so a
-//! run counts only if the worker had all that the script looked for.
+//! run counts only if the worker had all that the script looked for. Until it does, a script can
+//! compile everything in vain, so a worker ends such a run soon after it has looked for what is only
+//! on this machine.
 use super::{
     listing, looked_for, needed, ordinary, quote, settings, shown, Errand, Order, Past, Told, DISK,
     GROUPS, JOBS, JOBSERVER, MACHINE, NEEDED,
@@ -135,6 +137,7 @@ impl Script<'_> {
             hears: true,
             any: true,
             foreign: true,
+            ends: true,
             state: None,
             dwo: None,
         };

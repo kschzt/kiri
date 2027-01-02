@@ -168,6 +168,34 @@ SCRIPTS = {
     'group': 'println!("cargo::warning={}", fs::read_to_string("/proc/self/cgroup").unwrap().trim().replace("\\n", "|"));',
     'names_it': 'println!("cargo::warning={}", said(Command::new("sh").args(["-c", "uname -a; id; cat /proc/version; grep MemTotal /proc/meminfo"])));',
     'lists': 'println!("cargo::warning={:?}", names("many"));\nprintln!("cargo::warning={}", said(Command::new("ls").args(["-U", "many"])));',
+    # It takes another way once it finds the first of two files, and then the second is missing: that run
+    # is ended, whatever it catches, writes and starts, and however it means to end.
+    'ends': '''
+        let names = fs::read_to_string("names").unwrap();
+        let mut names = names.lines();
+        let mut there = || Path::new(names.next().unwrap()).exists();
+        let first = there();
+        let second = first && there();
+        if first && !second {
+            extern "C" fn goes_on(_: i32) {}
+            extern "C" { fn signal(n: i32, f: extern "C" fn(i32)) -> usize; }
+            for n in [1, 2, 15] { unsafe { signal(n, goes_on) }; }
+            Command::new("sh").args(["-c", "while :; do [ -e /usr ]; echo x > $OUT_DIR/sc_child; done"]).spawn().unwrap();
+            for _ in 0..80 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                fs::write(out("sc_ends"), "wrong").unwrap();
+            }
+            std::process::exit(0);
+        }
+        fs::write(out("sc_ends"), "right").unwrap();
+        println!("cargo::warning={first} {second} {}", Path::new("/etc/os-release").exists());
+        println!("cargo::warning={}", Path::new(&env::var("HOME").unwrap()).join("nothing").exists());''',
+    # Here this folder can be empty, and then a worker does not have it. Nothing is missing.
+    'goes_on': '''
+        let first = fs::read_to_string("names").unwrap().lines().next().unwrap().to_owned();
+        let all = ["/usr/local", "/usr/local/sbin/sc_none", &first].map(|p| Path::new(p).exists());
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        println!("cargo::warning={all:?} {}", Path::new("/usr/local/sbin/sc_other").exists());''',
     'lists_more': 'fs::write(out("sc_names"), names("many").join(" ")).unwrap();',
 }
 MORE = {
@@ -186,6 +214,13 @@ HERE = {'chain', 'writes_above', 'writes_by_link', 'works', 'copies_system', 'le
 WRITTEN = {'writes_above': 'sc_above', 'writes_by_link': 'sc_by_link'}
 # With variables of the user that stay here.
 UNHEARD = {'chain', 'archives', 'installs', 'names_it', 'declares_it', 'asks_it', 'takes_all', 'shells', 'becomes', 'hears_tool', 'silent', 'probes', 'waits', 'finds'}
+# Two small files of the system that nothing else needs. Their folder is too large to go along with one.
+FOLDER = max((d for d in Path('/usr').glob('lib*/*-linux-gnu') if d.is_dir()), key=lambda d: len(os.listdir(d)), default=Path('/usr/lib64'))
+SPARE = [str(f) for f in sorted(FOLDER.iterdir()) if f.is_file() and not f.is_symlink() and f.stat().st_size < 100_000 and os.access(f, os.R_OK)
+         and not f.name.startswith(('lib', 'ld', 'crt', 'Scrt', 'Mcrt', 'gcrt', 'rcrt', 'grcrt'))]
+SPARE += [str(f) for f in sorted(FOLDER.glob('lib*.a')) if f.stat().st_size < 100_000]
+assert len(SPARE) > 2, FOLDER
+MORE |= {'ends/names': f'{SPARE[0]}\n{SPARE[1]}\n', 'goes_on/names': f'{SPARE[2]}\n'}
 FILES.clear()
 DEPENDS.clear()
 FILES['Cargo.toml'] = '[workspace]\nresolver = "2"\nmembers = ["*"]\nexclude = ["target", "odd", ".cargo", "m_broken"]\n'
@@ -270,6 +305,8 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
     tool('one')
     path = {'PATH': f'{sdk}:{top}/bin:/usr/bin:/bin'}
 
+    facts = {}
+
     def same(names, here, late=False, **more):
         """These build alike without Kiri, on workers and from the store. Scripts in `here` run here."""
         only, more = packages(names), path | more
@@ -287,6 +324,7 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
         assert declined == here, (declined ^ here, reasons(rows))
         told = {r['package']: r['reason'] for r in rows if r['phase'] == 'script_remote_declined'}
         rounds = {r['package']: r.get('rounds', r['remote_ms']) for r in rows if r['phase'] in ('script_remote', 'script_remote_declined')}
+        facts.update({r['package']: r for r in rows if r['phase'] == 'script_remote'})
         code, local_messages, _, rows = ws.build(remote=False, only=only, **more)
         assert code == 0 and set(local_messages) == set(messages) and outs(ws) == left, local_messages
         assert scripts(rows, 'script_hit') >= there, (there - scripts(rows, 'script_hit'), reasons(rows))
@@ -304,6 +342,17 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
     for folder in kept_in:
         assert not received(folder, {TOKEN}), 'the service has the private file'
     assert rounds['works'] < 8000, rounds
+    ends, goes_on = facts['ends'], facts['goes_on']
+    # Without an end, the second run takes 8 s.
+    assert (ends['rounds'], ends['ended']) == (3, 1) and ends['command_ms'] < 4000, ends
+    assert (goes_on['rounds'], goes_on['ended']) == (2, 0), goes_on
+    # Names of folders go only from what packages install, and only if a script has looked there.
+    for folder in kept_in:
+        lists = [f.read_bytes() for f in Path(folder).rglob('*') if f.is_file() and not f.is_symlink() and f.stat().st_size < 2_000_000]
+        told = {line.split(b'\0')[0] for text in lists if text[:1] == b'/' for line in text.split(b'\n') if b'\0' in line}
+        assert str(FOLDER).encode() in told, 'the names of this folder were not sent'
+        others = {d for d in told if not d.startswith((b'/usr', b'/lib')) and not d.startswith(bytes(ws.root))}
+        assert not others, others
     words = {'chain': 'it lacked files in ', 'writes_above': 'writes to', 'writes_by_link': 'writes to', 'works': '/proc/cpuinfo', 'copies_system': 'nobody may write', 'leaves': 'goes on', 'writes': 'writes to', 'closed': 'may not look', 'tuned': 'processor', 'tuned_by_file': 'processor',
              'host': '/proc/cpuinfo', 'first': '/comm', 'group': 'how much of the machine', 'lists_more': 'lists'}
     for name in HERE:

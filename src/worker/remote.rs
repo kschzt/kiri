@@ -268,18 +268,22 @@ const TRIED: &str = "tried";
 const ASKS: &str = "asks";
 const LISTED: &str = "listed";
 /// what the programs asked for that it started, those of them that nobody hears, and those that
-/// loaded a library which can take all variables; and whether it read all variables at once.
+/// loaded a library which can take all variables; whether it read all variables at once; and whether
+/// it was ended, as it had looked for something that is only on the user's machine.
 const HEARD: &str = "heard";
 const MADE: &str = "made";
 const TAKES: &str = "takes";
 const UNHEARD: &str = "unheard";
 const ALL: &str = "all";
+const ENDED: &str = "ended";
 /// The list for `own`.
 const FILES: &str = "/.kiri/files";
 /// The list for `hold`.
 const HELD: &str = "/.kiri/held";
 /// The names in folders in their order here, for `watch`.
 const ORDER: &str = "/.kiri/order";
+/// The names that are here in folders that the command has looked into, likewise.
+const THERE: &str = "/.kiri/there";
 /// The pieces of the state for `fill`.
 const STATE: &str = "/.kiri/state";
 /// What `uname` says here, for `watch`.
@@ -433,6 +437,7 @@ pub async fn ask(service: Arc<Remote>, pool: &Pool) -> Result<()> {
         hears: true,
         any: false,
         foreign: false,
+        ends: false,
         state: None,
         dwo: None,
     };
@@ -705,6 +710,8 @@ struct Errand<'a> {
     began: Instant,
     facts: Value,
     lacked: Vec<Vec<String>>,
+    /// Folders of the system that it has looked into.
+    into: BTreeSet<PathBuf>,
     tmp: TempDir,
 }
 /// How to start the command, and shell commands after it.
@@ -727,6 +734,8 @@ struct Order<'a> {
     /// Whether it starts a program that is no part of the system or the toolchain, as it does if it
     /// can start anything. That may write to what it was only meant to read.
     foreign: bool,
+    /// Whether to end a run once it has looked for what is only here.
+    ends: bool,
     /// The folder for rustc's state, and what to do with it.
     state: Option<(&'a Path, state::Plan)>,
     /// `Unit::dwo`.
@@ -760,6 +769,8 @@ struct Told {
     unheard: Vec<OsString>,
     takes: BTreeSet<OsString>,
     all: bool,
+    /// Then nothing that it did counts, whatever its code is.
+    ended: bool,
 }
 impl Told {
     fn new(seen: &[u8]) -> Result<Self> {
@@ -793,6 +804,7 @@ impl Told {
             unheard: part(UNHEARD).unwrap_or_default(),
             takes: part(TAKES)?.into_iter().collect(),
             all: part(ALL).is_ok(),
+            ended: part(ENDED).is_ok(),
         })
     }
 }
@@ -831,6 +843,7 @@ impl<'a> Errand<'a> {
             began: Instant::now(),
             facts: json!({}),
             lacked: vec![],
+            into: BTreeSet::new(),
             tmp: tempfile::tempdir()?,
         };
         if needed(services, &errand.tools).is_none() {
@@ -901,7 +914,7 @@ impl<'a> Errand<'a> {
     }
     async fn rounds(&mut self, order: &mut Order<'_>) -> Result<(Done, Told)> {
         let digests = &self.services.digests;
-        let (mut since, mut rounds) = (self.began, 0);
+        let (mut since, mut rounds, mut ended) = (self.began, 0, 0);
         self.bring(&self.past.needs.clone());
         loop {
             self.judged = false;
@@ -919,6 +932,15 @@ impl<'a> Errand<'a> {
                 self.tell(ORDER, script::order(&self.ordered))?;
                 self.tell(FILES, self.modes()?)?;
             }
+            if order.ends {
+                // Of another folder the worker has nothing, and cannot tell what is missing there.
+                let all = self.sent.all();
+                let into = self.into.iter().filter(|d| all.contains(d.as_path()));
+                let list = script::order(&into.cloned().collect());
+                self.tell(THERE, list)?;
+            } else {
+                self.extra.remove(Path::new(THERE));
+            }
             if order.foreign {
                 self.tell(HELD, self.held(order.any))?;
             }
@@ -933,7 +955,7 @@ impl<'a> Errand<'a> {
             }
             let size: u64 = inputs.local.keys().map(|b| b.size).sum();
             self.facts = json!({"inputs":self.sent.files.len(),"input_bytes":size,
-                "rounds":rounds + 1,"lacked":self.lacked});
+                "rounds":rounds + 1,"ended":ended,"lacked":self.lacked});
             order.hears = !self.unsent().is_empty();
             let script = script(&self.sent, &moves, &self.vars, &self.request.cwd, order)?;
             self.client.add("find", since.elapsed());
@@ -946,6 +968,7 @@ impl<'a> Errand<'a> {
             self.client.add("fetch", since.elapsed());
             since = Instant::now();
             self.client.add("command", told.took);
+            ended += u32::from(told.ended);
             // After errors in the source rustc ends with 1. What came from the store can make it crash.
             if told.code > 1 && order.afresh() {
                 continue;
@@ -954,10 +977,18 @@ impl<'a> Errand<'a> {
             let mut new = self.lacks(&told.looked)?;
             let any = order.any;
             if any {
-                new.extend(self.lists_alike(&told, new.is_empty())?);
+                new.extend(self.lists_alike(&told, new.is_empty() && !told.ended)?);
+                self.looked_into(&told.looked);
             }
-            let finished = told.strange.is_empty() && new.is_empty();
+            let finished = told.strange.is_empty() && new.is_empty() && !told.ended;
             new.extend(self.wants(&told, any, finished)?);
+            if told.ended && new.is_empty() {
+                // What it looked for has gone since. This time it goes on to its end.
+                order.ends = false;
+                rounds += 1;
+                self.judged = false;
+                continue;
+            }
             // It fails with a source that its message quotes too. Any other file of a dependency
             // it can only include itself.
             let quoted = |p: &Path| self.left.contains(p) && p.extension() == Some("rs".as_ref());
@@ -1084,6 +1115,21 @@ impl<'a> Errand<'a> {
         let left = new.iter().filter(|p| self.left.contains(Path::new(p)));
         self.learn(&messages()?, left.cloned());
         Ok(new)
+    }
+    /// Only what packages install: names in other folders can say something about the user.
+    fn looked_into(&mut self, looked: &[OsString]) {
+        let folders = looked
+            .iter()
+            .map(Path::new)
+            .filter_map(|p| match p.is_dir() {
+                true => Some(p),
+                false => p.parent(),
+            });
+        let folders = folders.filter_map(|d| d.canonicalize().ok());
+        let installed = |d: &PathBuf| ["/usr", "/lib"].iter().any(|i| d.starts_with(i));
+        let folders = folders.filter(|d| installed(d) && self.is_system(d));
+        let folders: Vec<_> = folders.collect();
+        self.into.extend(folders);
     }
     /// What these load. Each alone, as `ldd` fails for one that is not for this machine.
     fn loaded_by(&self, files: &[OsString]) -> BTreeSet<OsString> {

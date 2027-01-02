@@ -163,6 +163,7 @@ impl Compile<'_> {
             hears: true,
             any,
             foreign,
+            ends: false,
             state: u.incremental.as_deref().zip(self.state.clone()),
             dwo: u.dwo(),
         };
