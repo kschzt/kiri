@@ -192,6 +192,8 @@ fn jobserver() -> io::Result<Option<[OwnedFd; 2]>> {
     let place = |fd: &OwnedFd, at| check(unsafe { libc::dup2(fd.as_raw_fd(), at) }.into());
     Ok(Some([own(place(&from, r)?), own(place(&to, w)?)]))
 }
+/// The names in folders, each with its place.
+type Orders = HashMap<OsString, HashMap<OsString, usize>>;
 #[derive(Default)]
 struct Seen {
     /// The program to run.
@@ -906,7 +908,14 @@ fn sorted(pid: i32, at: u64, count: usize, order: &HashMap<OsString, usize>) -> 
     memory.write_all_at(&new, at).ok()
 }
 /// For each folder that is named in this file, the names after it in their order.
-type Orders = HashMap<OsString, HashMap<OsString, usize>>;
+fn orders(list: &Path) -> Orders {
+    let list = fs::read(list).unwrap_or_default();
+    let name = |n: &[u8]| OsString::from_vec(n.into());
+    let folders = list.split(|b| *b == b'\n').map(|f| f.split(|b| *b == 0));
+    folders
+        .filter_map(|mut f| Some((name(f.next()?), f.map(name).zip(0..).collect())))
+        .collect()
+}
 /// Whether `there` has something at this path that is not here, or in this folder if the path ends
 /// with a slash. Without the folder around it nobody here knows.
 fn is_only_there(there: &Orders, path: &OsStr) -> bool {
@@ -919,14 +928,6 @@ fn is_only_there(there: &Orders, path: &OsStr) -> bool {
         return false;
     };
     !exists(at) && names(dir).is_some_and(|all| all.contains_key(name))
-}
-fn orders(list: &Path) -> Orders {
-    let list = fs::read(list).unwrap_or_default();
-    let name = |n: &[u8]| OsString::from_vec(n.into());
-    let folders = list.split(|b| *b == b'\n').map(|f| f.split(|b| *b == 0));
-    folders
-        .filter_map(|mut f| Some((name(f.next()?), f.map(name).zip(0..).collect())))
-        .collect()
 }
 /// The same path without its first link, then without the next one, and so on.
 fn behind(path: &Path) -> Vec<PathBuf> {

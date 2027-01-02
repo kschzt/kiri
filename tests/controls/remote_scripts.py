@@ -214,7 +214,7 @@ MORE = {
 HERE = {'chain', 'writes_above', 'writes_by_link', 'works', 'copies_system', 'leaves', 'writes', 'closed', 'tuned', 'tuned_by_file', 'host', 'first', 'group', 'lists_more'}
 WRITTEN = {'writes_above': 'sc_above', 'writes_by_link': 'sc_by_link'}
 # With variables of the user that stay here.
-UNHEARD = {'chain', 'archives', 'installs', 'names_it', 'declares_it', 'asks_it', 'takes_all', 'shells', 'becomes', 'hears_tool', 'silent', 'probes', 'waits', 'finds'}
+UNHEARD = {'chain', 'ends', 'archives', 'installs', 'names_it', 'declares_it', 'asks_it', 'takes_all', 'shells', 'becomes', 'hears_tool', 'silent', 'probes', 'waits', 'finds'}
 # Two small files of the system that nothing else needs. Their folder is too large to go along with one.
 FOLDER = max((d for d in Path('/usr').glob('lib*/*-linux-gnu') if d.is_dir()), key=lambda d: len(os.listdir(d)), default=Path('/usr/lib64'))
 SPARE = [str(f) for f in sorted(FOLDER.iterdir()) if f.is_file() and not f.is_symlink() and f.stat().st_size < 100_000 and os.access(f, os.R_OK)
