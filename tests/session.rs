@@ -1798,8 +1798,16 @@ fn a_store_that_is_back_is_not_lost_to_an_earlier_question() {
     drop(shelf);
     let (_, _, said) = m.build();
     assert_eq!(m.b.count("library_store_error"), 2);
-    // What they made instead is stored.
-    assert_eq!(m.b.count("library_published"), 2, "{said:?}");
+    // What they made instead is stored. Another one can run too: while the store is being taken
+    // back, nobody asks it.
+    let stored = events(&m.b.log).into_iter();
+    let stored = stored.filter(|e| e["phase"] == "library_published");
+    let stored: BTreeSet<_> = stored
+        .map(|e| e["crate"].as_str().unwrap().to_owned())
+        .collect();
+    let both = ["leaf", "other"].map(str::to_owned).into();
+    assert!(stored.is_superset(&both), "{stored:?} {said:?}");
+    assert_eq!(m.b.count("library_local"), 0, "{said:?}");
 }
 /// The store has everything. On a slow line one library would come later than it is compiled.
 #[test]
