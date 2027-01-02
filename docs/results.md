@@ -213,16 +213,16 @@ Another part was asking rustc what a library can load, before the first compile 
 
 From scratch the client used 28.7 s of processor time instead of 35.6 s. For the same source there is no difference beyond the spread. Until everything was stored it took 11.2 s (11.1–11.4) instead of 11.1 s (11.0–11.2).
 
-A build script often runs more than once on a worker, as it takes another way after each file that it finds. Kiri now ends a run that can no longer count. On 2 January 2027, three rounds of [`1cc3b91f`](https://github.com/kschzt/kiri/commit/1cc3b91f) and of the version with this change, until the build ends:
+A build script often runs more than once on a worker, as it takes another way after each file that it finds. Kiri now ends a run that can no longer count. On 2 January 2027, three rounds of [`b1d5b7cc`](https://github.com/kschzt/kiri/commit/b1d5b7cc) and of the version with this change, until the build ends:
 
 | Step | Before | Since then |
 |---|---:|---:|
-| From scratch, empty store | 108.6 s (107.6–109.0) | **103.4 s** (103.2–104.2) |
-| Same source, empty folder | 7.5 s (7.4–7.8) | 7.8 s (7.4–7.8) |
-| First leaf edit after it | 6.4 s (6.3–6.6) | 6.6 s (6.5–7.1) |
-| Deep edit, folder kept | **22.6 s** (22.2–23.0) | 23.2 s (23.0–23.3) |
+| From scratch, empty store | 108.5 s (108.4–109.8) | **103.4 s** (103.1–103.5) |
+| Same source, empty folder | 7.4 s (7.4–7.8) | 7.8 s (7.4–7.9) |
+| First leaf edit after it | 6.4 s (6.4–6.7) | 6.5 s (6.4–6.5) |
+| Deep edit, folder kept | 22.9 s (22.6–23.3) | 23.1 s (23.0–23.5) |
 
-The script of `aws-lc-sys` was done after 17.4 s (17.2–17.6) instead of 31.4 s (31.0–32.3). The first deep edit got slower, although no script runs there. About half of that is the compiler's state: two crates compile faster from scratch now, so their edit takes more than a third of that time, and then the worker packs and stores it again. The rest isn't explained. In 300 runs of one compile each, the program that watches it took 0.5 % longer than before.
+The script of `aws-lc-sys` was done after 17.3 s (16.8–17.3) instead of 31.2 s (31.0–31.4). Until everything was stored, the build from scratch took 109.5 s (109.5–109.8) instead of 115.0 s (114.7–116.2). Two crates compile a little faster from scratch now, and so Kiri decides otherwise about their compiler's state: in the deep edit one of them took 0.15 s longer and the other 0.06 s.
 
 ### What isn't equal
 
