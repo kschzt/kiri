@@ -50,10 +50,10 @@ The events have the same. A miss doesn't say which input differs, but `library_p
 
 | `why` | Meaning |
 |---|---|
-| `changed` | `changed` names up to ten inputs that differ, and `changes` says how many do: a path within the package, `library NAME`, `variable NAME`. |
+| `changed` | `changed` names up to ten inputs that differ, and `changes` says how many do: a path within the package, `library NAME`, `variable NAME`, or for a build script the path of a tool or of the system's list of packages. |
 | `new command` | Kiri [remembers](cache.md#what-changed) no such command in this folder. Other flags, features, profiles or compilers make another command. |
 | `result gone` | Nothing changed, and no store had the result. |
-| `not known` | Something changed that has no name here, such as the C tools that a build script can find. |
+| `not known` | Something changed that has no name here. |
 | `not kept` | `CI` is set. There Kiri doesn't remember inputs. |
 
 If that is not enough:
@@ -69,7 +69,7 @@ Usual causes:
 | Nothing is restored on another machine | The Cargo home is at another path, or the compiler or linker differs | Use the same path and the same image |
 | Only your own crates are compiled | The project or its target folder is at another path. Your own crates [belong to their folder](cache.md#another-checkout-or-build-folder) | Build at the same path |
 | Developers don't get what CI built | With `CI` set, newer Cargo compiles your own crates without incremental state. That is another command with another result. Dependencies are shared | Expected |
-| Build scripts run again after an image update | Their key holds the list of installed packages | Expected once per image |
+| All build scripts run again, and `-v` or the events name `/var/lib/dpkg/status` or another list of packages | A package was installed or upgraded, perhaps by the system itself: a new image, or automatic updates. A script can use any header or library that is installed, so its key holds the whole list, and machines with different lists don't share these results | Expected once per change. What the scripts write is mostly the same, and then nothing is compiled again |
 | No events at all | `KIRI=off` is set, the path of the file is relative, or another compiler wrapper doesn't hand on to Kiri | See the [worker guide](runner-rollout.md) |
 
 ## Reasons a result was not stored

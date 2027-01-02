@@ -26,7 +26,7 @@ use std::{
     fs, io,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Instant,
 };
 
@@ -68,6 +68,8 @@ pub struct Script {
     names: [String; 1],
     /// The package as the lookup saw it. A listing before the run would only find the same.
     looked: Mutex<Option<Vec<Found>>>,
+    /// What `tools` found for the selector, to say which of it has changed.
+    tools: OnceLock<BTreeMap<PathBuf, Blob>>,
 }
 const ARCHIVE: &str = "script-run";
 /// The variables it asked for. Only on the way to `Declared`.
@@ -127,6 +129,8 @@ impl Action for Script {
             }
         }
         let (compiler, program, args) = &self.parts;
+        let tools = tools(&self.services.digests, &self.given)?;
+        let tools = self.tools.get_or_init(|| tools);
         let key = self.places.key(&(
             "kiri/script-run/selector/4",
             compiler,
@@ -135,7 +139,7 @@ impl Action for Script {
             &self.given.cwd,
             self.given.variables(needed),
             upstream,
-            tools(&self.services.digests, &self.given)?,
+            tools,
         ))?;
         processor::bind(key, given.filter_map(|(_, v)| v.to_str()))
     }
@@ -180,6 +184,8 @@ impl Action for Script {
         let (compiler, program, _) = &self.parts;
         seen.add("the compiler".into(), compiler);
         seen.add("the build script".into(), program);
+        let tools = self.tools.get().into_iter().flatten();
+        tools.for_each(|(p, b)| seen.add(p.display().to_string(), b));
         seen.of.made.insert(program.clone());
         let given = self.given.env.iter();
         let given =
@@ -350,6 +356,7 @@ impl Script {
             ),
             names: [ARCHIVE.into()],
             looked: Mutex::default(),
+            tools: OnceLock::new(),
         })
     }
     fn fixed(&self, p: &Path) -> bool {
