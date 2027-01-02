@@ -4036,6 +4036,25 @@ fn an_event_names_the_input_that_changed() {
     let secret = |t: &String| t.contains("secret-") || t.contains(&bytes);
     assert!(!secret(&told) && !kept.iter().any(secret));
 }
+/// The list of installed packages is one of these files too.
+#[test]
+fn an_event_names_the_tool_that_a_build_script_can_find() {
+    let mut a = everything();
+    let tools = a.b.app.with_file_name("tools");
+    let tool = tools.join("ninja");
+    fs::create_dir(&tools).unwrap();
+    write(&tool, "one");
+    let path = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths([tools].into_iter().chain(std::env::split_paths(&path)));
+    a.set("PATH", path.unwrap().to_str().unwrap());
+    a.build(&["build"]);
+    write(&tool, "two");
+    assert_eq!(
+        a.build(&["build"]),
+        is([("app script", tool.to_str().unwrap())])
+    );
+    assert_eq!(a.build(&["build"]), is([]));
+}
 #[test]
 fn an_event_names_a_file_that_a_macro_can_read() {
     let a = Again::new("[dependencies]\nmakes = { path = 'makes' }");
