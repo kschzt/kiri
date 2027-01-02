@@ -171,6 +171,7 @@ SCRIPTS = {
     # It takes another way once it finds the first of two files, and then the second is missing: that run
     # is ended, whatever it catches, writes and starts, and however it means to end.
     'ends': '''
+        let _ = Command::new("sh").args(["-c", "true"]).status();
         let names = fs::read_to_string("names").unwrap();
         let mut names = names.lines();
         let mut there = || Path::new(names.next().unwrap()).exists();
@@ -349,9 +350,12 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
     # Names of folders go only from what packages install, and only if a script has looked there.
     for folder in kept_in:
         lists = [f.read_bytes() for f in Path(folder).rglob('*') if f.is_file() and not f.is_symlink() and f.stat().st_size < 2_000_000]
-        told = {line.split(b'\0')[0] for text in lists if text[:1] == b'/' for line in text.split(b'\n') if b'\0' in line}
-        assert str(FOLDER).encode() in told, 'the names of this folder were not sent'
-        others = {d for d in told if not d.startswith((b'/usr', b'/lib')) and not d.startswith(bytes(ws.root))}
+        lines = [line.split(b'\0') for text in lists if text[:1] == b'/' for line in text.split(b'\n')]
+        # Another list has whole paths.
+        listed = {d for d, *names in lines if names and not any(b'/' in n for n in names)}
+        assert str(FOLDER).encode() in listed, 'the names of this folder were not sent'
+        # `ls` in a package lists that too, but the home and `/etc` were only looked into.
+        others = {d for d in listed if not d.startswith((b'/usr', b'/lib', bytes(top.parent) + b'/')) or d == bytes(top)}
         assert not others, others
     words = {'chain': 'it lacked files in ', 'writes_above': 'writes to', 'writes_by_link': 'writes to', 'works': '/proc/cpuinfo', 'copies_system': 'nobody may write', 'leaves': 'goes on', 'writes': 'writes to', 'closed': 'may not look', 'tuned': 'processor', 'tuned_by_file': 'processor',
              'host': '/proc/cpuinfo', 'first': '/comm', 'group': 'how much of the machine', 'lists_more': 'lists'}
