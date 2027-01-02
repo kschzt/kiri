@@ -354,8 +354,8 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as top:
         # Another list has whole paths.
         listed = {d for d, *names in lines if names and not any(b'/' in n for n in names)}
         assert str(FOLDER).encode() in listed, 'the names of this folder were not sent'
-        # `ls` in a package lists that too, but the home and `/etc` were only looked into.
-        others = {d for d in listed if not d.startswith((b'/usr', b'/lib', bytes(top.parent) + b'/')) or d == bytes(top)}
+        # Scripts only looked into these. Other controls fill the same store, so their lists are there too.
+        others = listed & {bytes(top), b'/etc', b'/'}
         assert not others, others
     words = {'chain': 'it lacked files in ', 'writes_above': 'writes to', 'writes_by_link': 'writes to', 'works': '/proc/cpuinfo', 'copies_system': 'nobody may write', 'leaves': 'goes on', 'writes': 'writes to', 'closed': 'may not look', 'tuned': 'processor', 'tuned_by_file': 'processor',
              'host': '/proc/cpuinfo', 'first': '/comm', 'group': 'how much of the machine', 'lists_more': 'lists'}

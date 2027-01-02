@@ -774,7 +774,9 @@ impl Seen {
             let to = behind(Path::new(&path));
             self.looked.extend(to.into_iter().map(Into::into));
         }
-        if self.vain.is_none() && is_only_there(&self.there, &path) {
+        // Most runs have no such list, and then no path needs a closer look.
+        let may_end = self.vain.is_none() && !self.there.is_empty();
+        if may_end && is_only_there(&self.there, &path) {
             self.vain = Some(Instant::now());
         }
         self.looked.insert(path);
