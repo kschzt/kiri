@@ -161,6 +161,20 @@ impl Stores {
     pub fn down(&self) -> bool {
         self.tiers().len() < self.tiers.len()
     }
+    /// Do `f` with the store of `tier`. If that does not answer, nobody waits for it again.
+    pub fn with<T>(
+        &self,
+        tier: &Arc<Tier>,
+        f: impl AsyncFnOnce(Arc<Store>) -> Result<T>,
+    ) -> Result<T> {
+        let mut used = None;
+        let done = self.block_on(async {
+            let db = tier.open().await?;
+            used = Some(Arc::clone(&db));
+            f(db).await
+        });
+        done.inspect_err(|e| self.failed(tier, used.as_ref(), e))
+    }
     /// Store something in every store that answers. One that has it is enough, and one
     /// that fails does not stop the others.
     pub fn everywhere(
@@ -170,12 +184,8 @@ impl Stores {
     ) -> Result<()> {
         let mut stored = Err(anyhow!("no store answers"));
         for tier in self.tiers() {
-            let sent = self.block_on(async {
-                let db = tier.open().await?;
-                db.unless_silent(send(&db)).await
-            });
+            let sent = self.with(tier, async |db| db.unless_silent(send(&db)).await);
             if let Err(e) = &sent {
-                self.failed(tier, e);
                 failed(tier, e);
             }
             if stored.is_err() {
@@ -194,13 +204,20 @@ impl Stores {
         self.tiers().into_iter().find(|t| t.is_server())
     }
     /// Nobody waits again for a store that did not answer, until it does. One slow answer on
-    /// a busy machine is no reason to lose what the rest of the build makes.
-    pub fn failed(&self, tier: &Arc<Tier>, e: &anyhow::Error) {
+    /// a busy machine is no reason to lose what the rest of the build makes. Many can wait on
+    /// one connection. Who gives up late says nothing about the next one: `used` is the store that
+    /// failed, or none if it could not be reached.
+    pub fn failed(&self, tier: &Arc<Tier>, used: Option<&Arc<Store>>, e: &anyhow::Error) {
         if !e.is::<Unreachable>() {
             return;
         }
         let why = e.root_cause().to_string();
-        *tier.store.lock().unwrap() = Err(why.clone());
+        let mut store = tier.store.lock().unwrap();
+        if matches!(&*store, Ok(now) if used.is_none_or(|used| !Arc::ptr_eq(used, now))) {
+            return;
+        }
+        *store = Err(why.clone());
+        drop(store);
         if let Some(pool) = &tier.pool {
             pool.lose(why);
         }
@@ -1249,7 +1266,7 @@ mod tests {
         let stores = Stores::at(&format!("file://{}/store", place.display()));
         let tier = Arc::clone(stores.tiers()[0]);
         let e = stores.block_on(tier.open()).err().unwrap();
-        stores.failed(&tier, &e);
+        stores.failed(&tier, None, &e);
         sleep(PAUSE * 2);
         assert!(stores.tiers().is_empty());
         fs::remove_file(place).unwrap();
@@ -1260,9 +1277,35 @@ mod tests {
                 assert!(start.elapsed() < PAUSE * 5);
                 sleep(PAUSE / 50);
             }
-            stores.block_on(tier.open()).unwrap();
-            stores.failed(&tier, &e);
+            let db = stores.block_on(tier.open()).unwrap();
+            stores.failed(&tier, Some(&db), &e);
         }
+    }
+    #[test]
+    fn who_gives_up_late_does_not_lose_the_next_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = Stores::at(&format!("file://{}/store", dir.path().display()));
+        let tier = Arc::clone(stores.tiers()[0]);
+        let gives_up = |late: Duration| {
+            let done: Result<()> = stores.with(&tier, async |_| {
+                tokio::time::sleep(late).await;
+                Err(anyhow!(Unreachable))
+            });
+            assert!(done.is_err());
+        };
+        std::thread::scope(|s| {
+            let late = s.spawn(|| gives_up(PAUSE / 2));
+            gives_up(PAUSE / 20);
+            assert!(!late.is_finished());
+            while stores.tiers().is_empty() {
+                sleep(PAUSE / 50);
+            }
+            assert!(!late.is_finished());
+        });
+        assert!(!stores.tiers().is_empty());
+        // The one that is used now counts.
+        gives_up(Duration::ZERO);
+        assert!(stores.tiers().is_empty());
     }
     /// Many entries are asked for at once, and each has its own answer.
     #[tokio::test]
@@ -1357,7 +1400,8 @@ mod tests {
         let stores = Stores::at(&format!("grpc://{}", server.local_addr().unwrap()));
         assert!(open(&stores));
         let _first = server.accept().unwrap();
-        stores.failed(stores.tiers()[0], &anyhow!(Unreachable));
+        let db = stores.block_on(stores.tiers()[0].open()).unwrap();
+        stores.failed(stores.tiers()[0], Some(&db), &anyhow!(Unreachable));
         let start = Instant::now();
         while start.elapsed() < LOOKUP / 2 {
             assert!(stores.tiers().is_empty());
@@ -1377,8 +1421,8 @@ mod tests {
         let workers = Tier::new("workers", url, "", None);
         let stores = Stores::new(vec![shared], Some(workers)).unwrap();
         assert!(stores.workers().is_some());
-        stores.block_on(stores.tiers()[0].open()).unwrap();
-        stores.failed(stores.tiers()[0], &anyhow!(Unreachable));
+        let db = stores.block_on(stores.tiers()[0].open()).unwrap();
+        stores.failed(stores.tiers()[0], Some(&db), &anyhow!(Unreachable));
         assert!(stores.workers().is_none());
         let workers = stores.workers.as_ref().unwrap();
         stores.block_on(workers.open()).unwrap();

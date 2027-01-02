@@ -62,7 +62,6 @@ impl Services {
     }
     /// A store has an error, and the build goes on without it.
     pub fn problem(&self, tier: &Arc<Tier>, e: &anyhow::Error) {
-        self.stores.failed(tier, e);
         if !is_full(e) {
             let text = format!("{} store problem, compiling instead: {e:#}", tier.name);
             self.events.say(text);
