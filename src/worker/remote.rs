@@ -353,8 +353,7 @@ pub fn run<A: Action>(
     let job = action.job()?;
     let began = Instant::now();
     let mut parts = BTreeMap::new();
-    let done = stores.block_on(async {
-        let store = workers.open().await?;
+    let done = stores.with(workers, async |store| {
         let (Store::Remote(service), Some(pool)) = (&*store, &workers.pool) else {
             bail!("a folder has no workers");
         };
@@ -367,7 +366,15 @@ pub fn run<A: Action>(
             () = gone => bail!("nobody waits for it any more"),
         };
         parts = client.took();
-        done
+        done.map_err(|e| {
+            let status = e.downcast_ref::<tonic::Status>();
+            let away = status.is_some_and(|s| s.code() == tonic::Code::Unavailable);
+            if away {
+                e.context(Unreachable)
+            } else {
+                e
+            }
+        })
     });
     let (mut event, run) = match done {
         Ok((run, facts)) => {
@@ -378,10 +385,6 @@ pub fn run<A: Action>(
             (event, Some(run))
         }
         Err(e) => {
-            let status = e.downcast_ref::<tonic::Status>();
-            let away = status.is_some_and(|s| s.code() == tonic::Code::Unavailable);
-            let e = if away { e.context(Unreachable) } else { e };
-            stores.failed(workers, &e);
             if e.is::<Unreachable>() {
                 let why = e.root_cause();
                 let text = format!("building here and not on remote workers: {why}");

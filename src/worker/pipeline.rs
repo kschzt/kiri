@@ -663,8 +663,7 @@ fn lookup<A: Action>(
     let without = || early.and_then(|e| e.without());
     for (i, tier) in tiers.iter().enumerate() {
         let mut why = json!({"tier":tier.name});
-        let found = services.stores.block_on(async {
-            let db = tier.open().await?;
+        let found = services.stores.with(tier, async |db| {
             // On this machine that is one look for each. A server gets it with the next question.
             if !tier.is_server() && !db.has(&new).await? {
                 why["new_input"] = json!(true);

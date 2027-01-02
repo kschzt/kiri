@@ -336,8 +336,7 @@ impl Early {
     }
     fn fetch_from(&'static self, services: &'static Services, tier: &Arc<Tier>) -> Result<bool> {
         let stores = &services.stores;
-        let (db, text) = stores.block_on(async {
-            let db = tier.open().await?;
+        let (db, text) = stores.with(tier, async |db| {
             let text = db.texts(std::slice::from_ref(&self.key), &self.dir);
             let text = db.answer(text, || None).await?.pop();
             Ok((db, text))
@@ -360,6 +359,7 @@ impl Early {
                 let fetched = self.fetch_units(&db, found);
                 db.unless_silent(async { try_join(fetched, asked).await.map(|((), ())| ()) })
                     .await
+                    .inspect_err(|e| stores.failed(tier, Some(&db), e))
             }),
             false => each(0..found.units.len(), |n| {
                 stores.block_on(async {

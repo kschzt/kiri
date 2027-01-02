@@ -195,22 +195,19 @@ pub fn load(
     // The best of each store. If two are as good, the nearer store comes first.
     let mut best = Vec::new();
     for tier in services.stores.tiers() {
-        let listed = services.stores.block_on(async {
-            let db = tier.open().await?;
+        let listed = services.stores.with(tier, async |db| {
             db.answer(listed(services, &db, command), || None).await
         });
         match listed {
             Ok(there) => best.extend(nearest(services, there).map(|(n, slot)| (n, tier, slot))),
             Err(e) => {
-                services.stores.failed(tier, &e);
                 missing = json!({"tier":tier.name,"reason":format!("{e:#}")});
             }
         }
     }
     best.sort_by_key(|(changed, ..)| *changed);
     for (changed, tier, Slot { key, list, place }) in best {
-        let filled = services.stores.block_on(async {
-            let db = tier.open().await?;
+        let filled = services.stores.with(tier, async |db| {
             ensure!(
                 plain(&place.folder) && plain(&place.session),
                 "damaged entry"
@@ -249,7 +246,6 @@ pub fn load(
                 return Some((folder, key));
             }
             Err(e) => {
-                services.stores.failed(tier, &e);
                 missing = json!({"tier":tier.name,"reason":format!("{e:#}")});
             }
         }
@@ -541,15 +537,12 @@ fn renew(services: &Services, commands: &[Blob]) -> usize {
         return 0;
     };
     let ask = |some: &[Blob]| {
-        let found = services.stores.block_on(async {
-            let db = tier.open().await?;
+        let found = services.stores.with(tier, async |db| {
             let slots = some.iter().map(slots).collect::<Result<Vec<_>>>()?.concat();
             db.answer(db.whole(&slots, services.space.dir()), || None)
                 .await
         });
-        let found = found
-            .inspect_err(|e| services.stores.failed(tier, e))
-            .ok()?;
+        let found = found.ok()?;
         let one = |slots: &&[Option<Stored>]| slots.iter().any(Option::is_some);
         Some(found.chunks(KEPT as usize).filter(one).count())
     };
@@ -709,8 +702,7 @@ impl Plan {
             return None;
         }
         let tier = services.stores.server()?;
-        let nearest = services.stores.block_on(async {
-            let db = tier.open().await?;
+        let nearest = services.stores.with(tier, async |db| {
             db.answer(
                 async {
                     let there = listed(services, &db, command).await;
@@ -725,9 +717,7 @@ impl Plan {
             )
             .await
         });
-        let from = nearest
-            .inspect_err(|e| services.stores.failed(tier, e))
-            .ok()?;
+        let from = nearest.ok()?;
         Some(Self {
             least: match &from {
                 Some((n, s)) => least(*n, s.place.read.len(), s.place.ms, known.quickest),
@@ -872,13 +862,11 @@ pub fn store_there(
         let more = (0..).zip(pieces).map(|(n, b)| Member::stored(piece(n), b));
         let more: Vec<_> = more.collect();
         let tier = services.stores.server().context("no server answers")?;
-        let sent = services.stores.block_on(async {
-            let db = tier.open().await?;
+        services.stores.with(tier, async |db| {
             let none = Streams::default();
             db.unless_silent(db.publish_with(slot, &list, more, &none, stage.dir()))
                 .await
-        });
-        sent.inspect_err(|e| services.stores.failed(tier, e))?;
+        })?;
         Ok((place.size, place.packed()))
     };
     let mut event = match sent() {

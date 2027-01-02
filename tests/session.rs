@@ -1762,6 +1762,53 @@ fn a_server_that_never_sends_something_small_costs_seconds() {
         assert!(m.made() == made, "{what}");
     }
 }
+/// Two commands wait on a connection that hangs, and give up one after the other. By then the
+/// store can be back.
+#[test]
+fn a_store_that_is_back_is_not_lost_to_an_earlier_question() {
+    let m = Machines::new();
+    // What `other` is built on is restored first, so that its question comes later.
+    let others = ["other", "first", "second", "third"];
+    let needs = |name: &str| format!("[dependencies]\n{name}={{path='../{name}'}}");
+    for (n, name) in others.iter().enumerate() {
+        let needs = others.get(n + 1).map_or(String::new(), |n| needs(n));
+        package(&m.b.app.join(name), name, &needs);
+        let toml = m.b.app.join(name).join("Cargo.toml");
+        let text = fs::read_to_string(&toml).unwrap();
+        write(&toml, &text.replace("[workspace]\n", ""));
+        write(&m.b.app.join(name).join("src/lib.rs"), "");
+    }
+    let toml = m.b.app.join("Cargo.toml");
+    let text = fs::read_to_string(&toml).unwrap();
+    let both = "[dependencies]\nother={path='other'}";
+    write(&toml, &text.replace("[dependencies]", both));
+    for name in ["leaf", "other"] {
+        write(&m.b.app.join(name).join("src/bytes"), "kiri");
+        let text = "pub const BYTES: &[u8] = include_bytes!(\"bytes\"); pub const VALUE: u32 = 1;";
+        write(&m.b.app.join(name).join("src/lib.rs"), text);
+    }
+    m.build();
+    let hint = m.hint().0;
+    let mut shelf = m.shelf.lock().unwrap();
+    // Each command asks for itself.
+    shelf.results.remove(&hint);
+    let has_list = |o: &Vec<u8>| String::from_utf8_lossy(o).contains("/src/bytes");
+    let lists = shelf.objects.iter().filter(|(_, o)| has_list(o));
+    shelf.never = lists.map(|(n, _)| n.clone()).collect();
+    drop(shelf);
+    let (_, _, said) = m.build();
+    assert_eq!(m.b.count("library_store_error"), 2);
+    // What they made instead is stored. Another one can run too: while the store is being taken
+    // back, nobody asks it.
+    let stored = events(&m.b.log).into_iter();
+    let stored = stored.filter(|e| e["phase"] == "library_published");
+    let stored: BTreeSet<_> = stored
+        .map(|e| e["crate"].as_str().unwrap().to_owned())
+        .collect();
+    let both = ["leaf", "other"].map(str::to_owned).into();
+    assert!(stored.is_superset(&both), "{stored:?} {said:?}");
+    assert_eq!(m.b.count("library_local"), 0, "{said:?}");
+}
 /// The store has everything. On a slow line one library would come later than it is compiled.
 #[test]
 fn a_command_does_not_wait_for_what_it_makes_sooner() {
