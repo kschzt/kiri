@@ -60,6 +60,7 @@ NativeLink keeps files as they are, also when they [travel compressed](cache.md#
 - An `eviction_policy` with `max_bytes` for both stores, and no limit by age.
 - Think twice before an `existence_cache`. It answers for the store below, which then doesn't notice that something is still in use.
 - **If NativeLink also runs workers:** leave `fast_direction` of the worker's `fast_slow` store at its default, `both`. With `get`, a worker downloads again what it made itself. Before the link of a large program, laying out the inputs took 1.29 s with it instead of 0.14 s, in [one round](results.md#compared-with-bazel).
+- **A worker's own files can be in memory,** if it has enough: the worker's `filesystem` store and its `work_directory` on one `tmpfs`. NativeLink forces each new file there to the disk. A build of nativelink from scratch took 104.9 s instead of 108.9 s, and edits became 0.1 to 0.8 s faster. The worker's files took [4.7 GB](results.md#the-edits-again-with-a-later-version) for that one project, in a store that started empty. Give the store a `max_bytes` well below the size of the `tmpfs`, as the work folder needs room too.
 
 A configuration with both stores on one disk:
 

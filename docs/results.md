@@ -174,6 +174,18 @@ With `fast_direction: get`, in three rounds on 1 January, with version [`59e5c6f
 
 There the first leaf edit was a tie until everything is stored, and Kiri won the second one. With the default and the same version of Kiri, Bazel's second leaf edit became 0.35 s faster until the build ends, and Kiri's 0.05 s.
 
+**With the worker in memory, Bazel gains more.** In three rounds on 2 January 2027 for each tool, everything that the worker keeps and works in was either on its disk or in memory (`tmpfs`). Until the build ends, bold if every round was faster than every round on the disk:
+
+| Step | Bazel, disk | memory | Kiri, disk | memory |
+|---|---:|---:|---:|---:|
+| From scratch, empty store | 196.2 s (194.1–198.3) | **173.2 s** (171.8–173.9) | 108.9 s (107.8–109.0) | **104.9 s** (104.8–106.0) |
+| Same source, empty folder | 49.7 s (49.4–50.4) | 49.7 s (49.2–50.5) | 7.5 s (7.4–7.8) | 7.8 s (7.4–8.0) |
+| Leaf edit | 7.4 s (7.3–7.5) | 7.4 s (7.3–7.5) | 6.6 s (6.4–6.6) | **6.3 s** (6.2–6.3) |
+| Deep edit | 33.9 s (33.7–34.0) | **33.2 s** (33.0–33.5) | 22.6 s (22.6–22.8) | **21.8 s** (21.7–21.8) |
+| Second leaf edit | 6.7 s (6.6–6.8) | 6.7 s (6.6–6.8) | 6.3 s (6.3–6.4) | **6.2 s** (6.2–6.3) |
+
+NativeLink writes each file that a worker receives or makes to the disk at once, and lays out the inputs of every command anew. Bazel runs 2,287 commands from scratch and Kiri 543, so it has more of both to save. In this set-up, the numbers to compare from scratch are Bazel's 173.2 s and Kiri's 104.9 s. Until everything is stored, Kiri was faster in every round too, except in the second leaf edit, which was a tie: this version didn't keep the pieces of a program yet. At the end of a round, the worker's files took 7.1 GB with Bazel and 4.7 GB with Kiri. Kiri was version [`6c53add9`](https://github.com/kschzt/kiri/commit/6c53add9).
+
 Two changes made the difference to the version in the tables further up, each measured in rounds of its own, with `get`:
 
 - **A worker prepares a compile more quickly.** One that runs a macro, or links with a linker of the project's own, gets copies of the files that it may change. They are now made several at a time, and the disk needn't write each at once. In three rounds of [`9236b48f`](https://github.com/kschzt/kiri/commit/9236b48f) and [`2e07c659`](https://github.com/kschzt/kiri/commit/2e07c659) the leaf edit went from 7.4 s (7.2–7.4) to 6.8 s (6.8–6.8), the deep one from 24.5 s (24.4–24.9) to 23.9 s (23.9–24.5), and from scratch it went from 117.4 s (116.8–117.5) to 111.0 s (110.4–111.8). Without incremental compilation, in three other rounds without Bazel, the leaf edit went from 7.6 to 6.8 s and the deep one from 37.6 to 36.2 s. The later version has one more change, [for slow lines](https://github.com/kschzt/kiri/pull/189), which isn't measured apart here.
