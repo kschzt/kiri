@@ -213,6 +213,17 @@ Another part was asking rustc what a library can load, before the first compile 
 
 From scratch the client used 28.7 s of processor time instead of 35.6 s. For the same source there is no difference beyond the spread. Until everything was stored it took 11.2 s (11.1–11.4) instead of 11.1 s (11.0–11.2).
 
+A build script often runs more than once on a worker, as it takes another way after each file that it finds. Kiri now ends a run that can no longer count. On 2 January 2027, three rounds of [`1cc3b91f`](https://github.com/kschzt/kiri/commit/1cc3b91f) and of the version with this change, until the build ends:
+
+| Step | Before | Since then |
+|---|---:|---:|
+| From scratch, empty store | 108.6 s (107.6–109.0) | **103.4 s** (103.2–104.2) |
+| Same source, empty folder | 7.5 s (7.4–7.8) | 7.8 s (7.4–7.8) |
+| First leaf edit after it | 6.4 s (6.3–6.6) | 6.6 s (6.5–7.1) |
+| Deep edit, folder kept | **22.6 s** (22.2–23.0) | 23.2 s (23.0–23.3) |
+
+The script of `aws-lc-sys` was done after 17.4 s (17.2–17.6) instead of 31.4 s (31.0–32.3). The first deep edit got slower, although no script runs there. About half of that is the compiler's state: two crates compile faster from scratch now, so their edit takes more than a third of that time, and then the worker packs and stores it again. The rest isn't explained. In 300 runs of one compile each, the program that watches it took 0.5 % longer than before.
+
 ### What isn't equal
 
 - **Bazel does more from scratch:** 2,287 actions, against 496 compiles and 47 build scripts, partly because it builds its own C and C++ runtime libraries. Kiri got the same Clang, linker and libraries ready-made.
